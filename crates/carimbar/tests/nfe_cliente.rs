@@ -94,7 +94,12 @@ fn ret_consulta_recibo(cstat: &str, cstat_protocolo: Option<&str>) -> Vec<u8> {
 }
 
 fn cliente_homologacao<'a>(executor: &'a dyn Executor) -> ClienteNfe<'a> {
-    ClienteNfe::novo(TpAmb::Homologacao, Uf::SaoPaulo, Contingencia::Normal, executor)
+    ClienteNfe::novo(
+        TpAmb::Homologacao,
+        Uf::SaoPaulo,
+        Contingencia::Normal,
+        executor,
+    )
 }
 
 #[test]

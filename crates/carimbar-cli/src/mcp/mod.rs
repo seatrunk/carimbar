@@ -828,6 +828,18 @@ fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
             "operacao": operacao,
             "detalhe": detalhe,
         }),
+        ResultadoNfe::Denegada {
+            operacao,
+            chave,
+            codigo,
+            motivo,
+        } => json!({
+            "estado": "denegada",
+            "operacao": operacao,
+            "chave": chave.as_str(),
+            "codigo": codigo,
+            "motivo": motivo,
+        }),
         ResultadoNfe::Cancelada {
             operacao,
             protocolo,

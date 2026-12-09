@@ -76,6 +76,8 @@ pub enum EstadoOperacao {
     FalhaAntesDoEnvio,
     /// O resultado não pôde ser lido; consulte antes de reenviar.
     Desconhecida,
+    /// Uso denegado pela SEFAZ; terminal e sem reenvio.
+    Denegada,
     /// A reconciliação confirmou que a operação não foi processada.
     NaoEncontrada,
     /// Cancelamento registrado.
@@ -92,6 +94,7 @@ impl EstadoOperacao {
             Self::Rejeitada => "rejeitada",
             Self::FalhaAntesDoEnvio => "falha_antes_envio",
             Self::Desconhecida => "desconhecida",
+            Self::Denegada => "denegada",
             Self::NaoEncontrada => "nao_encontrada",
             Self::Cancelada => "cancelada",
         }
@@ -105,6 +108,7 @@ impl EstadoOperacao {
             "rejeitada" => Ok(Self::Rejeitada),
             "falha_antes_envio" => Ok(Self::FalhaAntesDoEnvio),
             "desconhecida" => Ok(Self::Desconhecida),
+            "denegada" => Ok(Self::Denegada),
             "nao_encontrada" => Ok(Self::NaoEncontrada),
             "cancelada" => Ok(Self::Cancelada),
             outro => Err(ErroEmissor::Journal(format!(
@@ -461,7 +465,7 @@ impl Journal {
             "UPDATE operacoes
              SET estado = 'autorizada', chave_nfse = ?2, xml_retorno = ?3, protocolo = ?4,
                  erro = NULL, atualizado_em = ?5
-             WHERE id = ?1",
+             WHERE id = ?1 AND estado != 'denegada'",
             params![id, chave_nfse, xml_retorno, protocolo, agora()],
         )?;
         Ok(())
@@ -470,7 +474,8 @@ impl Journal {
     /// Persiste uma rejeição.
     pub fn marcar_rejeitada(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
         self.conn.execute(
-            "UPDATE operacoes SET estado = 'rejeitada', erro = ?2, atualizado_em = ?3 WHERE id = ?1",
+            "UPDATE operacoes SET estado = 'rejeitada', erro = ?2, atualizado_em = ?3
+             WHERE id = ?1 AND estado != 'denegada'",
             params![id, erro, agora()],
         )?;
         Ok(())
@@ -490,7 +495,8 @@ impl Journal {
     /// Persiste um resultado desconhecido.
     pub fn marcar_desconhecida(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
         self.conn.execute(
-            "UPDATE operacoes SET estado = 'desconhecida', erro = ?2, atualizado_em = ?3 WHERE id = ?1",
+            "UPDATE operacoes SET estado = 'desconhecida', erro = ?2, atualizado_em = ?3
+             WHERE id = ?1 AND estado != 'denegada'",
             params![id, erro, agora()],
         )?;
         Ok(())
@@ -512,8 +518,26 @@ impl Journal {
         self.conn.execute(
             "UPDATE operacoes
              SET estado = 'cancelada', xml_retorno = ?2, erro = NULL, atualizado_em = ?3
-             WHERE id = ?1",
+             WHERE id = ?1 AND estado != 'denegada'",
             params![id, xml_evento, agora()],
+        )?;
+        Ok(())
+    }
+
+    /// Persiste a denegação com a chave e o protocolo, quando houver.
+    pub fn marcar_denegada(
+        &mut self,
+        id: i64,
+        chave: &str,
+        protocolo: Option<&str>,
+        erro: &str,
+    ) -> Result<(), ErroEmissor> {
+        self.conn.execute(
+            "UPDATE operacoes
+             SET estado = 'denegada', chave_nfse = ?2, protocolo = ?3, erro = ?4,
+                 atualizado_em = ?5
+             WHERE id = ?1 AND estado NOT IN ('denegada','autorizada','cancelada')",
+            params![id, chave, protocolo, erro, agora()],
         )?;
         Ok(())
     }
