@@ -1,4 +1,4 @@
-//! Testes de integração da DPS, eventos e cliente Sefin com respostas
+//! Testes de integração da DPS, eventos, cliente Sefin e fachada com respostas
 //! simuladas. Nada acessa SEFAZ, Sefin ou ADN.
 
 use carimbar::dsig::{ErroDsig, Signer};
@@ -10,12 +10,90 @@ use carimbar::nfse::{
     comprimir_b64, descomprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
-use carimbar::types::{Dinheiro, TpAmb};
+use carimbar::types::{Cnpj, Dinheiro, TpAmb};
+use carimbar::vault::{ChaveMestra, Cofre};
+use carimbar::{Emissor, EstadoOperacao, Journal};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 const CNPJ: &str = "00000001000136";
 const MUNICIPIO: &str = "3550308";
+const SENHA: &str = "senha-sintetica-123";
+const KEK: [u8; 32] = [7; 32];
+
+fn diretorio(nome: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("nfse-{nome}"));
+    std::fs::create_dir_all(&dir).expect("cria diretório temporário");
+    dir
+}
+
+fn openssl(args: &[&str]) {
+    let saida = Command::new("openssl")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env("CARIMBAR_SENHA_TESTE", SENHA)
+        .output()
+        .expect("openssl disponível no PATH");
+    assert!(
+        saida.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+fn pfx_sintetico(nome: &str) -> Vec<u8> {
+    let dir = diretorio(nome);
+    let chave = dir.join("chave.pem");
+    let cert = dir.join("cert.pem");
+    let pfx = dir.join("a1.p12");
+    openssl(&[
+        "req",
+        "-x509",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "3650",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        cert.to_str().expect("utf-8"),
+        "-subj",
+        &format!("/CN=EMPRESA SINTETICA {nome}"),
+        "-addext",
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+    ]);
+    openssl(&[
+        "pkcs12",
+        "-export",
+        "-in",
+        cert.to_str().expect("utf-8"),
+        "-inkey",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        pfx.to_str().expect("utf-8"),
+        "-passout",
+        "env:CARIMBAR_SENHA_TESTE",
+    ]);
+    std::fs::read(pfx).expect("lê pfx")
+}
+
+fn empresa() -> Cnpj {
+    Cnpj::parse(CNPJ).expect("CNPJ sintético")
+}
+
+fn cofre_com_certificado(empresa: &Cnpj) -> Cofre {
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar(empresa, "a1", &pfx_sintetico("emissor"), SENHA)
+        .expect("importa A1");
+    cofre
+}
 
 struct AssinanteFalso;
 
@@ -345,6 +423,58 @@ fn http_400_com_corpo_vazio_nao_vira_rejeicao_fiscal() {
         }
         outro => panic!("esperava erro HTTP 400: {outro:?}"),
     }
+}
+
+#[test]
+fn http_404_com_erro_string_nao_vira_rejeicao_fiscal() {
+    let executor = ExecutorFalso::com(vec![Ok(resposta(404, "{\"erro\":\"Not Found\"}"))]);
+    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+    espera_erro_http(
+        cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso),
+        404,
+        "Not Found",
+    );
+}
+
+#[test]
+fn http_400_sem_codigo_nao_vira_rejeicao_fiscal() {
+    let corpos = [
+        serde_json::json!({"erros": [{"descricao": "DPS invalida"}]}),
+        serde_json::json!({"erros": [{"codigo": "", "descricao": "DPS invalida"}]}),
+    ];
+    for corpo in corpos {
+        let executor = ExecutorFalso::com(vec![Ok(resposta(400, corpo.to_string()))]);
+        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+        espera_erro_http(
+            cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso),
+            400,
+            "DPS invalida",
+        );
+    }
+}
+
+#[test]
+fn http_404_com_erro_string_deixa_operacao_desconhecida() {
+    let empresa = empresa();
+    let cofre = cofre_com_certificado(&empresa);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(404, "{\"erro\":\"Not Found\"}"))]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let operacao = emissor
+        .preparar_nfse(&dps(TpAmb::Homologacao))
+        .expect("prepara")
+        .id();
+
+    let erro = emissor.confirmar_nfse(operacao).expect_err("404 operacional");
+    match erro {
+        carimbar::ErroEmissor::Nfse(ErroNfse::Http { status, corpo }) => {
+            assert_eq!(status, 404);
+            assert!(corpo.contains("Not Found"), "corpo: {corpo:?}");
+        }
+        outro => panic!("esperava erro HTTP 404: {outro:?}"),
+    }
+    let estado = emissor.journal().operacao(operacao).expect("operacao").estado;
+    assert_eq!(estado, EstadoOperacao::Desconhecida);
 }
 
 #[test]
