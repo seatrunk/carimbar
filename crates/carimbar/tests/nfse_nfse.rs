@@ -254,31 +254,93 @@ fn emitir_interpreta_duplicidade() {
     assert!(matches!(resultado, ResultadoEmissao::Duplicidade(_)));
 }
 
+fn espera_erro_http(resultado: Result<ResultadoEmissao, ErroNfse>, status: u16, trecho: &str) {
+    match resultado {
+        Ok(ResultadoEmissao::Rejeitada(_)) => {
+            panic!("HTTP {status} nao pode virar rejeicao fiscal")
+        }
+        Err(ErroNfse::Http { status: obtido, corpo }) => {
+            assert_eq!(obtido, status);
+            assert!(
+                corpo.contains(trecho),
+                "corpo de HTTP {status} sem {trecho:?}: {corpo:?}"
+            );
+        }
+        outro => panic!("esperava erro HTTP {status}: {outro:?}"),
+    }
+}
+
 #[test]
 fn http_401_nao_vira_rejeicao_fiscal() {
     let executor = ExecutorFalso::com(vec![Ok(resposta(401, corpo_rejeicao()))]);
     let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
-    let resultado = cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso);
-    match resultado {
-        Ok(ResultadoEmissao::Rejeitada(_)) => {
-            panic!("401 com corpo de erros nao pode virar rejeicao fiscal")
-        }
-        Err(ErroNfse::Http { status, .. }) => assert_eq!(status, 401),
-        outro => panic!("esperava erro HTTP 401: {outro:?}"),
-    }
+    espera_erro_http(
+        cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso),
+        401,
+        "DPS invalida",
+    );
 }
 
 #[test]
 fn http_429_nao_vira_rejeicao_fiscal() {
     let executor = ExecutorFalso::com(vec![Ok(resposta(429, corpo_rejeicao()))]);
     let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
-    let resultado = cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso);
-    match resultado {
+    espera_erro_http(
+        cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso),
+        429,
+        "DPS invalida",
+    );
+}
+
+#[test]
+fn http_403_com_corpo_fiscal_nao_vira_rejeicao_fiscal() {
+    let executor = ExecutorFalso::com(vec![Ok(resposta(403, corpo_rejeicao()))]);
+    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+    espera_erro_http(
+        cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso),
+        403,
+        "DPS invalida",
+    );
+}
+
+#[test]
+fn http_408_com_corpo_fiscal_nao_vira_rejeicao_fiscal() {
+    let executor = ExecutorFalso::com(vec![Ok(resposta(408, corpo_rejeicao()))]);
+    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+    espera_erro_http(
+        cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso),
+        408,
+        "DPS invalida",
+    );
+}
+
+#[test]
+fn http_404_com_corpo_html_nao_vira_rejeicao_fiscal() {
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        404,
+        "<html><body><h1>404 Not Found</h1></body></html>",
+    ))]);
+    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+    espera_erro_http(
+        cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso),
+        404,
+        "404 Not Found",
+    );
+}
+
+#[test]
+fn http_400_com_corpo_vazio_nao_vira_rejeicao_fiscal() {
+    let executor = ExecutorFalso::com(vec![Ok(resposta(400, ""))]);
+    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+    match cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso) {
         Ok(ResultadoEmissao::Rejeitada(_)) => {
-            panic!("429 com corpo de erros nao pode virar rejeicao fiscal")
+            panic!("HTTP 400 sem corpo nao pode virar rejeicao fiscal")
         }
-        Err(ErroNfse::Http { status, .. }) => assert_eq!(status, 429),
-        outro => panic!("esperava erro HTTP 429: {outro:?}"),
+        Err(ErroNfse::Http { status, corpo }) => {
+            assert_eq!(status, 400);
+            assert!(corpo.is_empty(), "esperava corpo vazio: {corpo:?}");
+        }
+        outro => panic!("esperava erro HTTP 400: {outro:?}"),
     }
 }
 

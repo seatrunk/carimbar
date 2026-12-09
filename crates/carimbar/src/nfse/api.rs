@@ -331,15 +331,8 @@ impl<'a> ClienteSefin<'a> {
             });
         }
         if !resposta.sucesso() {
-            let fiscal = if (400..500).contains(&resposta.status)
-                && !matches!(resposta.status, 401 | 403 | 408 | 429)
-            {
-                rejeicao(resposta).ok()
-            } else {
-                None
-            };
-            if let Some(rejeitada) = fiscal {
-                return Ok(ResultadoEmissao::Rejeitada(rejeitada));
+            if (400..500).contains(&resposta.status) {
+                return Ok(ResultadoEmissao::Rejeitada(rejeicao(resposta)?));
             }
             return Err(ErroNfse::Http {
                 status: resposta.status,
