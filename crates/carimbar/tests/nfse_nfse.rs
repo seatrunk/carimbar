@@ -259,7 +259,10 @@ fn espera_erro_http(resultado: Result<ResultadoEmissao, ErroNfse>, status: u16, 
         Ok(ResultadoEmissao::Rejeitada(_)) => {
             panic!("HTTP {status} nao pode virar rejeicao fiscal")
         }
-        Err(ErroNfse::Http { status: obtido, corpo }) => {
+        Err(ErroNfse::Http {
+            status: obtido,
+            corpo,
+        }) => {
             assert_eq!(obtido, status);
             assert!(
                 corpo.contains(trecho),
