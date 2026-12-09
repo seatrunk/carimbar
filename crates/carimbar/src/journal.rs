@@ -837,6 +837,63 @@ mod tests {
     }
 
     #[test]
+    fn denegada_ignora_promocoes_posteriores() {
+        let mut journal = Journal::em_memoria().expect("journal");
+        journal.garantir_empresa(&cnpj()).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &cnpj(),
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                "DPS1",
+                &hash_conteudo("a"),
+                "<DPS/>",
+            )
+            .expect("cria");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<assinada/>")
+                .expect("primeira")
+        );
+        journal
+            .marcar_denegada(operacao.id, "DPS1", Some("135"), "110: Uso Denegado")
+            .expect("denegada");
+
+        assert!(
+            !journal
+                .reivindicar_envio(operacao.id, "<outra/>")
+                .expect("reivindica")
+        );
+        journal
+            .marcar_autorizada(operacao.id, "DPS1", "<nfeProc/>", Some("135"))
+            .expect("autorizada");
+        journal
+            .marcar_rejeitada(operacao.id, "539: rejeicao")
+            .expect("rejeitada");
+        journal
+            .marcar_falha_antes_envio(operacao.id, "falha de transporte")
+            .expect("falha");
+        journal
+            .marcar_desconhecida(operacao.id, "108: paralisado")
+            .expect("desconhecida");
+        journal
+            .marcar_nao_encontrada(operacao.id, "217: nao consta")
+            .expect("nao encontrada");
+        journal
+            .marcar_cancelada(operacao.id, "<evento/>")
+            .expect("cancelada");
+        journal
+            .marcar_denegada(operacao.id, "DPS1", Some("135"), "301: outra denegacao")
+            .expect("denegada de novo");
+
+        let estado = journal.operacao(operacao.id).expect("lê");
+        assert_eq!(estado.estado, EstadoOperacao::Denegada);
+        assert_eq!(estado.erro.as_deref(), Some("110: Uso Denegado"));
+        assert_eq!(estado.protocolo.as_deref(), Some("135"));
+        assert_eq!(estado.xml_retorno, None);
+    }
+
+    #[test]
     fn promocao_e_rebaixamento_ficam_persistidos() {
         let journal = Journal::em_memoria().expect("journal");
         journal.garantir_empresa(&cnpj()).expect("empresa");

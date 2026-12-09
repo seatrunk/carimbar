@@ -248,6 +248,28 @@ fn consulta_por_chave_retorna_protocolo() {
 }
 
 #[test]
+fn consulta_com_protocolo_sem_cstat_e_erro_de_resposta() {
+    let corpo = envelope(&format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>100</cStat><xMotivo>Autorizado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><chNFe>{CHAVE}</chNFe><nProt>135</nProt><xMotivo>sem cStat</xMotivo></infProt></protNFe></retConsSitNFe>"#
+    ));
+    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+    let cliente = cliente_homologacao(&executor);
+    let erro = cliente.consultar(CHAVE).expect_err("infProt sem cStat");
+    assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
+}
+
+#[test]
+fn consulta_com_protocolo_denegado_e_erro_de_resposta() {
+    let corpo = envelope(&format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>100</cStat><xMotivo>Autorizado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><chNFe>{CHAVE}</chNFe><nProt>135</nProt><cStat>302</cStat><xMotivo>Uso Denegado</xMotivo></infProt></protNFe></retConsSitNFe>"#
+    ));
+    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+    let cliente = cliente_homologacao(&executor);
+    let erro = cliente.consultar(CHAVE).expect_err("302 não autoriza");
+    assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
+}
+
+#[test]
 fn inutilizacao_e_interpretada() {
     let corpo = envelope(
         r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135</nProt></infInut></retInutNFe>"#,
