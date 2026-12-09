@@ -361,5 +361,5 @@ fn montar_nfe_proc(xml_assinado: &str, prot: &Elemento) -> Result<String, ErroNf
         .com_atributo_texto("versao", "4.00")
         .com_filho(No::Elemento(original.raiz().clone()))
         .com_filho(No::Elemento(prot.clone()));
-    Documento::new(raiz).to_xml()
+    Ok(Documento::new(raiz).to_xml()?)
 }
