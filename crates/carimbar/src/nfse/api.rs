@@ -334,7 +334,7 @@ impl<'a> ClienteSefin<'a> {
             let fiscal = if (400..500).contains(&resposta.status)
                 && !matches!(resposta.status, 401 | 403 | 408 | 429)
             {
-                rejeicao(resposta).ok()
+                rejeicao(resposta).ok().filter(tem_codigo)
             } else {
                 None
             };
@@ -501,6 +501,10 @@ fn erro_fiscal(valor: &Value) -> Option<ErroFiscal> {
 
 fn tem_erros(objeto: &Map<String, Value>) -> bool {
     !erros_do_objeto(objeto).is_empty()
+}
+
+fn tem_codigo(rejeicao: &Rejeicao) -> bool {
+    rejeicao.erros.iter().any(|erro| !erro.codigo.is_empty())
 }
 
 fn alertas(objeto: &Map<String, Value>) -> Vec<String> {

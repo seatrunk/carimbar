@@ -465,7 +465,9 @@ fn http_404_com_erro_string_deixa_operacao_desconhecida() {
         .expect("prepara")
         .id();
 
-    let erro = emissor.confirmar_nfse(operacao).expect_err("404 operacional");
+    let erro = emissor
+        .confirmar_nfse(operacao)
+        .expect_err("404 operacional");
     match erro {
         carimbar::ErroEmissor::Nfse(ErroNfse::Http { status, corpo }) => {
             assert_eq!(status, 404);
@@ -473,7 +475,11 @@ fn http_404_com_erro_string_deixa_operacao_desconhecida() {
         }
         outro => panic!("esperava erro HTTP 404: {outro:?}"),
     }
-    let estado = emissor.journal().operacao(operacao).expect("operacao").estado;
+    let estado = emissor
+        .journal()
+        .operacao(operacao)
+        .expect("operacao")
+        .estado;
     assert_eq!(estado, EstadoOperacao::Desconhecida);
 }
 
