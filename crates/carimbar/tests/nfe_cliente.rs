@@ -2,8 +2,8 @@
 
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
-    ClienteNfe, Contingencia, EventoCancelamento, Executor, Inutilizacao, ResultadoAutorizacao,
-    ResultadoEvento,
+    ClienteNfe, Contingencia, ErroNfe, EventoCancelamento, Executor, Inutilizacao,
+    ResultadoAutorizacao, ResultadoEvento,
 };
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
 use carimbar::types::{Cnpj, TpAmb};
@@ -61,28 +61,46 @@ fn envelope(conteudo: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn ret_autorizacao(cstat: &str, com_protocolo: bool) -> Vec<u8> {
-    let protocolo = if com_protocolo {
-        format!(
-            r#"<protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{CHAVE}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>100</cStat><xMotivo>Autorizado o uso da NF-e</xMotivo></infProt></protNFe>"#
-        )
-    } else {
-        String::new()
-    };
+fn motivo_protocolo(cstat: &str) -> &'static str {
+    match cstat {
+        "100" => "Autorizado o uso da NF-e",
+        "150" => "Autorizado o uso da NF-e fora de prazo",
+        "110" => "Uso Denegado",
+        "301" => "Uso Denegado: irregularidade fiscal do emitente",
+        "302" => "Uso Denegado: irregularidade fiscal do destinatario",
+        _ => "Rejeicao do protocolo",
+    }
+}
+
+fn prot_nfe(cstat: &str) -> String {
+    format!(
+        r#"<protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{CHAVE}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe>"#,
+        motivo = motivo_protocolo(cstat)
+    )
+}
+
+fn ret_autorizacao(cstat: &str, cstat_protocolo: Option<&str>) -> Vec<u8> {
+    let protocolo = cstat_protocolo.map(prot_nfe).unwrap_or_default();
     envelope(&format!(
         r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retEnviNFe>"#
     ))
 }
 
+fn ret_consulta_recibo(cstat: &str, cstat_protocolo: Option<&str>) -> Vec<u8> {
+    let protocolo = cstat_protocolo.map(prot_nfe).unwrap_or_default();
+    envelope(&format!(
+        r#"<retConsReciNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><nRec>1234</nRec><cStat>{cstat}</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsReciNFe>"#
+    ))
+}
+
+fn cliente_homologacao<'a>(executor: &'a dyn Executor) -> ClienteNfe<'a> {
+    ClienteNfe::novo(TpAmb::Homologacao, Uf::SaoPaulo, Contingencia::Normal, executor)
+}
+
 #[test]
 fn autorizacao_sincrona_extrai_protocolo_e_xml() {
-    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", true))]);
-    let cliente = ClienteNfe::novo(
-        TpAmb::Homologacao,
-        Uf::SaoPaulo,
-        Contingencia::Normal,
-        &executor,
-    );
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", Some("100")))]);
+    let cliente = cliente_homologacao(&executor);
     let resultado = cliente.autorizar_xml(NFE).expect("autorização");
     let ResultadoAutorizacao::Autorizada(protocolo) = resultado else {
         panic!("esperava autorização: {resultado:?}");
@@ -107,26 +125,16 @@ fn autorizacao_sincrona_extrai_protocolo_e_xml() {
 
 #[test]
 fn autorizacao_assincrona_devolve_recibo() {
-    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", false))]);
-    let cliente = ClienteNfe::novo(
-        TpAmb::Homologacao,
-        Uf::SaoPaulo,
-        Contingencia::Normal,
-        &executor,
-    );
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
+    let cliente = cliente_homologacao(&executor);
     let resultado = cliente.autorizar_xml(NFE).expect("autorização");
     assert!(matches!(resultado, ResultadoAutorizacao::Recibo(_)));
 }
 
 #[test]
 fn rejeicao_fiscal_e_interpretada() {
-    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("204", false))]);
-    let cliente = ClienteNfe::novo(
-        TpAmb::Homologacao,
-        Uf::SaoPaulo,
-        Contingencia::Normal,
-        &executor,
-    );
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("204", None))]);
+    let cliente = cliente_homologacao(&executor);
     let resultado = cliente.autorizar_xml(NFE).expect("resposta");
     let ResultadoAutorizacao::Rejeitada { codigo, .. } = resultado else {
         panic!("esperava rejeição");
@@ -135,17 +143,94 @@ fn rejeicao_fiscal_e_interpretada() {
 }
 
 #[test]
+fn lote_104_com_protocolo_rejeitado_nao_autoriza() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", Some("539")))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.autorizar_xml(NFE).expect("resposta");
+    let ResultadoAutorizacao::Rejeitada { codigo, motivo } = resultado else {
+        panic!("lote 104 rejeitado não autoriza: {resultado:?}");
+    };
+    assert_eq!(codigo, "539");
+    assert_eq!(motivo, motivo_protocolo("539"));
+}
+
+#[test]
+fn lote_104_com_protocolo_denegado_devolve_denegada() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", Some("301")))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.autorizar_xml(NFE).expect("resposta");
+    let ResultadoAutorizacao::Denegada(denegacao) = resultado else {
+        panic!("esperava denegação: {resultado:?}");
+    };
+    assert_eq!(denegacao.codigo, "301");
+    assert_eq!(denegacao.motivo, motivo_protocolo("301"));
+    assert_eq!(denegacao.chave.as_deref(), Some(CHAVE));
+    assert_eq!(denegacao.numero.as_deref(), Some("135260000000001"));
+}
+
+#[test]
+fn lote_104_sem_protocolo_e_erro_de_resposta() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let erro = cliente.autorizar_xml(NFE).expect_err("104 sem protNFe");
+    assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
+}
+
+#[test]
+fn lote_104_com_protocolo_sem_cstat_e_erro_de_resposta() {
+    let corpo = envelope(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>104</cStat><xMotivo>Lote processado</xMotivo><protNFe versao="4.00"><infProt><chNFe>35261100000001000136550010000000001123456780</chNFe><xMotivo>sem cStat</xMotivo></infProt></protNFe></retEnviNFe>"#,
+    );
+    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+    let cliente = cliente_homologacao(&executor);
+    let erro = cliente.autorizar_xml(NFE).expect_err("infProt sem cStat");
+    assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
+}
+
+#[test]
+fn lote_recibo_com_xml_assinado_monta_nfeproc() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_consulta_recibo("104", Some("100")))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.consultar_recibo("1234", NFE).expect("recibo");
+    let ResultadoAutorizacao::Autorizada(protocolo) = resultado else {
+        panic!("esperava autorização: {resultado:?}");
+    };
+    assert_eq!(protocolo.chave, CHAVE);
+    assert_eq!(protocolo.numero, "135260000000001");
+    assert!(protocolo.xml.contains("<nfeProc"));
+    assert!(protocolo.xml.contains("<NFe"));
+    assert!(protocolo.xml.contains("<protNFe"));
+    assert!(
+        executor.pedidos()[0]
+            .url
+            .to_ascii_lowercase()
+            .contains("nferetautorizacao4")
+    );
+}
+
+#[test]
+fn recibo_sem_xml_assinado_nao_autoriza() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_consulta_recibo("104", Some("100")))]);
+    let cliente = cliente_homologacao(&executor);
+    let erro = cliente.consultar_recibo("1234", "").expect_err("sem XML");
+    assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
+}
+
+#[test]
+fn recibo_pendente_nao_autoriza() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_consulta_recibo("105", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.consultar_recibo("1234", NFE).expect("recibo");
+    assert!(matches!(resultado, ResultadoAutorizacao::Recibo(_)));
+}
+
+#[test]
 fn consulta_por_chave_retorna_protocolo() {
     let corpo = envelope(&format!(
         r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>100</cStat><xMotivo>Autorizado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><chNFe>{CHAVE}</chNFe><nProt>135</nProt><cStat>100</cStat><xMotivo>Autorizado</xMotivo></infProt></protNFe></retConsSitNFe>"#
     ));
     let executor = ExecutorFalso::com(vec![resposta(corpo)]);
-    let cliente = ClienteNfe::novo(
-        TpAmb::Homologacao,
-        Uf::SaoPaulo,
-        Contingencia::Normal,
-        &executor,
-    );
+    let cliente = cliente_homologacao(&executor);
     let resultado = cliente.consultar(CHAVE).expect("consulta");
     assert_eq!(resultado.codigo, "100");
     assert_eq!(resultado.protocolo.expect("protocolo").numero, "135");
@@ -163,15 +248,8 @@ fn inutilizacao_e_interpretada() {
         r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135</nProt></infInut></retInutNFe>"#,
     );
     let executor = ExecutorFalso::com(vec![resposta(corpo)]);
-    let cliente = ClienteNfe::novo(
-        TpAmb::Homologacao,
-        Uf::SaoPaulo,
-        Contingencia::Normal,
-        &executor,
-    );
-    let resultado = cliente
-        .enviar_inutilizacao("<inutNFe/>")
-        .expect("inutilização");
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.enviar_inutilizacao("<inutNFe/>").expect("inut");
     assert_eq!(resultado.codigo, "102");
     assert_eq!(resultado.protocolo.as_deref(), Some("135"));
     assert!(
@@ -188,12 +266,7 @@ fn evento_aceito_e_interpretado() {
         r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>135</cStat><xMotivo>Evento registrado</xMotivo><chNFe>35261100000001000136550010000000001123456780</chNFe><tpEvento>110111</tpEvento><nProt>135</nProt></infEvento></retEvento></retEnvEvento>"#,
     );
     let executor = ExecutorFalso::com(vec![resposta(corpo)]);
-    let cliente = ClienteNfe::novo(
-        TpAmb::Homologacao,
-        Uf::SaoPaulo,
-        Contingencia::Normal,
-        &executor,
-    );
+    let cliente = cliente_homologacao(&executor);
     let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
     assert!(matches!(resultado, ResultadoEvento::Registrado(_)));
     assert!(
@@ -206,7 +279,7 @@ fn evento_aceito_e_interpretado() {
 
 #[test]
 fn contingencia_svc_usa_endpoint_configurado() {
-    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", false))]);
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
     let cliente = ClienteNfe::novo(
         TpAmb::Homologacao,
         Uf::SaoPaulo,
