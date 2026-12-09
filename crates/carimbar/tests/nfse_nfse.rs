@@ -255,6 +255,34 @@ fn emitir_interpreta_duplicidade() {
 }
 
 #[test]
+fn http_401_nao_vira_rejeicao_fiscal() {
+    let executor = ExecutorFalso::com(vec![Ok(resposta(401, corpo_rejeicao()))]);
+    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+    let resultado = cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso);
+    match resultado {
+        Ok(ResultadoEmissao::Rejeitada(_)) => {
+            panic!("401 com corpo de erros nao pode virar rejeicao fiscal")
+        }
+        Err(ErroNfse::Http { status, .. }) => assert_eq!(status, 401),
+        outro => panic!("esperava erro HTTP 401: {outro:?}"),
+    }
+}
+
+#[test]
+fn http_429_nao_vira_rejeicao_fiscal() {
+    let executor = ExecutorFalso::com(vec![Ok(resposta(429, corpo_rejeicao()))]);
+    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+    let resultado = cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso);
+    match resultado {
+        Ok(ResultadoEmissao::Rejeitada(_)) => {
+            panic!("429 com corpo de erros nao pode virar rejeicao fiscal")
+        }
+        Err(ErroNfse::Http { status, .. }) => assert_eq!(status, 429),
+        outro => panic!("esperava erro HTTP 429: {outro:?}"),
+    }
+}
+
+#[test]
 fn emitir_preserva_resultado_desconhecido_e_antenvio() {
     let executor = ExecutorFalso::com(vec![Err(ErroEnvio::ResultadoDesconhecido(
         ErroTransporte::Timeout("leitura"),
