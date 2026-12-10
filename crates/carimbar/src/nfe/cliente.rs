@@ -314,8 +314,8 @@ fn interpretar_protocolo(
     let inf = prot
         .primeiro_filho("infProt")
         .ok_or_else(|| ErroNfe::Resposta("protNFe sem infProt".to_owned()))?;
-    let codigo = texto(inf, "cStat")
-        .ok_or_else(|| ErroNfe::Resposta("infProt sem cStat".to_owned()))?;
+    let codigo =
+        texto(inf, "cStat").ok_or_else(|| ErroNfe::Resposta("infProt sem cStat".to_owned()))?;
     let motivo = texto(inf, "xMotivo").unwrap_or_default();
     let chave = texto(inf, "chNFe").unwrap_or_default();
     let numero = texto(inf, "nProt");

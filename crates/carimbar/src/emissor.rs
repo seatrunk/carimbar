@@ -977,13 +977,8 @@ impl<'a> Emissor<'a> {
                 motivo,
                 protocolo,
             }) => {
-                self.journal.marcar_denegada(
-                    id,
-                    &chave,
-                    protocolo.as_deref(),
-                    &codigo,
-                    &motivo,
-                )?;
+                self.journal
+                    .marcar_denegada(id, &chave, protocolo.as_deref(), &codigo, &motivo)?;
                 Ok(ResultadoNfe::Denegada {
                     operacao: id,
                     chave: ChaveAcesso::parse(&chave)
@@ -1113,8 +1108,8 @@ impl<'a> Emissor<'a> {
                         "consulta autorizada sem protNFe".to_owned(),
                     ))
                 })?;
-                let xml = crate::nfe::montar_nfe_proc(enviado, prot_nfe)
-                    .map_err(ErroEmissor::Nfe)?;
+                let xml =
+                    crate::nfe::montar_nfe_proc(enviado, prot_nfe).map_err(ErroEmissor::Nfe)?;
                 self.journal.marcar_autorizada(
                     id,
                     &operacao.chave_operacao,

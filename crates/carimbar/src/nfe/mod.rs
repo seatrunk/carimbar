@@ -9,12 +9,12 @@ mod erro;
 mod evento;
 mod modelo;
 
+#[cfg(all(feature = "fachada", feature = "nfe-sha1"))]
+pub(crate) use cliente::montar_nfe_proc;
 pub use cliente::{
     ClienteNfe, Contingencia, Executor, Protocolo, ResultadoAutorizacao, ResultadoConsulta,
     ResultadoInutilizacao,
 };
-#[cfg(feature = "fachada")]
-pub(crate) use cliente::montar_nfe_proc;
 pub use erro::ErroNfe;
 pub use evento::{EventoCancelamento, EventoCce, Inutilizacao, ResultadoEvento};
 pub use modelo::{

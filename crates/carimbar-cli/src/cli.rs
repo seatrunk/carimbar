@@ -558,9 +558,9 @@ fn executar_fiscal(
                 ResultadoNfe::Recibo { recibo, .. } => Err(ErroCli::transporte(format!(
                     "lote recebido; consulte o recibo {recibo}"
                 ))),
-                ResultadoNfe::Denegada { codigo, motivo, .. } => Err(ErroCli::fiscal(format!(
-                    "NF-e denegada: {codigo} {motivo}"
-                ))),
+                ResultadoNfe::Denegada { codigo, motivo, .. } => {
+                    Err(ErroCli::fiscal(format!("NF-e denegada: {codigo} {motivo}")))
+                }
                 ResultadoNfe::Rejeitada { codigo, motivo, .. } => Err(ErroCli::fiscal(format!(
                     "NF-e rejeitada: {codigo} {motivo}"
                 ))),
