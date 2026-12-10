@@ -490,6 +490,58 @@ impl Dps {
         Ok(())
     }
 
+    /// Lê uma DPS de um documento XML já interpretado e aplica [`Dps::validar`].
+    ///
+    /// O `Id` do XML não é armazenado: como em [`Dps::documento`], ele é
+    /// derivado dos campos por [`Dps::id`].
+    pub fn ler(documento: &Documento) -> Result<Self, ErroNfse> {
+        let inf = documento
+            .raiz()
+            .primeiro_filho("infDPS")
+            .ok_or_else(|| ErroNfse::campo("infDPS", "obrigatório"))?;
+        let ambiente = TpAmb::from_codigo(&texto_limpo(inf, "tpAmb")?)
+            .map_err(|erro| ErroNfse::campo("tpAmb", erro.to_string()))?;
+        let dps = Self {
+            ambiente,
+            dh_emi: DataHoraFiscal::parse(&texto_limpo(inf, "dhEmi")?)?,
+            ver_aplic: texto_obrigatorio(inf, "verAplic")?,
+            serie: SerieDps::new(inteiro("serie", &texto_limpo(inf, "serie")?)?)?,
+            numero: NumeroDps::new(inteiro("nDPS", &texto_limpo(inf, "nDPS")?)?)?,
+            d_compet: DataFiscal::parse(&texto_limpo(inf, "dCompet")?)?,
+            tp_emit: tipo_emitente(&texto_limpo(inf, "tpEmit")?)?,
+            c_motivo_emis_ti: match opcional_limpo(inf, "cMotivoEmisTI") {
+                Some(valor) => Some(motivo_emissao_ti(&valor)?),
+                None => None,
+            },
+            ch_nfse_rej: match opcional_limpo(inf, "chNFSeRej") {
+                Some(valor) => Some(ChaveNfse::parse(&valor, ambiente)?),
+                None => None,
+            },
+            c_loc_emi: CodigoMunicipio::new(texto_limpo(inf, "cLocEmi")?)?,
+            substituicao: match inf.primeiro_filho("subst") {
+                Some(subst) => Some(ler_substituicao(subst, ambiente)?),
+                None => None,
+            },
+            prestador: ler_prestador(filho(inf, "prest")?)?,
+            tomador: match inf.primeiro_filho("toma") {
+                Some(toma) => Some(ler_pessoa(toma, "toma/CNPJ")?),
+                None => None,
+            },
+            intermediario: match inf.primeiro_filho("interm") {
+                Some(interm) => Some(ler_pessoa(interm, "interm/CNPJ")?),
+                None => None,
+            },
+            servico: ler_servico(filho(inf, "serv")?)?,
+            valores: ler_valores(filho(inf, "valores")?)?,
+            ibs_cbs: match inf.primeiro_filho("IBSCBS") {
+                Some(ibs_cbs) => Some(ler_ibs_cbs(ibs_cbs)?),
+                None => None,
+            },
+        };
+        dps.validar()?;
+        Ok(dps)
+    }
+
     /// Monta o documento XML da DPS (sem assinatura).
     pub fn documento(&self) -> Result<Documento, ErroNfse> {
         self.validar()?;
@@ -726,6 +778,304 @@ fn montar_ibs_cbs(ibs_cbs: &IbsCbs) -> Elemento {
         .com_filho(No::Elemento(txt("cClassTrib", &ibs_cbs.c_class_trib)));
     let valores = el("valores").com_filho(No::Elemento(trib));
     raiz.com_filho(No::Elemento(valores))
+}
+
+fn filho<'a>(pai: &'a Elemento, local: &'static str) -> Result<&'a Elemento, ErroNfse> {
+    pai.primeiro_filho(local)
+        .ok_or_else(|| ErroNfse::campo(local, "obrigatório"))
+}
+
+fn texto_obrigatorio(pai: &Elemento, local: &'static str) -> Result<String, ErroNfse> {
+    Ok(filho(pai, local)?.texto())
+}
+
+fn texto_limpo(pai: &Elemento, local: &'static str) -> Result<String, ErroNfse> {
+    Ok(texto_obrigatorio(pai, local)?.trim().to_owned())
+}
+
+fn opcional(pai: &Elemento, local: &str) -> Option<String> {
+    pai.primeiro_filho(local).map(|elemento| elemento.texto())
+}
+
+fn opcional_limpo(pai: &Elemento, local: &str) -> Option<String> {
+    opcional(pai, local).map(|valor| valor.trim().to_owned())
+}
+
+fn inteiro<T: std::str::FromStr>(campo: &'static str, valor: &str) -> Result<T, ErroNfse> {
+    valor
+        .trim()
+        .parse::<T>()
+        .map_err(|_| ErroNfse::campo(campo, format!("esperado número inteiro: {valor:?}")))
+}
+
+fn decimal_de(campo: &'static str, valor: &str) -> Result<Decimal, ErroNfse> {
+    valor
+        .trim()
+        .parse::<Decimal>()
+        .map_err(|_| ErroNfse::campo(campo, format!("esperado número decimal: {valor:?}")))
+}
+
+fn dinheiro_de(campo: &'static str, valor: &str) -> Result<Dinheiro, ErroNfse> {
+    valor
+        .trim()
+        .parse::<Dinheiro>()
+        .map_err(|erro| ErroNfse::campo(campo, erro.to_string()))
+}
+
+fn inscricao_de(elemento: &Elemento, campo: &'static str) -> Result<InscricaoFederal, ErroNfse> {
+    let valor = elemento
+        .primeiro_filho("CNPJ")
+        .or_else(|| elemento.primeiro_filho("CPF"))
+        .map(|inscricao| inscricao.texto())
+        .ok_or_else(|| ErroNfse::campo(campo, "esperado CNPJ ou CPF"))?;
+    InscricaoFederal::parse(&valor)
+}
+
+fn tipo_emitente(valor: &str) -> Result<TipoEmitente, ErroNfse> {
+    match inteiro::<u8>("tpEmit", valor)? {
+        1 => Ok(TipoEmitente::Prestador),
+        2 => Ok(TipoEmitente::Tomador),
+        3 => Ok(TipoEmitente::Intermediario),
+        _ => Err(ErroNfse::campo(
+            "tpEmit",
+            format!("esperado 1..=3: {valor:?}"),
+        )),
+    }
+}
+
+fn motivo_emissao_ti(valor: &str) -> Result<MotivoEmissaoTi, ErroNfse> {
+    match inteiro::<u8>("cMotivoEmisTI", valor)? {
+        1 => Ok(MotivoEmissaoTi::Importacao),
+        2 => Ok(MotivoEmissaoTi::LegislacaoMunicipal),
+        3 => Ok(MotivoEmissaoTi::RecusaPrestador),
+        4 => Ok(MotivoEmissaoTi::RejeicaoPrestador),
+        _ => Err(ErroNfse::campo(
+            "cMotivoEmisTI",
+            format!("esperado 1..=4: {valor:?}"),
+        )),
+    }
+}
+
+fn op_simples_nacional(valor: &str) -> Result<OpSimplesNacional, ErroNfse> {
+    match inteiro::<u8>("prest/regTrib/opSimpNac", valor)? {
+        1 => Ok(OpSimplesNacional::NaoOptante),
+        2 => Ok(OpSimplesNacional::Mei),
+        3 => Ok(OpSimplesNacional::MeEpp),
+        _ => Err(ErroNfse::campo(
+            "prest/regTrib/opSimpNac",
+            format!("esperado 1..=3: {valor:?}"),
+        )),
+    }
+}
+
+fn regime_apuracao_simples(valor: &str) -> Result<RegimeApuracaoSimples, ErroNfse> {
+    match inteiro::<u8>("prest/regTrib/regApTribSN", valor)? {
+        1 => Ok(RegimeApuracaoSimples::SimplesNacional),
+        2 => Ok(RegimeApuracaoSimples::FederalSimplesIssFora),
+        3 => Ok(RegimeApuracaoSimples::ForaSimplesNacional),
+        _ => Err(ErroNfse::campo(
+            "prest/regTrib/regApTribSN",
+            format!("esperado 1..=3: {valor:?}"),
+        )),
+    }
+}
+
+fn regime_especial(valor: &str) -> Result<RegimeEspecialTributacao, ErroNfse> {
+    match inteiro::<u8>("prest/regTrib/regEspTrib", valor)? {
+        0 => Ok(RegimeEspecialTributacao::Nenhum),
+        1 => Ok(RegimeEspecialTributacao::AtoCooperado),
+        2 => Ok(RegimeEspecialTributacao::Estimativa),
+        3 => Ok(RegimeEspecialTributacao::MicroempresaMunicipal),
+        4 => Ok(RegimeEspecialTributacao::Notario),
+        5 => Ok(RegimeEspecialTributacao::ProfissionalAutonomo),
+        6 => Ok(RegimeEspecialTributacao::SociedadeProfissionais),
+        9 => Ok(RegimeEspecialTributacao::Outros),
+        _ => Err(ErroNfse::campo(
+            "prest/regTrib/regEspTrib",
+            format!("esperado 0..=6 ou 9: {valor:?}"),
+        )),
+    }
+}
+
+fn motivo_substituicao(valor: &str) -> Result<MotivoSubstituicao, ErroNfse> {
+    match valor {
+        "01" => Ok(MotivoSubstituicao::DesenquadramentoSimples),
+        "02" => Ok(MotivoSubstituicao::EnquadramentoSimples),
+        "03" => Ok(MotivoSubstituicao::InclusaoRetroativaImunidade),
+        "04" => Ok(MotivoSubstituicao::ExclusaoRetroativaImunidade),
+        "05" => Ok(MotivoSubstituicao::Rejeicao),
+        "99" => Ok(MotivoSubstituicao::Outros),
+        _ => Err(ErroNfse::campo(
+            "subst/cMotivo",
+            format!("esperado 01..05 ou 99: {valor:?}"),
+        )),
+    }
+}
+
+fn trib_issqn(valor: &str) -> Result<TribIssqn, ErroNfse> {
+    match inteiro::<u8>("valores/trib/tribMun/tribISSQN", valor)? {
+        1 => Ok(TribIssqn::Tributavel),
+        2 => Ok(TribIssqn::Imunidade),
+        3 => Ok(TribIssqn::Exportacao),
+        4 => Ok(TribIssqn::NaoIncidencia),
+        _ => Err(ErroNfse::campo(
+            "valores/trib/tribMun/tribISSQN",
+            format!("esperado 1..=4: {valor:?}"),
+        )),
+    }
+}
+
+fn tipo_retencao(valor: &str) -> Result<TipoRetencaoIssqn, ErroNfse> {
+    match inteiro::<u8>("valores/trib/tribMun/tpRetISSQN", valor)? {
+        1 => Ok(TipoRetencaoIssqn::NaoRetido),
+        2 => Ok(TipoRetencaoIssqn::Tomador),
+        3 => Ok(TipoRetencaoIssqn::Intermediario),
+        _ => Err(ErroNfse::campo(
+            "valores/trib/tribMun/tpRetISSQN",
+            format!("esperado 1..=3: {valor:?}"),
+        )),
+    }
+}
+
+fn ler_substituicao(subst: &Elemento, ambiente: TpAmb) -> Result<Substituicao, ErroNfse> {
+    Ok(Substituicao {
+        chave: ChaveNfse::parse(&texto_limpo(subst, "chSubstda")?, ambiente)?,
+        motivo: motivo_substituicao(&texto_limpo(subst, "cMotivo")?)?,
+        descricao: opcional(subst, "xMotivo"),
+    })
+}
+
+fn ler_prestador(prest: &Elemento) -> Result<Prestador, ErroNfse> {
+    let regime = filho(prest, "regTrib")?;
+    Ok(Prestador {
+        inscricao: inscricao_de(prest, "prest/CNPJ")?,
+        inscricao_municipal: opcional(prest, "IM"),
+        nome: opcional(prest, "xNome"),
+        email: opcional(prest, "email"),
+        regime: RegimeTributario {
+            op_simples_nacional: op_simples_nacional(&texto_limpo(regime, "opSimpNac")?)?,
+            regime_apuracao: match opcional_limpo(regime, "regApTribSN") {
+                Some(valor) => Some(regime_apuracao_simples(&valor)?),
+                None => None,
+            },
+            regime_especial: regime_especial(&texto_limpo(regime, "regEspTrib")?)?,
+        },
+    })
+}
+
+fn ler_pessoa(pessoa: &Elemento, campo: &'static str) -> Result<Pessoa, ErroNfse> {
+    Ok(Pessoa {
+        inscricao: inscricao_de(pessoa, campo)?,
+        inscricao_municipal: opcional(pessoa, "IM"),
+        nome: opcional(pessoa, "xNome"),
+        email: opcional(pessoa, "email"),
+    })
+}
+
+fn ler_servico(servico: &Elemento) -> Result<Servico, ErroNfse> {
+    let local = filho(servico, "locPrest")?;
+    let local_prestacao = match (
+        local.primeiro_filho("cLocPrestacao"),
+        local.primeiro_filho("cPaisPrestacao"),
+    ) {
+        (Some(municipio), _) => {
+            LocalPrestacao::Municipio(CodigoMunicipio::new(municipio.texto().trim())?)
+        }
+        (None, Some(pais)) => LocalPrestacao::Pais(pais.texto().trim().to_owned()),
+        (None, None) => {
+            return Err(ErroNfse::campo(
+                "serv/locPrest",
+                "esperado cLocPrestacao ou cPaisPrestacao",
+            ));
+        }
+    };
+    let c_serv = filho(servico, "cServ")?;
+    Ok(Servico {
+        local_prestacao,
+        codigo_tributacao_nacional: texto_limpo(c_serv, "cTribNac")?,
+        codigo_tributacao_municipal: opcional_limpo(c_serv, "cTribMun"),
+        codigo_nbs: opcional_limpo(c_serv, "cNBS"),
+        codigo_interno: opcional_limpo(c_serv, "cIntContrib"),
+        descricao: texto_obrigatorio(c_serv, "xDescServ")?,
+        informacoes_complementares: servico
+            .primeiro_filho("infoCompl")
+            .and_then(|info| info.primeiro_filho("xInfComp"))
+            .map(|complementares| complementares.texto()),
+    })
+}
+
+fn ler_valores(valores: &Elemento) -> Result<Valores, ErroNfse> {
+    let servico_prestado = filho(valores, "vServPrest")?;
+    let descontos = valores.primeiro_filho("vDescCondIncond");
+    let trib = filho(valores, "trib")?;
+    let municipal = filho(trib, "tribMun")?;
+    let total = filho(trib, "totTrib")?;
+    let valor_recebido = servico_prestado
+        .primeiro_filho("vReceb")
+        .map(|elemento| dinheiro_de("valores/vServPrest/vReceb", &elemento.texto()))
+        .transpose()?;
+    let valor_servico = dinheiro_de(
+        "valores/vServPrest/vServ",
+        &texto_limpo(servico_prestado, "vServ")?,
+    )?;
+    let desconto_incondicional = descontos
+        .and_then(|elemento| elemento.primeiro_filho("vDescIncond"))
+        .map(|elemento| dinheiro_de("valores/vDescCondIncond/vDescIncond", &elemento.texto()))
+        .transpose()?;
+    let desconto_condicional = descontos
+        .and_then(|elemento| elemento.primeiro_filho("vDescCond"))
+        .map(|elemento| dinheiro_de("valores/vDescCondIncond/vDescCond", &elemento.texto()))
+        .transpose()?;
+    let aliquota = municipal
+        .primeiro_filho("pAliq")
+        .map(|elemento| decimal_de("valores/trib/tribMun/pAliq", &elemento.texto()))
+        .transpose()?;
+    let total_tributos = match total.primeiro_filho("pTotTribSN") {
+        Some(percentual) => TotalTributos::PercentualSimplesNacional(decimal_de(
+            "valores/trib/totTrib/pTotTribSN",
+            &percentual.texto(),
+        )?),
+        None => {
+            let _ = filho(total, "indTotTrib")?;
+            TotalTributos::IndicadorZero
+        }
+    };
+    Ok(Valores {
+        valor_recebido,
+        valor_servico,
+        desconto_incondicional,
+        desconto_condicional,
+        tributo_municipal: TributoMunicipal {
+            trib_issqn: trib_issqn(&texto_limpo(municipal, "tribISSQN")?)?,
+            tipo_retencao: tipo_retencao(&texto_limpo(municipal, "tpRetISSQN")?)?,
+            aliquota,
+        },
+        total_tributos,
+    })
+}
+
+fn ler_ibs_cbs(raiz: &Elemento) -> Result<IbsCbs, ErroNfse> {
+    let trib = filho(filho(raiz, "valores")?, "trib")?;
+    Ok(IbsCbs {
+        ind_final: raiz
+            .primeiro_filho("indFinal")
+            .map(|elemento| elemento.texto().trim() == "1"),
+        c_ind_op: opcional_limpo(raiz, "cIndOp"),
+        tp_oper: match raiz.primeiro_filho("tpOper") {
+            Some(elemento) => Some(inteiro("IBSCBS/tpOper", &elemento.texto())?),
+            None => None,
+        },
+        ind_dest: inteiro("IBSCBS/indDest", &texto_limpo(raiz, "indDest")?)?,
+        destinatario: match raiz.primeiro_filho("dest") {
+            Some(destinatario) => Some(Destinatario {
+                inscricao: inscricao_de(destinatario, "IBSCBS/dest/CNPJ")?,
+                nome: texto_obrigatorio(destinatario, "xNome")?,
+            }),
+            None => None,
+        },
+        cst: texto_limpo(trib, "CST")?,
+        c_class_trib: texto_limpo(trib, "cClassTrib")?,
+    })
 }
 
 fn validar_prestador(prestador: &Prestador) -> Result<(), ErroNfse> {

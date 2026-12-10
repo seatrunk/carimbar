@@ -374,9 +374,11 @@ impl<'a> Emissor<'a> {
     /// Prepara uma DPS já serializada em XML.
     ///
     /// Útil para CLI, MCP e Python, que recebem XML em vez de montar a struct.
-    /// Valida raiz, Id, ambiente e CNPJ do prestador, mas não substitui a
-    /// validação XSD do chamador. O XML pode estar assinado; nesse caso a
-    /// assinatura é verificada no envio e precisa ser do certificado atual.
+    /// Aplica as regras de [`Dps::validar`] antes de registrar a operação, de
+    /// modo que XML inválido não chega a assinar nem a enviar. Valida também
+    /// raiz, Id, ambiente e CNPJ do prestador, mas não substitui a validação
+    /// XSD do chamador. O XML pode estar assinado; nesse caso a assinatura é
+    /// verificada no envio e precisa ser do certificado atual.
     pub fn preparar_nfse_xml(&mut self, xml: &str) -> Result<OperacaoPreparada, ErroEmissor> {
         let documento = Documento::parse(xml.as_bytes())?;
         if documento.raiz().nome().local() != "DPS" {
@@ -412,6 +414,7 @@ impl<'a> Emissor<'a> {
                 campo: "infDPS/prest/CNPJ",
             });
         }
+        Dps::ler(&documento)?;
         let hash = hash_conteudo(xml);
         let (operacao, nova) = self.journal.criar(
             &self.empresa,
