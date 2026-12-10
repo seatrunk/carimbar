@@ -2,7 +2,7 @@
 //! Nada acessa SEFAZ, Sefin ou ADN.
 
 use carimbar::nfse::{
-    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroNfse, Executor,
+    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroNfse, Executor, IbsCbs,
     InscricaoFederal, LocalPrestacao, NumeroDps, Prestador, RegimeTributario, SerieDps, Servico,
     TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
 };
@@ -434,6 +434,54 @@ fn preparar_nfse_xml_recusa_indicador_de_total_de_tributos_invalido() {
     assert_eq!(
         recusa_pela_fachada("xml-indtottrib", &xml),
         "valores/trib/totTrib/indTotTrib"
+    );
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_ibs_cbs_sem_destinatario() {
+    let executor = ExecutorFalso::default();
+    let (mut emissor, empresa) = emissor_sem_rede("xml-ibscbs-sem-dest", &executor);
+    let mut invalida = dps(TpAmb::Homologacao);
+    invalida.ibs_cbs = Some(IbsCbs {
+        ind_final: Some(true),
+        c_ind_op: Some("100301".to_owned()),
+        tp_oper: None,
+        ind_dest: 1,
+        destinatario: None,
+        cst: "000".to_owned(),
+        c_class_trib: "000001".to_owned(),
+    });
+    let esperado = invalida.validar().expect_err("DPS inválida");
+    let xml = trocado(
+        com_ibscbs_de_producao(dps_xml(TpAmb::Homologacao)),
+        "<dest><NIF>DE123456789</NIF><xNome>Destinatario Exterior</xNome></dest>",
+        "",
+    );
+
+    let erro = emissor
+        .preparar_nfse_xml(&xml)
+        .expect_err("IBSCBS sem destinatário");
+    assert_eq!(erro.to_string(), format!("NFS-e: {esperado}"));
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_dest_sem_identificacao() {
+    let xml = trocado(
+        com_ibscbs_de_producao(dps_xml(TpAmb::Homologacao)),
+        "<dest><NIF>DE123456789</NIF><xNome>Destinatario Exterior</xNome></dest>",
+        "<dest><xNome>Destinatario Exterior</xNome></dest>",
+    );
+    assert_eq!(
+        recusa_pela_fachada("xml-dest-sem-identificacao", &xml),
+        "IBSCBS/dest/CNPJ"
     );
 }
 
