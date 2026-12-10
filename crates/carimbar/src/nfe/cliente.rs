@@ -356,7 +356,9 @@ fn montar_protocolo(ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {
     match texto(inf, "cStat").as_deref() {
         Some("100") | Some("150") => {}
         Some(_) => {
-            return Err(ErroNfe::Resposta("protNFe sem cStat de autorização".to_owned()));
+            return Err(ErroNfe::Resposta(
+                "protNFe sem cStat de autorização".to_owned(),
+            ));
         }
         None => return Err(ErroNfe::Resposta("infProt sem cStat".to_owned())),
     }
