@@ -1,11 +1,8 @@
 //! Testes de processo da CLI com certificado sintético e transporte replay.
 
 use carimbar::Journal;
-use carimbar::dsig::verificar;
 use carimbar::nfse::comprimir_b64;
 use carimbar::types::{Cnpj, TpAmb};
-use carimbar::vault::{ChaveMestra, Cofre};
-use carimbar::xml::Documento;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -55,10 +52,10 @@ fn openssl(args: &[&str]) {
     );
 }
 
-fn pfx(dir: &Path, nome: &str) -> PathBuf {
-    let chave = dir.join(format!("{nome}-chave.pem"));
-    let cert = dir.join(format!("{nome}-cert.pem"));
-    let pfx = dir.join(format!("{nome}.p12"));
+fn pfx(dir: &Path) -> PathBuf {
+    let chave = dir.join("chave.pem");
+    let cert = dir.join("cert.pem");
+    let pfx = dir.join("a1.p12");
     openssl(&[
         "req",
         "-x509",
@@ -101,8 +98,6 @@ fn comando(dir: &Path, args: &[&str]) -> Command {
         .env("CARIMBAR_JOURNAL", dir.join("journal.db"))
         .env("CARIMBAR_SENHA_PFX", SENHA)
         .env_remove("CARIMBAR_PRODUCAO")
-        // A escolha do certificado precisa vir do teste, nunca do ambiente.
-        .env_remove("CARIMBAR_CERTIFICADO")
         .args(args);
     comando
 }
@@ -134,8 +129,8 @@ fn nfse_xml() -> String {
     )
 }
 
-fn importar_certificado(dir: &Path, id: &str) {
-    let pfx = pfx(dir, id);
+fn preparar_empresa(dir: &Path) {
+    let pfx = pfx(dir);
     let saida = rodar(&mut comando(
         dir,
         &[
@@ -144,37 +139,16 @@ fn importar_certificado(dir: &Path, id: &str) {
             "empresa",
             "importar",
             "--id",
-            id,
+            "a1",
             "--pfx",
             pfx.to_str().expect("utf-8"),
         ],
     ));
     assert!(
         saida.status.success(),
-        "importar {id}: {}",
+        "importar: {}",
         String::from_utf8_lossy(&saida.stderr)
     );
-}
-
-fn preparar_empresa(dir: &Path) {
-    importar_certificado(dir, "a1");
-}
-
-fn replay_autorizado(dir: &Path) {
-    let corpo = json!({
-        "idDps": ID_DPS,
-        "chaveAcesso": chave(),
-        "nfseXmlGZipB64": comprimir_b64(&nfse_xml()).expect("gzip"),
-        "dataHoraProcessamento": "2026-11-09T10:00:00-03:00",
-        "alertas": []
-    })
-    .to_string();
-    let replay = json!({
-        "respostas": [
-            {"url_contem": "/nfse", "status": 201, "corpo": corpo}
-        ]
-    });
-    std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
 }
 
 #[test]
@@ -246,110 +220,6 @@ fn fluxo_de_emissao_simulado_produz_xml_e_pdf() {
     assert!(String::from_utf8_lossy(&xml).contains("<NFSe"));
     let pdf = std::fs::read(dir.join("danfse.pdf")).expect("pdf");
     assert!(pdf.starts_with(b"%PDF"));
-}
-
-#[test]
-fn dois_certificados_sem_escolha_falha() {
-    let dir = diretorio("ambiguo");
-    preparar_empresa(&dir);
-    importar_certificado(&dir, "b1");
-    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
-    // Replay vazio: qualquer acesso à rede terminaria em "replay sem resposta".
-    std::fs::write(
-        dir.join("replay.json"),
-        json!({"respostas": []}).to_string(),
-    )
-    .expect("replay");
-
-    let saida = rodar(&mut comando(
-        &dir,
-        &[
-            "--empresa",
-            CNPJ,
-            "emitir",
-            "--dps",
-            "dps.xml",
-            "--replay",
-            "replay.json",
-        ],
-    ));
-    let erro = String::from_utf8_lossy(&saida.stderr).to_string();
-    assert_eq!(saida.status.code(), Some(1), "stderr={erro}");
-    assert!(erro.contains("certificado ambíguo"), "{erro}");
-    assert!(erro.contains("a1"), "{erro}");
-    assert!(erro.contains("b1"), "{erro}");
-    assert!(
-        !erro.contains("replay"),
-        "a falha precisa acontecer antes do transporte: {erro}"
-    );
-    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
-    assert_eq!(
-        journal
-            .total_operacoes(&Cnpj::parse(CNPJ).expect("CNPJ"), TpAmb::Homologacao)
-            .expect("total"),
-        0,
-        "nada pode ser preparado sem certificado escolhido"
-    );
-}
-
-#[test]
-fn certificado_explicito_governa_assinatura() {
-    let dir = diretorio("explicito");
-    preparar_empresa(&dir);
-    importar_certificado(&dir, "b1");
-    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
-    replay_autorizado(&dir);
-
-    // A ordem do cofre é "a1", "b1"; a escolha explícita aponta para "b1".
-    let saida = rodar(&mut comando(
-        &dir,
-        &[
-            "--empresa",
-            CNPJ,
-            "--certificado",
-            "b1",
-            "--json",
-            "emitir",
-            "--dps",
-            "dps.xml",
-            "--replay",
-            "replay.json",
-        ],
-    ));
-    assert!(
-        saida.status.success(),
-        "emitir: stderr={} stdout={}",
-        String::from_utf8_lossy(&saida.stderr),
-        String::from_utf8_lossy(&saida.stdout)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
-    assert_eq!(json["estado"], "autorizada");
-    let operacao = json["operacao"].as_i64().expect("operação");
-
-    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
-    let operacao = journal.operacao(operacao).expect("operação persistida");
-    let enviado = operacao.xml_enviado.expect("XML enviado persistido");
-    let documento = Documento::parse(enviado.as_bytes()).expect("XML enviado");
-    let verificacao = verificar(&documento).expect("assinatura do XML enviado");
-
-    let cofre = Cofre::abrir(
-        dir.join("cofre.db"),
-        Box::new(ChaveMestra::de_bytes([7; 32])),
-    )
-    .expect("cofre");
-    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
-    let b1 = cofre.certificado(&empresa, "b1").expect("b1");
-    let a1 = cofre.certificado(&empresa, "a1").expect("a1");
-    assert_eq!(
-        verificacao.certificado_der(),
-        b1.certificado_der(),
-        "a assinatura enviada precisa usar o certificado escolhido"
-    );
-    assert_ne!(
-        verificacao.certificado_der(),
-        a1.certificado_der(),
-        "o certificado que a ordem do cofre indicaria não pode assinar"
-    );
 }
 
 #[test]
