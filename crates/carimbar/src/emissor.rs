@@ -969,7 +969,7 @@ impl<'a> Emissor<'a> {
                 })
             }
             Ok(ResultadoAutorizacao::Recibo(recibo)) => {
-                let consulta = cliente.consultar_recibo(&recibo, &xml);
+                let consulta = cliente.consultar_recibo(&recibo, "");
                 match consulta {
                     Ok(ResultadoAutorizacao::Autorizada(protocolo)) => {
                         self.journal.marcar_autorizada(
