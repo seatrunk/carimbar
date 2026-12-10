@@ -247,6 +247,37 @@ fn cofre_com_certificado(empresa: &Cnpj, pki: &Pki) -> Cofre {
 }
 
 #[test]
+fn preparar_nfse_xml_recusa_dps_invalida() {
+    let pki = pki("xml-invalido");
+    let empresa = empresa();
+    let cofre = cofre_com_certificado(&empresa, &pki);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::default();
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let xml = dps(TpAmb::Homologacao)
+        .para_xml()
+        .expect("xml")
+        .replace("carimbar-0.0.2", "");
+    let mut invalida = dps(TpAmb::Homologacao);
+    invalida.ver_aplic = String::new();
+    let esperado = invalida.validar().expect_err("DPS inválida");
+
+    let erro = emissor
+        .preparar_nfse_xml(&xml)
+        .expect_err("DPS inválida recusada");
+    assert_eq!(erro.to_string(), format!("NFS-e: {esperado}"));
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
 fn fluxo_completo_persiste_autorizacao_e_nao_reenvia() {
     let pki = pki("fluxo");
     let empresa = empresa();

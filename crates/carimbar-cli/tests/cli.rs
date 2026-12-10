@@ -1,6 +1,8 @@
 //! Testes de processo da CLI com certificado sintético e transporte replay.
 
+use carimbar::Journal;
 use carimbar::nfse::comprimir_b64;
+use carimbar::types::{Cnpj, TpAmb};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -109,7 +111,14 @@ fn rodar(comando: &mut Command) -> Output {
 
 fn dps_xml() -> String {
     format!(
-        r#"<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infDPS Id="{ID_DPS}"><tpAmb>2</tpAmb><prest><CNPJ>{CNPJ}</CNPJ></prest></infDPS></DPS>"#
+        r#"<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infDPS Id="{ID_DPS}"><tpAmb>2</tpAmb><dhEmi>2026-11-08T10:00:00-03:00</dhEmi><verAplic>carimbar-0.0.2</verAplic><serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet><tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi><prest><CNPJ>{CNPJ}</CNPJ><xNome>Empresa Sintetica</xNome><regTrib><opSimpNac>1</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest><serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest><cServ><cTribNac>010101</cTribNac><xDescServ>Servico sintetico de teste</xDescServ></cServ></serv><valores><vServPrest><vServ>10.00</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun><totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores></infDPS></DPS>"#
+    )
+}
+
+fn dps_xml_invalida() -> String {
+    dps_xml().replace(
+        "<xDescServ>Servico sintetico de teste</xDescServ>",
+        "<xDescServ></xDescServ>",
     )
 }
 
@@ -288,6 +297,40 @@ fn rejeicao_fiscal_tem_codigo_tres() {
     ));
     assert_eq!(saida.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&saida.stderr).contains("rejeitada"));
+}
+
+#[test]
+fn dps_invalida_falha_sem_rede() {
+    let dir = diretorio("dps-invalida");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml_invalida()).expect("dps");
+    std::fs::write(
+        dir.join("replay.json"),
+        json!({"respostas": []}).to_string(),
+    )
+    .expect("replay");
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert_eq!(saida.status.code(), Some(1));
+    let erro = String::from_utf8_lossy(&saida.stderr);
+    assert!(erro.contains("xDescServ"), "{erro}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal
+            .total_operacoes(&Cnpj::parse(CNPJ).expect("CNPJ"), TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
 }
 
 #[cfg(feature = "nfe-sha1")]
