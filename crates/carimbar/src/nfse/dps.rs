@@ -447,7 +447,6 @@ impl Dps {
         Ok(())
     }
 
-    /// Valida a identificação, as pessoas envolvidas e as datas da DPS.
     fn validar_identificacao(&self) -> Result<(), ErroNfse> {
         self.id()?;
         exigir_texto("verAplic", &self.ver_aplic, 1, 20)?;
@@ -505,8 +504,10 @@ impl Dps {
     /// não representa ficam de fora da leitura — tomador, intermediário ou
     /// destinatário identificado por `NIF` ou `cNaoNIF`, e `totTrib` com
     /// `vTotTrib` ou `pTotTrib` —, de modo que o XML recebido segue inalterado
-    /// para envio.
-    pub fn ler(documento: &Documento) -> Result<Self, ErroNfse> {
+    /// para envio. O grupo IBS/CBS exige `<dest>` quando `indDest = 1`, com o
+    /// mesmo erro de campo de [`Dps::validar`]; `dest` sem `CNPJ`, `CPF`, `NIF`
+    /// ou `cNaoNIF` é recusado.
+    pub(crate) fn ler(documento: &Documento) -> Result<Self, ErroNfse> {
         let inf = documento
             .raiz()
             .primeiro_filho("infDPS")
@@ -983,9 +984,13 @@ fn ler_prestador(prest: &Elemento) -> Result<Prestador, ErroNfse> {
     })
 }
 
+fn identificacao_alternativa(pessoa: &Elemento) -> bool {
+    pessoa.primeiro_filho("NIF").is_some() || pessoa.primeiro_filho("cNaoNIF").is_some()
+}
+
 fn ler_pessoa(pessoa: &Elemento, campo: &'static str) -> Result<Option<Pessoa>, ErroNfse> {
     let Some(inscricao) = inscricao(pessoa)? else {
-        if pessoa.primeiro_filho("NIF").is_some() || pessoa.primeiro_filho("cNaoNIF").is_some() {
+        if identificacao_alternativa(pessoa) {
             return Ok(None);
         }
         return Err(ErroNfse::campo(campo, "esperado CNPJ, CPF, NIF ou cNaoNIF"));
@@ -1095,6 +1100,14 @@ fn ler_total_tributos(total: &Elemento) -> Result<TotalTributos, ErroNfse> {
 fn ler_ibs_cbs(raiz: &Elemento) -> Result<IbsCbs, ErroNfse> {
     let trib = filho(filho(raiz, "valores")?, "trib")?;
     let tributos = trib.primeiro_filho("gIBSCBS").unwrap_or(trib);
+    let ind_dest = inteiro("IBSCBS/indDest", &texto_limpo(raiz, "indDest")?)?;
+    let dest = raiz.primeiro_filho("dest");
+    if ind_dest == 1 && dest.is_none() {
+        return Err(ErroNfse::campo(
+            "IBSCBS/dest",
+            "obrigatório quando indDest = 1",
+        ));
+    }
     Ok(IbsCbs {
         ind_final: match raiz.primeiro_filho("indFinal") {
             Some(elemento) => Some(indicador_final(&elemento.texto())?),
@@ -1105,14 +1118,20 @@ fn ler_ibs_cbs(raiz: &Elemento) -> Result<IbsCbs, ErroNfse> {
             Some(elemento) => Some(inteiro("IBSCBS/tpOper", &elemento.texto())?),
             None => None,
         },
-        ind_dest: inteiro("IBSCBS/indDest", &texto_limpo(raiz, "indDest")?)?,
-        destinatario: match raiz.primeiro_filho("dest") {
+        ind_dest,
+        destinatario: match dest {
             Some(destinatario) => match inscricao(destinatario)? {
                 Some(inscricao) => Some(Destinatario {
                     inscricao,
                     nome: texto_obrigatorio(destinatario, "xNome")?,
                 }),
-                None => None,
+                None if identificacao_alternativa(destinatario) => None,
+                None => {
+                    return Err(ErroNfse::campo(
+                        "IBSCBS/dest/CNPJ",
+                        "esperado CNPJ, CPF, NIF ou cNaoNIF",
+                    ));
+                }
             },
             None => None,
         },
@@ -1243,11 +1262,6 @@ fn validar_dinheiro(campo: &'static str, valor: Dinheiro) -> Result<(), ErroNfse
     Ok(())
 }
 
-/// Exige o destinatário do grupo IBS/CBS quando `indDest = 1`.
-///
-/// O caminho XML não aplica esta regra: [`Destinatario`] guarda a inscrição
-/// federal, então um `dest` identificado por `NIF` ou `cNaoNIF` não é
-/// representado pelo modelo.
 fn exigir_destinatario_ibs_cbs(ibs_cbs: &IbsCbs) -> Result<(), ErroNfse> {
     if ibs_cbs.ind_dest == 1 && ibs_cbs.destinatario.is_none() {
         return Err(ErroNfse::campo(
