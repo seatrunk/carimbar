@@ -361,8 +361,7 @@ fn reconciliar_100_grava_nfeproc() {
     let xml = nfe_minima(chave.as_str());
     let (journal, id) = journal_com_operacao_enviada(&caminho, chave.as_str(), &xml);
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
-    let executor =
-        ExecutorFalso::com(vec![resposta_consulta(chave.as_str(), "100", Some("100"))]);
+    let executor = ExecutorFalso::com(vec![resposta_consulta(chave.as_str(), "100", Some("100"))]);
     let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
     let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
 
@@ -381,7 +380,12 @@ fn reconciliar_100_grava_nfeproc() {
     assert!(autorizado.contains(chave.as_str()));
     let persistida = emissor.journal().operacao(id).expect("operação");
     assert_eq!(persistida.estado, carimbar::EstadoOperacao::Autorizada);
-    assert!(persistida.xml_retorno.expect("xml autorizado").contains("<nfeProc"));
+    assert!(
+        persistida
+            .xml_retorno
+            .expect("xml autorizado")
+            .contains("<nfeProc")
+    );
 }
 
 #[test]
@@ -462,7 +466,10 @@ fn lote_104_com_protocolo_denegado_grava_denegada() {
     assert_eq!(retorno.as_str(), chave.as_str());
     assert_eq!(codigo, "110");
     assert_eq!(motivo, "Uso denegado");
-    let persistida = emissor.journal().operacao(preparada.id()).expect("operação");
+    let persistida = emissor
+        .journal()
+        .operacao(preparada.id())
+        .expect("operação");
     assert_eq!(persistida.estado, carimbar::EstadoOperacao::Denegada);
     assert_eq!(persistida.chave_nfse.as_deref(), Some(chave.as_str()));
     assert_eq!(persistida.protocolo.as_deref(), Some("135260000000001"));

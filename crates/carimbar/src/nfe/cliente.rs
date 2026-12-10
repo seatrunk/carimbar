@@ -36,6 +36,17 @@ pub struct Protocolo {
 pub enum ResultadoAutorizacao {
     /// Autorizada.
     Autorizada(Protocolo),
+    /// Denegada.
+    Denegada {
+        /// Chave.
+        chave: String,
+        /// Código SEFAZ.
+        codigo: String,
+        /// Motivo.
+        motivo: String,
+        /// Número do protocolo, quando houver.
+        protocolo: Option<String>,
+    },
     /// Lote recebido; consultar recibo.
     Recibo(String),
     /// Rejeitada.
@@ -56,6 +67,8 @@ pub struct ResultadoConsulta {
     pub motivo: String,
     /// Protocolo, quando houver.
     pub protocolo: Option<Protocolo>,
+    /// `protNFe` bruto da resposta, para montar o `nfeProc`.
+    pub(crate) prot_nfe: Option<String>,
 }
 
 /// Resultado da inutilização.
@@ -114,19 +127,17 @@ impl<'a> ClienteNfe<'a> {
                     .unwrap_or_default();
                 Ok(ResultadoAutorizacao::Recibo(recibo))
             }
-            "104" => {
-                if let Some(protocolo) = montar_protocolo(xml_assinado, ret)? {
-                    Ok(ResultadoAutorizacao::Autorizada(protocolo))
-                } else {
-                    Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo })
-                }
-            }
+            "104" => interpretar_protocolo(xml_assinado, ret),
             _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
         }
     }
 
-    /// Consulta o resultado de um lote pelo recibo.
-    pub fn consultar_recibo(&self, recibo: &str) -> Result<ResultadoAutorizacao, ErroNfe> {
+    /// Consulta o resultado de um lote pelo recibo, com a NF-e assinada enviada.
+    pub fn consultar_recibo(
+        &self,
+        recibo: &str,
+        xml_assinado: &str,
+    ) -> Result<ResultadoAutorizacao, ErroNfe> {
         let consulta = format!(
             "<consReciNFe xmlns=\"{}\" versao=\"4.00\"><tpAmb>{}</tpAmb><nRec>{recibo}</nRec></consReciNFe>",
             crate::nfe::modelo::NS_NFE,
@@ -138,10 +149,8 @@ impl<'a> ClienteNfe<'a> {
             .ok_or_else(|| ErroNfe::Resposta("retConsReciNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
-        if codigo == "104"
-            && let Some(protocolo) = montar_protocolo("", ret)?
-        {
-            return Ok(ResultadoAutorizacao::Autorizada(protocolo));
+        if codigo == "104" {
+            return interpretar_protocolo(xml_assinado, ret);
         }
         if matches!(codigo.as_str(), "105" | "106") {
             return Ok(ResultadoAutorizacao::Recibo(recibo.to_owned()));
@@ -162,11 +171,13 @@ impl<'a> ClienteNfe<'a> {
             .ok_or_else(|| ErroNfe::Resposta("retConsSitNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
-        let protocolo = montar_protocolo("", ret)?;
+        let protocolo = protocolo_da_consulta(ret)?;
+        let prot_nfe = prot_nfe_de(ret)?;
         Ok(ResultadoConsulta {
             codigo,
             motivo,
             protocolo,
+            prot_nfe,
         })
     }
 
@@ -273,25 +284,71 @@ fn texto(elemento: &Elemento, local: &str) -> Option<String> {
         .filter(|valor| !valor.is_empty())
 }
 
-fn montar_protocolo(xml_assinado: &str, ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {
+fn protocolo_da_consulta(ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {
     let Some(prot) = ret.primeiro_filho("protNFe") else {
         return Ok(None);
     };
     let inf = prot
         .primeiro_filho("infProt")
         .ok_or_else(|| ErroNfe::Resposta("protNFe sem infProt".to_owned()))?;
+    Ok(Some(Protocolo {
+        chave: texto(inf, "chNFe").unwrap_or_default(),
+        numero: texto(inf, "nProt").unwrap_or_default(),
+        xml: String::new(),
+    }))
+}
+
+fn prot_nfe_de(ret: &Elemento) -> Result<Option<String>, ErroNfe> {
+    ret.primeiro_filho("protNFe")
+        .map(|prot| Documento::new(prot.clone()).to_xml().map_err(ErroNfe::from))
+        .transpose()
+}
+
+fn interpretar_protocolo(
+    xml_assinado: &str,
+    ret: &Elemento,
+) -> Result<ResultadoAutorizacao, ErroNfe> {
+    let prot = ret
+        .primeiro_filho("protNFe")
+        .ok_or_else(|| ErroNfe::Resposta("protNFe ausente".to_owned()))?;
+    let inf = prot
+        .primeiro_filho("infProt")
+        .ok_or_else(|| ErroNfe::Resposta("protNFe sem infProt".to_owned()))?;
+    let codigo = texto(inf, "cStat")
+        .ok_or_else(|| ErroNfe::Resposta("infProt sem cStat".to_owned()))?;
+    let motivo = texto(inf, "xMotivo").unwrap_or_default();
     let chave = texto(inf, "chNFe").unwrap_or_default();
-    let numero = texto(inf, "nProt").unwrap_or_default();
-    let xml = if xml_assinado.is_empty() {
-        String::new()
-    } else {
-        let original = Documento::parse(xml_assinado.as_bytes())?;
-        let raiz = Elemento::new(Nome::new("nfeProc"))
-            .com_namespace(None, crate::nfe::modelo::NS_NFE)
-            .com_atributo_texto("versao", "4.00")
-            .com_filho(No::Elemento(original.raiz().clone()))
-            .com_filho(No::Elemento(prot.clone()));
-        Documento::new(raiz).to_xml()?
-    };
-    Ok(Some(Protocolo { chave, numero, xml }))
+    let numero = texto(inf, "nProt");
+    match codigo.as_str() {
+        "100" | "150" => {
+            let prot_xml = Documento::new(prot.clone()).to_xml()?;
+            let xml = montar_nfe_proc(xml_assinado, &prot_xml)?;
+            Ok(ResultadoAutorizacao::Autorizada(Protocolo {
+                chave,
+                numero: numero.unwrap_or_default(),
+                xml,
+            }))
+        }
+        "110" | "301" | "302" => Ok(ResultadoAutorizacao::Denegada {
+            chave,
+            codigo,
+            motivo,
+            protocolo: numero,
+        }),
+        _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
+    }
+}
+
+pub(crate) fn montar_nfe_proc(xml_assinado: &str, prot_nfe: &str) -> Result<String, ErroNfe> {
+    if xml_assinado.trim().is_empty() {
+        return Err(ErroNfe::Resposta("autorização sem XML assinado".to_owned()));
+    }
+    let original = Documento::parse(xml_assinado.as_bytes())?;
+    let prot = Documento::parse(prot_nfe.as_bytes())?;
+    let raiz = Elemento::new(Nome::new("nfeProc"))
+        .com_namespace(None, crate::nfe::modelo::NS_NFE)
+        .com_atributo_texto("versao", "4.00")
+        .com_filho(No::Elemento(original.raiz().clone()))
+        .com_filho(No::Elemento(prot.raiz().clone()));
+    Ok(Documento::new(raiz).to_xml()?)
 }
