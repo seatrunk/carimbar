@@ -61,22 +61,38 @@ fn envelope(conteudo: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn ret_autorizacao(cstat: &str, com_protocolo: bool) -> Vec<u8> {
-    let protocolo = if com_protocolo {
-        format!(
-            r#"<protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{CHAVE}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>100</cStat><xMotivo>Autorizado o uso da NF-e</xMotivo></infProt></protNFe>"#
-        )
-    } else {
-        String::new()
-    };
+fn motivo_protocolo(cstat: &str) -> &'static str {
+    match cstat {
+        "100" | "150" => "Autorizado o uso da NF-e",
+        "110" | "301" | "302" => "Uso denegado",
+        _ => "Rejeicao simulada do protocolo",
+    }
+}
+
+fn prot_nfe(cstat: &str) -> String {
+    let motivo = motivo_protocolo(cstat);
+    format!(
+        r#"<protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{CHAVE}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe>"#
+    )
+}
+
+fn ret_autorizacao(cstat: &str, protocolo: Option<&str>) -> Vec<u8> {
+    let protocolo = protocolo.map(prot_nfe).unwrap_or_default();
     envelope(&format!(
         r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retEnviNFe>"#
     ))
 }
 
+fn ret_recibo(protocolo: Option<&str>) -> Vec<u8> {
+    let protocolo = protocolo.map(prot_nfe).unwrap_or_default();
+    envelope(&format!(
+        r#"<retConsReciNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsReciNFe>"#
+    ))
+}
+
 #[test]
 fn autorizacao_sincrona_extrai_protocolo_e_xml() {
-    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", true))]);
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", Some("100")))]);
     let cliente = ClienteNfe::novo(
         TpAmb::Homologacao,
         Uf::SaoPaulo,
@@ -106,8 +122,41 @@ fn autorizacao_sincrona_extrai_protocolo_e_xml() {
 }
 
 #[test]
+fn lote_104_com_protocolo_rejeitado_nao_autoriza() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", Some("204")))]);
+    let cliente = ClienteNfe::novo(
+        TpAmb::Homologacao,
+        Uf::SaoPaulo,
+        Contingencia::Normal,
+        &executor,
+    );
+    let resultado = cliente.autorizar_xml(NFE).expect("resposta");
+    let ResultadoAutorizacao::Rejeitada { codigo, motivo } = resultado else {
+        panic!("protocolo rejeitado não pode autorizar: {resultado:?}");
+    };
+    assert_eq!(codigo, "204");
+    assert_eq!(motivo, "Rejeicao simulada do protocolo");
+}
+
+#[test]
+fn recibo_sem_xml_assinado_nao_autoriza() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_recibo(Some("100")))]);
+    let cliente = ClienteNfe::novo(
+        TpAmb::Homologacao,
+        Uf::SaoPaulo,
+        Contingencia::Normal,
+        &executor,
+    );
+    let resultado = cliente.consultar_recibo("135260000000001", "");
+    assert!(
+        resultado.is_err(),
+        "recibo sem XML assinado não pode autorizar: {resultado:?}"
+    );
+}
+
+#[test]
 fn autorizacao_assincrona_devolve_recibo() {
-    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", false))]);
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
     let cliente = ClienteNfe::novo(
         TpAmb::Homologacao,
         Uf::SaoPaulo,
@@ -120,7 +169,7 @@ fn autorizacao_assincrona_devolve_recibo() {
 
 #[test]
 fn rejeicao_fiscal_e_interpretada() {
-    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("204", false))]);
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("204", None))]);
     let cliente = ClienteNfe::novo(
         TpAmb::Homologacao,
         Uf::SaoPaulo,
@@ -206,7 +255,7 @@ fn evento_aceito_e_interpretado() {
 
 #[test]
 fn contingencia_svc_usa_endpoint_configurado() {
-    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", false))]);
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
     let cliente = ClienteNfe::novo(
         TpAmb::Homologacao,
         Uf::SaoPaulo,

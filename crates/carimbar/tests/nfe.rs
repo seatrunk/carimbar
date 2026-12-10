@@ -8,7 +8,7 @@ use carimbar::nfe::{
 };
 use carimbar::nfse::Executor;
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
-use carimbar::types::{Cnpj, Dinheiro, TpAmb};
+use carimbar::types::{ChaveAcesso, Cnpj, Dinheiro, TpAmb};
 use carimbar::vault::{ChaveMestra, Cofre};
 use carimbar::{Emissor, Journal, ResultadoNfe};
 use std::collections::VecDeque;
@@ -193,9 +193,31 @@ impl Executor for ExecutorFalso {
     }
 }
 
-fn resposta_autorizacao(chave: &str) -> Resposta {
+fn resposta_autorizacao(chave: &str, cstat_protocolo: &str) -> Resposta {
+    let motivo = match cstat_protocolo {
+        "100" | "150" => "Autorizado",
+        "110" | "301" | "302" => "Uso denegado",
+        _ => "Rejeicao do protocolo",
+    };
     let corpo = format!(
-        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{chave}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>100</cStat><xMotivo>Autorizado</xMotivo></infProt></protNFe></retEnviNFe>"#
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{chave}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>{cstat_protocolo}</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe></retEnviNFe>"#
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_consulta(chave: &str, cstat: &str, cstat_protocolo: Option<&str>) -> Resposta {
+    let protocolo = match cstat_protocolo {
+        Some(cstat_protocolo) => format!(
+            r#"<protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>135260000000001</nProt><cStat>{cstat_protocolo}</cStat><xMotivo>Protocolo simulado</xMotivo></infProt></protNFe>"#
+        ),
+        None => String::new(),
+    };
+    let corpo = format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Situacao simulada {cstat}</xMotivo><cUF>35</cUF>{protocolo}</retConsSitNFe>"#
     );
     Resposta {
         status: 200,
@@ -215,7 +237,7 @@ fn fluxo_nfe_prepara_assina_envia_e_persiste() {
     let journal = Journal::em_memoria().expect("journal");
     let nota = nota();
     let chave = nota.chave().expect("chave");
-    let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str())]);
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "100")]);
     let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
 
     let preparada = emissor
@@ -301,4 +323,173 @@ fn gera_danfe_de_operacao_autorizada_no_journal() {
     let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
     let pdf = emissor.gerar_danfe_nfe(operacao.id).expect("DANFE");
     assert!(pdf.starts_with(b"%PDF"));
+}
+
+fn chave_sintetica() -> ChaveAcesso {
+    ChaveAcesso::com_dv("3526110000000100013655001000000000112345678").expect("chave")
+}
+
+fn nfe_minima(chave: &str) -> String {
+    format!(
+        r#"<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><tpAmb>2</tpAmb></ide></infNFe></NFe>"#
+    )
+}
+
+fn journal_com_operacao_enviada(caminho: &Path, chave: &str, xml: &str) -> (Journal, i64) {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let mut journal = Journal::abrir(caminho).expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            chave,
+            &carimbar::hash_conteudo(xml),
+            xml,
+        )
+        .expect("operação");
+    assert!(journal.reivindicar_envio(operacao.id, xml).expect("envio"));
+    (journal, operacao.id)
+}
+
+#[test]
+fn reconciliar_100_grava_nfeproc() {
+    let dir = diretorio();
+    let caminho = dir.join("journal.db");
+    let chave = chave_sintetica();
+    let xml = nfe_minima(chave.as_str());
+    let (journal, id) = journal_com_operacao_enviada(&caminho, chave.as_str(), &xml);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let executor =
+        ExecutorFalso::com(vec![resposta_consulta(chave.as_str(), "100", Some("100"))]);
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+    let ResultadoNfe::Autorizada {
+        chave: retorno,
+        xml: autorizado,
+        ..
+    } = resultado
+    else {
+        panic!("esperava autorização: {resultado:?}");
+    };
+    assert_eq!(retorno.as_str(), chave.as_str());
+    assert!(autorizado.contains("<nfeProc"));
+    assert!(autorizado.contains("<protNFe"));
+    assert!(autorizado.contains(chave.as_str()));
+    let persistida = emissor.journal().operacao(id).expect("operação");
+    assert_eq!(persistida.estado, carimbar::EstadoOperacao::Autorizada);
+    assert!(persistida.xml_retorno.expect("xml autorizado").contains("<nfeProc"));
+}
+
+#[test]
+fn reconciliar_217_libera_reenvio() {
+    let dir = diretorio();
+    let caminho = dir.join("journal.db");
+    let chave = chave_sintetica();
+    let xml = nfe_minima(chave.as_str());
+    let (journal, id) = journal_com_operacao_enviada(&caminho, chave.as_str(), &xml);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let executor = ExecutorFalso::com(vec![resposta_consulta(chave.as_str(), "217", None)]);
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+    assert!(matches!(resultado, ResultadoNfe::NaoEncontrada { .. }));
+    assert_eq!(
+        emissor.journal().operacao(id).expect("operação").estado,
+        carimbar::EstadoOperacao::NaoEncontrada
+    );
+    let mut reaberto = Journal::abrir(&caminho).expect("reabre");
+    assert!(reaberto.reivindicar_envio(id, &xml).expect("reenvio"));
+}
+
+#[test]
+fn reconciliar_108_nao_libera_reenvio() {
+    let dir = diretorio();
+    let caminho = dir.join("journal.db");
+    let chave = chave_sintetica();
+    let xml = nfe_minima(chave.as_str());
+    let (journal, id) = journal_com_operacao_enviada(&caminho, chave.as_str(), &xml);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let executor = ExecutorFalso::com(vec![resposta_consulta(chave.as_str(), "108", None)]);
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+    let ResultadoNfe::Desconhecida { detalhe, .. } = resultado else {
+        panic!("esperava desconhecida: {resultado:?}");
+    };
+    assert!(detalhe.contains("108"));
+    assert_eq!(
+        emissor.journal().operacao(id).expect("operação").estado,
+        carimbar::EstadoOperacao::Desconhecida
+    );
+    let mut reaberto = Journal::abrir(&caminho).expect("reabre");
+    assert!(!reaberto.reivindicar_envio(id, &xml).expect("sem reenvio"));
+}
+
+#[test]
+fn lote_104_com_protocolo_denegado_grava_denegada() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar(&empresa, "a1", &pfx(&dir), SENHA)
+        .expect("A1");
+    let journal = Journal::em_memoria().expect("journal");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "110")]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let preparada = emissor
+        .preparar_nfe_xml(&nota.para_xml().expect("XML"))
+        .expect("prepara");
+    let resultado = emissor.confirmar_nfe(preparada.id()).expect("confirma");
+    let ResultadoNfe::Denegada {
+        operacao,
+        chave: retorno,
+        codigo,
+        motivo,
+    } = resultado
+    else {
+        panic!("esperava denegada: {resultado:?}");
+    };
+    assert_eq!(operacao, preparada.id());
+    assert_eq!(retorno.as_str(), chave.as_str());
+    assert_eq!(codigo, "110");
+    assert_eq!(motivo, "Uso denegado");
+    let persistida = emissor.journal().operacao(preparada.id()).expect("operação");
+    assert_eq!(persistida.estado, carimbar::EstadoOperacao::Denegada);
+    assert_eq!(persistida.chave_nfse.as_deref(), Some(chave.as_str()));
+    assert_eq!(persistida.protocolo.as_deref(), Some("135260000000001"));
+}
+
+#[test]
+fn denegada_bloqueia_confirmar_e_reconciliar() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar(&empresa, "a1", &pfx(&dir), SENHA)
+        .expect("A1");
+    let journal = Journal::em_memoria().expect("journal");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "110")]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let preparada = emissor
+        .preparar_nfe_xml(&nota.para_xml().expect("XML"))
+        .expect("prepara");
+    let primeira = emissor.confirmar_nfe(preparada.id()).expect("confirma");
+    assert!(matches!(primeira, ResultadoNfe::Denegada { .. }));
+    let segunda = emissor.confirmar_nfe(preparada.id()).expect("sem rede");
+    assert!(matches!(segunda, ResultadoNfe::Denegada { .. }));
+    let terceira = emissor.reconciliar_nfe(preparada.id()).expect("sem rede");
+    assert!(matches!(terceira, ResultadoNfe::Denegada { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
 }
