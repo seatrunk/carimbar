@@ -2,15 +2,16 @@
 //! Nada acessa SEFAZ, Sefin ou ADN.
 
 use carimbar::nfse::{
-    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, Executor, InscricaoFederal,
-    LocalPrestacao, NumeroDps, Prestador, RegimeTributario, SerieDps, Servico, TipoEmitente,
-    TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
+    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroNfse, Executor,
+    InscricaoFederal, LocalPrestacao, NumeroDps, Prestador, RegimeTributario, SerieDps, Servico,
+    TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, ConfirmacaoProducao, Dinheiro, TpAmb};
 use carimbar::vault::{ChaveMestra, Cofre};
 use carimbar::{
-    Emissor, EstadoOperacao, Journal, KillSwitch, KillSwitchAmbiente, KillSwitchFixo, ResultadoNfse,
+    Emissor, ErroEmissor, EstadoOperacao, Journal, KillSwitch, KillSwitchAmbiente, KillSwitchFixo,
+    ResultadoNfse,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -275,6 +276,163 @@ fn preparar_nfse_xml_recusa_dps_invalida() {
         0
     );
     assert!(executor.pedidos().is_empty());
+}
+
+const IBSCBS_PRODUCAO: &str = "<IBSCBS><indFinal>1</indFinal><cIndOp>100301</cIndOp><indDest>1</indDest><dest><NIF>DE123456789</NIF><xNome>Destinatario Exterior</xNome></dest><valores><trib><gIBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib></gIBSCBS></trib></valores></IBSCBS>";
+
+fn dps_xml(ambiente: TpAmb) -> String {
+    dps(ambiente).para_xml().expect("xml da DPS")
+}
+
+fn com_ibscbs_de_producao(xml: String) -> String {
+    trocado(
+        xml,
+        "</valores></infDPS>",
+        format!("</valores>{IBSCBS_PRODUCAO}</infDPS>"),
+    )
+}
+
+fn trocado(xml: String, trecho: &str, substituto: impl AsRef<str>) -> String {
+    assert!(xml.contains(trecho), "trecho ausente no XML: {trecho}");
+    xml.replace(trecho, substituto.as_ref())
+}
+
+fn emissor_sem_rede<'a>(nome: &str, executor: &'a ExecutorFalso) -> (Emissor<'a>, Cnpj) {
+    let empresa = empresa();
+    let pki = pki(nome);
+    let cofre = cofre_com_certificado(&empresa, &pki);
+    let journal = Journal::em_memoria().expect("journal");
+    let emissor = Emissor::novo(cofre, journal, empresa, executor).expect("emissor");
+    (emissor, empresa)
+}
+
+fn prepara_pela_fachada(nome: &str, xml: &str) {
+    let executor = ExecutorFalso::default();
+    let (mut emissor, empresa) = emissor_sem_rede(nome, &executor);
+    let preparada = emissor.preparar_nfse_xml(xml).expect("DPS válida");
+    assert!(preparada.nova);
+    assert_eq!(preparada.estado(), EstadoOperacao::Preparada);
+    let operacao = emissor.journal().operacao(preparada.id()).expect("op");
+    assert_eq!(operacao.xml_preparado, xml);
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        1
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+fn recusa_pela_fachada(nome: &str, xml: &str) -> &'static str {
+    let executor = ExecutorFalso::default();
+    let (mut emissor, empresa) = emissor_sem_rede(nome, &executor);
+    let erro = emissor.preparar_nfse_xml(xml).expect_err("DPS inválida");
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
+    assert!(executor.pedidos().is_empty());
+    match erro {
+        ErroEmissor::Nfse(ErroNfse::Campo { campo, .. }) => campo,
+        outro => panic!("esperava erro de campo: {outro}"),
+    }
+}
+
+#[test]
+fn preparar_nfse_xml_aceita_tomador_com_nif() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<serv>",
+        "<toma><NIF>DE123456789</NIF><xNome>Tomador Exterior</xNome></toma><serv>",
+    );
+    prepara_pela_fachada("xml-toma-nif", &xml);
+}
+
+#[test]
+fn preparar_nfse_xml_aceita_tomador_com_motivo_de_nao_informar_nif() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<serv>",
+        "<toma><cNaoNIF>2</cNaoNIF><xNome>Tomador Sem NIF</xNome></toma><serv>",
+    );
+    prepara_pela_fachada("xml-toma-cnaonif", &xml);
+}
+
+#[test]
+fn preparar_nfse_xml_aceita_total_de_tributos_em_valor() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<totTrib><indTotTrib>0</indTotTrib></totTrib>",
+        "<totTrib><vTotTrib><vTotTribFed>1.00</vTotTribFed><vTotTribEst>0.00</vTotTribEst><vTotTribMun>0.50</vTotTribMun></vTotTrib></totTrib>",
+    );
+    prepara_pela_fachada("xml-tottrib-valor", &xml);
+}
+
+#[test]
+fn preparar_nfse_xml_aceita_total_de_tributos_em_percentual() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<totTrib><indTotTrib>0</indTotTrib></totTrib>",
+        "<totTrib><pTotTrib><pTotTribFed>1.00</pTotTribFed><pTotTribEst>0.00</pTotTribEst><pTotTribMun>0.50</pTotTribMun></pTotTrib></totTrib>",
+    );
+    prepara_pela_fachada("xml-tottrib-percentual", &xml);
+}
+
+#[test]
+fn preparar_nfse_xml_aceita_ibscbs_do_leiaute_de_producao() {
+    let xml = com_ibscbs_de_producao(dps_xml(TpAmb::Homologacao));
+    prepara_pela_fachada("xml-ibscbs-producao", &xml);
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_codigo_de_tributacao_com_espacos() {
+    let executor = ExecutorFalso::default();
+    let (mut emissor, empresa) = emissor_sem_rede("xml-ctribnac-espacos", &executor);
+    let mut invalida = dps(TpAmb::Homologacao);
+    invalida.servico.codigo_tributacao_nacional = " 010101 ".to_owned();
+    let esperado = invalida.validar().expect_err("DPS inválida");
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<cTribNac>010101</cTribNac>",
+        "<cTribNac> 010101 </cTribNac>",
+    );
+    let erro = emissor.preparar_nfse_xml(&xml).expect_err("código com espaços");
+    assert_eq!(erro.to_string(), format!("NFS-e: {esperado}"));
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_indicador_de_consumo_pessoal_invalido() {
+    let xml = trocado(
+        com_ibscbs_de_producao(dps_xml(TpAmb::Homologacao)),
+        "<indFinal>1</indFinal>",
+        "<indFinal>7</indFinal>",
+    );
+    assert_eq!(recusa_pela_fachada("xml-indfinal", &xml), "IBSCBS/indFinal");
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_indicador_de_total_de_tributos_invalido() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<indTotTrib>0</indTotTrib>",
+        "<indTotTrib>9</indTotTrib>",
+    );
+    assert_eq!(
+        recusa_pela_fachada("xml-indtottrib", &xml),
+        "valores/trib/totTrib/indTotTrib"
+    );
 }
 
 #[test]
