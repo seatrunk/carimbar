@@ -1005,15 +1005,40 @@ impl<'a> Emissor<'a> {
                             recibo: pendente,
                         })
                     }
-                    Err(erro) => {
-                        let detalhe = erro.to_string();
+                    Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo }) => {
+                        let detalhe = format!("{codigo}: {motivo}");
                         self.journal.marcar_desconhecida(id, &detalhe)?;
-                        Err(ErroEmissor::Nfe(erro))
+                        Ok(ResultadoNfe::Desconhecida {
+                            operacao: id,
+                            detalhe,
+                        })
+                    }
+                    Err(erro) => {
+                        let detalhe = format!("recibo {recibo}: {erro}");
+                        self.journal.marcar_desconhecida(id, &detalhe)?;
+                        match erro {
+                            crate::nfe::ErroNfe::AntesDoEnvio(_)
+                            | crate::nfe::ErroNfe::ResultadoDesconhecido(_) => {
+                                Ok(ResultadoNfe::Recibo {
+                                    operacao: id,
+                                    recibo,
+                                })
+                            }
+                            outro => Err(ErroEmissor::Nfe(outro)),
+                        }
                     }
                 }
             }
             Ok(ResultadoAutorizacao::Denegada(denegacao)) => {
                 self.denegar_nfe(id, &operacao, &denegacao)
+            }
+            Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo }) => {
+                let detalhe = format!("{codigo}: {motivo}");
+                self.journal.marcar_desconhecida(id, &detalhe)?;
+                Ok(ResultadoNfe::Desconhecida {
+                    operacao: id,
+                    detalhe,
+                })
             }
             Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }) => {
                 let detalhe = format!("{codigo}: {motivo}");

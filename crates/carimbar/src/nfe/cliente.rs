@@ -63,6 +63,13 @@ pub enum ResultadoAutorizacao {
     Denegada(Denegacao),
     /// Lote recebido; consultar recibo.
     Recibo(String),
+    /// Lote sem resultado conclusivo; reconciliar pela consulta de protocolo.
+    Desconhecida {
+        /// Código SEFAZ do lote.
+        codigo: String,
+        /// Motivo.
+        motivo: String,
+    },
     /// Rejeitada.
     Rejeitada {
         /// Código SEFAZ.
@@ -170,7 +177,7 @@ impl<'a> ClienteNfe<'a> {
         if matches!(codigo.as_str(), "105" | "106") {
             return Ok(ResultadoAutorizacao::Recibo(recibo.to_owned()));
         }
-        Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo })
+        Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo })
     }
 
     /// Consulta a situação da NF-e pela chave.
@@ -346,6 +353,13 @@ fn montar_protocolo(ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {
     let Some(inf) = prot.primeiro_filho("infProt") else {
         return Err(ErroNfe::Resposta("protNFe sem infProt".to_owned()));
     };
+    match texto(inf, "cStat").as_deref() {
+        Some("100") | Some("150") => {}
+        Some(_) => {
+            return Err(ErroNfe::Resposta("protNFe sem cStat de autorização".to_owned()));
+        }
+        None => return Err(ErroNfe::Resposta("infProt sem cStat".to_owned())),
+    }
     Ok(Some(Protocolo {
         chave: texto(inf, "chNFe").unwrap_or_default(),
         numero: texto(inf, "nProt").unwrap_or_default(),

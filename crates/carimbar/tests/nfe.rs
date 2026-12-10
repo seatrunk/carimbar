@@ -600,10 +600,12 @@ fn recibo_com_lote_656_grava_desconhecida() {
     assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }));
     let pedidos = executor.pedidos();
     assert_eq!(pedidos.len(), 3);
-    assert!(pedidos[2]
-        .url
-        .to_ascii_lowercase()
-        .contains("nfeconsultaprotocolo4"));
+    assert!(
+        pedidos[2]
+            .url
+            .to_ascii_lowercase()
+            .contains("nfeconsultaprotocolo4")
+    );
     let estado = emissor.journal().operacao(id).expect("op").estado;
     assert_eq!(estado, EstadoOperacao::Desconhecida);
 }
