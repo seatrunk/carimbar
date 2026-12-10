@@ -1,5 +1,7 @@
 //! Modelo da DPS v1.01, serialização na ordem do XSD oficial e assinatura.
 
+#![cfg_attr(not(feature = "fachada"), allow(dead_code))]
+
 use crate::dsig::{Signer, assinar};
 use crate::nfse::erro::ErroNfse;
 use crate::nfse::identificadores::{
