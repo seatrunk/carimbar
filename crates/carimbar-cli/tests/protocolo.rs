@@ -94,10 +94,12 @@ fn pfx(dir: &Path, nome: &str) -> Vec<u8> {
 fn cofre_com_dois_certificados(dir: &Path) -> PathBuf {
     let caminho = dir.join("cofre.db");
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
-    let mut cofre = Cofre::criar(&caminho, Box::new(ChaveMestra::de_bytes([9; 32])))
-        .expect("cria cofre");
+    let mut cofre =
+        Cofre::criar(&caminho, Box::new(ChaveMestra::de_bytes([9; 32]))).expect("cria cofre");
     for id in ["a1", "b1"] {
-        cofre.importar(&empresa, id, &pfx(dir, id), SENHA).expect("importa certificado");
+        cofre
+            .importar(&empresa, id, &pfx(dir, id), SENHA)
+            .expect("importa certificado");
     }
     caminho
 }
