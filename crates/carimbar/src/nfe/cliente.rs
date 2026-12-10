@@ -193,7 +193,7 @@ impl<'a> ClienteNfe<'a> {
             .ok_or_else(|| ErroNfe::Resposta("retConsSitNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
-        let protocolo = montar_protocolo(ret)?;
+        let protocolo = montar_protocolo(ret, &codigo)?;
         Ok(ResultadoConsulta {
             codigo,
             motivo,
@@ -346,21 +346,23 @@ fn resultado_do_protocolo(
     }
 }
 
-fn montar_protocolo(ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {
+fn montar_protocolo(ret: &Elemento, codigo: &str) -> Result<Option<Protocolo>, ErroNfe> {
     let Some(prot) = ret.primeiro_filho("protNFe") else {
         return Ok(None);
     };
     let Some(inf) = prot.primeiro_filho("infProt") else {
         return Err(ErroNfe::Resposta("protNFe sem infProt".to_owned()));
     };
-    match texto(inf, "cStat").as_deref() {
-        Some("100") | Some("150") => {}
-        Some(_) => {
-            return Err(ErroNfe::Resposta(
-                "protNFe sem cStat de autorização".to_owned(),
-            ));
+    if matches!(codigo, "100" | "150") {
+        match texto(inf, "cStat").as_deref() {
+            Some("100") | Some("150") => {}
+            Some(_) => {
+                return Err(ErroNfe::Resposta(
+                    "protNFe sem cStat de autorização".to_owned(),
+                ));
+            }
+            None => return Err(ErroNfe::Resposta("infProt sem cStat".to_owned())),
         }
-        None => return Err(ErroNfe::Resposta("infProt sem cStat".to_owned())),
     }
     Ok(Some(Protocolo {
         chave: texto(inf, "chNFe").unwrap_or_default(),

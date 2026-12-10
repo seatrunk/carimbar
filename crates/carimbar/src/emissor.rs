@@ -1072,9 +1072,10 @@ impl<'a> Emissor<'a> {
     /// Reconcilia uma NF-e enviada/desconhecida pela consulta de protocolo.
     ///
     /// O `cStat` da consulta decide o estado: 100 e 150 gravam a autorização
-    /// com o `nfeProc`, 101, 135 e 155 gravam cancelamento, 217 é o único
-    /// código que marca a operação como não encontrada e libera reenvio. Os
-    /// demais gravam desconhecida, com o motivo, e não liberam reenvio.
+    /// com o `nfeProc`, 101, 135 e 155 gravam cancelamento, 110, 301 e 302
+    /// gravam denegação com a chave e o protocolo, 217 é o único código que
+    /// marca a operação como não encontrada e libera reenvio. Os demais gravam
+    /// desconhecida, com o motivo, e não liberam reenvio.
     #[cfg(feature = "nfe-sha1")]
     pub fn reconciliar_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
@@ -1133,6 +1134,19 @@ impl<'a> Emissor<'a> {
                     operacao: id,
                     protocolo: numero,
                 })
+            }
+            "110" | "301" | "302" => {
+                let denegacao = Denegacao {
+                    chave: consulta
+                        .protocolo
+                        .as_ref()
+                        .map(|protocolo| protocolo.chave.clone())
+                        .filter(|chave| !chave.is_empty()),
+                    numero: numero.filter(|numero| !numero.is_empty()),
+                    codigo: consulta.codigo.clone(),
+                    motivo: consulta.motivo.clone(),
+                };
+                self.denegar_nfe(id, &operacao, &denegacao)
             }
             "217" => {
                 self.journal.marcar_nao_encontrada(id, &detalhe)?;
