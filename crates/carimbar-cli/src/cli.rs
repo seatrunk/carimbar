@@ -469,9 +469,13 @@ fn executar_fiscal(
     empresa: Cnpj,
     comando: Comando,
 ) -> Result<(), ErroCli> {
-    let executor = criar_executor(cli, &cofre, &empresa)?;
     let journal = Journal::abrir(&cli.journal)?;
+    let certificado =
+        Emissor::resolver_certificado(&cofre, &journal, &empresa, cli.certificado.as_deref())
+            .map_err(|erro| erro_do_certificado(erro, &empresa))?;
+    let executor = criar_executor(cli, &cofre, &empresa, &certificado)?;
     let mut emissor = Emissor::novo(cofre, journal, empresa, executor.as_ref())?;
+    emissor.selecionar_certificado(certificado);
     match comando {
         Comando::Emitir {
             dps,
@@ -800,26 +804,30 @@ fn executar_fiscal(
     }
 }
 
+/// Traduz a resolução do certificado preservando o erro histórico de uso.
+///
+/// Empresa sem certificado continua saindo com código 2 e a mesma mensagem;
+/// a ambiguidade entre vários certificados é erro operacional (código 1).
+fn erro_do_certificado(erro: ErroEmissor, empresa: &Cnpj) -> ErroCli {
+    match erro {
+        ErroEmissor::CertificadoAusente(_) => {
+            ErroCli::uso(format!("empresa {empresa} não tem certificado importado"))
+        }
+        outro => ErroCli::from(outro),
+    }
+}
+
 fn criar_executor(
     cli: &Config,
     cofre: &Cofre,
     empresa: &Cnpj,
+    certificado_id: &str,
 ) -> Result<Box<dyn Executor>, ErroCli> {
     if let Some(caminho) = &cli.replay {
         let executor = ReplayExecutor::de_arquivo(caminho).map_err(ErroCli::operacional)?;
         return Ok(Box::new(executor));
     }
-    let id = match &cli.certificado {
-        Some(id) => id.clone(),
-        None => cofre
-            .listar(empresa)?
-            .first()
-            .map(|meta| meta.id.clone())
-            .ok_or_else(|| {
-                ErroCli::uso(format!("empresa {empresa} não tem certificado importado"))
-            })?,
-    };
-    let certificado = cofre.certificado(empresa, &id)?;
+    let certificado = cofre.certificado(empresa, certificado_id)?;
     let raizes = ler_raizes(cli.raizes.as_deref())?;
     let cliente = ClienteMtls::com_a1(&certificado, &raizes, Opcoes::default())?;
     Ok(Box::new(cliente))

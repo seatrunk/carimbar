@@ -61,6 +61,20 @@ pub enum ErroEmissor {
     /// O certificado não pertence à empresa.
     #[error("certificado pertence a outro CNPJ")]
     CertificadoDeOutraEmpresa,
+    /// Há mais de um certificado e nenhuma escolha aplicável para a operação.
+    ///
+    /// A escolha do certificado é única para mTLS e assinatura, na ordem:
+    /// escolha explícita (`--certificado`, `certificado=` ou
+    /// `CARIMBAR_CERTIFICADO`), certificado vinculado à produção no journal e
+    /// único certificado da empresa. Este erro representa a ausência das três,
+    /// antes de assinar ou de abrir conexão, com os IDs disponíveis.
+    #[error("certificado ambíguo para a empresa {empresa}: escolha um entre {disponiveis}")]
+    CertificadoAmbiguo {
+        /// Empresa com mais de um certificado no cofre.
+        empresa: Cnpj,
+        /// IDs disponíveis, separados por vírgula.
+        disponiveis: String,
+    },
     /// A operação não está em um estado que aceite a ação.
     #[error("operação {id} no estado {estado} não aceita {acao}")]
     EstadoInvalido {

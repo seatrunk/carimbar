@@ -41,6 +41,7 @@ fn erro_py(erro: ErroEmissor) -> PyErr {
         | ErroEmissor::OperacaoNaoEncontrada(_)
         | ErroEmissor::EmpresaNaoEncontrada(_)
         | ErroEmissor::CertificadoAusente(_)
+        | ErroEmissor::CertificadoAmbiguo { .. }
         | ErroEmissor::CertificadoDeOutraEmpresa => ErroValidacao::new_err(erro.to_string()),
         _ => ErroCarimbar::new_err(erro.to_string()),
     }
@@ -203,22 +204,17 @@ struct ConfigPy {
     replay: Option<PathBuf>,
 }
 
-fn criar_executor(config: &ConfigPy, cofre: &Cofre) -> Result<Box<dyn Executor>, ErroEmissor> {
+fn criar_executor(
+    config: &ConfigPy,
+    cofre: &Cofre,
+    certificado_id: &str,
+) -> Result<Box<dyn Executor>, ErroEmissor> {
     if let Some(caminho) = &config.replay {
         let executor = ReplayExecutor::de_arquivo(caminho).map_err(ErroEmissor::Journal)?;
         return Ok(Box::new(executor));
     }
-    let id = match &config.certificado {
-        Some(id) => id.clone(),
-        None => cofre
-            .listar(&config.empresa)
-            .map_err(ErroEmissor::Cofre)?
-            .first()
-            .map(|meta| meta.id.clone())
-            .ok_or(ErroEmissor::CertificadoAusente(config.empresa))?,
-    };
     let certificado = cofre
-        .certificado(&config.empresa, &id)
+        .certificado(&config.empresa, certificado_id)
         .map_err(ErroEmissor::Cofre)?;
     let raizes = ler_raizes(config.raizes.as_deref())?;
     let cliente = ClienteMtls::com_a1(&certificado, &raizes, Opcoes::default())
@@ -262,8 +258,15 @@ fn executar_com_config<T>(
 ) -> Result<T, ErroEmissor> {
     let cofre = abrir_cofre(&config.cofre, config.kek).map_err(ErroEmissor::Cofre)?;
     let journal = Journal::abrir(&config.journal)?;
-    let executor = criar_executor(config, &cofre)?;
+    let certificado = Emissor::resolver_certificado(
+        &cofre,
+        &journal,
+        &config.empresa,
+        config.certificado.as_deref(),
+    )?;
+    let executor = criar_executor(config, &cofre, &certificado)?;
     let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())?;
+    emissor.selecionar_certificado(certificado);
     f(&mut emissor)
 }
 

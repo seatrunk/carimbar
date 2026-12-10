@@ -260,14 +260,13 @@ impl<'a> Emissor<'a> {
         kill_switch: Box<dyn KillSwitch>,
     ) -> Result<Self, ErroEmissor> {
         journal.garantir_empresa(&empresa)?;
-        let certificado_id = journal.certificado_producao(&empresa)?;
         Ok(Self {
             empresa,
             cofre,
             journal,
             executor,
             kill_switch,
-            certificado_id,
+            certificado_id: None,
             cache_parametros: CacheParametros::padrao(),
         })
     }
@@ -306,9 +305,47 @@ impl<'a> Emissor<'a> {
         Ok(self.cofre.listar(&self.empresa)?)
     }
 
-    /// Seleciona o certificado usado nas próximas assinaturas.
+    /// Seleciona o certificado que governa a operação.
+    ///
+    /// O mesmo ID passa a valer para o mTLS e para a assinatura. Chamadores que
+    /// montam o executor de transporte antes da fachada compartilham o
+    /// resultado de [`Emissor::resolver_certificado`] com este método.
     pub fn selecionar_certificado(&mut self, id: impl Into<String>) {
         self.certificado_id = Some(id.into());
+    }
+
+    /// Resolve o certificado único que governa mTLS e assinatura da operação.
+    ///
+    /// A ordem é: escolha explícita (`--certificado` na CLI, `certificado=` no
+    /// Python, `CARIMBAR_CERTIFICADO` no MCP), certificado vinculado à produção
+    /// no journal e único certificado da empresa. Com mais de um certificado e
+    /// sem escolha aplicável, devolve [`ErroEmissor::CertificadoAmbiguo`] com os
+    /// IDs disponíveis, sem assinar nem abrir conexão.
+    pub fn resolver_certificado(
+        cofre: &Cofre,
+        journal: &Journal,
+        empresa: &Cnpj,
+        escolhido: Option<&str>,
+    ) -> Result<String, ErroEmissor> {
+        if let Some(id) = escolhido.map(str::trim).filter(|id| !id.is_empty()) {
+            return Ok(id.to_owned());
+        }
+        if let Some(id) = journal.certificado_producao(empresa)? {
+            return Ok(id);
+        }
+        let certificados = cofre.listar(empresa)?;
+        match certificados.as_slice() {
+            [] => Err(ErroEmissor::CertificadoAusente(*empresa)),
+            [unico] => Ok(unico.id.clone()),
+            varios => Err(ErroEmissor::CertificadoAmbiguo {
+                empresa: *empresa,
+                disponiveis: varios
+                    .iter()
+                    .map(|meta| meta.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }),
+        }
     }
 
     /// Promove a empresa para produção, vinculando a confirmação ao CNPJ.
@@ -1263,22 +1300,12 @@ impl<'a> Emissor<'a> {
     }
 
     fn certificado_atual(&self) -> Result<CertificadoA1, ErroEmissor> {
-        let id = self
-            .certificado_id
-            .clone()
-            .or_else(|| {
-                self.journal
-                    .certificado_producao(&self.empresa)
-                    .ok()
-                    .flatten()
-            })
-            .or_else(|| {
-                self.cofre
-                    .listar(&self.empresa)
-                    .ok()
-                    .and_then(|lista| lista.first().map(|meta| meta.id.clone()))
-            })
-            .ok_or(ErroEmissor::CertificadoAusente(self.empresa))?;
+        let id = Self::resolver_certificado(
+            &self.cofre,
+            &self.journal,
+            &self.empresa,
+            self.certificado_id.as_deref(),
+        )?;
         let certificado = self.cofre.certificado(&self.empresa, &id)?;
         if certificado.cnpj() != &self.empresa {
             return Err(ErroEmissor::CertificadoDeOutraEmpresa);
