@@ -10,8 +10,8 @@ mod evento;
 mod modelo;
 
 pub use cliente::{
-    ClienteNfe, Contingencia, Executor, Protocolo, ResultadoAutorizacao, ResultadoConsulta,
-    ResultadoInutilizacao,
+    ClienteNfe, Contingencia, Denegacao, Executor, Protocolo, ResultadoAutorizacao,
+    ResultadoConsulta, ResultadoInutilizacao,
 };
 pub use erro::ErroNfe;
 pub use evento::{EventoCancelamento, EventoCce, Inutilizacao, ResultadoEvento};

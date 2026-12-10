@@ -708,6 +708,19 @@ fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>
         ResultadoNfe::NaoEncontrada { detalhe, .. } => {
             Err(ErroTransporteCarimbar::new_err(detalhe))
         }
+        ResultadoNfe::Denegada {
+            operacao,
+            chave,
+            codigo,
+            motivo,
+        } => {
+            dict.set_item("estado", "denegada")?;
+            dict.set_item("operacao", operacao)?;
+            dict.set_item("chave", chave.as_str())?;
+            dict.set_item("codigo", codigo)?;
+            dict.set_item("motivo", motivo)?;
+            Ok(dict.unbind())
+        }
         ResultadoNfe::Cancelada {
             operacao,
             protocolo,

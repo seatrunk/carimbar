@@ -567,6 +567,9 @@ fn executar_fiscal(
                 ResultadoNfe::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
                     "NF-e não encontrada: {detalhe}"
                 ))),
+                ResultadoNfe::Denegada { codigo, motivo, .. } => {
+                    Err(ErroCli::fiscal(format!("NF-e denegada: {codigo} {motivo}")))
+                }
                 ResultadoNfe::Cancelada { protocolo, .. } => Err(ErroCli::fiscal(format!(
                     "NF-e cancelada: {}",
                     protocolo.unwrap_or_default()
