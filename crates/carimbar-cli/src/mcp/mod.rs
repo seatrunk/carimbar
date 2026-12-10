@@ -1055,7 +1055,14 @@ mod tests {
 
     fn dps_xml(ambiente: u8) -> String {
         format!(
-            r#"<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infDPS Id="{ID_DPS}"><tpAmb>{ambiente}</tpAmb><prest><CNPJ>{CNPJ}</CNPJ></prest></infDPS></DPS>"#
+            r#"<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infDPS Id="{ID_DPS}"><tpAmb>{ambiente}</tpAmb><dhEmi>2026-11-08T10:00:00-03:00</dhEmi><verAplic>carimbar-0.0.2</verAplic><serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet><tpEmit>1</tpEmit><cLocEmi>3550308</cLocEmi><prest><CNPJ>{CNPJ}</CNPJ><xNome>Empresa Sintetica</xNome><regTrib><opSimpNac>1</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest><serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest><cServ><cTribNac>010101</cTribNac><xDescServ>Servico sintetico de teste</xDescServ></cServ></serv><valores><vServPrest><vServ>10.00</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun><totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores></infDPS></DPS>"#
+        )
+    }
+
+    fn dps_xml_invalida(ambiente: u8) -> String {
+        dps_xml(ambiente).replace(
+            "<xDescServ>Servico sintetico de teste</xDescServ>",
+            "<xDescServ></xDescServ>",
         )
     }
 
@@ -1205,6 +1212,31 @@ mod tests {
             }))
             .expect("estado");
         assert_eq!(estado.0["estado"], "autorizada");
+    }
+
+    #[test]
+    fn dps_invalida_devolve_erro_de_campo_sem_operacao() {
+        let (config, dir) = cenario(
+            "invalida",
+            TpAmb::Homologacao,
+            Arc::new(KillSwitchFixo(true)),
+        );
+        let servidor = ServidorCarimbar::novo(config);
+        let erro = match servidor.preparar_emissao(Parameters(PrepararEmissaoReq {
+            empresa: CNPJ.to_owned(),
+            dps_xml: dps_xml_invalida(2),
+        })) {
+            Ok(_) => panic!("DPS inválida deveria falhar"),
+            Err(erro) => erro,
+        };
+        assert!(erro.contains("xDescServ"), "{erro}");
+        let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        assert_eq!(
+            journal
+                .total_operacoes(&cnpj(), TpAmb::Homologacao)
+                .expect("total"),
+            0
+        );
     }
 
     #[test]

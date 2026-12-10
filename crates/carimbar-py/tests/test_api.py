@@ -50,7 +50,25 @@ def criar_cofre(diretorio: Path) -> carimbar.Cofre:
 def dps_xml() -> str:
     return (
         f'<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'
-        f'<infDPS Id="{ID_DPS}"><tpAmb>2</tpAmb><prest><CNPJ>{CNPJ}</CNPJ></prest></infDPS></DPS>'
+        f'<infDPS Id="{ID_DPS}"><tpAmb>2</tpAmb>'
+        f'<dhEmi>2026-11-08T10:00:00-03:00</dhEmi><verAplic>carimbar-0.0.2</verAplic>'
+        f'<serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet><tpEmit>1</tpEmit>'
+        f'<finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi>'
+        f'<prest><CNPJ>{CNPJ}</CNPJ><xNome>Empresa Sintetica</xNome>'
+        f'<regTrib><opSimpNac>1</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest>'
+        f'<serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest>'
+        f'<cServ><cTribNac>010101</cTribNac>'
+        f'<xDescServ>Servico sintetico de teste</xDescServ></cServ></serv>'
+        f'<valores><vServPrest><vServ>10.00</vServ></vServPrest>'
+        f'<trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun>'
+        f'<totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores>'
+        f'</infDPS></DPS>'
+    )
+
+
+def dps_xml_invalida() -> str:
+    return dps_xml().replace(
+        "<xDescServ>Servico sintetico de teste</xDescServ>", "<xDescServ></xDescServ>"
     )
 
 
@@ -150,6 +168,22 @@ def test_nfse_com_replay_gera_pdf(tmp_path):
     assert resultado["chave"] == CHAVE_NFSE
     pdf = emissor.gerar_danfse(resultado["operacao"])
     assert pdf.startswith(b"%PDF")
+
+
+def test_dps_invalida_falha(tmp_path):
+    criar_cofre(tmp_path)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_nfse(tmp_path)),
+    )
+    with pytest.raises(carimbar.ErroValidacao) as recusada:
+        emissor.emitir(dps_xml_invalida())
+    assert "xDescServ" in str(recusada.value)
+    preparada = emissor.preparar_emissao(dps_xml())
+    assert preparada["operacao"] == 1
 
 
 def test_nfe_com_replay_gera_danfe(tmp_path):
