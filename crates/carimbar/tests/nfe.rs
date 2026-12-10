@@ -791,10 +791,12 @@ fn consulta_302_devolve_denegada() {
     let protocolo = consulta.protocolo.expect("protocolo da denegação");
     assert_eq!(protocolo.chave, chave.as_str());
     assert_eq!(protocolo.numero, "135260000000001");
-    assert!(executor.pedidos()[0]
-        .url
-        .to_ascii_lowercase()
-        .contains("nfeconsultaprotocolo4"));
+    assert!(
+        executor.pedidos()[0]
+            .url
+            .to_ascii_lowercase()
+            .contains("nfeconsultaprotocolo4")
+    );
 }
 
 #[test]
@@ -841,12 +843,16 @@ fn emissor_recibo_104_autoriza() {
 
     let pedidos = executor.pedidos();
     assert_eq!(pedidos.len(), 2);
-    assert!(pedidos[0]
-        .url
-        .to_ascii_lowercase()
-        .contains("nfeautorizacao4"));
-    assert!(pedidos[1]
-        .url
-        .to_ascii_lowercase()
-        .contains("retautorizacao"));
+    assert!(
+        pedidos[0]
+            .url
+            .to_ascii_lowercase()
+            .contains("nfeautorizacao4")
+    );
+    assert!(
+        pedidos[1]
+            .url
+            .to_ascii_lowercase()
+            .contains("retautorizacao")
+    );
 }
