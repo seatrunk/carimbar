@@ -1,13 +1,18 @@
 //! Teste de protocolo MCP sobre stdio: initialize, tools/list e disciplina de stdout.
 
+use carimbar::types::Cnpj;
+use carimbar::vault::{ChaveMestra, Cofre};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 const KEK: &str = "0909090909090909090909090909090909090909090909090909090909090909";
+const CNPJ: &str = "00000001000136";
+const SENHA: &str = "senha-sintetica-123";
+const ID_DPS: &str = "DPS355030810000000100013600001000000000000001";
 
 fn diretorio() -> PathBuf {
     let unico = std::time::SystemTime::now()
@@ -30,6 +35,129 @@ fn ler_resposta(receptor: &mpsc::Receiver<String>, id: u64) -> Value {
         }
     }
     panic!("resposta para id {id} não chegou");
+}
+
+fn openssl(args: &[&str]) {
+    let saida = Command::new("openssl")
+        .args(args)
+        .env("CARIMBAR_SENHA_TESTE", SENHA)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("openssl disponível");
+    assert!(
+        saida.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+fn pfx(dir: &Path, nome: &str) -> Vec<u8> {
+    let chave = dir.join(format!("{nome}-chave.pem"));
+    let cert = dir.join(format!("{nome}-cert.pem"));
+    let pfx = dir.join(format!("{nome}.p12"));
+    openssl(&[
+        "req",
+        "-x509",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "3650",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        cert.to_str().expect("utf-8"),
+        "-subj",
+        "/CN=EMPRESA SINTETICA MCP",
+        "-addext",
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+    ]);
+    openssl(&[
+        "pkcs12",
+        "-export",
+        "-in",
+        cert.to_str().expect("utf-8"),
+        "-inkey",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        pfx.to_str().expect("utf-8"),
+        "-passout",
+        "env:CARIMBAR_SENHA_TESTE",
+    ]);
+    std::fs::read(pfx).expect("pfx")
+}
+
+/// Cofre sintético com dois certificados da mesma empresa, sem promoção.
+fn cofre_com_dois_certificados(dir: &Path) -> PathBuf {
+    let caminho = dir.join("cofre.db");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let mut cofre = Cofre::criar(&caminho, Box::new(ChaveMestra::de_bytes([9; 32])))
+        .expect("cria cofre");
+    for id in ["a1", "b1"] {
+        cofre.importar(&empresa, id, &pfx(dir, id), SENHA).expect("importa certificado");
+    }
+    caminho
+}
+
+fn dps_xml() -> String {
+    format!(
+        r#"<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infDPS Id="{ID_DPS}"><tpAmb>2</tpAmb><dhEmi>2026-11-08T10:00:00-03:00</dhEmi><verAplic>carimbar-0.0.2</verAplic><serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet><tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi><prest><CNPJ>{CNPJ}</CNPJ><xNome>Empresa Sintetica</xNome><regTrib><opSimpNac>1</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest><serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest><cServ><cTribNac>010101</cTribNac><xDescServ>Servico sintetico de teste</xDescServ></cServ></serv><valores><vServPrest><vServ>10.00</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun><totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores></infDPS></DPS>"#
+    )
+}
+
+fn iniciar(cofre: &Path, journal: &Path) -> (Child, mpsc::Receiver<String>, ChildStdin) {
+    let mut filho = Command::new(env!("CARGO_BIN_EXE_carimbar-mcp"))
+        .env("CARIMBAR_KEK", KEK)
+        .env("CARIMBAR_COFRE", cofre)
+        .env("CARIMBAR_JOURNAL", journal)
+        .env("CARIMBAR_MCP_TTL_SEGUNDOS", "60")
+        .env_remove("CARIMBAR_CERTIFICADO")
+        .env_remove("CARIMBAR_RAIZES")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("inicia carimbar-mcp");
+    let stdout = filho.stdout.take().expect("stdout");
+    let (receptor, recebido) = mpsc::channel();
+    std::thread::spawn(move || {
+        let leitor = BufReader::new(stdout);
+        for linha in leitor.lines() {
+            let Ok(linha) = linha else { break };
+            if receptor.send(linha).is_err() {
+                break;
+            }
+        }
+    });
+    let entrada = filho.stdin.take().expect("stdin");
+    (filho, recebido, entrada)
+}
+
+fn abrir_sessao(entrada: &mut ChildStdin, recebido: &mpsc::Receiver<String>) {
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2026-07-28",
+            "capabilities": {},
+            "clientInfo": {"name": "teste-carimbar", "version": "0.1.0"}
+        }
+    });
+    writeln!(entrada, "{initialize}").expect("initialize");
+    entrada.flush().expect("flush");
+    let resposta = ler_resposta(recebido, 1);
+    assert!(resposta["result"]["protocolVersion"].is_string());
+    writeln!(
+        entrada,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .expect("initialized");
+    entrada.flush().expect("flush");
 }
 
 #[test]
@@ -111,6 +239,44 @@ fn initialize_e_tools_list_respondem_em_stdout_limpo() {
     for ferramenta in ferramentas {
         assert!(ferramenta["inputSchema"].is_object(), "{ferramenta}");
     }
+
+    drop(entrada);
+    let _ = filho.kill();
+    let _ = filho.wait();
+    while let Ok(linha) = recebido.try_recv() {
+        let valor: Value = serde_json::from_str(&linha).expect("stdout deve continuar JSON");
+        assert!(valor.get("jsonrpc").is_some(), "{valor}");
+    }
+}
+
+#[test]
+fn mcp_dois_certificados_sem_escolha_falha() {
+    let dir = diretorio();
+    let cofre = cofre_com_dois_certificados(&dir);
+    let (mut filho, recebido, mut entrada) = iniciar(&cofre, &dir.join("journal.db"));
+    abrir_sessao(&mut entrada, &recebido);
+
+    let chamada = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "preparar_emissao",
+            "arguments": {"empresa": CNPJ, "dps_xml": dps_xml()}
+        }
+    });
+    writeln!(entrada, "{chamada}").expect("tools/call");
+    entrada.flush().expect("flush");
+    let resposta = ler_resposta(&recebido, 3);
+
+    assert_eq!(
+        resposta["result"]["isError"], true,
+        "a chamada precisa falhar: {resposta}"
+    );
+    let texto = resposta.to_string();
+    assert!(texto.contains("certificado ambíguo"), "{texto}");
+    assert!(texto.contains("a1"), "{texto}");
+    assert!(texto.contains("b1"), "{texto}");
 
     drop(entrada);
     let _ = filho.kill();

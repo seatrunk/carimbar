@@ -40,6 +40,9 @@ pub struct Config {
     pub kek: [u8; 32],
     /// Diretório de raízes DER.
     pub raizes: Option<PathBuf>,
+    /// Identificador do certificado que governa mTLS e assinatura
+    /// (`CARIMBAR_CERTIFICADO`).
+    pub certificado: Option<String>,
     /// Respostas simuladas (somente build de depuração).
     pub replay: Option<PathBuf>,
     /// Validade dos tokens de preparação.
@@ -55,6 +58,7 @@ impl std::fmt::Debug for Config {
             .field("journal", &self.journal)
             .field("kek", &"<oculta>")
             .field("raizes", &self.raizes)
+            .field("certificado", &self.certificado)
             .field("replay", &self.replay)
             .field("ttl_preparacao", &self.ttl_preparacao)
             .finish_non_exhaustive()
@@ -72,6 +76,7 @@ impl Config {
             .unwrap_or_else(|_| PathBuf::from("carimbar-journal.db"));
         let kek = ler_kek()?;
         let raizes = std::env::var("CARIMBAR_RAIZES").ok().map(PathBuf::from);
+        let certificado = std::env::var("CARIMBAR_CERTIFICADO").ok();
         let replay = std::env::var("CARIMBAR_REPLAY").ok().map(PathBuf::from);
         let ttl = std::env::var("CARIMBAR_MCP_TTL_SEGUNDOS")
             .ok()
@@ -82,6 +87,7 @@ impl Config {
             journal,
             kek,
             raizes,
+            certificado,
             replay,
             ttl_preparacao: Duration::from_secs(ttl),
             kill_switch: Arc::new(KillSwitchAmbiente),
@@ -240,7 +246,14 @@ impl ServidorCarimbar {
     ) -> Result<T, String> {
         let cofre = abrir_cofre(&self.config.cofre, self.config.kek)?;
         let journal = Journal::abrir(&self.config.journal).map_err(|erro| erro.to_string())?;
-        let executor = self.criar_executor(&cofre, &empresa)?;
+        let certificado = Emissor::resolver_certificado(
+            &cofre,
+            &journal,
+            &empresa,
+            self.config.certificado.as_deref(),
+        )
+        .map_err(|erro| erro.to_string())?;
+        let executor = self.criar_executor(&cofre, &empresa, &certificado)?;
         let mut emissor = Emissor::com_kill_switch(
             cofre,
             journal,
@@ -249,22 +262,22 @@ impl ServidorCarimbar {
             Box::new(KillSwitchCompartilhado(self.config.kill_switch.clone())),
         )
         .map_err(|erro| erro.to_string())?;
+        emissor.selecionar_certificado(certificado);
         f(&mut emissor).map_err(|erro| erro.to_string())
     }
 
-    fn criar_executor(&self, cofre: &Cofre, empresa: &Cnpj) -> Result<Box<dyn Executor>, String> {
+    fn criar_executor(
+        &self,
+        cofre: &Cofre,
+        empresa: &Cnpj,
+        certificado_id: &str,
+    ) -> Result<Box<dyn Executor>, String> {
         if let Some(caminho) = &self.config.replay {
             let executor = ExecutorReplay::de_arquivo(caminho)?;
             return Ok(Box::new(executor));
         }
-        let id = cofre
-            .listar(empresa)
-            .map_err(|erro| erro.to_string())?
-            .first()
-            .map(|meta| meta.id.clone())
-            .ok_or_else(|| format!("empresa {empresa} não tem certificado importado"))?;
         let certificado = cofre
-            .certificado(empresa, &id)
+            .certificado(empresa, certificado_id)
             .map_err(|erro| erro.to_string())?;
         let raizes = ler_raizes(self.config.raizes.as_deref())?;
         let cliente = ClienteMtls::com_a1(&certificado, &raizes, Opcoes::default())
@@ -1108,6 +1121,7 @@ mod tests {
             journal: journal_path,
             kek: KEK,
             raizes: None,
+            certificado: None,
             replay: Some(replay_path),
             ttl_preparacao: Duration::from_secs(300),
             kill_switch,
