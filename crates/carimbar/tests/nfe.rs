@@ -230,6 +230,7 @@ fn motivo_consulta(cstat: &str) -> &'static str {
         "100" => "Autorizado o uso da NF-e",
         "108" => "Servico Paralisado Momentaneamente",
         "217" => "NF-e nao consta na base de dados da SEFAZ",
+        "302" => "Uso Denegado: irregularidade fiscal do destinatario",
         _ => "Situacao da NF-e consultada",
     }
 }
@@ -271,6 +272,18 @@ fn resposta_consulta_recibo(cstat: &str) -> Resposta {
     let corpo = format!(
         r#"<retConsReciNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><nRec>{}</nRec><cStat>{cstat}</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto></retConsReciNFe>"#,
         RECIBO
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_recibo_autorizado(chave: &str) -> Resposta {
+    let motivo = motivo_protocolo("100");
+    let corpo = format!(
+        r#"<retConsReciNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><nRec>{RECIBO}</nRec><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{chave}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>100</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe></retConsReciNFe>"#
     );
     Resposta {
         status: 200,
@@ -726,4 +739,114 @@ fn reconciliar_155_grava_cancelada() {
         emissor.journal().operacao(id).expect("op").estado,
         EstadoOperacao::Cancelada
     );
+}
+
+#[test]
+fn reconciliar_302_grava_denegada() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let cofre = cofre_com_a1(&dir, &empresa);
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    let mut journal = Journal::em_memoria().expect("journal");
+    let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+    let respostas = vec![resposta_consulta("302", chave.as_str(), Some("302"))];
+    let executor = ExecutorFalso::com(respostas);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+    let (retorno, codigo, motivo) = match &resultado {
+        ResultadoNfe::Denegada {
+            chave,
+            codigo,
+            motivo,
+            ..
+        } => (chave, codigo, motivo),
+        outro => panic!("302 denega: {outro:?}"),
+    };
+    assert_eq!(retorno.as_str(), chave.as_str());
+    assert_eq!(codigo, "302");
+    assert_eq!(motivo, motivo_protocolo("302"));
+    let estado = emissor.journal().operacao(id).expect("op");
+    assert_eq!(estado.estado, EstadoOperacao::Denegada);
+    assert_eq!(estado.chave_nfse.as_deref(), Some(chave.as_str()));
+    assert_eq!(estado.protocolo.as_deref(), Some("135260000000001"));
+}
+
+#[test]
+fn consulta_302_devolve_denegada() {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let journal = Journal::em_memoria().expect("journal");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let respostas = vec![resposta_consulta("302", chave.as_str(), Some("302"))];
+    let executor = ExecutorFalso::com(respostas);
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let consulta = emissor.consultar_nfe(&chave).expect("consulta devolve Ok");
+    assert_eq!(consulta.codigo, "302");
+    assert_eq!(consulta.motivo, motivo_protocolo("302"));
+    let protocolo = consulta.protocolo.expect("protocolo da denegação");
+    assert_eq!(protocolo.chave, chave.as_str());
+    assert_eq!(protocolo.numero, "135260000000001");
+    assert!(executor.pedidos()[0]
+        .url
+        .to_ascii_lowercase()
+        .contains("nfeconsultaprotocolo4"));
+}
+
+#[test]
+fn emissor_recibo_104_autoriza() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let cofre = cofre_com_a1(&dir, &empresa);
+    let journal = Journal::em_memoria().expect("journal");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    let respostas = vec![
+        resposta_lote_recibo(),
+        resposta_recibo_autorizado(chave.as_str()),
+    ];
+    let executor = ExecutorFalso::com(respostas);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
+    let id = preparada.id();
+
+    let resultado = emissor.confirmar_nfe(id).expect("confirma");
+    let autorizado = match &resultado {
+        ResultadoNfe::Autorizada {
+            chave: retorno,
+            xml,
+            ..
+        } => {
+            assert_eq!(retorno.as_str(), chave.as_str());
+            xml
+        }
+        outro => panic!("recibo com lote 104 autoriza: {outro:?}"),
+    };
+    assert!(autorizado.contains("<nfeProc"));
+    assert!(autorizado.contains("<protNFe"));
+
+    let estado = emissor.journal().operacao(id).expect("op");
+    assert_eq!(estado.estado, EstadoOperacao::Autorizada);
+    assert_eq!(estado.chave_nfse.as_deref(), Some(chave.as_str()));
+    assert_eq!(estado.protocolo.as_deref(), Some("135260000000001"));
+    let persistido = estado.xml_retorno.expect("XML autorizado");
+    assert!(persistido.contains("<nfeProc"));
+    assert!(persistido.contains("<NFe"));
+    assert!(persistido.contains("<protNFe"));
+
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 2);
+    assert!(pedidos[0]
+        .url
+        .to_ascii_lowercase()
+        .contains("nfeautorizacao4"));
+    assert!(pedidos[1]
+        .url
+        .to_ascii_lowercase()
+        .contains("retautorizacao"));
 }
