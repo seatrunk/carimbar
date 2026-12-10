@@ -18,10 +18,10 @@ CHAVE_NFE = "35261100000001000136550010000000001123456780"
 ID_DPS = "DPS355030810000000100013600001000000000000001"
 
 
-def pfx(diretorio: Path) -> Path:
-    chave = diretorio / "chave.pem"
-    cert = diretorio / "cert.pem"
-    pfx = diretorio / "a1.p12"
+def pfx(diretorio: Path, nome: str = "a1") -> Path:
+    chave = diretorio / f"{nome}-chave.pem"
+    cert = diretorio / f"{nome}-cert.pem"
+    arquivo = diretorio / f"{nome}.p12"
     subprocess.run(
         [
             "openssl", "req", "-x509", "-nodes", "-sha256", "-days", "3650",
@@ -34,11 +34,11 @@ def pfx(diretorio: Path) -> Path:
     subprocess.run(
         [
             "openssl", "pkcs12", "-export", "-in", str(cert), "-inkey", str(chave),
-            "-out", str(pfx), "-passout", f"pass:{SENHA}",
+            "-out", str(arquivo), "-passout", f"pass:{SENHA}",
         ],
         check=True,
     )
-    return pfx
+    return arquivo
 
 
 def criar_cofre(diretorio: Path) -> carimbar.Cofre:
@@ -200,3 +200,31 @@ def test_nfe_com_replay_gera_danfe(tmp_path):
     assert resultado["chave"] == CHAVE_NFE
     pdf = emissor.gerar_danfe_nfe(resultado["operacao"])
     assert pdf.startswith(b"%PDF")
+
+
+def test_certificado_ambiguo_falha(tmp_path):
+    """Dois certificados e nenhuma escolha: falha antes de assinar ou de ir à rede."""
+
+    cofre = carimbar.Cofre(str(tmp_path / "cofre.db"), KEK)
+    for identificador in ("a1", "b1"):
+        cofre.importar(
+            CNPJ, identificador, pfx(tmp_path, identificador).read_bytes(), SENHA
+        )
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_nfse(tmp_path)),
+    )
+    with pytest.raises(carimbar.ErroValidacao) as recusada:
+        emissor.preparar_emissao(dps_xml())
+    mensagem = str(recusada.value)
+    assert "certificado ambíguo" in mensagem
+    assert "a1" in mensagem
+    assert "b1" in mensagem
+
+    # Com um único certificado a mesma chamada passa: a falha era a ambiguidade.
+    cofre.remover(CNPJ, "a1")
+    preparada = emissor.preparar_emissao(dps_xml())
+    assert preparada["estado"] == "preparada"
