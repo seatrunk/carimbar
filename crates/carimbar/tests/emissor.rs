@@ -400,7 +400,9 @@ fn preparar_nfse_xml_recusa_codigo_de_tributacao_com_espacos() {
         "<cTribNac>010101</cTribNac>",
         "<cTribNac> 010101 </cTribNac>",
     );
-    let erro = emissor.preparar_nfse_xml(&xml).expect_err("código com espaços");
+    let erro = emissor
+        .preparar_nfse_xml(&xml)
+        .expect_err("código com espaços");
     assert_eq!(erro.to_string(), format!("NFS-e: {esperado}"));
     assert_eq!(
         emissor
