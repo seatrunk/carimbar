@@ -16,6 +16,7 @@ use std::time::Duration;
 
 const KEK: &str = "0909090909090909090909090909090909090909090909090909090909090909";
 const CNPJ: &str = "00000001000136";
+const CNPJ_OUTRO: &str = "00000002000180";
 const SENHA: &str = "senha-sintetica-123";
 const ID_DPS: &str = "DPS355030810000000100013600001000000000000001";
 
@@ -59,6 +60,10 @@ fn openssl(args: &[&str]) {
 }
 
 fn pfx(dir: &Path, nome: &str) -> Vec<u8> {
+    pfx_de(dir, nome, CNPJ)
+}
+
+fn pfx_de(dir: &Path, nome: &str, cnpj: &str) -> Vec<u8> {
     let chave = dir.join(format!("{nome}-chave.pem"));
     let cert = dir.join(format!("{nome}-cert.pem"));
     let pfx = dir.join(format!("{nome}.p12"));
@@ -78,7 +83,7 @@ fn pfx(dir: &Path, nome: &str) -> Vec<u8> {
         "-subj",
         "/CN=EMPRESA SINTETICA MCP",
         "-addext",
-        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{cnpj}"),
     ]);
     openssl(&[
         "pkcs12",
@@ -93,6 +98,118 @@ fn pfx(dir: &Path, nome: &str) -> Vec<u8> {
         "env:CARIMBAR_SENHA_TESTE",
     ]);
     std::fs::read(pfx).expect("pfx")
+}
+
+fn pfx_expirado(dir: &Path, nome: &str) -> Vec<u8> {
+    let chave = dir.join(format!("{nome}-exp.key"));
+    let csr = dir.join(format!("{nome}-exp.csr"));
+    let cert = dir.join(format!("{nome}-exp.pem"));
+    let pfx = dir.join(format!("{nome}-exp.p12"));
+    let ca_chave = dir.join(format!("{nome}-exp-ca.key"));
+    let ca_cert = dir.join(format!("{nome}-exp-ca.pem"));
+    let config = dir.join(format!("{nome}-exp-ca.cnf"));
+    let index = dir.join(format!("{nome}-exp-index.txt"));
+    let serial = dir.join(format!("{nome}-exp-serial"));
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        chave.to_str().expect("utf-8"),
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-key",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        csr.to_str().expect("utf-8"),
+        "-subj",
+        "/CN=EMPRESA SINTETICA EXPIRADA",
+        "-addext",
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+    ]);
+    openssl(&[
+        "req",
+        "-x509",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "3650",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        ca_chave.to_str().expect("utf-8"),
+        "-out",
+        ca_cert.to_str().expect("utf-8"),
+        "-subj",
+        "/CN=CA SINTETICA EXPIRADA",
+    ]);
+    std::fs::write(&index, "").expect("index da CA");
+    std::fs::write(&serial, "01\n").expect("serial da CA");
+    std::fs::write(
+        &config,
+        format!(
+            concat!(
+                "[ca]\n",
+                "default_ca = CA\n",
+                "[CA]\n",
+                "database = {}\n",
+                "new_certs_dir = {}\n",
+                "serial = {}\n",
+                "private_key = {}\n",
+                "certificate = {}\n",
+                "default_md = sha256\n",
+                "policy = policy_any\n",
+                "x509_extensions = ext\n",
+                "[policy_any]\n",
+                "commonName = supplied\n",
+                "[ext]\n",
+                "basicConstraints = CA:FALSE\n",
+                "keyUsage = critical,digitalSignature,keyEncipherment\n",
+                "subjectAltName = otherName:2.16.76.1.3.3;UTF8:{}\n"
+            ),
+            index.to_str().expect("utf-8"),
+            dir.to_str().expect("utf-8"),
+            serial.to_str().expect("utf-8"),
+            ca_chave.to_str().expect("utf-8"),
+            ca_cert.to_str().expect("utf-8"),
+            CNPJ
+        ),
+    )
+    .expect("config da CA");
+    openssl(&[
+        "ca",
+        "-batch",
+        "-notext",
+        "-config",
+        config.to_str().expect("utf-8"),
+        "-in",
+        csr.to_str().expect("utf-8"),
+        "-out",
+        cert.to_str().expect("utf-8"),
+        "-startdate",
+        "20200101000000Z",
+        "-enddate",
+        "20200201000000Z",
+        "-md",
+        "sha256",
+    ]);
+    openssl(&[
+        "pkcs12",
+        "-export",
+        "-in",
+        cert.to_str().expect("utf-8"),
+        "-inkey",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        pfx.to_str().expect("utf-8"),
+        "-passout",
+        "env:CARIMBAR_SENHA_TESTE",
+    ]);
+    std::fs::read(pfx).expect("pfx expirado")
 }
 
 /// Cofre sintético com dois certificados da mesma empresa, sem promoção.
@@ -1196,4 +1313,292 @@ fn mcp_diagnostico_com_falhas_devolve_relatorio_completo() {
         let valor: Value = serde_json::from_str(&linha).expect("stdout deve continuar JSON");
         assert!(valor.get("jsonrpc").is_some(), "{valor}");
     }
+}
+
+fn relatorio_tem_sete(relatorio: &Value) -> bool {
+    relatorio["verificacoes"]
+        .as_array()
+        .is_some_and(|lista| lista.len() == 7)
+}
+
+fn item_relatorio<'a>(relatorio: &'a Value, chave: &str) -> &'a Value {
+    relatorio["verificacoes"]
+        .as_array()
+        .expect("lista de verificações")
+        .iter()
+        .find(|item| item["chave"] == chave)
+        .unwrap_or_else(|| panic!("{chave} ausente: {relatorio}"))
+}
+
+fn encerrar_mcp(mut filho: Child, entrada: ChildStdin, recebido: mpsc::Receiver<String>) {
+    drop(entrada);
+    let _ = filho.kill();
+    let _ = filho.wait();
+    while let Ok(linha) = recebido.try_recv() {
+        let valor: Value = serde_json::from_str(&linha).expect("stdout deve continuar JSON");
+        assert!(valor.get("jsonrpc").is_some(), "{valor}");
+    }
+}
+
+#[test]
+fn mcp_diagnostico_kek_errada_devolve_relatorio_e_nao_cria_journal() {
+    let dir = diretorio();
+    cofre_com_perfil(&dir);
+    let porta = porta_livre();
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            ("CARIMBAR_KEK", "08".repeat(32)),
+            (
+                "CARIMBAR_SONDA_SEFIN",
+                format!("https://127.0.0.1:{porta}/nfse"),
+            ),
+            (
+                "CARIMBAR_SONDA_ADN",
+                format!("https://127.0.0.1:{porta}/contribuintes/DFe/0"),
+            ),
+        ],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 11);
+
+    assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
+    assert_eq!(relatorio["ok"], false, "{relatorio}");
+    assert_eq!(item_relatorio(&relatorio, "cofre")["status"], "falha");
+    assert_eq!(item_relatorio(&relatorio, "ambiente")["status"], "ok");
+    assert!(!dir.join("journal.db").exists());
+    assert!(!dir.join("journal.db-wal").exists());
+    assert!(!dir.join("journal.db-shm").exists());
+    encerrar_mcp(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_diagnostico_cofre_ausente_devolve_relatorio_e_nao_cria_journal() {
+    let dir = diretorio();
+    let porta = porta_livre();
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            (
+                "CARIMBAR_SONDA_SEFIN",
+                format!("https://127.0.0.1:{porta}/nfse"),
+            ),
+            (
+                "CARIMBAR_SONDA_ADN",
+                format!("https://127.0.0.1:{porta}/contribuintes/DFe/0"),
+            ),
+        ],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 12);
+
+    assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
+    assert_eq!(relatorio["ok"], false, "{relatorio}");
+    let cofre = item_relatorio(&relatorio, "cofre");
+    assert_eq!(cofre["status"], "falha");
+    assert!(
+        cofre["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cofre ausente"),
+        "{relatorio}"
+    );
+    assert_eq!(item_relatorio(&relatorio, "ambiente")["status"], "ok");
+    assert!(!dir.join("journal.db").exists());
+    encerrar_mcp(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_diagnostico_sem_certificado_devolve_relatorio_completo() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    {
+        let mut cofre = Cofre::criar(
+            dir.join("cofre.db"),
+            Box::new(ChaveMestra::de_bytes([9; 32])),
+        )
+        .expect("cria cofre");
+        cofre
+            .configurar_empresa(&empresa, &perfil_mei())
+            .expect("configura perfil");
+    }
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(&dir, &[]);
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 13);
+
+    assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
+    assert_eq!(relatorio["ok"], false, "{relatorio}");
+    let certificado = item_relatorio(&relatorio, "certificado");
+    assert_eq!(certificado["status"], "falha");
+    assert!(
+        certificado["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("certificado ausente"),
+        "{relatorio}"
+    );
+    assert_eq!(item_relatorio(&relatorio, "cofre")["status"], "ok");
+    assert_eq!(item_relatorio(&relatorio, "perfil")["status"], "ok");
+    assert_eq!(item_relatorio(&relatorio, "ambiente")["status"], "ok");
+    assert!(!dir.join("journal.db").exists());
+    encerrar_mcp(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_diagnostico_certificado_ambiguo_devolve_relatorio_completo() {
+    let dir = diretorio();
+    cofre_com_dois_certificados(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(&dir, &[]);
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 14);
+
+    assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
+    assert_eq!(relatorio["ok"], false, "{relatorio}");
+    let certificado = item_relatorio(&relatorio, "certificado");
+    assert_eq!(certificado["status"], "falha");
+    assert!(
+        certificado["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ambíguo"),
+        "{relatorio}"
+    );
+    assert_eq!(item_relatorio(&relatorio, "cofre")["status"], "ok");
+    assert!(!dir.join("journal.db").exists());
+    encerrar_mcp(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_diagnostico_titular_divergente_no_cofre_e_segue_verificando() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    {
+        let mut cofre = Cofre::criar(
+            dir.join("cofre.db"),
+            Box::new(ChaveMestra::de_bytes([9; 32])),
+        )
+        .expect("cria cofre");
+        cofre
+            .configurar_empresa(&empresa, &perfil_mei())
+            .expect("configura perfil");
+        cofre
+            .importar_para_diagnostico(&empresa, "a1", &pfx_de(&dir, "outro", CNPJ_OUTRO), SENHA)
+            .expect("importa PFX divergente para diagnóstico");
+    }
+    replay_convenio(&dir);
+    let servidor = servidor_tls(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            (
+                "CARIMBAR_REPLAY",
+                caminho(&dir.join("replay.json")).to_owned(),
+            ),
+            ("CARIMBAR_RAIZES", caminho(&servidor.raizes).to_owned()),
+            ("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url)),
+            (
+                "CARIMBAR_SONDA_ADN",
+                format!("{}/contribuintes/DFe/0", servidor.url),
+            ),
+        ],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 15);
+
+    assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
+    assert_eq!(relatorio["ok"], false, "{relatorio}");
+    let certificado = item_relatorio(&relatorio, "certificado");
+    assert_eq!(certificado["status"], "falha");
+    let detalhe = certificado["detalhe"].as_str().unwrap_or_default();
+    assert!(detalhe.contains("titular"), "{relatorio}");
+    assert!(detalhe.contains(CNPJ_OUTRO), "{relatorio}");
+    assert_eq!(item_relatorio(&relatorio, "convenio")["status"], "ok");
+    assert_eq!(item_relatorio(&relatorio, "sefin")["status"], "ok");
+    assert_eq!(item_relatorio(&relatorio, "adn")["status"], "ok");
+    assert!(!dir.join("journal.db").exists());
+    encerrar_mcp(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_diagnostico_nao_modifica_journal_existente() {
+    let dir = diretorio();
+    cofre_com_perfil(&dir);
+    let journal = dir.join("journal.db");
+    {
+        let journal = Journal::abrir(&journal).expect("journal");
+        journal
+            .garantir_empresa(&Cnpj::parse(CNPJ).expect("CNPJ"))
+            .expect("empresa");
+    }
+    let antes = std::fs::read(&journal).expect("lê journal");
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(&dir, &[]);
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 16);
+
+    assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
+    let depois = std::fs::read(&journal).expect("relê journal");
+    assert_eq!(antes, depois);
+    encerrar_mcp(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_diagnostico_certificado_vencido_real_e_segue_verificando() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    {
+        let mut cofre = Cofre::criar(
+            dir.join("cofre.db"),
+            Box::new(ChaveMestra::de_bytes([9; 32])),
+        )
+        .expect("cria cofre");
+        cofre
+            .configurar_empresa(&empresa, &perfil_mei())
+            .expect("configura perfil");
+        cofre
+            .importar_para_diagnostico(&empresa, "a1", &pfx_expirado(&dir, "vencido"), SENHA)
+            .expect("importa PFX vencido para diagnóstico");
+    }
+    replay_convenio(&dir);
+    let servidor = servidor_tls(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            (
+                "CARIMBAR_REPLAY",
+                caminho(&dir.join("replay.json")).to_owned(),
+            ),
+            ("CARIMBAR_RAIZES", caminho(&servidor.raizes).to_owned()),
+            ("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url)),
+            (
+                "CARIMBAR_SONDA_ADN",
+                format!("{}/contribuintes/DFe/0", servidor.url),
+            ),
+        ],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 17);
+
+    assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
+    assert_eq!(relatorio["ok"], false, "{relatorio}");
+    let certificado = item_relatorio(&relatorio, "certificado");
+    assert_eq!(certificado["status"], "falha");
+    assert!(
+        certificado["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("vencido"),
+        "{relatorio}"
+    );
+    assert_eq!(item_relatorio(&relatorio, "convenio")["status"], "ok");
+    assert_eq!(item_relatorio(&relatorio, "sefin")["status"], "ok");
+    assert_eq!(item_relatorio(&relatorio, "adn")["status"], "ok");
+    assert!(!dir.join("journal.db").exists());
+    encerrar_mcp(filho, entrada, recebido);
 }

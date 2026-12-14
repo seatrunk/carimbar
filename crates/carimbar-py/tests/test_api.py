@@ -15,6 +15,7 @@ import pytest
 import carimbar
 
 CNPJ = "00000001000136"
+CNPJ_OUTRO = "00000002000180"
 SENHA = "senha-sintetica-123"
 KEK = "07" * 32
 CHAVE_NFSE = "355030" + CNPJ + "0" * 30
@@ -22,7 +23,7 @@ CHAVE_NFE = "35261100000001000136550010000000001123456780"
 ID_DPS = "DPS355030810000000100013600001000000000000001"
 
 
-def pfx(diretorio: Path, nome: str = "a1") -> Path:
+def pfx(diretorio: Path, nome: str = "a1", cnpj: str = CNPJ) -> Path:
     chave = diretorio / f"{nome}-chave.pem"
     cert = diretorio / f"{nome}-cert.pem"
     arquivo = diretorio / f"{nome}.p12"
@@ -31,7 +32,7 @@ def pfx(diretorio: Path, nome: str = "a1") -> Path:
             "openssl", "req", "-x509", "-nodes", "-sha256", "-days", "3650",
             "-newkey", "rsa:2048", "-keyout", str(chave), "-out", str(cert),
             "-subj", "/CN=EMPRESA SINTETICA PY",
-            "-addext", f"subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}",
+            "-addext", f"subjectAltName=otherName:2.16.76.1.3.3;UTF8:{cnpj}",
         ],
         check=True,
     )
@@ -43,6 +44,83 @@ def pfx(diretorio: Path, nome: str = "a1") -> Path:
         check=True,
     )
     return arquivo
+
+
+def pfx_expirado(diretorio: Path, nome: str = "expirado") -> Path:
+    chave = diretorio / f"{nome}-chave.pem"
+    csr = diretorio / f"{nome}.csr"
+    cert = diretorio / f"{nome}-cert.pem"
+    arquivo = diretorio / f"{nome}.p12"
+    ca_chave = diretorio / f"{nome}-ca.key"
+    ca_cert = diretorio / f"{nome}-ca.pem"
+    config = diretorio / f"{nome}-ca.cnf"
+    index = diretorio / f"{nome}-index.txt"
+    serial = diretorio / f"{nome}-serial"
+    subprocess.run(
+        [
+            "openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+            "-out", str(chave),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "req", "-new", "-key", str(chave), "-out", str(csr),
+            "-subj", "/CN=EMPRESA SINTETICA EXPIRADA",
+            "-addext", f"subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-nodes", "-sha256", "-days", "3650",
+            "-newkey", "rsa:2048", "-keyout", str(ca_chave), "-out", str(ca_cert),
+            "-subj", "/CN=CA SINTETICA EXPIRADA",
+        ],
+        check=True,
+    )
+    index.write_text("")
+    serial.write_text("01\n")
+    config.write_text(
+        "[ca]\n"
+        "default_ca = CA\n"
+        "[CA]\n"
+        f"database = {index}\n"
+        f"new_certs_dir = {diretorio}\n"
+        f"serial = {serial}\n"
+        f"private_key = {ca_chave}\n"
+        f"certificate = {ca_cert}\n"
+        "default_md = sha256\n"
+        "policy = policy_any\n"
+        "x509_extensions = ext\n"
+        "[policy_any]\n"
+        "commonName = supplied\n"
+        "[ext]\n"
+        "basicConstraints = CA:FALSE\n"
+        "keyUsage = critical,digitalSignature,keyEncipherment\n"
+        f"subjectAltName = otherName:2.16.76.1.3.3;UTF8:{CNPJ}\n"
+    )
+    subprocess.run(
+        [
+            "openssl", "ca", "-batch", "-notext", "-config", str(config),
+            "-in", str(csr), "-out", str(cert), "-startdate", "20200101000000Z",
+            "-enddate", "20200201000000Z", "-md", "sha256",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "pkcs12", "-export", "-in", str(cert), "-inkey", str(chave),
+            "-out", str(arquivo), "-passout", f"pass:{SENHA}",
+        ],
+        check=True,
+    )
+    return arquivo
+
+
+def remover_journal(diretorio: Path) -> None:
+    for nome in ("journal.db", "journal.db-wal", "journal.db-shm"):
+        (diretorio / nome).unlink(missing_ok=True)
 
 
 def inicializar_cofre(diretorio: Path, monkeypatch) -> carimbar.Cofre:
@@ -778,3 +856,245 @@ def test_diagnostico_reporta_falhas_independentes(tmp_path, monkeypatch):
     assert itens["ambiente"]["status"] == "ok"
     assert itens["sefin"]["classificacao"] == "falha_de_rede"
     assert itens["adn"]["classificacao"] == "falha_de_rede"
+
+def test_diagnostico_sem_certificado_devolve_relatorio_completo_e_nao_cria_journal(
+    tmp_path, monkeypatch
+):
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    cofre.configurar_empresa(CNPJ, PERFIL_MEI)
+    remover_journal(tmp_path)
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+    )
+
+    relatorio = emissor.diagnosticar()
+
+    assert relatorio["ok"] is False, relatorio
+    itens = verificacoes(relatorio)
+    assert len(itens) == 7
+    assert itens["cofre"]["status"] == "ok"
+    assert itens["perfil"]["status"] == "ok"
+    assert itens["certificado"]["status"] == "falha"
+    assert "certificado ausente" in itens["certificado"]["detalhe"]
+    assert "certificado não resolvido" in itens["convenio"]["detalhe"]
+    assert itens["ambiente"]["status"] == "ok"
+    assert not (tmp_path / "journal.db").exists()
+
+
+def test_diagnostico_certificado_ambiguo_devolve_relatorio_completo_e_nao_cria_journal(
+    tmp_path, monkeypatch
+):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    cofre.importar(CNPJ, "b1", pfx(tmp_path, "b1").read_bytes(), SENHA)
+    remover_journal(tmp_path)
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+    )
+
+    relatorio = emissor.diagnosticar()
+
+    assert relatorio["ok"] is False, relatorio
+    itens = verificacoes(relatorio)
+    assert len(itens) == 7
+    assert itens["cofre"]["status"] == "ok"
+    assert itens["certificado"]["status"] == "falha"
+    assert "ambíguo" in itens["certificado"]["detalhe"]
+    assert itens["ambiente"]["status"] == "ok"
+    assert not (tmp_path / "journal.db").exists()
+
+
+def test_diagnostico_falha_de_kek_e_cofre_devolve_relatorio_completo(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
+    remover_journal(tmp_path)
+    monkeypatch.setenv("CARIMBAR_KEK", KEK)
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        None,
+    )
+    monkeypatch.setenv("CARIMBAR_KEK", "08" * 32)
+
+    relatorio_kek = emissor.diagnosticar()
+
+    assert relatorio_kek["ok"] is False, relatorio_kek
+    itens_kek = verificacoes(relatorio_kek)
+    assert len(itens_kek) == 7
+    assert itens_kek["cofre"]["status"] == "falha"
+    assert itens_kek["ambiente"]["status"] == "ok"
+    assert not (tmp_path / "journal.db").exists()
+
+    monkeypatch.setenv("CARIMBAR_KEK", KEK)
+    for nome in ("cofre.db", "cofre.db-wal", "cofre.db-shm"):
+        (tmp_path / nome).unlink(missing_ok=True)
+    relatorio_ausente = emissor.diagnosticar()
+    itens_ausente = verificacoes(relatorio_ausente)
+    assert len(itens_ausente) == 7
+    assert itens_ausente["cofre"]["status"] == "falha"
+    assert "cofre ausente" in itens_ausente["cofre"]["detalhe"]
+    assert itens_ausente["ambiente"]["status"] == "ok"
+    assert not (tmp_path / "journal.db").exists()
+
+
+def test_diagnostico_titular_divergente_no_cofre_ponta_a_ponta(tmp_path, monkeypatch):
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    cofre.configurar_empresa(CNPJ, PERFIL_MEI)
+    cofre._importar_para_diagnostico(
+        CNPJ, "a1", pfx(tmp_path, "outro", CNPJ_OUTRO).read_bytes(), SENHA
+    )
+    remover_journal(tmp_path)
+    porta, raizes, ouvinte = servidor_tls(tmp_path)
+    try:
+        monkeypatch.setenv("CARIMBAR_SONDA_SEFIN", f"https://127.0.0.1:{porta}/nfse")
+        monkeypatch.setenv(
+            "CARIMBAR_SONDA_ADN", f"https://127.0.0.1:{porta}/contribuintes/DFe/0"
+        )
+        emissor = carimbar.Emissor.com_replay(
+            str(tmp_path / "cofre.db"),
+            str(tmp_path / "journal.db"),
+            CNPJ,
+            KEK,
+            str(replay_convenio(tmp_path)),
+            None,
+            str(raizes),
+        )
+        relatorio = emissor.diagnosticar()
+    finally:
+        ouvinte.close()
+
+    assert relatorio["ok"] is False, relatorio
+    itens = verificacoes(relatorio)
+    assert len(itens) == 7
+    assert itens["certificado"]["status"] == "falha"
+    assert "titular" in itens["certificado"]["detalhe"]
+    assert CNPJ_OUTRO in itens["certificado"]["detalhe"]
+    assert itens["convenio"]["status"] == "ok"
+    assert itens["sefin"]["status"] == "ok"
+    assert itens["adn"]["status"] == "ok"
+    assert not (tmp_path / "journal.db").exists()
+
+
+def test_diagnostico_certificado_vencido_real_ponta_a_ponta(tmp_path, monkeypatch):
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    cofre.configurar_empresa(CNPJ, PERFIL_MEI)
+    cofre._importar_para_diagnostico(
+        CNPJ, "a1", pfx_expirado(tmp_path).read_bytes(), SENHA
+    )
+    remover_journal(tmp_path)
+    porta, raizes, ouvinte = servidor_tls(tmp_path)
+    try:
+        monkeypatch.setenv("CARIMBAR_SONDA_SEFIN", f"https://127.0.0.1:{porta}/nfse")
+        monkeypatch.setenv(
+            "CARIMBAR_SONDA_ADN", f"https://127.0.0.1:{porta}/contribuintes/DFe/0"
+        )
+        emissor = carimbar.Emissor.com_replay(
+            str(tmp_path / "cofre.db"),
+            str(tmp_path / "journal.db"),
+            CNPJ,
+            KEK,
+            str(replay_convenio(tmp_path)),
+            None,
+            str(raizes),
+        )
+        relatorio = emissor.diagnosticar()
+    finally:
+        ouvinte.close()
+
+    assert relatorio["ok"] is False, relatorio
+    itens = verificacoes(relatorio)
+    assert len(itens) == 7
+    assert itens["certificado"]["status"] == "falha"
+    assert "vencido" in itens["certificado"]["detalhe"]
+    assert itens["convenio"]["status"] == "ok"
+    assert itens["sefin"]["status"] == "ok"
+    assert itens["adn"]["status"] == "ok"
+    assert not (tmp_path / "journal.db").exists()
+
+
+def test_emissor_sem_replay_ignora_sondas_do_ambiente_no_release(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    raizes = tmp_path / "raizes-ignoradas"
+    raizes.mkdir()
+    ca_chave = tmp_path / "ignorada-ca.key"
+    ca_cert = tmp_path / "ignorada-ca.pem"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-nodes", "-sha256", "-days", "2",
+            "-newkey", "rsa:2048", "-keyout", str(ca_chave), "-out", str(ca_cert),
+            "-subj", "/CN=CA IGNORADA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "x509", "-in", str(ca_cert), "-outform", "der",
+            "-out", str(raizes / "ca.der"),
+        ],
+        check=True,
+    )
+    ouvinte = socket.socket()
+    ouvinte.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ouvinte.bind(("127.0.0.1", 0))
+    ouvinte.listen(8)
+    ouvinte.settimeout(0.2)
+    porta = ouvinte.getsockname()[1]
+    aceitos = []
+    parar = threading.Event()
+
+    def contar_conexoes():
+        while not parar.is_set():
+            try:
+                conexao, _ = ouvinte.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            aceitos.append(1)
+            conexao.close()
+
+    threading.Thread(target=contar_conexoes, daemon=True).start()
+    try:
+        monkeypatch.setenv("CARIMBAR_SONDA_SEFIN", f"https://127.0.0.1:{porta}/nfse")
+        monkeypatch.setenv(
+            "CARIMBAR_SONDA_ADN", f"https://127.0.0.1:{porta}/contribuintes/DFe/0"
+        )
+        emissor = carimbar.Emissor(
+            str(tmp_path / "cofre.db"),
+            str(tmp_path / "journal.db"),
+            CNPJ,
+            KEK,
+            None,
+            str(raizes),
+        )
+        relatorio = emissor.diagnosticar()
+    finally:
+        parar.set()
+        ouvinte.close()
+
+    assert len(verificacoes(relatorio)) == 7
+    assert aceitos == []
+
+def test_diagnostico_nao_modifica_journal_existente(tmp_path, monkeypatch):
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    cofre.configurar_empresa(CNPJ, PERFIL_MEI)
+    journal = tmp_path / "journal.db"
+    antes = journal.read_bytes()
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(journal),
+        CNPJ,
+        KEK,
+    )
+
+    relatorio = emissor.diagnosticar()
+
+    assert len(verificacoes(relatorio)) == 7
+    assert journal.read_bytes() == antes

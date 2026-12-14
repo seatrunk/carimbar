@@ -38,6 +38,7 @@ use crate::bootstrap::formatar_tempo;
 use crate::cert::CertificadoA1;
 use crate::emissor::KillSwitch;
 use crate::endpoints::{ConsultaNfse, ServicoNfse, resolver_nfse};
+use crate::journal::Journal;
 use crate::nfse::{ClienteParametros, Executor};
 use crate::transport::SondaMtls;
 use crate::types::{Cnpj, TpAmb};
@@ -160,12 +161,31 @@ pub struct UrlsSonda {
 }
 
 impl UrlsSonda {
-    /// Lê as URLs de teste das variáveis de ambiente.
+    /// Lê as URLs de teste das variáveis de ambiente em build de depuração.
     ///
-    /// Variáveis definidas e vazias contam como ausentes. Como o replay e o
-    /// relógio fixo, o desvio de endereço é recusado em release pelos pontos de
-    /// entrada que decidem a política: a CLI e o servidor MCP.
+    /// Em release o resultado é sempre vazio: o portão fica dentro do próprio
+    /// tipo, para valer em CLI, MCP e Python. Variáveis definidas e vazias
+    /// contam como ausentes.
+    #[cfg(debug_assertions)]
     pub fn do_ambiente() -> Self {
+        Self::do_ambiente_teste()
+    }
+
+    /// Lê as URLs de teste das variáveis de ambiente em build de depuração.
+    ///
+    /// Em release o resultado é sempre vazio: o portão fica dentro do próprio
+    /// tipo, para valer em CLI, MCP e Python. Variáveis definidas e vazias
+    /// contam como ausentes.
+    #[cfg(not(debug_assertions))]
+    pub fn do_ambiente() -> Self {
+        Self::default()
+    }
+
+    /// Lê as URLs de teste das variáveis de ambiente sem o portão de release.
+    ///
+    /// Use apenas em testes ou em replay explicitamente habilitado; o
+    /// chamador de release não deve expor esta leitura.
+    pub fn do_ambiente_teste() -> Self {
         let sefin = std::env::var(VARIAVEL_SONDA_SEFIN)
             .ok()
             .map(|valor| valor.trim().to_owned())
@@ -203,8 +223,12 @@ pub struct Diagnostico<'a> {
     pub cofre: Option<&'a Cofre>,
     /// Motivo da indisponibilidade do cofre, quando ele não abriu.
     pub falha_cofre: Option<String>,
+    /// Motivo da indisponibilidade do journal em leitura.
+    pub falha_journal: Option<String>,
     /// Executor usado na consulta de convênio.
     pub executor: Option<&'a dyn Executor>,
+    /// Motivo da indisponibilidade do executor de convênio.
+    pub falha_executor: Option<String>,
     /// Sonda mTLS das verificações de Sefin e ADN.
     pub sonda: Option<&'a dyn SondaMtls>,
     /// Motivo da indisponibilidade da sonda.
@@ -231,7 +255,9 @@ impl<'a> Diagnostico<'a> {
             certificado: None,
             cofre: None,
             falha_cofre: None,
+            falha_journal: None,
             executor: None,
+            falha_executor: None,
             sonda: None,
             falha_sonda: None,
             urls: UrlsSonda::default(),
@@ -327,7 +353,7 @@ impl<'a> Diagnostico<'a> {
                 Err(erro) => return falha(CHAVE_CERTIFICADO, format!("cofre: {erro}")),
             },
         };
-        match cofre.certificado(&self.empresa, &id) {
+        match cofre.certificado_para_diagnostico(&self.empresa, &id) {
             Ok(certificado) => avaliar_certificado(&certificado, &id, &self.empresa, self.relogio),
             Err(erro) => falha(CHAVE_CERTIFICADO, format!("certificado {id}: {erro}")),
         }
@@ -336,9 +362,11 @@ impl<'a> Diagnostico<'a> {
     fn verificar_ambiente(&self) -> VerificacaoDiagnostico {
         let liberado = self.kill_switch.producao_permitida();
         let origem = if self.ambiente_forcado {
-            "ambiente escolhido na linha de comando; "
+            "ambiente escolhido na linha de comando; ".to_owned()
+        } else if let Some(motivo) = &self.falha_journal {
+            format!("journal indisponível ({motivo}); ")
         } else {
-            ""
+            String::new()
         };
         match (self.ambiente, liberado) {
             (TpAmb::Homologacao, _) => sucesso(
@@ -365,10 +393,13 @@ impl<'a> Diagnostico<'a> {
             Err(motivo) => return falha(CHAVE_CONVENIO, motivo.clone()),
         };
         let Some(executor) = self.executor else {
-            return falha(
-                CHAVE_CONVENIO,
-                "executor de transporte indisponível para consultar o convênio",
-            );
+            let detalhe = match &self.falha_executor {
+                Some(motivo) => format!(
+                    "executor de transporte indisponível para consultar o convênio: {motivo}"
+                ),
+                None => "executor de transporte indisponível para consultar o convênio".to_owned(),
+            };
+            return falha(CHAVE_CONVENIO, detalhe);
         };
         let cliente = ClienteParametros::new(self.ambiente, executor, None);
         match cliente.consultar_convenio(&perfil.municipio, true) {
@@ -493,6 +524,47 @@ pub fn ambiente_de_texto(texto: &str) -> Result<TpAmb, String> {
         outro => Err(format!(
             "ambiente {outro:?} inválido; use homologacao ou producao"
         )),
+    }
+}
+
+/// Resolve o certificado do diagnóstico sem depender de journal criado.
+///
+/// A ordem é escolha explícita, certificado de produção lido do journal em
+/// somente leitura e certificado único do cofre. Erros de cofre ausente,
+/// certificado ausente ou ambíguo são devolvidos como texto para o relatório.
+pub fn resolver_certificado_diagnostico(
+    cofre: Option<&Cofre>,
+    journal: Option<&Journal>,
+    empresa: &Cnpj,
+    escolhido: Option<&str>,
+) -> Result<String, String> {
+    if let Some(id) = escolhido.map(str::trim).filter(|id| !id.is_empty()) {
+        return Ok(id.to_owned());
+    }
+    if let Some(journal) = journal
+        && let Ok(Some(id)) = journal.certificado_producao(empresa)
+    {
+        return Ok(id);
+    }
+    let Some(cofre) = cofre else {
+        return Err("cofre indisponível".to_owned());
+    };
+    match cofre.listar(empresa) {
+        Ok(lista) => match lista.as_slice() {
+            [] => Err(format!("certificado ausente para {empresa}")),
+            [unico] => Ok(unico.id.clone()),
+            varios => {
+                let disponiveis = varios
+                    .iter()
+                    .map(|meta| meta.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "certificado ambíguo; escolha um entre {disponiveis}"
+                ))
+            }
+        },
+        Err(erro) => Err(format!("cofre: {erro}")),
     }
 }
 

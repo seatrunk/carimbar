@@ -5,14 +5,14 @@
 //! nenhuma conexão sai da máquina local.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use carimbar::transport::{
     ClassificacaoSonda, ClienteMtls, ErroEnvio, ErroTransporte, Identidade, Metodo, Opcoes,
@@ -183,8 +183,12 @@ fn exportar_chave(chave: &Path) -> Vec<u8> {
     std::fs::read(der).expect("lê chave DER")
 }
 
+fn diretorio_pki() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("transporte-pki")
+}
+
 fn gerar_pki() -> Pki {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("transporte-pki");
+    let dir = diretorio_pki();
     std::fs::create_dir_all(&dir).expect("cria diretório da PKI");
 
     let (ca_chave, ca_certificado) = criar_ca(&dir, "ca-confiavel", "CA Sintetica Confiavel");
@@ -309,6 +313,179 @@ impl Servidor {
 impl Drop for Servidor {
     fn drop(&mut self) {
         self.parar.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct ServidorRenegociacaoTls12 {
+    filho: Child,
+    entrada: Option<ChildStdin>,
+    linhas: mpsc::Receiver<String>,
+    porta: u16,
+    parar: Arc<AtomicBool>,
+    atraso_cliente: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ServidorRenegociacaoTls12 {
+    fn iniciar() -> Self {
+        let _ = pki();
+        let pki = diretorio_pki();
+        let porta_interna = porta_livre();
+        let mut filho = Command::new("stdbuf")
+            .arg("-oL")
+            .arg("openssl")
+            .arg("s_server")
+            .arg("-accept")
+            .arg(porta_interna.to_string())
+            .arg("-cert")
+            .arg(pki.join("servidor.pem"))
+            .arg("-key")
+            .arg(pki.join("servidor.key"))
+            .arg("-tls1_2")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("inicia openssl s_server");
+        let stdout = filho.stdout.take().expect("stdout do s_server");
+        let (remetente, linhas) = mpsc::channel();
+        std::thread::spawn(move || {
+            let leitor = BufReader::new(stdout);
+            for linha in leitor.lines() {
+                let Ok(linha) = linha else { break };
+                if remetente.send(linha).is_err() {
+                    break;
+                }
+            }
+        });
+        let ouvinte = TcpListener::bind(("127.0.0.1", 0)).expect("porta livre");
+        ouvinte.set_nonblocking(true).expect("modo não bloqueante");
+        let porta = ouvinte.local_addr().expect("endereço local").port();
+        let parar = Arc::new(AtomicBool::new(false));
+        let atraso_cliente = Arc::new(AtomicBool::new(false));
+        let parar_thread = Arc::clone(&parar);
+        let atraso_thread = Arc::clone(&atraso_cliente);
+        let thread = std::thread::spawn(move || {
+            while !parar_thread.load(Ordering::Relaxed) {
+                match ouvinte.accept() {
+                    Ok((cliente, _)) => {
+                        let Ok(servidor) = TcpStream::connect(("127.0.0.1", porta_interna)) else {
+                            let _ = cliente.shutdown(Shutdown::Both);
+                            continue;
+                        };
+                        let _ = cliente.set_nodelay(true);
+                        let _ = servidor.set_nodelay(true);
+                        let (Ok(mut cliente_leitura), Ok(mut servidor_leitura)) =
+                            (cliente.try_clone(), servidor.try_clone())
+                        else {
+                            continue;
+                        };
+                        let mut servidor_escrita = servidor;
+                        let atraso = Arc::clone(&atraso_thread);
+                        std::thread::spawn(move || {
+                            let mut buffer = [0_u8; 16_384];
+                            loop {
+                                match cliente_leitura.read(&mut buffer) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(lidos) => {
+                                        if atraso.load(Ordering::Relaxed) {
+                                            std::thread::sleep(Duration::from_millis(250));
+                                        }
+                                        if servidor_escrita.write_all(&buffer[..lidos]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = servidor_escrita.shutdown(Shutdown::Both);
+                        });
+                        let mut cliente_escrita = cliente;
+                        std::thread::spawn(move || {
+                            let mut buffer = [0_u8; 16_384];
+                            loop {
+                                match servidor_leitura.read(&mut buffer) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(lidos) => {
+                                        if cliente_escrita.write_all(&buffer[..lidos]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = cliente_escrita.shutdown(Shutdown::Both);
+                        });
+                    }
+                    Err(erro) if erro.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        for _ in 0..200 {
+            if TcpStream::connect(("127.0.0.1", porta_interna)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let entrada = filho.stdin.take();
+        Self {
+            filho,
+            entrada,
+            linhas,
+            porta,
+            parar,
+            atraso_cliente,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("https://127.0.0.1:{}/nfse", self.porta)
+    }
+
+    fn enviar(&mut self, texto: &str) {
+        let entrada = self.entrada.as_mut().expect("stdin do s_server");
+        entrada.write_all(texto.as_bytes()).expect("envia comando");
+        entrada.flush().expect("flush do comando");
+    }
+
+    fn esperar_linha(&mut self, predicado: impl Fn(&str) -> bool) {
+        let limite = Instant::now() + Duration::from_secs(15);
+        loop {
+            let restante = limite.saturating_duration_since(Instant::now());
+            assert!(
+                !restante.is_zero(),
+                "tempo esgotado aguardando linha do s_server"
+            );
+            let linha = self
+                .linhas
+                .recv_timeout(restante)
+                .expect("linha do s_server");
+            if predicado(&linha) {
+                return;
+            }
+        }
+    }
+
+    fn disparar_duas_renegociacoes(&mut self) {
+        self.esperar_linha(|linha| linha.contains("Secure Renegotiation IS supported"));
+        self.atraso_cliente.store(true, Ordering::SeqCst);
+        self.enviar("R\n");
+        self.esperar_linha(|linha| linha.trim_start().starts_with("SSL_do_handshake"));
+        self.enviar("R\n");
+        self.esperar_linha(|linha| linha.trim_start().starts_with("SSL_do_handshake"));
+    }
+}
+
+impl Drop for ServidorRenegociacaoTls12 {
+    fn drop(&mut self) {
+        self.parar.store(true, Ordering::Relaxed);
+        let _ = self.filho.kill();
+        let _ = self.filho.wait();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -1020,6 +1197,29 @@ fn sonda_classifica_encerramento_apos_handshake_como_falha_tls() {
         "a mensagem precisa avisar sobre renegociação em TLS 1.2: {}",
         resultado.detalhe
     );
+}
+
+#[test]
+fn sonda_classifica_dois_hello_request_reais_como_renegociacao() {
+    let mut servidor = ServidorRenegociacaoTls12::iniciar();
+    let url = servidor.url();
+    let cliente = cliente_com(pki().ca_confiavel.clone());
+    let resultado = std::thread::scope(|escopo| {
+        let disparo = escopo.spawn(|| servidor.disparar_duas_renegociacoes());
+        let sonda: &dyn SondaMtls = &cliente;
+        let resultado = sonda.sondar(&url);
+        disparo.join().expect("disparo das renegociações");
+        resultado
+    });
+
+    assert_eq!(
+        resultado.classificacao,
+        ClassificacaoSonda::Renegociacao,
+        "{}",
+        resultado.detalhe
+    );
+    assert!(resultado.status_http.is_none());
+    assert!(!resultado.sucesso());
 }
 
 #[test]

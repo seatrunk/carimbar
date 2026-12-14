@@ -12,7 +12,7 @@ use base64::Engine;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, Opcoes};
-use carimbar::diagnostico::UrlsSonda;
+use carimbar::diagnostico::{Diagnostico, UrlsSonda, resolver_certificado_diagnostico};
 use carimbar::nfse::{
     Aliquota, ChaveNfse, ConsultaAliquotas, EventoCancelamento, InscricaoFederal,
     MotivoCancelamento, ParametrosConvenio,
@@ -757,35 +757,69 @@ impl ServidorCarimbar {
             AmbienteVars::do_processo(),
             &SystemChaveiro,
         );
-        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
-        let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
-        let certificado = Emissor::resolver_certificado(
-            &cofre,
-            &journal,
+        let (cofre, falha_cofre) = match bootstrap.abrir_cofre() {
+            Ok(cofre) => (Some(cofre), None),
+            Err(erro) => (None, Some(erro.to_string())),
+        };
+        let (journal, falha_journal) = match bootstrap.abrir_journal_leitura() {
+            Ok(journal) => (Some(journal), None),
+            Err(erro) => (None, Some(erro.to_string())),
+        };
+        let ambiente = journal
+            .as_ref()
+            .and_then(|journal| journal.ambiente_empresa(&empresa).ok())
+            .unwrap_or(TpAmb::Homologacao);
+        let resolucao = resolver_certificado_diagnostico(
+            cofre.as_ref(),
+            journal.as_ref(),
             &empresa,
             self.config.certificado.as_deref(),
-        )
-        .map_err(|erro| erro.to_string())?;
-        let executor = bootstrap
-            .criar_executor(&cofre, &empresa, &certificado)
-            .map_err(|erro| erro.to_string())?;
-        let sonda = bootstrap
-            .criar_sonda(&cofre, &empresa, &certificado)
-            .map_err(|erro| erro.to_string())?;
-        let mut emissor = Emissor::com_kill_switch(
-            cofre,
-            journal,
-            empresa,
-            executor.as_ref(),
-            Box::new(KillSwitchCompartilhado(self.config.kill_switch.clone())),
-        )
-        .map_err(|erro| erro.to_string())?;
-        emissor.selecionar_certificado(certificado);
-        if let Some(relogio) = self.config.relogio {
-            emissor = emissor.com_relogio(relogio);
+        );
+        let certificado = match &resolucao {
+            Ok(id) => Some(id.clone()),
+            Err(_) => None,
+        };
+        let mut falha_sonda = match &resolucao {
+            Err(erro) => Some(erro.clone()),
+            Ok(_) => None,
+        };
+        let (executor, falha_executor) = match bootstrap.criar_executor_diagnostico(
+            cofre.as_ref(),
+            &empresa,
+            certificado.as_deref(),
+        ) {
+            Ok(executor) => (Some(executor), None),
+            Err(erro) => (None, Some(erro.to_string())),
+        };
+        let sonda = match bootstrap.criar_sonda_diagnostico(
+            cofre.as_ref(),
+            &empresa,
+            certificado.as_deref(),
+        ) {
+            Ok(sonda) => Some(sonda),
+            Err(erro) => {
+                if certificado.is_some() || falha_sonda.is_none() {
+                    falha_sonda = Some(erro.to_string());
+                }
+                None
+            }
+        };
+        if sonda.is_none() && falha_sonda.is_none() {
+            falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
         }
-        let emissor = emissor.com_sonda(sonda.as_ref()).com_urls_sonda(urls);
-        let relatorio = emissor.diagnosticar();
+        let kill_switch = self.config.kill_switch.as_ref();
+        let relogio = self.config.relogio.unwrap_or_else(SystemTime::now);
+        let mut diagnostico = Diagnostico::novo(empresa, ambiente, kill_switch, relogio);
+        diagnostico.certificado = certificado.as_deref();
+        diagnostico.cofre = cofre.as_ref();
+        diagnostico.falha_cofre = falha_cofre;
+        diagnostico.falha_journal = falha_journal;
+        diagnostico.executor = executor.as_deref();
+        diagnostico.falha_executor = falha_executor;
+        diagnostico.sonda = sonda.as_deref();
+        diagnostico.falha_sonda = falha_sonda;
+        diagnostico.urls = urls;
+        let relatorio = diagnostico.executar();
         serde_json::to_value(&relatorio)
             .map(Json)
             .map_err(|erro| format!("relatório de diagnóstico: {erro}"))

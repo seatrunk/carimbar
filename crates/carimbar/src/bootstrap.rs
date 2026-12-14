@@ -16,6 +16,7 @@ use serde_json::Value;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::cert::CertificadoA1;
 use crate::erro::ErroEmissor;
 use crate::journal::Journal;
 use crate::nfse::{DataHoraFiscal, ErroNfse, Executor};
@@ -83,6 +84,9 @@ pub enum ErroBootstrap {
     /// Falha na camada NFS-e.
     #[error(transparent)]
     Nfse(#[from] ErroNfse),
+    /// O diagnóstico não pôde montar a identidade mTLS.
+    #[error("transporte mTLS do diagnóstico indisponível: {0}")]
+    Diagnostico(String),
 }
 
 /// Variáveis de ambiente relevantes ao bootstrap, capturadas em um snapshot.
@@ -325,6 +329,18 @@ impl<'a> Bootstrap<'a> {
         Ok(Journal::abrir(&caminho)?)
     }
 
+    /// Abre o journal existente somente para leitura, sem criar arquivo.
+    pub fn abrir_journal_leitura(&self) -> Result<Journal, ErroBootstrap> {
+        let caminho = self.resolver_journal()?;
+        if !caminho.is_file() {
+            return Err(ErroBootstrap::Journal(ErroEmissor::Journal(format!(
+                "journal ausente em {}: rode carimbar init",
+                caminho.display()
+            ))));
+        }
+        Ok(Journal::abrir_leitura(&caminho)?)
+    }
+
     /// Inicializa diretório de dados, cofre e journal de forma idempotente.
     pub fn inicializar(&self) -> Result<Inicializacao, ErroBootstrap> {
         let cofre = self.resolver_cofre()?;
@@ -405,17 +421,53 @@ impl<'a> Bootstrap<'a> {
         )?))
     }
 
+    /// Cria o executor do diagnóstico, aceitando cofre ou certificado ausentes.
+    ///
+    /// Com replay configurado, devolve o executor simulado mesmo sem
+    /// certificado; sem replay, monta o cliente mTLS a partir do certificado
+    /// aberto em modo de diagnóstico.
+    pub fn criar_executor_diagnostico(
+        &self,
+        cofre: Option<&Cofre>,
+        empresa: &Cnpj,
+        certificado_id: Option<&str>,
+    ) -> Result<Box<dyn Executor>, ErroBootstrap> {
+        if let Some(caminho) = &self.opcoes.replay {
+            return Ok(Box::new(ExecutorReplay::de_arquivo(caminho)?));
+        }
+        Ok(Box::new(self.cliente_mtls_diagnostico(
+            cofre,
+            empresa,
+            certificado_id,
+        )?))
+    }
+
     /// Cria a sonda mTLS do diagnóstico, sempre com o transporte real.
     ///
     /// O replay não vale aqui por escolha: o diagnóstico precisa medir a
-    /// conexão TLS de verdade, e a sonda só lê.
+    /// conexão TLS de verdade, e a sonda só lê. O certificado é aberto em modo
+    /// de diagnóstico, sem recusar expiração ou titular divergente.
     pub fn criar_sonda(
         &self,
         cofre: &Cofre,
         empresa: &Cnpj,
         certificado_id: &str,
     ) -> Result<Box<dyn SondaMtls>, ErroBootstrap> {
-        Ok(Box::new(self.cliente_mtls(
+        Ok(Box::new(self.cliente_mtls_diagnostico(
+            Some(cofre),
+            empresa,
+            Some(certificado_id),
+        )?))
+    }
+
+    /// Cria a sonda mTLS do diagnóstico com campos opcionais.
+    pub fn criar_sonda_diagnostico(
+        &self,
+        cofre: Option<&Cofre>,
+        empresa: &Cnpj,
+        certificado_id: Option<&str>,
+    ) -> Result<Box<dyn SondaMtls>, ErroBootstrap> {
+        Ok(Box::new(self.cliente_mtls_diagnostico(
             cofre,
             empresa,
             certificado_id,
@@ -429,7 +481,29 @@ impl<'a> Bootstrap<'a> {
         certificado_id: &str,
     ) -> Result<ClienteMtls, ErroBootstrap> {
         let certificado = cofre.certificado(empresa, certificado_id)?;
-        let identidade = Identidade::do_a1(&certificado)?;
+        self.cliente_mtls_com_certificado(&certificado)
+    }
+
+    fn cliente_mtls_diagnostico(
+        &self,
+        cofre: Option<&Cofre>,
+        empresa: &Cnpj,
+        certificado_id: Option<&str>,
+    ) -> Result<ClienteMtls, ErroBootstrap> {
+        let cofre =
+            cofre.ok_or_else(|| ErroBootstrap::Diagnostico("cofre indisponível".to_owned()))?;
+        let certificado_id = certificado_id.ok_or_else(|| {
+            ErroBootstrap::Diagnostico("certificado não resolvido no cofre".to_owned())
+        })?;
+        let certificado = cofre.certificado_para_diagnostico(empresa, certificado_id)?;
+        self.cliente_mtls_com_certificado(&certificado)
+    }
+
+    fn cliente_mtls_com_certificado(
+        &self,
+        certificado: &CertificadoA1,
+    ) -> Result<ClienteMtls, ErroBootstrap> {
+        let identidade = Identidade::do_a1(certificado)?;
         let opcoes = OpcoesTransporte::default();
         match self.resolver_raizes()? {
             Some(diretorio) => Ok(ClienteMtls::com_diretorio_raizes(

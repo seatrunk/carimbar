@@ -6,7 +6,9 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
-use carimbar::diagnostico::{RelatorioDiagnostico, UrlsSonda};
+use carimbar::diagnostico::{
+    Diagnostico, RelatorioDiagnostico, UrlsSonda, resolver_certificado_diagnostico,
+};
 use carimbar::nfe::ErroNfe as ErroNfeModelo;
 use carimbar::nfse::{ChaveNfse, ErroNfse, EventoCancelamento, Executor, MotivoCancelamento};
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
@@ -16,7 +18,7 @@ use carimbar::vault::{
     RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
 };
 use carimbar::xml::Documento;
-use carimbar::{Emissor, ErroEmissor, Journal, ResultadoNfse};
+use carimbar::{Emissor, ErroEmissor, Journal, KillSwitchAmbiente, ResultadoNfse};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
@@ -370,6 +372,24 @@ impl CofrePy {
         meta_dict(py, &meta)
     }
 
+    fn _importar_para_diagnostico(
+        &mut self,
+        py: Python<'_>,
+        empresa: &str,
+        id: &str,
+        pfx: &[u8],
+        senha: &str,
+    ) -> PyResult<Py<PyDict>> {
+        let empresa = cnpj(empresa)?;
+        let meta = self
+            .cofre
+            .lock()
+            .expect("cofre")
+            .importar_para_diagnostico(&empresa, id, pfx, senha)
+            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+        meta_dict(py, &meta)
+    }
+
     fn listar(&self, py: Python<'_>, empresa: &str) -> PyResult<Vec<Py<PyDict>>> {
         let empresa = cnpj(empresa)?;
         let metas = self
@@ -507,35 +527,79 @@ fn executar_com_config<T>(
 }
 
 fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String> {
-    let urls = UrlsSonda::do_ambiente();
+    let urls = if config.replay.is_some() || cfg!(debug_assertions) {
+        UrlsSonda::do_ambiente_teste()
+    } else {
+        UrlsSonda::default()
+    };
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
         &SystemChaveiro,
     );
-    let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
-    let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
-    let certificado = Emissor::resolver_certificado(
-        &cofre,
-        &journal,
+    let (cofre, falha_cofre) = match bootstrap.abrir_cofre() {
+        Ok(cofre) => (Some(cofre), None),
+        Err(erro) => (None, Some(erro.to_string())),
+    };
+    let (journal, falha_journal) = match bootstrap.abrir_journal_leitura() {
+        Ok(journal) => (Some(journal), None),
+        Err(erro) => (None, Some(erro.to_string())),
+    };
+    let ambiente = journal
+        .as_ref()
+        .and_then(|journal| journal.ambiente_empresa(&config.empresa).ok())
+        .unwrap_or(TpAmb::Homologacao);
+    let resolucao = resolver_certificado_diagnostico(
+        cofre.as_ref(),
+        journal.as_ref(),
         &config.empresa,
         config.certificado.as_deref(),
-    )
-    .map_err(|erro| erro.to_string())?;
-    let executor = bootstrap
-        .criar_executor(&cofre, &config.empresa, &certificado)
-        .map_err(|erro| erro.to_string())?;
-    let sonda = bootstrap
-        .criar_sonda(&cofre, &config.empresa, &certificado)
-        .map_err(|erro| erro.to_string())?;
-    let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())
-        .map_err(|erro| erro.to_string())?;
-    emissor.selecionar_certificado(certificado);
-    if let Some(relogio) = config.relogio {
-        emissor = emissor.com_relogio(relogio);
+    );
+    let certificado = match &resolucao {
+        Ok(id) => Some(id.clone()),
+        Err(_) => None,
+    };
+    let mut falha_sonda = match &resolucao {
+        Err(erro) => Some(erro.clone()),
+        Ok(_) => None,
+    };
+    let (executor, falha_executor) = match bootstrap.criar_executor_diagnostico(
+        cofre.as_ref(),
+        &config.empresa,
+        certificado.as_deref(),
+    ) {
+        Ok(executor) => (Some(executor), None),
+        Err(erro) => (None, Some(erro.to_string())),
+    };
+    let sonda = match bootstrap.criar_sonda_diagnostico(
+        cofre.as_ref(),
+        &config.empresa,
+        certificado.as_deref(),
+    ) {
+        Ok(sonda) => Some(sonda),
+        Err(erro) => {
+            if certificado.is_some() || falha_sonda.is_none() {
+                falha_sonda = Some(erro.to_string());
+            }
+            None
+        }
+    };
+    if sonda.is_none() && falha_sonda.is_none() {
+        falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
     }
-    let emissor = emissor.com_sonda(sonda.as_ref()).com_urls_sonda(urls);
-    Ok(emissor.diagnosticar())
+    let kill_switch = KillSwitchAmbiente;
+    let relogio = config.relogio.unwrap_or_else(SystemTime::now);
+    let mut diagnostico = Diagnostico::novo(config.empresa, ambiente, &kill_switch, relogio);
+    diagnostico.certificado = certificado.as_deref();
+    diagnostico.cofre = cofre.as_ref();
+    diagnostico.falha_cofre = falha_cofre;
+    diagnostico.falha_journal = falha_journal;
+    diagnostico.executor = executor.as_deref();
+    diagnostico.falha_executor = falha_executor;
+    diagnostico.sonda = sonda.as_deref();
+    diagnostico.falha_sonda = falha_sonda;
+    diagnostico.urls = urls;
+    Ok(diagnostico.executar())
 }
 
 fn relatorio_dict(py: Python<'_>, relatorio: &RelatorioDiagnostico) -> PyResult<Py<PyDict>> {

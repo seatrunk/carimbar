@@ -50,6 +50,23 @@ impl CertificadoA1 {
         cnpj: &Cnpj,
         instante: SystemTime,
     ) -> Result<Self, ErroCertificado> {
+        Self::abrir_interno(pfx, senha, Some((cnpj, instante)))
+    }
+
+    /// Abre um PKCS#12 A1 para diagnóstico sem exigir validade ou titular igual.
+    ///
+    /// Valida senha, chave RSA, cadeia e a presença do CNPJ do titular no SAN
+    /// ICP-Brasil, extraindo o CNPJ efetivo e a janela de validade. Expiração,
+    /// vigência futura e titular divergente ficam para o diagnóstico avaliar.
+    pub fn abrir_para_diagnostico(pfx: &[u8], senha: &str) -> Result<Self, ErroCertificado> {
+        Self::abrir_interno(pfx, senha, None)
+    }
+
+    fn abrir_interno(
+        pfx: &[u8],
+        senha: &str,
+        validacao: Option<(&Cnpj, SystemTime)>,
+    ) -> Result<Self, ErroCertificado> {
         if pfx.len() > TAMANHO_MAX_PFX {
             return Err(ErroCertificado::ArquivoGrande {
                 limite: TAMANHO_MAX_PFX,
@@ -73,23 +90,32 @@ impl CertificadoA1 {
         cadeia.insert(0, folha_der);
 
         let (_, folha) = parse(&cadeia[0])?;
-        verificar_titular(&folha, cnpj)?;
         let valido_de = folha.validity().not_before.timestamp();
         let valido_ate = folha.validity().not_after.timestamp();
-        let agora = segundos_desde_epoca(instante);
-        if agora < valido_de {
-            return Err(ErroCertificado::AindaNaoValido(
-                folha.validity().not_before.to_string(),
-            ));
-        }
-        if agora > valido_ate {
-            return Err(ErroCertificado::Expirado(
-                folha.validity().not_after.to_string(),
-            ));
-        }
+        let cnpj = match validacao {
+            Some((cnpj, instante)) => {
+                verificar_titular(&folha, cnpj)?;
+                let agora = segundos_desde_epoca(instante);
+                if agora < valido_de {
+                    return Err(ErroCertificado::AindaNaoValido(
+                        folha.validity().not_before.to_string(),
+                    ));
+                }
+                if agora > valido_ate {
+                    return Err(ErroCertificado::Expirado(
+                        folha.validity().not_after.to_string(),
+                    ));
+                }
+                *cnpj
+            }
+            None => {
+                let titular = cnpj_do_titular(&folha)?.ok_or(ErroCertificado::SemCnpjTitular)?;
+                Cnpj::parse(&titular).map_err(|_| ErroCertificado::CertificadoInvalido)?
+            }
+        };
 
         Ok(Self {
-            cnpj: *cnpj,
+            cnpj,
             cadeia,
             valido_de,
             valido_ate,

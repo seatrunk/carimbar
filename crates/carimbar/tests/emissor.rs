@@ -106,6 +106,119 @@ fn pki_de(nome: &str, cnpj: &str) -> Pki {
     }
 }
 
+fn pfx_expirado(nome: &str) -> Vec<u8> {
+    let dir = diretorio(nome);
+    let chave = dir.join("chave-exp.key");
+    let csr = dir.join("cert-exp.csr");
+    let cert = dir.join("cert-exp.pem");
+    let pfx = dir.join("a1-exp.p12");
+    let ca_chave = dir.join("ca-exp.key");
+    let ca_cert = dir.join("ca-exp.pem");
+    let config = dir.join("ca-exp.cnf");
+    let index = dir.join("index-exp.txt");
+    let serial = dir.join("serial-exp");
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        chave.to_str().expect("utf-8"),
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-key",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        csr.to_str().expect("utf-8"),
+        "-subj",
+        &format!("/CN=EMPRESA SINTETICA {nome}"),
+        "-addext",
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+    ]);
+    openssl(&[
+        "req",
+        "-x509",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "3650",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        ca_chave.to_str().expect("utf-8"),
+        "-out",
+        ca_cert.to_str().expect("utf-8"),
+        "-subj",
+        "/CN=CA SINTETICA EXPIRADA",
+    ]);
+    std::fs::write(&index, "").expect("index da CA");
+    std::fs::write(&serial, "01\n").expect("serial da CA");
+    std::fs::write(
+        &config,
+        format!(
+            concat!(
+                "[ca]\n",
+                "default_ca = CA\n",
+                "[CA]\n",
+                "database = {}\n",
+                "new_certs_dir = {}\n",
+                "serial = {}\n",
+                "private_key = {}\n",
+                "certificate = {}\n",
+                "default_md = sha256\n",
+                "policy = policy_any\n",
+                "x509_extensions = ext\n",
+                "[policy_any]\n",
+                "commonName = supplied\n",
+                "[ext]\n",
+                "basicConstraints = CA:FALSE\n",
+                "keyUsage = critical,digitalSignature,keyEncipherment\n",
+                "subjectAltName = otherName:2.16.76.1.3.3;UTF8:{}\n"
+            ),
+            index.to_str().expect("utf-8"),
+            dir.to_str().expect("utf-8"),
+            serial.to_str().expect("utf-8"),
+            ca_chave.to_str().expect("utf-8"),
+            ca_cert.to_str().expect("utf-8"),
+            CNPJ
+        ),
+    )
+    .expect("config da CA");
+    openssl(&[
+        "ca",
+        "-batch",
+        "-notext",
+        "-config",
+        config.to_str().expect("utf-8"),
+        "-in",
+        csr.to_str().expect("utf-8"),
+        "-out",
+        cert.to_str().expect("utf-8"),
+        "-startdate",
+        "20200101000000Z",
+        "-enddate",
+        "20200201000000Z",
+        "-md",
+        "sha256",
+    ]);
+    openssl(&[
+        "pkcs12",
+        "-export",
+        "-in",
+        cert.to_str().expect("utf-8"),
+        "-inkey",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        pfx.to_str().expect("utf-8"),
+        "-passout",
+        "env:CARIMBAR_SENHA_TESTE",
+    ]);
+    std::fs::read(pfx).expect("lê pfx expirado")
+}
+
 fn empresa() -> Cnpj {
     Cnpj::parse(CNPJ).expect("CNPJ sintético")
 }
@@ -1801,6 +1914,97 @@ fn diagnostico_reporta_certificado_vencido_e_segue_verificando() {
         .expect("certificado");
     assert!(
         certificado.detalhe.contains("vencido"),
+        "{}",
+        certificado.detalhe
+    );
+    assert!(relatorio.passou(CHAVE_COFRE));
+    assert!(relatorio.passou(CHAVE_PERFIL));
+    assert!(relatorio.passou(CHAVE_AMBIENTE));
+    assert!(relatorio.passou(CHAVE_CONVENIO));
+    assert!(relatorio.passou(CHAVE_SEFIN));
+    assert!(relatorio.passou(CHAVE_ADN));
+    assert_eq!(sonda.urls().len(), 2);
+}
+
+#[test]
+fn diagnostico_reporta_certificado_vencido_real_e_segue_verificando() {
+    let empresa = empresa();
+    let pfx = pfx_expirado("diag-vencido-real");
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar_para_diagnostico(&empresa, "a1", &pfx, SENHA)
+        .expect("importa PFX vencido para diagnóstico");
+    cofre
+        .configurar_empresa(&empresa, &perfil_mei())
+        .expect("configura perfil");
+    assert!(
+        cofre.certificado(&empresa, "a1").is_err(),
+        "emissão continua estrita"
+    );
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let sonda = SondaFalsa::responde_ok();
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_sonda(&sonda);
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(!relatorio.ok);
+    assert!(relatorio.falhou(CHAVE_CERTIFICADO));
+    let certificado = relatorio
+        .verificacao(CHAVE_CERTIFICADO)
+        .expect("certificado");
+    assert!(
+        certificado.detalhe.contains("vencido"),
+        "{}",
+        certificado.detalhe
+    );
+    assert!(relatorio.passou(CHAVE_COFRE));
+    assert!(relatorio.passou(CHAVE_PERFIL));
+    assert!(relatorio.passou(CHAVE_AMBIENTE));
+    assert!(relatorio.passou(CHAVE_CONVENIO));
+    assert!(relatorio.passou(CHAVE_SEFIN));
+    assert!(relatorio.passou(CHAVE_ADN));
+    assert_eq!(sonda.urls().len(), 2);
+}
+
+#[test]
+fn diagnostico_reporta_titular_divergente_no_cofre_e_segue_verificando() {
+    let empresa = empresa();
+    let pfx = pki_de("diag-titular-divergente-real", CNPJ_OUTRO).pfx;
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar_para_diagnostico(&empresa, "a1", &pfx, SENHA)
+        .expect("importa PFX divergente para diagnóstico");
+    cofre
+        .configurar_empresa(&empresa, &perfil_mei())
+        .expect("configura perfil");
+    assert!(
+        cofre.certificado(&empresa, "a1").is_err(),
+        "emissão continua estrita"
+    );
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let sonda = SondaFalsa::responde_ok();
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_sonda(&sonda);
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(!relatorio.ok);
+    assert!(relatorio.falhou(CHAVE_CERTIFICADO));
+    let certificado = relatorio
+        .verificacao(CHAVE_CERTIFICADO)
+        .expect("certificado");
+    assert!(
+        certificado.detalhe.contains("titular"),
+        "{}",
+        certificado.detalhe
+    );
+    assert!(
+        certificado.detalhe.contains(CNPJ_OUTRO),
         "{}",
         certificado.detalhe
     );

@@ -3,7 +3,9 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap};
-use carimbar::diagnostico::{Diagnostico, UrlsSonda, ambiente_de_texto};
+use carimbar::diagnostico::{
+    Diagnostico, UrlsSonda, ambiente_de_texto, resolver_certificado_diagnostico,
+};
 use carimbar::nfse::{
     ChaveNfse, ErroNfse, EventoCancelamento, Executor, InscricaoFederal, MotivoCancelamento,
 };
@@ -554,34 +556,37 @@ fn executar_diagnostico(
         Ok(cofre) => (Some(cofre), None),
         Err(erro) => (None, Some(erro.to_string())),
     };
-    let journal = bootstrap.abrir_journal().ok();
+    let (journal, falha_journal) = match bootstrap.abrir_journal_leitura() {
+        Ok(journal) => (Some(journal), None),
+        Err(erro) => (None, Some(erro.to_string())),
+    };
     let ambiente_journal = journal
         .as_ref()
         .and_then(|journal| journal.ambiente_empresa(&empresa).ok())
         .unwrap_or(TpAmb::Homologacao);
-    let resolucao = match (cofre.as_ref(), journal.as_ref()) {
-        (Some(cofre), Some(journal)) => Some(Emissor::resolver_certificado(
-            cofre,
-            journal,
-            &empresa,
-            cli.certificado.as_deref(),
-        )),
-        _ => None,
-    };
+    let resolucao = resolver_certificado_diagnostico(
+        cofre.as_ref(),
+        journal.as_ref(),
+        &empresa,
+        cli.certificado.as_deref(),
+    );
     let certificado = match &resolucao {
-        Some(Ok(id)) => Some(id.clone()),
-        _ => None,
+        Ok(id) => Some(id.clone()),
+        Err(_) => None,
     };
     let mut falha_sonda = match &resolucao {
-        Some(Err(erro)) => Some(erro.to_string()),
-        _ => None,
+        Err(erro) => Some(erro.clone()),
+        Ok(_) => None,
     };
-
+    let mut falha_executor = None;
     let mut executor: Option<Box<dyn Executor>> = None;
+    match bootstrap.criar_executor_diagnostico(cofre.as_ref(), &empresa, certificado.as_deref()) {
+        Ok(criado) => executor = Some(criado),
+        Err(erro) => falha_executor = Some(erro.to_string()),
+    }
     let mut sonda: Option<Box<dyn SondaMtls>> = None;
-    if let (Some(cofre), Some(id)) = (cofre.as_ref(), certificado.as_ref()) {
-        executor = bootstrap.criar_executor(cofre, &empresa, id).ok();
-        match bootstrap.criar_sonda(cofre, &empresa, id) {
+    if let Some(id) = certificado.as_deref() {
+        match bootstrap.criar_sonda_diagnostico(cofre.as_ref(), &empresa, Some(id)) {
             Ok(criada) => sonda = Some(criada),
             Err(erro) => falha_sonda = Some(erro.to_string()),
         }
@@ -601,7 +606,9 @@ fn executar_diagnostico(
     diagnostico.certificado = certificado.as_deref();
     diagnostico.cofre = cofre.as_ref();
     diagnostico.falha_cofre = falha_cofre;
+    diagnostico.falha_journal = falha_journal;
     diagnostico.executor = executor.as_deref();
+    diagnostico.falha_executor = falha_executor;
     diagnostico.sonda = sonda.as_deref();
     diagnostico.falha_sonda = falha_sonda;
     diagnostico.urls = urls;
@@ -612,13 +619,20 @@ fn executar_diagnostico(
     let texto = relatorio
         .verificacoes
         .iter()
-        .map(|verificacao| {
-            format!(
+        .map(|verificacao| match verificacao.classificacao {
+            Some(classificacao) => format!(
+                "{}: {} ({}) - {}",
+                verificacao.chave,
+                verificacao.status.as_str(),
+                classificacao,
+                verificacao.detalhe
+            ),
+            None => format!(
                 "{}: {} - {}",
                 verificacao.chave,
                 verificacao.status.as_str(),
                 verificacao.detalhe
-            )
+            ),
         })
         .collect::<Vec<_>>()
         .join("\n");
