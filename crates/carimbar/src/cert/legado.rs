@@ -15,7 +15,7 @@
 //! aceitas: a importação termina em [`ErroCertificado::AlgoritmoNaoSuportado`].
 
 use crate::cert::erro::ErroCertificado;
-use ring::{digest, hmac};
+use ring::{constant_time, digest, hmac};
 use zeroize::{Zeroize, Zeroizing};
 
 const OID_PKCS7_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
@@ -46,7 +46,6 @@ const TAG_CONTEXTO_CONSTRUIDO: u8 = 0xa0;
 
 const CHAVE_RC2_40: usize = 5;
 const BLOCO: usize = 8;
-const BLOCO_SHA1: usize = 64;
 const TAMANHO_SHA1: usize = 20;
 const TAMANHO_SHA256: usize = 32;
 const V_PKCS12: usize = 64;
@@ -331,8 +330,11 @@ fn reescrever_sacos(envelope: &Elemento<'_>, senha: &[u8]) -> Cofre {
             Some(_) => return Cofre::Intacto,
             None => None,
         };
-        let mut corpo = Zeroizing::new(der(TAG_OID, OID_KEY_BAG));
+        let oid = der(TAG_OID, OID_KEY_BAG);
         let mut valor_claro = Zeroizing::new(der(TAG_CONTEXTO_CONSTRUIDO, claro.as_slice()));
+        let total = oid.len() + valor_claro.len() + atributos.map_or(0, <[u8]>::len);
+        let mut corpo = Zeroizing::new(Vec::with_capacity(total));
+        corpo.extend_from_slice(&oid);
         corpo.extend_from_slice(valor_claro.as_slice());
         valor_claro.zeroize();
         if let Some(atributos) = atributos {
@@ -659,29 +661,19 @@ fn repetir(dados: &[u8], tamanho: usize) -> Vec<u8> {
 }
 
 fn resumir(algoritmo: AlgoritmoResumo, dados: &[u8]) -> Zeroizing<Vec<u8>> {
-    match algoritmo {
-        AlgoritmoResumo::Sha1 => Zeroizing::new(sha1(dados).to_vec()),
-        AlgoritmoResumo::Sha256 => {
-            Zeroizing::new(digest::digest(&digest::SHA256, dados).as_ref().to_vec())
-        }
-    }
+    let resumo = match algoritmo {
+        AlgoritmoResumo::Sha1 => digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, dados),
+        AlgoritmoResumo::Sha256 => digest::digest(&digest::SHA256, dados),
+    };
+    Zeroizing::new(resumo.as_ref().to_vec())
 }
 
 fn hmac_sha1(chave: &[u8], mensagem: &[u8]) -> [u8; TAMANHO_SHA1] {
-    let mut bloco = Zeroizing::new([0_u8; BLOCO_SHA1]);
-    if chave.len() > BLOCO_SHA1 {
-        bloco[..TAMANHO_SHA1].copy_from_slice(&sha1(chave));
-    } else {
-        bloco[..chave.len()].copy_from_slice(chave);
-    }
-    let mut interno = Zeroizing::new(Vec::with_capacity(BLOCO_SHA1 + mensagem.len()));
-    interno.extend(bloco.iter().map(|byte| *byte ^ 0x36));
-    interno.extend_from_slice(mensagem);
-    let resumo = Zeroizing::new(sha1(interno.as_slice()));
-    let mut externo = Zeroizing::new(Vec::with_capacity(BLOCO_SHA1 + TAMANHO_SHA1));
-    externo.extend(bloco.iter().map(|byte| *byte ^ 0x5c));
-    externo.extend_from_slice(&resumo[..]);
-    sha1(externo.as_slice())
+    let chave = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, chave);
+    let assinatura = hmac::sign(&chave, mensagem);
+    let mut saida = [0_u8; TAMANHO_SHA1];
+    saida.copy_from_slice(assinatura.as_ref());
+    saida
 }
 
 fn hmac_sha256(chave: &[u8], mensagem: &[u8]) -> [u8; TAMANHO_SHA256] {
@@ -690,76 +682,6 @@ fn hmac_sha256(chave: &[u8], mensagem: &[u8]) -> [u8; TAMANHO_SHA256] {
     let mut saida = [0_u8; TAMANHO_SHA256];
     saida.copy_from_slice(assinatura.as_ref());
     saida
-}
-
-fn sha1(dados: &[u8]) -> [u8; TAMANHO_SHA1] {
-    let mut estado = [
-        0x6745_2301_u32,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
-    let mut mensagem = dados.to_vec();
-    let bits = (dados.len() as u64).wrapping_mul(8);
-    mensagem.push(0x80);
-    while mensagem.len() % BLOCO_SHA1 != BLOCO_SHA1 - 8 {
-        mensagem.push(0);
-    }
-    mensagem.extend_from_slice(&bits.to_be_bytes());
-    for bloco in mensagem.chunks(BLOCO_SHA1) {
-        let mut palavras = [0_u32; 80];
-        for (indice, palavra) in palavras.iter_mut().take(16).enumerate() {
-            let inicio = 4 * indice;
-            *palavra = u32::from_be_bytes([
-                bloco[inicio],
-                bloco[inicio + 1],
-                bloco[inicio + 2],
-                bloco[inicio + 3],
-            ]);
-        }
-        for indice in 16..80 {
-            let a3 = palavras[indice - 3];
-            let a8 = palavras[indice - 8];
-            let a14 = palavras[indice - 14];
-            let a16 = palavras[indice - 16];
-            palavras[indice] = (a3 ^ a8 ^ a14 ^ a16).rotate_left(1);
-        }
-        let mut a = estado[0];
-        let mut b = estado[1];
-        let mut c = estado[2];
-        let mut d = estado[3];
-        let mut e = estado[4];
-        for (indice, palavra) in palavras.iter().enumerate() {
-            let (funcao, constante) = match indice {
-                0..=19 => ((b & c) | (!b & d), 0x5a82_7999_u32),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1_u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
-                _ => (b ^ c ^ d, 0xca62_c1d6_u32),
-            };
-            let total = a
-                .rotate_left(5)
-                .wrapping_add(funcao)
-                .wrapping_add(e)
-                .wrapping_add(constante)
-                .wrapping_add(*palavra);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = total;
-        }
-        estado[0] = estado[0].wrapping_add(a);
-        estado[1] = estado[1].wrapping_add(b);
-        estado[2] = estado[2].wrapping_add(c);
-        estado[3] = estado[3].wrapping_add(d);
-        estado[4] = estado[4].wrapping_add(e);
-    }
-    let mut resumo = [0_u8; TAMANHO_SHA1];
-    for (indice, palavra) in estado.iter().enumerate() {
-        resumo[4 * indice..4 * indice + 4].copy_from_slice(&palavra.to_be_bytes());
-    }
-    resumo
 }
 
 fn senha_bmp(senha: &str) -> Zeroizing<Vec<u8>> {
@@ -772,21 +694,16 @@ fn senha_bmp(senha: &str) -> Zeroizing<Vec<u8>> {
 }
 
 fn confere(calculado: &[u8], esperado: &[u8]) -> bool {
-    if calculado.len() != esperado.len() {
-        return false;
-    }
-    let mut diferenca = 0_u8;
-    for (primeiro, segundo) in calculado.iter().zip(esperado) {
-        diferenca |= *primeiro ^ *segundo;
-    }
-    diferenca == 0
+    constant_time::verify_slices_are_equal(calculado, esperado).is_ok()
 }
 
 fn cofre_claro(conteudo: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut octetos = Zeroizing::new(der(TAG_OCTETOS, conteudo));
     let mut envelope = Zeroizing::new(der(TAG_CONTEXTO_CONSTRUIDO, octetos.as_slice()));
+    let oid = der(TAG_OID, OID_PKCS7_DATA);
+    let mut corpo = Zeroizing::new(Vec::with_capacity(oid.len() + envelope.len()));
+    corpo.extend_from_slice(&oid);
     octetos.zeroize();
-    let mut corpo = Zeroizing::new(der(TAG_OID, OID_PKCS7_DATA));
     corpo.extend_from_slice(envelope.as_slice());
     envelope.zeroize();
     Zeroizing::new(der(TAG_SEQUENCIA, corpo.as_slice()))
@@ -795,18 +712,23 @@ fn cofre_claro(conteudo: &[u8]) -> Zeroizing<Vec<u8>> {
 fn pfx_claro(auth_safe: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut octetos = Zeroizing::new(der(TAG_OCTETOS, auth_safe));
     let mut envelope = Zeroizing::new(der(TAG_CONTEXTO_CONSTRUIDO, octetos.as_slice()));
+    let oid = der(TAG_OID, OID_PKCS7_DATA);
+    let mut info = Zeroizing::new(Vec::with_capacity(oid.len() + envelope.len()));
+    info.extend_from_slice(&oid);
     octetos.zeroize();
-    let mut info = Zeroizing::new(der(TAG_OID, OID_PKCS7_DATA));
     info.extend_from_slice(envelope.as_slice());
     envelope.zeroize();
     let auth_info = Zeroizing::new(der(TAG_SEQUENCIA, info.as_slice()));
-    let mut corpo = Zeroizing::new(der(TAG_INTEIRO, &[0x03]));
+    let versao = der(TAG_INTEIRO, &[0x03]);
+    let mut corpo = Zeroizing::new(Vec::with_capacity(versao.len() + auth_info.len()));
+    corpo.extend_from_slice(&versao);
     corpo.extend_from_slice(auth_info.as_slice());
     Zeroizing::new(der(TAG_SEQUENCIA, corpo.as_slice()))
 }
 
 fn sequencia(itens: &[Zeroizing<Vec<u8>>]) -> Zeroizing<Vec<u8>> {
-    let mut corpo = Zeroizing::new(Vec::new());
+    let total = itens.iter().map(|item| item.len()).sum();
+    let mut corpo = Zeroizing::new(Vec::with_capacity(total));
     for item in itens {
         corpo.extend_from_slice(item.as_slice());
     }
@@ -938,6 +860,20 @@ mod testes {
         elemento(mac).expect("MacData DER").0
     }
 
+    fn pfx_com_mac(auth_safe: &[u8], mac: Option<&[u8]>) -> Vec<u8> {
+        let octetos = der(TAG_OCTETOS, auth_safe);
+        let envelope = der(TAG_CONTEXTO_CONSTRUIDO, &octetos);
+        let mut info = der(TAG_OID, OID_PKCS7_DATA);
+        info.extend_from_slice(&envelope);
+        let auth_info = der(TAG_SEQUENCIA, &info);
+        let mut corpo = der(TAG_INTEIRO, &[0x03]);
+        corpo.extend_from_slice(&auth_info);
+        if let Some(mac) = mac {
+            corpo.extend_from_slice(mac);
+        }
+        der(TAG_SEQUENCIA, &corpo)
+    }
+
     #[test]
     fn mac_sem_iteracoes_usa_default_um() {
         for algoritmo in [AlgoritmoResumo::Sha1, AlgoritmoResumo::Sha256] {
@@ -991,5 +927,24 @@ mod testes {
         let iteracoes_zero = mac_data(AlgoritmoResumo::Sha1, Some(0), &digest);
         let elemento = elemento_mac(&iteracoes_zero);
         assert_eq!(verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()), None);
+    }
+
+    #[test]
+    fn desembrulho_recusa_digest_adulterado() {
+        let digest = digest_esperado(AlgoritmoResumo::Sha1, 1);
+        let mac = mac_data(AlgoritmoResumo::Sha1, Some(1), &digest);
+        let valido = pfx_com_mac(AUTH_SAFE, Some(&mac));
+        assert!(matches!(desembrulhar(&valido, SENHA_TESTE), Desembrulho::Intacto));
+        let mut adulterado = digest;
+        adulterado[0] ^= 0x01;
+        let mac = mac_data(AlgoritmoResumo::Sha1, Some(1), &adulterado);
+        let pfx = pfx_com_mac(AUTH_SAFE, Some(&mac));
+        assert!(matches!(desembrulhar(&pfx, SENHA_TESTE), Desembrulho::SenhaIncorreta));
+    }
+
+    #[test]
+    fn desembrulho_sem_mac_data_fica_intacto() {
+        let pfx = pfx_com_mac(AUTH_SAFE, None);
+        assert!(matches!(desembrulhar(&pfx, SENHA_TESTE), Desembrulho::Intacto));
     }
 }
