@@ -898,8 +898,8 @@ fn raizes_der_vendorizadas_batem_com_sha256sums() {
         assert!(nome.ends_with(".der"), "{nome} não é DER");
         let dados = std::fs::read(dir.join(nome)).expect("arquivo listado existe");
         assert_eq!(hex(&Sha256::digest(&dados)), esperado, "{nome} mudou");
-        let (resto, cert) = X509Certificate::from_der(&dados)
-            .unwrap_or_else(|e| panic!("{nome} não é DER: {e}"));
+        let (resto, cert) =
+            X509Certificate::from_der(&dados).unwrap_or_else(|e| panic!("{nome} não é DER: {e}"));
         assert!(resto.is_empty(), "{nome} tem bytes sobrando no DER");
         assert_eq!(cert.subject(), cert.issuer(), "{nome} não é autoassinado");
         assert!(cert.is_ca(), "{nome} não é certificado de CA");
