@@ -244,8 +244,12 @@ impl<'a> ClienteNfe<'a> {
     }
 }
 
+fn sem_bom_e_espacos_iniciais(xml: &str) -> &str {
+    xml.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 fn sem_declaracao_xml(xml: &str) -> &str {
-    let xml = xml.trim();
+    let xml = sem_bom_e_espacos_iniciais(xml).trim_end();
     let Some(resto) = xml.strip_prefix("<?xml") else {
         return xml;
     };
@@ -255,7 +259,7 @@ fn sem_declaracao_xml(xml: &str) -> &str {
     let Some(fim) = resto.find("?>") else {
         return xml;
     };
-    resto[fim + 2..].trim_start()
+    sem_bom_e_espacos_iniciais(&resto[fim + 2..])
 }
 
 fn acao(servico: ServicoNfe) -> (&'static str, &'static str) {

@@ -462,6 +462,15 @@ fn validar_envelope_soap(corpo: &[u8]) {
     Documento::parse(corpo).expect("envelope SOAP bem-formado");
 }
 
+fn validar_envelope_soap_sem_bom(corpo: &[u8]) {
+    validar_envelope_soap(corpo);
+    let texto = std::str::from_utf8(corpo).expect("UTF-8");
+    assert!(!texto.contains('\u{feff}'), "BOM no envelope SOAP: {texto}");
+}
+
+const DECLARACAO_SEM_BOM: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+const DECLARACAO_COM_BOM: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+
 #[test]
 fn autorizar_xml_com_declaracao_xml_produz_soap_bem_formado() {
     let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
@@ -469,6 +478,44 @@ fn autorizar_xml_com_declaracao_xml_produz_soap_bem_formado() {
     let assinado = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{NFE}");
     cliente.autorizar_xml(&assinado).expect("autorização");
     validar_envelope_soap(&executor.pedidos()[0].corpo);
+}
+
+#[test]
+fn autorizar_xml_com_bom_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let assinado = format!("{DECLARACAO_COM_BOM}\n{NFE}");
+    cliente.autorizar_xml(&assinado).expect("autorização");
+    validar_envelope_soap_sem_bom(&executor.pedidos()[0].corpo);
+}
+
+#[test]
+fn enviar_evento_com_bom_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("135")))]);
+    let cliente = cliente_homologacao(&executor);
+    let env_evento = format!("{DECLARACAO_COM_BOM}<envEvento/>");
+    cliente.enviar_evento(&env_evento).expect("evento");
+    validar_envelope_soap_sem_bom(&executor.pedidos()[0].corpo);
+}
+
+#[test]
+fn enviar_evento_com_bom_apos_a_declaracao_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("135")))]);
+    let cliente = cliente_homologacao(&executor);
+    let env_evento = format!("{DECLARACAO_SEM_BOM}\u{feff}<envEvento/>");
+    cliente.enviar_evento(&env_evento).expect("evento");
+    validar_envelope_soap_sem_bom(&executor.pedidos()[0].corpo);
+}
+
+#[test]
+fn enviar_inutilizacao_com_bom_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_inut("102"))]);
+    let cliente = cliente_homologacao(&executor);
+    let inutilizacao = format!("{DECLARACAO_COM_BOM}<inutNFe/>");
+    cliente
+        .enviar_inutilizacao(&inutilizacao)
+        .expect("inutilização");
+    validar_envelope_soap_sem_bom(&executor.pedidos()[0].corpo);
 }
 
 #[cfg(feature = "nfe-sha1")]
