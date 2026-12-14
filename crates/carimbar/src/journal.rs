@@ -631,6 +631,38 @@ impl Journal {
         self.exigir_transicao(id, alteradas, "marcar cancelada")
     }
 
+    /// Marca como cancelada a emissão de NF-e autorizada de uma chave.
+    ///
+    /// Retorna `true` quando uma operação `EmitirNfe` em estado `autorizada`
+    /// foi efetivamente cancelada. Ausência de operação ou estado diferente de
+    /// `autorizada` não é erro e devolve `false` sem alterar nada.
+    pub fn cancelar_emissao_nfe(
+        &mut self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        chave: &str,
+    ) -> Result<bool, ErroEmissor> {
+        let alteradas = self.conn.execute(
+            "UPDATE operacoes
+             SET estado = 'cancelada', erro = NULL, atualizado_em = ?4
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3 AND chave_operacao = ?5
+               AND estado IN ('autorizada')",
+            params![
+                empresa.as_str(),
+                ambiente_str(ambiente),
+                TipoOperacao::EmitirNfe.as_str(),
+                agora(),
+                chave
+            ],
+        )?;
+        if alteradas > 1 {
+            return Err(ErroEmissor::Journal(
+                "mais de uma emissão de NF-e cancelada para a mesma chave".to_owned(),
+            ));
+        }
+        Ok(alteradas == 1)
+    }
+
     /// Persiste a denegação com a chave e o protocolo, quando houver.
     pub fn marcar_denegada(
         &mut self,

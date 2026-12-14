@@ -14,6 +14,8 @@ pub use cliente::{
     ResultadoConsulta,
 };
 pub use erro::ErroNfe;
+#[cfg(feature = "nfe-sha1")]
+pub(crate) use evento::envelopar_evento;
 pub use evento::{
     EventoCancelamento, EventoCce, Inutilizacao, ResultadoEvento, ResultadoInutilizacao,
     interpretar_ret_evento, interpretar_ret_inut,

@@ -80,11 +80,29 @@ pub struct Inutilizacao {
     pub justificativa: String,
 }
 
+#[cfg(feature = "nfe-sha1")]
 impl EventoCancelamento {
-    /// Monta o `evento` assinado.
-    #[cfg(feature = "nfe-sha1")]
-    pub fn assinar(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
-        let id = id_evento(TP_EVENTO_CANCELAMENTO, &self.chave, self.n_seq_evento);
+    /// Valida os campos obrigatórios antes de persistir a operação.
+    pub(crate) fn validar(&self) -> Result<(), ErroNfe> {
+        validar_chave(&self.chave, self.uf)?;
+        if self.protocolo.trim().is_empty() {
+            return Err(ErroNfe::campo("nProt", "obrigatório"));
+        }
+        if self.dh_evento.trim().is_empty() {
+            return Err(ErroNfe::campo("dhEvento", "obrigatório"));
+        }
+        validar_texto(&self.justificativa, "xJust", 255)?;
+        validar_seq_evento(self.n_seq_evento)?;
+        Ok(())
+    }
+
+    /// Identificador estável do pedido de evento.
+    pub(crate) fn chave_operacao(&self) -> String {
+        id_evento(TP_EVENTO_CANCELAMENTO, &self.chave, self.n_seq_evento)
+    }
+
+    fn documento(&self) -> Documento {
+        let id = self.chave_operacao();
         let inf = el("infEvento")
             .com_atributo_texto("Id", &id)
             .com_filho(No::Elemento(txt("cOrgao", self.uf.codigo())))
@@ -106,21 +124,46 @@ impl EventoCancelamento {
             .com_namespace(None, crate::nfe::modelo::NS_NFE)
             .com_atributo_texto("versao", "1.00")
             .com_filho(No::Elemento(inf));
-        assinar_elemento(Documento::new(raiz), &id, assinante)
+        Documento::new(raiz)
+    }
+
+    /// Monta o `evento` sem assinatura.
+    pub(crate) fn para_xml(&self) -> Result<String, ErroNfe> {
+        Ok(self.documento().to_xml()?)
+    }
+
+    /// Monta o `evento` assinado.
+    pub fn assinar(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
+        let id = self.chave_operacao();
+        assinar_elemento(self.documento(), &id, assinante)
     }
 
     /// Monta o `envEvento` assinado.
-    #[cfg(feature = "nfe-sha1")]
     pub fn env_evento(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
         envelope_evento(&self.assinar(assinante)?)
     }
 }
 
+#[cfg(feature = "nfe-sha1")]
 impl EventoCce {
-    /// Monta o `envEvento` assinado.
-    #[cfg(feature = "nfe-sha1")]
-    pub fn env_evento(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
-        let id = id_evento(TP_EVENTO_CCE, &self.chave, self.n_seq_evento);
+    /// Valida os campos obrigatórios antes de persistir a operação.
+    pub(crate) fn validar(&self) -> Result<(), ErroNfe> {
+        validar_chave(&self.chave, self.uf)?;
+        if self.dh_evento.trim().is_empty() {
+            return Err(ErroNfe::campo("dhEvento", "obrigatório"));
+        }
+        validar_texto(&self.correcao, "xCorrecao", 1000)?;
+        validar_seq_evento(self.n_seq_evento)?;
+        Ok(())
+    }
+
+    /// Identificador estável do pedido de evento.
+    pub(crate) fn chave_operacao(&self) -> String {
+        id_evento(TP_EVENTO_CCE, &self.chave, self.n_seq_evento)
+    }
+
+    fn documento(&self) -> Documento {
+        let id = self.chave_operacao();
         let inf = el("infEvento")
             .com_atributo_texto("Id", &id)
             .com_filho(No::Elemento(txt("cOrgao", self.uf.codigo())))
@@ -148,23 +191,63 @@ impl EventoCce {
             .com_namespace(None, crate::nfe::modelo::NS_NFE)
             .com_atributo_texto("versao", "1.00")
             .com_filho(No::Elemento(inf));
-        let assinado = assinar_elemento(Documento::new(raiz), &id, assinante)?;
-        envelope_evento(&assinado)
+        Documento::new(raiz)
+    }
+
+    /// Monta o `evento` sem assinatura.
+    pub(crate) fn para_xml(&self) -> Result<String, ErroNfe> {
+        Ok(self.documento().to_xml()?)
+    }
+
+    /// Monta o `evento` assinado.
+    pub fn assinar(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
+        let id = self.chave_operacao();
+        assinar_elemento(self.documento(), &id, assinante)
+    }
+
+    /// Monta o `envEvento` assinado.
+    pub fn env_evento(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
+        envelope_evento(&self.assinar(assinante)?)
     }
 }
 
+#[cfg(feature = "nfe-sha1")]
 impl Inutilizacao {
-    /// Monta o `inutNFe` assinado.
-    #[cfg(feature = "nfe-sha1")]
-    pub fn assinar(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
-        let id = id_inutilizacao(
+    /// Valida os campos obrigatórios antes de persistir a operação.
+    pub(crate) fn validar(&self) -> Result<(), ErroNfe> {
+        if self.ano > 99 {
+            return Err(ErroNfe::campo("ano", "fora de 0..=99"));
+        }
+        if self.serie > 999 {
+            return Err(ErroNfe::campo("serie", "fora de 0..=999"));
+        }
+        if self.numero_inicial == 0 || self.numero_inicial > 999_999_999 {
+            return Err(ErroNfe::campo("nNFIni", "fora de 1..=999999999"));
+        }
+        if self.numero_final == 0 || self.numero_final > 999_999_999 {
+            return Err(ErroNfe::campo("nNFFin", "fora de 1..=999999999"));
+        }
+        if self.numero_inicial > self.numero_final {
+            return Err(ErroNfe::campo("nNFIni", "maior que nNFFin"));
+        }
+        validar_texto(&self.justificativa, "xJust", 255)?;
+        Ok(())
+    }
+
+    /// Identificador estável do pedido de inutilização.
+    pub(crate) fn chave_operacao(&self) -> String {
+        id_inutilizacao(
             self.uf,
             self.ano,
             self.cnpj.as_str(),
             self.serie,
             self.numero_inicial,
             self.numero_final,
-        );
+        )
+    }
+
+    fn documento(&self) -> Documento {
+        let id = self.chave_operacao();
         let inf = el("infInut")
             .com_atributo_texto("Id", &id)
             .com_filho(No::Elemento(txt("tpAmb", self.ambiente.codigo())))
@@ -181,8 +264,54 @@ impl Inutilizacao {
             .com_namespace(None, crate::nfe::modelo::NS_NFE)
             .com_atributo_texto("versao", "4.00")
             .com_filho(No::Elemento(inf));
-        assinar_elemento(Documento::new(raiz), &id, assinante)
+        Documento::new(raiz)
     }
+
+    /// Monta o `inutNFe` sem assinatura.
+    pub(crate) fn para_xml(&self) -> Result<String, ErroNfe> {
+        Ok(self.documento().to_xml()?)
+    }
+
+    /// Monta o `inutNFe` assinado.
+    pub fn assinar(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
+        let id = self.chave_operacao();
+        assinar_elemento(self.documento(), &id, assinante)
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn validar_seq_evento(n_seq_evento: u8) -> Result<(), ErroNfe> {
+    if !(1..=20).contains(&n_seq_evento) {
+        return Err(ErroNfe::campo("nSeqEvento", "fora de 1..=20"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn validar_texto(texto: &str, campo: &'static str, maximo: usize) -> Result<(), ErroNfe> {
+    let tamanho = texto.chars().count();
+    if !(15..=maximo).contains(&tamanho) {
+        return Err(ErroNfe::campo(
+            campo,
+            format!("tamanho {tamanho} fora de 15..={maximo}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn validar_chave(chave: &str, uf: Uf) -> Result<(), ErroNfe> {
+    if chave.len() != 44 {
+        return Err(ErroNfe::campo("chNFe", "deve ter 44 posições"));
+    }
+    let chave = crate::types::ChaveAcesso::parse(chave)?;
+    if chave.modelo() != Some(crate::types::ModeloDocumento::NFe) {
+        return Err(ErroNfe::campo("chNFe", "modelo deve ser NF-e"));
+    }
+    if chave.c_uf() != uf.codigo() {
+        return Err(ErroNfe::campo("cOrgao", "UF diverge da chave"));
+    }
+    Ok(())
 }
 
 /// Monta o `Id` de `infEvento`: `ID` + `tpEvento` + `chNFe` + `nSeqEvento`.
@@ -206,6 +335,12 @@ fn id_inutilizacao(
         "ID{}{ano:02}{cnpj}{MODELO_NFE:02}{serie:03}{numero_inicial:09}{numero_final:09}",
         uf.codigo()
     )
+}
+
+/// Monta o `envEvento` com o `evento` já assinado como filho.
+#[cfg(feature = "nfe-sha1")]
+pub(crate) fn envelopar_evento(evento: &str) -> Result<String, ErroNfe> {
+    envelope_evento(evento)
 }
 
 /// Monta o `envEvento` com o `evento` já assinado como filho.

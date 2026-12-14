@@ -3,6 +3,13 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap};
+#[cfg(feature = "nfe-sha1")]
+use carimbar::endpoints::Uf;
+#[cfg(feature = "nfe-sha1")]
+use carimbar::nfe::{
+    EventoCancelamento as EventoCancelamentoNfe, EventoCce as EventoCceNfe,
+    Inutilizacao as InutilizacaoNfe,
+};
 use carimbar::diagnostico::{
     Diagnostico, UrlsSonda, ambiente_de_texto, resolver_certificado_diagnostico,
 };
@@ -143,7 +150,7 @@ impl From<carimbar::transport::ErroTransporte> for ErroCli {
 #[command(
     name = "carimbar",
     version,
-    about = "Emissão de NFS-e/NF-e e administração do cofre"
+    about = "Emissão de NFS-e e administração do cofre"
 )]
 struct Cli {
     /// Caminho do cofre SQLite.
@@ -260,6 +267,73 @@ enum Comando {
         /// Chave de acesso de 44 posições.
         #[arg(long)]
         chave: String,
+        /// Onde gravar o XML retornado.
+        #[arg(long)]
+        saida: Option<PathBuf>,
+    },
+    /// Cancela uma NF-e (requer feature nfe-sha1).
+    #[cfg(feature = "nfe-sha1")]
+    CancelarNfe {
+        /// Chave de acesso de 44 posições.
+        #[arg(long)]
+        chave: String,
+        /// Protocolo de autorização da NF-e.
+        #[arg(long, alias = "nprot", alias = "n-prot")]
+        protocolo: String,
+        /// Justificativa (15 a 255 caracteres).
+        #[arg(long, alias = "descricao")]
+        justificativa: String,
+        /// Sequencial do evento (1 a 20).
+        #[arg(long = "seq-evento", alias = "n-seq-evento", alias = "seq", default_value_t = 1)]
+        seq_evento: u8,
+        /// Data/hora do evento; padrão é o relógio fiscal.
+        #[arg(long, alias = "dh-evento")]
+        dh_evento: Option<String>,
+    },
+    /// Emite uma carta de correção da NF-e (requer feature nfe-sha1).
+    #[cfg(feature = "nfe-sha1")]
+    CceNfe {
+        /// Chave de acesso de 44 posições.
+        #[arg(long)]
+        chave: String,
+        /// Correção (15 a 1000 caracteres).
+        #[arg(long, alias = "descricao", alias = "x-correcao")]
+        correcao: String,
+        /// Sequencial do evento (1 a 20).
+        #[arg(long = "seq-evento", alias = "n-seq-evento", alias = "seq", default_value_t = 1)]
+        seq_evento: u8,
+        /// Data/hora do evento; padrão é o relógio fiscal.
+        #[arg(long, alias = "dh-evento")]
+        dh_evento: Option<String>,
+    },
+    /// Inutiliza uma faixa de numeração da NF-e (requer feature nfe-sha1).
+    #[cfg(feature = "nfe-sha1")]
+    InutilizarNfe {
+        /// UF por sigla ou código IBGE.
+        #[arg(long)]
+        uf: String,
+        /// Ano com dois dígitos.
+        #[arg(long)]
+        ano: u8,
+        /// Série (0 a 999).
+        #[arg(long)]
+        serie: u32,
+        /// Número inicial da faixa.
+        #[arg(long, alias = "n-nf-ini", alias = "inicial")]
+        numero_inicial: u64,
+        /// Número final da faixa.
+        #[arg(long, alias = "n-nf-fin", alias = "final")]
+        numero_final: u64,
+        /// Justificativa (15 a 255 caracteres).
+        #[arg(long, alias = "descricao")]
+        justificativa: String,
+    },
+    /// Reconcilia uma operação de NF-e (requer feature nfe-sha1).
+    #[cfg(feature = "nfe-sha1")]
+    ReconciliarNfe {
+        /// Identificador local da operação.
+        #[arg(long)]
+        operacao: i64,
         /// Onde gravar o XML retornado.
         #[arg(long)]
         saida: Option<PathBuf>,
@@ -1003,6 +1077,9 @@ fn executar_fiscal(
                     "NF-e cancelada: {}",
                     protocolo.unwrap_or_default()
                 ))),
+                ResultadoNfe::EventoRegistrado { .. } => Err(ErroCli::operacional(
+                    "operação de emissão retornou evento de NF-e",
+                )),
             }
         }
         #[cfg(feature = "nfe-sha1")]
@@ -1050,6 +1127,121 @@ fn executar_fiscal(
                 &format!("NF-e {}: {} {}", chave, consulta.codigo, consulta.motivo),
             );
             Ok(())
+        }
+        #[cfg(feature = "nfe-sha1")]
+        Comando::CancelarNfe {
+            chave,
+            protocolo,
+            justificativa,
+            seq_evento,
+            dh_evento,
+        } => {
+            let ambiente = emissor.ambiente().tp_amb();
+            let chave = ChaveAcesso::parse(&chave)?;
+            let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let dh_evento = match dh_evento {
+                Some(valor) => valor,
+                None => bootstrap.agora_fiscal()?.to_string(),
+            };
+            let evento = EventoCancelamentoNfe {
+                ambiente,
+                uf,
+                cnpj: empresa,
+                chave: chave.as_str().to_owned(),
+                protocolo,
+                dh_evento,
+                justificativa,
+                n_seq_evento: seq_evento,
+            };
+            let preparada = emissor.preparar_cancelamento_nfe(&evento)?;
+            let operacao = preparada.id();
+            let resultado = emissor.confirmar_cancelamento_nfe(operacao)?;
+            imprimir_resultado_nfe_evento(
+                cli.json,
+                "cancelamento",
+                Some(chave.as_str()),
+                resultado,
+                None,
+            )
+        }
+        #[cfg(feature = "nfe-sha1")]
+        Comando::CceNfe {
+            chave,
+            correcao,
+            seq_evento,
+            dh_evento,
+        } => {
+            let ambiente = emissor.ambiente().tp_amb();
+            let chave = ChaveAcesso::parse(&chave)?;
+            let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let dh_evento = match dh_evento {
+                Some(valor) => valor,
+                None => bootstrap.agora_fiscal()?.to_string(),
+            };
+            let evento = EventoCceNfe {
+                ambiente,
+                uf,
+                cnpj: empresa,
+                chave: chave.as_str().to_owned(),
+                dh_evento,
+                correcao,
+                n_seq_evento: seq_evento,
+            };
+            let preparada = emissor.preparar_cce_nfe(&evento)?;
+            let operacao = preparada.id();
+            let resultado = emissor.confirmar_cce_nfe(operacao)?;
+            imprimir_resultado_nfe_evento(
+                cli.json,
+                "cce",
+                Some(chave.as_str()),
+                resultado,
+                None,
+            )
+        }
+        #[cfg(feature = "nfe-sha1")]
+        Comando::InutilizarNfe {
+            uf,
+            ano,
+            serie,
+            numero_inicial,
+            numero_final,
+            justificativa,
+        } => {
+            let ambiente = emissor.ambiente().tp_amb();
+            let uf = Uf::from_sigla(&uf)
+                .or_else(|_| Uf::from_codigo(uf.trim()))
+                .map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let inutilizacao = InutilizacaoNfe {
+                ambiente,
+                uf,
+                cnpj: empresa,
+                ano,
+                serie,
+                numero_inicial,
+                numero_final,
+                justificativa,
+            };
+            let preparada = emissor.preparar_inutilizacao_nfe(&inutilizacao)?;
+            let operacao = preparada.id();
+            let resultado = emissor.confirmar_inutilizacao_nfe(operacao)?;
+            imprimir_resultado_nfe_evento(
+                cli.json,
+                "inutilizacao",
+                None,
+                resultado,
+                None,
+            )
+        }
+        #[cfg(feature = "nfe-sha1")]
+        Comando::ReconciliarNfe { operacao, saida } => {
+            let resultado = emissor.reconciliar_nfe(operacao)?;
+            imprimir_resultado_nfe_evento(
+                cli.json,
+                "reconciliacao",
+                None,
+                resultado,
+                saida.as_ref(),
+            )
         }
         Comando::Consultar { chave, saida } => {
             let chave = ChaveNfse::parse(&chave, emissor.ambiente().tp_amb())?;
@@ -1307,6 +1499,106 @@ fn versao_aplic() -> String {
 
 fn formatar_tempo(tempo: std::time::SystemTime) -> String {
     bootstrap::formatar_tempo(tempo)
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn imprimir_resultado_nfe_evento(
+    json_modo: bool,
+    evento: &str,
+    chave_evento: Option<&str>,
+    resultado: ResultadoNfe,
+    saida: Option<&PathBuf>,
+) -> Result<(), ErroCli> {
+    match resultado {
+        ResultadoNfe::Autorizada {
+            operacao,
+            chave,
+            xml,
+        } => {
+            if let Some(caminho) = saida {
+                fs::write(caminho, &xml).map_err(|erro| {
+                    ErroCli::operacional(format!(
+                        "não foi possível gravar {}: {erro}",
+                        caminho.display()
+                    ))
+                })?;
+            }
+            imprimir(
+                json_modo,
+                &json!({
+                    "operacao": operacao,
+                    "estado": "autorizada",
+                    "chave": chave.as_str(),
+                    "xml": xml,
+                }),
+                &format!("NF-e autorizada: {chave} (operação {operacao})"),
+            );
+            Ok(())
+        }
+        ResultadoNfe::EventoRegistrado {
+            operacao,
+            codigo,
+            motivo,
+            protocolo,
+            xml,
+        } => {
+            if let Some(caminho) = saida {
+                fs::write(caminho, &xml).map_err(|erro| {
+                    ErroCli::operacional(format!(
+                        "não foi possível gravar {}: {erro}",
+                        caminho.display()
+                    ))
+                })?;
+            }
+            imprimir(
+                json_modo,
+                &json!({
+                    "operacao": operacao,
+                    "estado": "autorizada",
+                    "evento": evento,
+                    "chave": chave_evento,
+                    "codigo": codigo,
+                    "motivo": motivo,
+                    "protocolo": protocolo,
+                    "xml": xml,
+                }),
+                &format!("evento {evento} autorizado (operação {operacao})"),
+            );
+            Ok(())
+        }
+        ResultadoNfe::Cancelada {
+            operacao,
+            protocolo,
+        } => {
+            imprimir(
+                json_modo,
+                &json!({
+                    "operacao": operacao,
+                    "estado": "autorizada",
+                    "evento": evento,
+                    "chave": chave_evento,
+                    "protocolo": protocolo,
+                }),
+                &format!("evento {evento} autorizado (operação {operacao})"),
+            );
+            Ok(())
+        }
+        ResultadoNfe::Recibo { recibo, .. } => Err(ErroCli::transporte(format!(
+            "lote recebido; consulte o recibo {recibo}"
+        ))),
+        ResultadoNfe::Rejeitada { codigo, motivo, .. } => Err(ErroCli::fiscal(format!(
+            "NF-e rejeitada: {codigo} {motivo}"
+        ))),
+        ResultadoNfe::Desconhecida { detalhe, .. } => Err(ErroCli::transporte(format!(
+            "resultado desconhecido: {detalhe}"
+        ))),
+        ResultadoNfe::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
+            "NF-e não encontrada: {detalhe}"
+        ))),
+        ResultadoNfe::Denegada { codigo, motivo, .. } => {
+            Err(ErroCli::fiscal(format!("NF-e denegada: {codigo} {motivo}")))
+        }
+    }
 }
 
 fn imprimir(json_modo: bool, valor: &Value, texto: &str) {
