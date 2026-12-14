@@ -9,10 +9,10 @@
 
 use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::nfse::{
-    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EventoCancelamento,
-    InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps, Prestador, RegimeTributario,
-    SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal,
-    Valores,
+    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EnderecoNacional,
+    EventoCancelamento, InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps, Pessoa,
+    Prestador, RegimeTributario, SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn, TotalTributos,
+    TribIssqn, TributoMunicipal, Valores,
 };
 #[cfg(feature = "xsd")]
 use carimbar::nfse::{ClienteSefin, Executor};
@@ -62,7 +62,7 @@ fn dps(ambiente: TpAmb) -> Dps {
             inscricao_municipal: None,
             nome: None,
             email: None,
-            regime: RegimeTributario::nao_optante(),
+            regime: RegimeTributario::mei(),
         },
         tomador: None,
         intermediario: None,
@@ -96,6 +96,23 @@ fn chave(ambiente: TpAmb) -> ChaveNfse {
     ChaveNfse::parse(&valor, ambiente).expect("chave sintética")
 }
 
+fn tomador_com_endereco_nacional() -> Pessoa {
+    Pessoa {
+        inscricao: InscricaoFederal::parse("52998224725").expect("CPF"),
+        inscricao_municipal: Some("12345".to_owned()),
+        nome: Some("Tomador Sintetico".to_owned()),
+        endereco: Some(EnderecoNacional {
+            municipio: municipio(),
+            cep: "01001000".to_owned(),
+            logradouro: "Rua A".to_owned(),
+            numero: "100".to_owned(),
+            complemento: Some("Sala 1".to_owned()),
+            bairro: "Centro".to_owned(),
+        }),
+        email: Some("tomador@exemplo.com.br".to_owned()),
+    }
+}
+
 fn evento(ambiente: TpAmb) -> EventoCancelamento {
     EventoCancelamento {
         ambiente,
@@ -117,6 +134,32 @@ fn dps_de_homologacao_passa_no_xsd_restrito_sem_e_com_assinatura() {
         .para_xml_assinado(&AssinanteFalso)
         .expect("assinada");
     carimbar::xml::xsd::validar(assinada.as_bytes(), &schema).expect("DPS assinada");
+}
+
+#[test]
+fn dps_com_endereco_nacional_passa_no_xsd_das_duas_versoes() {
+    let mut producao = dps(TpAmb::Producao);
+    producao.tomador = Some(tomador_com_endereco_nacional());
+    let xml = producao.para_xml().expect("XML de produção");
+    let pos = |trecho: &str| xml.find(trecho).expect(trecho);
+    assert!(
+        pos("<end><endNac>") < pos("<email>tomador@exemplo.com.br</email>"),
+        "end precisa vir antes de email: {xml}"
+    );
+    carimbar::xml::xsd::validar(
+        xml.as_bytes(),
+        esquema("nfse_v1.01_20260209", "DPS_v1.01.xsd"),
+    )
+    .expect("endereço nacional na produção");
+
+    let mut homologacao = dps(TpAmb::Homologacao);
+    homologacao.tomador = Some(tomador_com_endereco_nacional());
+    let xml = homologacao.para_xml().expect("XML de produção restrita");
+    carimbar::xml::xsd::validar(
+        xml.as_bytes(),
+        esquema("nfse_v1.01_20261020", "DPS_v1.01.xsd"),
+    )
+    .expect("endereço nacional na produção restrita");
 }
 
 #[test]

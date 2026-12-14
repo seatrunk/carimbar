@@ -116,7 +116,7 @@ fn dps(ambiente: TpAmb) -> Dps {
             inscricao_municipal: None,
             nome: Some("Empresa Sintetica".to_owned()),
             email: None,
-            regime: RegimeTributario::nao_optante(),
+            regime: RegimeTributario::mei(),
         },
         tomador: None,
         intermediario: None,
@@ -435,6 +435,158 @@ fn preparar_nfse_xml_recusa_indicador_de_total_de_tributos_invalido() {
         recusa_pela_fachada("xml-indtottrib", &xml),
         "valores/trib/totTrib/indTotTrib"
     );
+}
+
+const TOTAL_TRIBUTOS_VALOR: &str = "<totTrib><vTotTrib><vTotTribFed>1.00</vTotTribFed><vTotTribEst>0.50</vTotTribEst><vTotTribMun>0.25</vTotTribMun></vTotTrib></totTrib>";
+const TOTAL_TRIBUTOS_PERCENTUAL: &str = "<totTrib><pTotTrib><pTotTribFed>1.50</pTotTribFed><pTotTribEst>0.50</pTotTribEst><pTotTribMun>0.25</pTotTribMun></pTotTrib></totTrib>";
+const IND_TOT_TRIB: &str = "<totTrib><indTotTrib>0</indTotTrib></totTrib>";
+
+fn dps_nao_optante(total_tributos: &str) -> String {
+    trocado(
+        trocado(
+            dps_xml(TpAmb::Homologacao),
+            "<opSimpNac>2</opSimpNac>",
+            "<opSimpNac>1</opSimpNac>",
+        ),
+        IND_TOT_TRIB,
+        total_tributos,
+    )
+}
+
+fn recusa_com_codigo(nome: &str, xml: &str, codigo: &str) {
+    let executor = ExecutorFalso::default();
+    let (mut emissor, empresa) = emissor_sem_rede(nome, &executor);
+    let erro = emissor.preparar_nfse_xml(xml).expect_err("DPS inválida");
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
+    assert!(executor.pedidos().is_empty());
+    let mensagem = erro.to_string();
+    assert!(
+        mensagem.contains(codigo),
+        "mensagem sem o código {codigo}: {mensagem}"
+    );
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_serie_zero_com_e0010() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<serie>1</serie>",
+        "<serie>0</serie>",
+    );
+    recusa_com_codigo("xml-serie-zero", &xml, "E0010");
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_serie_acima_do_limite_com_e0010() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<serie>1</serie>",
+        "<serie>50000</serie>",
+    );
+    recusa_com_codigo("xml-serie-limite", &xml, "E0010");
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_mei_com_total_do_simples_com_e0710() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        IND_TOT_TRIB,
+        "<totTrib><pTotTribSN>1.50</pTotTribSN></totTrib>",
+    );
+    recusa_com_codigo("xml-e0710", &xml, "E0710");
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_me_epp_com_indicador_com_e0712() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<opSimpNac>2</opSimpNac>",
+        "<opSimpNac>3</opSimpNac>",
+    );
+    recusa_com_codigo("xml-e0712", &xml, "E0712");
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_nao_optante_com_total_do_simples_com_e0713() {
+    let indicador = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<opSimpNac>2</opSimpNac>",
+        "<opSimpNac>1</opSimpNac>",
+    );
+    recusa_com_codigo("xml-e0713-indicador", &indicador, "E0713");
+    let percentual = trocado(
+        indicador,
+        "<indTotTrib>0</indTotTrib>",
+        "<pTotTribSN>1.50</pTotTribSN>",
+    );
+    recusa_com_codigo("xml-e0713-percentual", &percentual, "E0713");
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_email_invalido_do_prestador_com_e0148() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<xNome>Empresa Sintetica</xNome>",
+        "<xNome>Empresa Sintetica</xNome><email>empresa.invalida</email>",
+    );
+    recusa_com_codigo("xml-e0148", &xml, "E0148");
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_email_invalido_do_tomador_com_e0247() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<serv>",
+        "<toma><CPF>52998224725</CPF><xNome>Tomador</xNome><email>tomador.invalido</email></toma><serv>",
+    );
+    recusa_com_codigo("xml-e0247", &xml, "E0247");
+}
+
+#[test]
+fn preparar_nfse_xml_recusa_email_invalido_do_intermediario_com_e0300() {
+    let xml = trocado(
+        dps_xml(TpAmb::Homologacao),
+        "<serv>",
+        "<interm><CPF>52998224725</CPF><xNome>Intermediario</xNome><email>interm.invalido</email></interm><serv>",
+    );
+    recusa_com_codigo("xml-e0300", &xml, "E0300");
+}
+
+#[test]
+fn preparar_nfse_xml_aceita_nao_optante_com_total_de_tributos_em_valor() {
+    prepara_pela_fachada(
+        "xml-tottrib-valor-nao-optante",
+        &dps_nao_optante(TOTAL_TRIBUTOS_VALOR),
+    );
+}
+
+#[test]
+fn preparar_nfse_xml_aceita_nao_optante_com_total_de_tributos_em_percentual() {
+    prepara_pela_fachada(
+        "xml-tottrib-percentual-nao-optante",
+        &dps_nao_optante(TOTAL_TRIBUTOS_PERCENTUAL),
+    );
+}
+
+#[test]
+#[cfg(feature = "xsd")]
+fn dps_de_nao_optante_passa_no_xsd_com_total_de_tributos_em_valor_e_em_percentual() {
+    let esquema = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/nfse_v1.01_20261020/DPS_v1.01.xsd");
+    for (nome, total_tributos) in [
+        ("valor", TOTAL_TRIBUTOS_VALOR),
+        ("percentual", TOTAL_TRIBUTOS_PERCENTUAL),
+    ] {
+        let xml = dps_nao_optante(total_tributos);
+        prepara_pela_fachada(&format!("xml-xsd-tottrib-{nome}"), &xml);
+        carimbar::xml::xsd::validar(xml.as_bytes(), &esquema).expect("não optante passa no XSD");
+    }
 }
 
 #[test]

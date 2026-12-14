@@ -166,6 +166,15 @@ impl RegimeTributario {
             regime_especial: RegimeEspecialTributacao::Nenhum,
         }
     }
+
+    /// Regime de MEI, sem regime de apuração e sem regime especial.
+    pub fn mei() -> Self {
+        Self {
+            op_simples_nacional: OpSimplesNacional::Mei,
+            regime_apuracao: None,
+            regime_especial: RegimeEspecialTributacao::Nenhum,
+        }
+    }
 }
 
 /// Prestador de serviços.
@@ -183,6 +192,26 @@ pub struct Prestador {
     pub regime: RegimeTributario,
 }
 
+/// Endereço nacional de uma pessoa, no grupo `end/endNac` do leiaute.
+///
+/// A ordem dos elementos no XML é a do XSD: `cMun` e `CEP` em `endNac`,
+/// seguidos de `xLgr`, `nro`, `xCpl` e `xBairro` dentro de `end`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EnderecoNacional {
+    /// Código do município do IBGE, com 7 dígitos.
+    pub municipio: CodigoMunicipio,
+    /// CEP com 8 dígitos, sem máscara.
+    pub cep: String,
+    /// Tipo e nome do logradouro.
+    pub logradouro: String,
+    /// Número do imóvel.
+    pub numero: String,
+    /// Complemento do endereço.
+    pub complemento: Option<String>,
+    /// Bairro.
+    pub bairro: String,
+}
+
 /// Tomador ou intermediário.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pessoa {
@@ -192,6 +221,8 @@ pub struct Pessoa {
     pub inscricao_municipal: Option<String>,
     /// Nome ou razão social.
     pub nome: Option<String>,
+    /// Endereço nacional.
+    pub endereco: Option<EnderecoNacional>,
     /// E-mail.
     pub email: Option<String>,
 }
@@ -324,13 +355,45 @@ pub struct TributoMunicipal {
     pub aliquota: Option<Decimal>,
 }
 
-/// Total aproximado de tributos.
+/// Total aproximado de tributos em valor monetário, por esfera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TotalTributosValor {
+    /// Tributos federais.
+    pub federal: Dinheiro,
+    /// Tributos estaduais.
+    pub estadual: Dinheiro,
+    /// Tributos municipais.
+    pub municipal: Dinheiro,
+}
+
+/// Total aproximado de tributos em percentual, por esfera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TotalTributosPercentual {
+    /// Tributos federais, em percentual.
+    pub federal: Decimal,
+    /// Tributos estaduais, em percentual.
+    pub estadual: Decimal,
+    /// Tributos municipais, em percentual.
+    pub municipal: Decimal,
+}
+
+/// Total aproximado de tributos do grupo `totTrib`.
+///
+/// Cada variante corresponde a uma alternativa do `xs:choice` do XSD, e a
+/// combinação com [`OpSimplesNacional`] segue as regras `E0710`, `E0712` e
+/// `E0713` aplicadas por [`Dps::validar`]: `indTotTrib` vale para MEI,
+/// `pTotTribSN` para ME/EPP e as aproximações por valor ou por percentual
+/// para o não optante.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TotalTributos {
     /// `indTotTrib = 0`.
     IndicadorZero,
-    /// `pTotTribSN` para optante do Simples Nacional.
+    /// `pTotTribSN` para optante do Simples Nacional ME/EPP.
     PercentualSimplesNacional(Decimal),
+    /// `vTotTrib` com os valores aproximados por esfera.
+    Valor(TotalTributosValor),
+    /// `pTotTrib` com os percentuais aproximados por esfera.
+    Percentual(TotalTributosPercentual),
 }
 
 /// Valores do serviço e tributação.
@@ -438,10 +501,20 @@ impl Dps {
     }
 
     /// Valida os campos que não são garantidos pelos tipos.
+    ///
+    /// Aplica as regras oficiais antes de assinar, de registrar a operação no
+    /// journal e de qualquer chamada de rede, sempre com o código do governo
+    /// na mensagem: `E0010` para a série, `E0148`, `E0247` e `E0300` para o
+    /// formato do e-mail de prestador, tomador e intermediário, e `E0710`,
+    /// `E0712` e `E0713` para a combinação entre `opSimpNac` e `totTrib`.
     pub fn validar(&self) -> Result<(), ErroNfse> {
         self.validar_identificacao()?;
         validar_servico(&self.servico)?;
         validar_valores(&self.valores)?;
+        validar_total_tributos(
+            self.prestador.regime.op_simples_nacional,
+            self.valores.total_tributos,
+        )?;
         if let Some(ibs_cbs) = &self.ibs_cbs {
             validar_ibs_cbs(ibs_cbs)?;
             exigir_destinatario_ibs_cbs(ibs_cbs)?;
@@ -450,14 +523,15 @@ impl Dps {
     }
 
     fn validar_identificacao(&self) -> Result<(), ErroNfse> {
+        SerieDps::new(self.serie.get())?;
         self.id()?;
         exigir_texto("verAplic", &self.ver_aplic, 1, 20)?;
         validar_prestador(&self.prestador)?;
         if let Some(tomador) = &self.tomador {
-            validar_pessoa("toma", tomador)?;
+            validar_pessoa("toma", "E0247", tomador)?;
         }
         if let Some(intermediario) = &self.intermediario {
-            validar_pessoa("interm", intermediario)?;
+            validar_pessoa("interm", "E0300", intermediario)?;
         }
         if self.ambiente == TpAmb::Producao {
             for (campo, pessoa) in [
@@ -504,11 +578,12 @@ impl Dps {
     /// O `Id` do XML não é armazenado: como em [`Dps::documento`], ele é
     /// derivado dos campos por [`Dps::id`]. Alternativas do XSD que o modelo
     /// não representa ficam de fora da leitura — tomador, intermediário ou
-    /// destinatário identificado por `NIF` ou `cNaoNIF`, e `totTrib` com
-    /// `vTotTrib` ou `pTotTrib` —, de modo que o XML recebido segue inalterado
-    /// para envio. O grupo IBS/CBS exige `<dest>` quando `indDest = 1`, com o
-    /// mesmo erro de campo de [`Dps::validar`]; `dest` sem `CNPJ`, `CPF`, `NIF`
-    /// ou `cNaoNIF` é recusado.
+    /// destinatário identificado por `NIF` ou `cNaoNIF`, e endereço no exterior
+    /// em `end/endExt` —, de modo que o XML recebido segue inalterado para
+    /// envio. As quatro alternativas de `totTrib` são distinguidas, inclusive
+    /// `vTotTrib` e `pTotTrib`. O grupo IBS/CBS exige `<dest>` quando
+    /// `indDest = 1`, com o mesmo erro de campo de [`Dps::validar`]; `dest` sem
+    /// `CNPJ`, `CPF`, `NIF` ou `cNaoNIF` é recusado.
     pub(crate) fn ler(documento: &Documento) -> Result<Self, ErroNfse> {
         let inf = documento
             .raiz()
@@ -556,6 +631,10 @@ impl Dps {
         dps.validar_identificacao()?;
         validar_servico(&dps.servico)?;
         validar_valores(&dps.valores)?;
+        validar_total_tributos(
+            dps.prestador.regime.op_simples_nacional,
+            dps.valores.total_tributos,
+        )?;
         if let Some(ibs_cbs) = &dps.ibs_cbs {
             validar_ibs_cbs(ibs_cbs)?;
         }
@@ -682,10 +761,27 @@ fn montar_pessoa(local: &str, pessoa: &Pessoa) -> Elemento {
     if let Some(nome) = &pessoa.nome {
         elemento = elemento.com_filho(No::Elemento(txt("xNome", nome)));
     }
+    if let Some(endereco) = &pessoa.endereco {
+        elemento = elemento.com_filho(No::Elemento(montar_endereco(endereco)));
+    }
     if let Some(email) = &pessoa.email {
         elemento = elemento.com_filho(No::Elemento(txt("email", email)));
     }
     elemento
+}
+
+fn montar_endereco(endereco: &EnderecoNacional) -> Elemento {
+    let end_nac = el("endNac")
+        .com_filho(No::Elemento(txt("cMun", endereco.municipio.as_str())))
+        .com_filho(No::Elemento(txt("CEP", &endereco.cep)));
+    let mut end = el("end")
+        .com_filho(No::Elemento(end_nac))
+        .com_filho(No::Elemento(txt("xLgr", &endereco.logradouro)))
+        .com_filho(No::Elemento(txt("nro", &endereco.numero)));
+    if let Some(complemento) = &endereco.complemento {
+        end = end.com_filho(No::Elemento(txt("xCpl", complemento)));
+    }
+    end.com_filho(No::Elemento(txt("xBairro", &endereco.bairro)))
 }
 
 fn identificacao(inscricao: &InscricaoFederal) -> Elemento {
@@ -770,6 +866,27 @@ fn montar_tributos(valores: &Valores) -> Elemento {
         TotalTributos::PercentualSimplesNacional(percentual) => el("totTrib").com_filho(
             No::Elemento(txt("pTotTribSN", formatar_decimal(percentual))),
         ),
+        TotalTributos::Valor(valor) => el("totTrib").com_filho(No::Elemento(
+            el("vTotTrib")
+                .com_filho(No::Elemento(txt("vTotTribFed", valor.federal.para_xml())))
+                .com_filho(No::Elemento(txt("vTotTribEst", valor.estadual.para_xml())))
+                .com_filho(No::Elemento(txt("vTotTribMun", valor.municipal.para_xml()))),
+        )),
+        TotalTributos::Percentual(percentual) => el("totTrib").com_filho(No::Elemento(
+            el("pTotTrib")
+                .com_filho(No::Elemento(txt(
+                    "pTotTribFed",
+                    formatar_decimal(percentual.federal),
+                )))
+                .com_filho(No::Elemento(txt(
+                    "pTotTribEst",
+                    formatar_decimal(percentual.estadual),
+                )))
+                .com_filho(No::Elemento(txt(
+                    "pTotTribMun",
+                    formatar_decimal(percentual.municipal),
+                ))),
+        )),
     };
     el("trib")
         .com_filho(No::Elemento(municipal))
@@ -997,11 +1114,30 @@ fn ler_pessoa(pessoa: &Elemento, campo: &'static str) -> Result<Option<Pessoa>, 
         }
         return Err(ErroNfse::campo(campo, "esperado CNPJ, CPF, NIF ou cNaoNIF"));
     };
+    let endereco = match pessoa.primeiro_filho("end") {
+        Some(end) => ler_endereco(end)?,
+        None => None,
+    };
     Ok(Some(Pessoa {
         inscricao,
         inscricao_municipal: opcional(pessoa, "IM"),
         nome: opcional(pessoa, "xNome"),
+        endereco,
         email: opcional(pessoa, "email"),
+    }))
+}
+
+fn ler_endereco(end: &Elemento) -> Result<Option<EnderecoNacional>, ErroNfse> {
+    let Some(end_nac) = end.primeiro_filho("endNac") else {
+        return Ok(None);
+    };
+    Ok(Some(EnderecoNacional {
+        municipio: CodigoMunicipio::new(texto_limpo(end_nac, "cMun")?)?,
+        cep: texto_limpo(end_nac, "CEP")?,
+        logradouro: texto_limpo(end, "xLgr")?,
+        numero: texto_limpo(end, "nro")?,
+        complemento: opcional(end, "xCpl"),
+        bairro: texto_limpo(end, "xBairro")?,
     }))
 }
 
@@ -1083,8 +1219,37 @@ fn ler_total_tributos(total: &Elemento) -> Result<TotalTributos, ErroNfse> {
         let valor = decimal_de("valores/trib/totTrib/pTotTribSN", &percentual.texto())?;
         return Ok(TotalTributos::PercentualSimplesNacional(valor));
     }
-    if total.primeiro_filho("vTotTrib").is_some() || total.primeiro_filho("pTotTrib").is_some() {
-        return Ok(TotalTributos::IndicadorZero);
+    if let Some(valor) = total.primeiro_filho("vTotTrib") {
+        return Ok(TotalTributos::Valor(TotalTributosValor {
+            federal: dinheiro_de(
+                "valores/trib/totTrib/vTotTrib/vTotTribFed",
+                &texto_limpo(valor, "vTotTribFed")?,
+            )?,
+            estadual: dinheiro_de(
+                "valores/trib/totTrib/vTotTrib/vTotTribEst",
+                &texto_limpo(valor, "vTotTribEst")?,
+            )?,
+            municipal: dinheiro_de(
+                "valores/trib/totTrib/vTotTrib/vTotTribMun",
+                &texto_limpo(valor, "vTotTribMun")?,
+            )?,
+        }));
+    }
+    if let Some(percentual) = total.primeiro_filho("pTotTrib") {
+        return Ok(TotalTributos::Percentual(TotalTributosPercentual {
+            federal: decimal_de(
+                "valores/trib/totTrib/pTotTrib/pTotTribFed",
+                &texto_limpo(percentual, "pTotTribFed")?,
+            )?,
+            estadual: decimal_de(
+                "valores/trib/totTrib/pTotTrib/pTotTribEst",
+                &texto_limpo(percentual, "pTotTribEst")?,
+            )?,
+            municipal: decimal_de(
+                "valores/trib/totTrib/pTotTrib/pTotTribMun",
+                &texto_limpo(percentual, "pTotTribMun")?,
+            )?,
+        }));
     }
     let indicador = inteiro::<u8>(
         "valores/trib/totTrib/indTotTrib",
@@ -1161,7 +1326,7 @@ fn validar_prestador(prestador: &Prestador) -> Result<(), ErroNfse> {
         exigir_texto("prest/xNome", nome, 1, 300)?;
     }
     if let Some(email) = &prestador.email {
-        exigir_texto("prest/email", email, 1, 80)?;
+        validar_email("prest/email", "E0148", email)?;
     }
     if prestador.regime.regime_apuracao.is_some()
         && prestador.regime.op_simples_nacional != OpSimplesNacional::MeEpp
@@ -1174,17 +1339,94 @@ fn validar_prestador(prestador: &Prestador) -> Result<(), ErroNfse> {
     Ok(())
 }
 
-fn validar_pessoa(campo: &'static str, pessoa: &Pessoa) -> Result<(), ErroNfse> {
+fn validar_pessoa(
+    campo: &'static str,
+    codigo_email: &'static str,
+    pessoa: &Pessoa,
+) -> Result<(), ErroNfse> {
     if let Some(im) = &pessoa.inscricao_municipal {
         exigir_texto("IM", im, 1, 15).map_err(|_| ErroNfse::campo(campo, "IM inválida"))?;
     }
     if let Some(nome) = &pessoa.nome {
         exigir_texto("xNome", nome, 1, 300)?;
     }
+    if let Some(endereco) = &pessoa.endereco {
+        validar_endereco(endereco)?;
+    }
     if let Some(email) = &pessoa.email {
-        exigir_texto("email", email, 1, 80)?;
+        validar_email("email", codigo_email, email)?;
     }
     Ok(())
+}
+
+fn validar_endereco(endereco: &EnderecoNacional) -> Result<(), ErroNfse> {
+    exigir_digitos("end/endNac/cMun", endereco.municipio.as_str(), 7)?;
+    exigir_digitos("end/endNac/CEP", &endereco.cep, 8)?;
+    exigir_texto("end/xLgr", &endereco.logradouro, 1, 255)?;
+    exigir_texto("end/nro", &endereco.numero, 1, 60)?;
+    if let Some(complemento) = &endereco.complemento {
+        exigir_texto("end/xCpl", complemento, 1, 156)?;
+    }
+    exigir_texto("end/xBairro", &endereco.bairro, 1, 60)?;
+    Ok(())
+}
+
+fn validar_email(campo: &'static str, codigo: &'static str, valor: &str) -> Result<(), ErroNfse> {
+    exigir_texto(campo, valor, 1, 80)?;
+    if email_valido(valor) {
+        return Ok(());
+    }
+    Err(ErroNfse::regra(
+        codigo,
+        campo,
+        format!("formato de e-mail inválido: {valor:?}"),
+    ))
+}
+
+fn email_valido(valor: &str) -> bool {
+    if valor.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, dominio)) = valor.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || dominio.is_empty() || dominio.contains('@') {
+        return false;
+    }
+    dominio.split('.').count() >= 2 && dominio.split('.').all(|rotulo| !rotulo.is_empty())
+}
+
+fn validar_total_tributos(
+    op_simples_nacional: OpSimplesNacional,
+    total_tributos: TotalTributos,
+) -> Result<(), ErroNfse> {
+    match (op_simples_nacional, total_tributos) {
+        (OpSimplesNacional::Mei, TotalTributos::PercentualSimplesNacional(_)) => {
+            Err(ErroNfse::regra(
+                "E0710",
+                "valores/trib/totTrib/pTotTribSN",
+                "pTotTribSN não é aceito para opSimpNac = 2 (MEI)",
+            ))
+        }
+        (OpSimplesNacional::MeEpp, TotalTributos::IndicadorZero) => Err(ErroNfse::regra(
+            "E0712",
+            "valores/trib/totTrib/indTotTrib",
+            "indTotTrib não é aceito para opSimpNac = 3 (ME/EPP)",
+        )),
+        (OpSimplesNacional::NaoOptante, TotalTributos::IndicadorZero) => Err(ErroNfse::regra(
+            "E0713",
+            "valores/trib/totTrib/indTotTrib",
+            "indTotTrib não é aceito para opSimpNac = 1 (não optante)",
+        )),
+        (OpSimplesNacional::NaoOptante, TotalTributos::PercentualSimplesNacional(_)) => {
+            Err(ErroNfse::regra(
+                "E0713",
+                "valores/trib/totTrib/pTotTribSN",
+                "pTotTribSN não é aceito para opSimpNac = 1 (não optante)",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validar_servico(servico: &Servico) -> Result<(), ErroNfse> {
@@ -1251,6 +1493,38 @@ fn validar_valores(valores: &Valores) -> Result<(), ErroNfse> {
         return Err(ErroNfse::campo(
             "valores/trib/totTrib/pTotTribSN",
             "percentual entre 0 e 99,99 com até 2 casas",
+        ));
+    }
+    match valores.total_tributos {
+        TotalTributos::Valor(valor) => {
+            validar_dinheiro("valores/trib/totTrib/vTotTrib/vTotTribFed", valor.federal)?;
+            validar_dinheiro("valores/trib/totTrib/vTotTrib/vTotTribEst", valor.estadual)?;
+            validar_dinheiro("valores/trib/totTrib/vTotTrib/vTotTribMun", valor.municipal)?;
+        }
+        TotalTributos::Percentual(percentual) => {
+            validar_percentual_aproximado(
+                "valores/trib/totTrib/pTotTrib/pTotTribFed",
+                percentual.federal,
+            )?;
+            validar_percentual_aproximado(
+                "valores/trib/totTrib/pTotTrib/pTotTribEst",
+                percentual.estadual,
+            )?;
+            validar_percentual_aproximado(
+                "valores/trib/totTrib/pTotTrib/pTotTribMun",
+                percentual.municipal,
+            )?;
+        }
+        TotalTributos::IndicadorZero | TotalTributos::PercentualSimplesNacional(_) => {}
+    }
+    Ok(())
+}
+
+fn validar_percentual_aproximado(campo: &'static str, valor: Decimal) -> Result<(), ErroNfse> {
+    if valor.is_sign_negative() || valor.scale() > 2 || valor > Decimal::new(99_999, 2) {
+        return Err(ErroNfse::campo(
+            campo,
+            "percentual entre 0 e 999,99 com até 2 casas",
         ));
     }
     Ok(())
@@ -1339,5 +1613,105 @@ pub(crate) fn formatar_decimal(valor: Decimal) -> String {
 impl fmt::Display for TipoEmitente {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.codigo())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dps_xml(op_simples_nacional: u8, total_tributos: &str) -> String {
+        format!(
+            r#"<DPS xmlns="{NS_NFSE}" versao="{VERSAO_LEIAUTE}"><infDPS Id="DPS355030810000000100013600001000000000000001"><tpAmb>2</tpAmb><dhEmi>2026-11-08T10:00:00-03:00</dhEmi><verAplic>carimbar-0.0.4</verAplic><serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet><tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi><prest><CNPJ>00000001000136</CNPJ><regTrib><opSimpNac>{op_simples_nacional}</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest><serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest><cServ><cTribNac>010101</cTribNac><xDescServ>Servico sintetico</xDescServ></cServ></serv><valores><vServPrest><vServ>10.00</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun><totTrib>{total_tributos}</totTrib></trib></valores></infDPS></DPS>"#
+        )
+    }
+
+    fn ler(op_simples_nacional: u8, total_tributos: &str) -> Result<Dps, ErroNfse> {
+        let xml = dps_xml(op_simples_nacional, total_tributos);
+        let documento = Documento::parse(xml.as_bytes()).expect("XML sintético");
+        Dps::ler(&documento)
+    }
+
+    #[test]
+    fn le_total_de_tributos_em_valor_e_em_percentual() {
+        let valor = ler(
+            1,
+            "<vTotTrib><vTotTribFed>1.00</vTotTribFed><vTotTribEst>0.50</vTotTribEst><vTotTribMun>0.25</vTotTribMun></vTotTrib>",
+        )
+        .expect("não optante com vTotTrib");
+        assert_eq!(
+            valor.valores.total_tributos,
+            TotalTributos::Valor(TotalTributosValor {
+                federal: "1.00".parse::<Dinheiro>().expect("federal"),
+                estadual: "0.50".parse::<Dinheiro>().expect("estadual"),
+                municipal: "0.25".parse::<Dinheiro>().expect("municipal"),
+            })
+        );
+
+        let percentual = ler(
+            1,
+            "<pTotTrib><pTotTribFed>1.50</pTotTribFed><pTotTribEst>0.50</pTotTribEst><pTotTribMun>0.25</pTotTribMun></pTotTrib>",
+        )
+        .expect("não optante com pTotTrib");
+        assert_eq!(
+            percentual.valores.total_tributos,
+            TotalTributos::Percentual(TotalTributosPercentual {
+                federal: Decimal::new(150, 2),
+                estadual: Decimal::new(50, 2),
+                municipal: Decimal::new(25, 2),
+            })
+        );
+    }
+
+    #[test]
+    fn le_total_de_tributos_do_simples_nacional() {
+        let indicador = ler(2, "<indTotTrib>0</indTotTrib>").expect("MEI com indTotTrib");
+        assert_eq!(
+            indicador.valores.total_tributos,
+            TotalTributos::IndicadorZero
+        );
+
+        let percentual = ler(3, "<pTotTribSN>1.50</pTotTribSN>").expect("ME/EPP com pTotTribSN");
+        assert_eq!(
+            percentual.valores.total_tributos,
+            TotalTributos::PercentualSimplesNacional(Decimal::new(150, 2))
+        );
+    }
+
+    #[test]
+    fn le_total_de_tributos_recusa_indicador_fora_do_dominio() {
+        let erro = ler(2, "<indTotTrib>9</indTotTrib>").expect_err("indicador inválido");
+        assert!(
+            erro.to_string().contains("indTotTrib"),
+            "mensagem sem o campo: {erro}"
+        );
+    }
+
+    #[test]
+    fn le_nao_optante_com_indicador_falha_com_e0713() {
+        let erro = ler(1, "<indTotTrib>0</indTotTrib>").expect_err("não optante com indTotTrib");
+        assert!(erro.to_string().contains("E0713"), "mensagem: {erro}");
+    }
+
+    #[test]
+    fn le_endereco_nacional_do_tomador() {
+        let xml = dps_xml(2, "<indTotTrib>0</indTotTrib>").replace(
+            "<serv>",
+            "<toma><CNPJ>00000001000136</CNPJ><xNome>Tomador</xNome><end><endNac><cMun>3550308</cMun><CEP>01001000</CEP></endNac><xLgr>Rua A</xLgr><nro>100</nro><xCpl>Sala 1</xCpl><xBairro>Centro</xBairro></end><email>tomador@exemplo.com.br</email></toma><serv>",
+        );
+        let documento = Documento::parse(xml.as_bytes()).expect("XML sintético");
+        let dps = Dps::ler(&documento).expect("DPS com endereço");
+        let tomador = dps.tomador.expect("tomador");
+        assert_eq!(
+            tomador.endereco,
+            Some(EnderecoNacional {
+                municipio: CodigoMunicipio::new("3550308").expect("município"),
+                cep: "01001000".to_owned(),
+                logradouro: "Rua A".to_owned(),
+                numero: "100".to_owned(),
+                complemento: Some("Sala 1".to_owned()),
+                bairro: "Centro".to_owned(),
+            })
+        );
     }
 }

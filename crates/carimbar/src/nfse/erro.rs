@@ -14,7 +14,8 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ErroNfse {
-    /// Campo de domínio inválido.
+    /// Campo de domínio inválido. Quando a falha corresponde a uma regra
+    /// oficial de validação, o detalhe começa pelo código do governo.
     #[error("{campo}: {detalhe}")]
     Campo {
         /// Campo validado.
@@ -78,6 +79,21 @@ impl ErroNfse {
         Self::Campo {
             campo,
             detalhe: detalhe.into(),
+        }
+    }
+
+    /// Falha de campo que corresponde a uma regra oficial de validação.
+    ///
+    /// O código do governo abre o detalhe para que a mensagem identifique a
+    /// regra sem depender de uma tabela externa.
+    pub(crate) fn regra(
+        codigo: &'static str,
+        campo: &'static str,
+        detalhe: impl Into<String>,
+    ) -> Self {
+        Self::Campo {
+            campo,
+            detalhe: format!("{codigo}: {}", detalhe.into()),
         }
     }
 

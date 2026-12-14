@@ -55,7 +55,7 @@ def dps_xml() -> str:
         f'<serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet><tpEmit>1</tpEmit>'
         f'<finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi>'
         f'<prest><CNPJ>{CNPJ}</CNPJ><xNome>Empresa Sintetica</xNome>'
-        f'<regTrib><opSimpNac>1</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest>'
+        f'<regTrib><opSimpNac>2</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest>'
         f'<serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest>'
         f'<cServ><cTribNac>010101</cTribNac>'
         f'<xDescServ>Servico sintetico de teste</xDescServ></cServ></serv>'
