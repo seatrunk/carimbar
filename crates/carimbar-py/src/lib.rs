@@ -9,7 +9,14 @@ use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
 use carimbar::diagnostico::{
     Diagnostico, RelatorioDiagnostico, UrlsSonda, resolver_certificado_diagnostico,
 };
+#[cfg(feature = "nfe-sha1")]
+use carimbar::endpoints::Uf;
 use carimbar::nfe::ErroNfe as ErroNfeModelo;
+#[cfg(feature = "nfe-sha1")]
+use carimbar::nfe::{
+    EventoCancelamento as EventoCancelamentoNfe, EventoCce as EventoCceNfe,
+    Inutilizacao as InutilizacaoNfe,
+};
 use carimbar::nfse::{ChaveNfse, ErroNfse, EventoCancelamento, Executor, MotivoCancelamento};
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{ChaveAcesso, Cnpj, Dinheiro, TpAmb};
@@ -1056,6 +1063,202 @@ impl EmissorPy {
     }
 
     #[cfg(feature = "nfe-sha1")]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (chave, protocolo, justificativa, seq_evento=1, confirmar_producao=false, n_seq_evento=None, dh_evento=None))]
+    fn cancelar_nfe(
+        &self,
+        py: Python<'_>,
+        chave: &str,
+        protocolo: &str,
+        justificativa: &str,
+        seq_evento: u8,
+        confirmar_producao: bool,
+        n_seq_evento: Option<u8>,
+        dh_evento: Option<String>,
+    ) -> PyResult<Py<PyDict>> {
+        let seq = n_seq_evento.unwrap_or(seq_evento);
+        let config = self.config.clone();
+        let chave = chave.to_owned();
+        let protocolo = protocolo.to_owned();
+        let justificativa = justificativa.to_owned();
+        let resultado = py
+            .detach(move || {
+                executar_com_config(&config, |emissor| {
+                    if emissor.ambiente().eh_producao() && !confirmar_producao {
+                        return Err(ErroEmissor::ProducaoBloqueada);
+                    }
+                    let chave = ChaveAcesso::parse(&chave)
+                        .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::from(erro)))?;
+                    let uf = Uf::from_codigo(chave.c_uf())
+                        .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::Endpoint(erro)))?;
+                    let ambiente = emissor.ambiente().tp_amb();
+                    let dh_evento = match dh_evento {
+                        Some(valor) => valor,
+                        None => bootstrap::agora_fiscal()
+                            .map(|horario| horario.to_string())
+                            .map_err(erro_bootstrap_emissor)?,
+                    };
+                    let evento = EventoCancelamentoNfe {
+                        ambiente,
+                        uf,
+                        cnpj: config.empresa,
+                        chave: chave.as_str().to_owned(),
+                        protocolo,
+                        dh_evento,
+                        justificativa,
+                        n_seq_evento: seq,
+                    };
+                    let preparada = emissor.preparar_cancelamento_nfe(&evento)?;
+                    emissor.confirmar_cancelamento_nfe(preparada.id())
+                })
+            })
+            .map_err(erro_py)?;
+        resultado_nfe(py, resultado)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (chave, correcao, seq_evento=1, confirmar_producao=false, n_seq_evento=None, dh_evento=None))]
+    fn cce_nfe(
+        &self,
+        py: Python<'_>,
+        chave: &str,
+        correcao: &str,
+        seq_evento: u8,
+        confirmar_producao: bool,
+        n_seq_evento: Option<u8>,
+        dh_evento: Option<String>,
+    ) -> PyResult<Py<PyDict>> {
+        let seq = n_seq_evento.unwrap_or(seq_evento);
+        let config = self.config.clone();
+        let chave = chave.to_owned();
+        let correcao = correcao.to_owned();
+        let resultado = py
+            .detach(move || {
+                executar_com_config(&config, |emissor| {
+                    if emissor.ambiente().eh_producao() && !confirmar_producao {
+                        return Err(ErroEmissor::ProducaoBloqueada);
+                    }
+                    let chave = ChaveAcesso::parse(&chave)
+                        .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::from(erro)))?;
+                    let uf = Uf::from_codigo(chave.c_uf())
+                        .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::Endpoint(erro)))?;
+                    let ambiente = emissor.ambiente().tp_amb();
+                    let dh_evento = match dh_evento {
+                        Some(valor) => valor,
+                        None => bootstrap::agora_fiscal()
+                            .map(|horario| horario.to_string())
+                            .map_err(erro_bootstrap_emissor)?,
+                    };
+                    let evento = EventoCceNfe {
+                        ambiente,
+                        uf,
+                        cnpj: config.empresa,
+                        chave: chave.as_str().to_owned(),
+                        dh_evento,
+                        correcao,
+                        n_seq_evento: seq,
+                    };
+                    let preparada = emissor.preparar_cce_nfe(&evento)?;
+                    emissor.confirmar_cce_nfe(preparada.id())
+                })
+            })
+            .map_err(erro_py)?;
+        resultado_nfe(py, resultado)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (chave, correcao, seq_evento=1, confirmar_producao=false, n_seq_evento=None, dh_evento=None))]
+    fn carta_correcao_nfe(
+        &self,
+        py: Python<'_>,
+        chave: &str,
+        correcao: &str,
+        seq_evento: u8,
+        confirmar_producao: bool,
+        n_seq_evento: Option<u8>,
+        dh_evento: Option<String>,
+    ) -> PyResult<Py<PyDict>> {
+        self.cce_nfe(
+            py,
+            chave,
+            correcao,
+            seq_evento,
+            confirmar_producao,
+            n_seq_evento,
+            dh_evento,
+        )
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    #[pyo3(signature = (uf, ano, serie, numero_inicial, numero_final, justificativa, confirmar_producao=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn inutilizar_nfe(
+        &self,
+        py: Python<'_>,
+        uf: &str,
+        ano: u8,
+        serie: u32,
+        numero_inicial: u64,
+        numero_final: u64,
+        justificativa: &str,
+        confirmar_producao: bool,
+    ) -> PyResult<Py<PyDict>> {
+        let config = self.config.clone();
+        let uf = uf.to_owned();
+        let justificativa = justificativa.to_owned();
+        let resultado = py
+            .detach(move || {
+                executar_com_config(&config, |emissor| {
+                    if emissor.ambiente().eh_producao() && !confirmar_producao {
+                        return Err(ErroEmissor::ProducaoBloqueada);
+                    }
+                    let uf = Uf::from_sigla(&uf)
+                        .or_else(|_| Uf::from_codigo(uf.trim()))
+                        .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::Endpoint(erro)))?;
+                    let ambiente = emissor.ambiente().tp_amb();
+                    let inutilizacao = InutilizacaoNfe {
+                        ambiente,
+                        uf,
+                        cnpj: config.empresa,
+                        ano,
+                        serie,
+                        numero_inicial,
+                        numero_final,
+                        justificativa,
+                    };
+                    let preparada = emissor.preparar_inutilizacao_nfe(&inutilizacao)?;
+                    emissor.confirmar_inutilizacao_nfe(preparada.id())
+                })
+            })
+            .map_err(erro_py)?;
+        resultado_nfe(py, resultado)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    #[pyo3(signature = (operacao, confirmar_producao=false))]
+    fn reconciliar_nfe(
+        &self,
+        py: Python<'_>,
+        operacao: i64,
+        confirmar_producao: bool,
+    ) -> PyResult<Py<PyDict>> {
+        let config = self.config.clone();
+        let resultado = py
+            .detach(move || {
+                executar_com_config(&config, |emissor| {
+                    if emissor.ambiente().eh_producao() && !confirmar_producao {
+                        return Err(ErroEmissor::ProducaoBloqueada);
+                    }
+                    emissor.reconciliar_nfe(operacao)
+                })
+            })
+            .map_err(erro_py)?;
+        resultado_nfe(py, resultado)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
     fn consultar_nfe(&self, py: Python<'_>, chave: &str) -> PyResult<Py<PyDict>> {
         let config = self.config.clone();
         let chave =
@@ -1224,6 +1427,21 @@ fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>
             dict.set_item("estado", "cancelada")?;
             dict.set_item("operacao", operacao)?;
             dict.set_item("protocolo", protocolo)?;
+            Ok(dict.unbind())
+        }
+        ResultadoNfe::EventoRegistrado {
+            operacao,
+            codigo,
+            motivo,
+            protocolo,
+            xml,
+        } => {
+            dict.set_item("estado", "autorizada")?;
+            dict.set_item("operacao", operacao)?;
+            dict.set_item("codigo", codigo)?;
+            dict.set_item("motivo", motivo)?;
+            dict.set_item("protocolo", protocolo)?;
+            dict.set_item("xml", xml)?;
             Ok(dict.unbind())
         }
     }

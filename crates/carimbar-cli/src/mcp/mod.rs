@@ -13,11 +13,20 @@ use base64::Engine;
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, Opcoes};
 use carimbar::diagnostico::{Diagnostico, UrlsSonda, resolver_certificado_diagnostico};
+#[cfg(feature = "nfe-sha1")]
+use carimbar::endpoints::Uf;
+#[cfg(feature = "nfe-sha1")]
+use carimbar::nfe::{
+    EventoCancelamento as EventoCancelamentoNfe, EventoCce as EventoCceNfe,
+    Inutilizacao as InutilizacaoNfe,
+};
 use carimbar::nfse::{
     Aliquota, ChaveNfse, ConsultaAliquotas, EventoCancelamento, InscricaoFederal,
     MotivoCancelamento, ParametrosConvenio,
 };
-use carimbar::types::{ChaveAcesso, Cnpj, TpAmb};
+#[cfg(feature = "nfe-sha1")]
+use carimbar::types::ChaveAcesso;
+use carimbar::types::{Cnpj, TpAmb};
 use carimbar::vault::SystemChaveiro;
 use carimbar::xml::Documento;
 use carimbar::{
@@ -144,7 +153,14 @@ impl Config {
 enum Payload {
     Emissao(String),
     EmissaoPedido(i64),
-    EmissaoNfe(String),
+    #[cfg(feature = "nfe-sha1")]
+    EmissaoNfe(i64),
+    #[cfg(feature = "nfe-sha1")]
+    CancelamentoNfe(i64),
+    #[cfg(feature = "nfe-sha1")]
+    CceNfe(i64),
+    #[cfg(feature = "nfe-sha1")]
+    InutilizacaoNfe(i64),
     Cancelamento(EventoCancelamento),
 }
 
@@ -260,10 +276,18 @@ impl ServidorCarimbar {
     /// Cria o servidor com a configuração informada.
     pub fn novo(config: Config) -> Self {
         let preparacoes = Arc::new(Preparacoes::novo(config.ttl_preparacao));
+        #[cfg(feature = "nfe-sha1")]
+        let tool_router = {
+            let mut router = Self::tool_router();
+            router.merge(Self::tool_router_nfe());
+            router
+        };
+        #[cfg(not(feature = "nfe-sha1"))]
+        let tool_router = Self::tool_router();
         Self {
             config: Arc::new(config),
             preparacoes,
-            tool_router: Self::tool_router(),
+            tool_router,
         }
     }
 
@@ -409,28 +433,79 @@ struct PerfilEmpresaReq {
     empresa: String,
 }
 
+#[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PrepararEmissaoNfeReq {
     empresa: String,
     nfe_xml: String,
 }
 
+#[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ConfirmarEmissaoNfeReq {
     token: String,
     confirmar_producao: Option<bool>,
 }
 
+#[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ConsultarNfeReq {
     empresa: String,
     chave: String,
 }
 
+#[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct GerarDanfeNfeReq {
     empresa: String,
     operacao: i64,
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ReconciliarNfeReq {
+    empresa: String,
+    operacao: i64,
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PrepararCancelamentoNfeReq {
+    empresa: String,
+    chave: String,
+    protocolo: String,
+    justificativa: String,
+    #[serde(default, alias = "n_seq_evento", alias = "sequencia")]
+    seq_evento: Option<u8>,
+    #[serde(default, alias = "dh_evento")]
+    dh_evento: Option<String>,
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PrepararCceNfeReq {
+    empresa: String,
+    chave: String,
+    #[serde(alias = "x_correcao")]
+    correcao: String,
+    #[serde(default, alias = "n_seq_evento", alias = "sequencia")]
+    seq_evento: Option<u8>,
+    #[serde(default, alias = "dh_evento")]
+    dh_evento: Option<String>,
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PrepararInutilizacaoNfeReq {
+    empresa: String,
+    uf: String,
+    ano: u8,
+    serie: u32,
+    #[serde(alias = "n_nf_ini", alias = "inicial")]
+    numero_inicial: u64,
+    #[serde(alias = "n_nf_fin", alias = "final")]
+    numero_final: u64,
+    justificativa: String,
 }
 
 #[tool_router]
@@ -863,7 +938,11 @@ impl ServidorCarimbar {
             }),
         })))
     }
+}
 
+#[cfg(feature = "nfe-sha1")]
+#[tool_router(router = tool_router_nfe)]
+impl ServidorCarimbar {
     /// Prepara uma NF-e sem enviar.
     #[tool(
         description = "Prepara uma NF-e modelo 55 e devolve um token de uso único. Não envia à Sefaz."
@@ -880,7 +959,7 @@ impl ServidorCarimbar {
         })?;
         let token = self
             .preparacoes
-            .inserir(empresa, ambiente, Payload::EmissaoNfe(nfe_xml));
+            .inserir(empresa, ambiente, Payload::EmissaoNfe(operacao));
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
@@ -895,82 +974,268 @@ impl ServidorCarimbar {
     #[tool(
         description = "Confirma a NF-e pelo token de preparação. O token é de uso único e expira."
     )]
-    #[allow(clippy::needless_return)]
     fn confirmar_emissao_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
     ) -> Result<Json<Value>, String> {
         let preparacao = self.preparacoes.conferir(&req.token)?;
-        let Payload::EmissaoNfe(nfe_xml) = preparacao.payload.clone() else {
+        let Payload::EmissaoNfe(operacao) = preparacao.payload.clone() else {
             return Err("token não é de emissão de NF-e".to_owned());
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
-        #[cfg(feature = "nfe-sha1")]
-        {
-            let resultado = self.com_emissor(preparacao.empresa, |emissor| {
-                let preparada = emissor.preparar_nfe_xml(&nfe_xml)?;
-                emissor.confirmar_nfe(preparada.id())
-            })?;
-            return Ok(Json(resultado_nfe(&resultado)));
-        }
-        #[cfg(not(feature = "nfe-sha1"))]
-        {
-            let _ = (preparacao, nfe_xml);
-            Err("NF-e requer a feature nfe-sha1".to_owned())
-        }
+        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
+            emissor.confirmar_nfe(operacao)
+        })?;
+        Ok(Json(resultado_nfe(&resultado)))
     }
 
     /// Gera o DANFE de uma NF-e autorizada.
     #[tool(description = "Gera o DANFE em PDF de uma NF-e autorizada e devolve o PDF em base64.")]
-    #[allow(clippy::needless_return)]
     fn gerar_danfe_nfe(
         &self,
         Parameters(req): Parameters<GerarDanfeNfeReq>,
     ) -> Result<Json<Value>, String> {
         let empresa = parse_empresa(&req.empresa)?;
-        #[cfg(feature = "nfe-sha1")]
-        {
-            let pdf = self.com_emissor(empresa, |emissor| emissor.gerar_danfe_nfe(req.operacao))?;
-            return Ok(Json(json!({
-                "operacao": req.operacao,
-                "pdf_base64": base64::engine::general_purpose::STANDARD.encode(pdf),
-            })));
-        }
-        #[cfg(not(feature = "nfe-sha1"))]
-        {
-            let _ = (empresa, req.operacao);
-            Err("NF-e requer a feature nfe-sha1".to_owned())
-        }
+        let pdf = self.com_emissor(empresa, |emissor| emissor.gerar_danfe_nfe(req.operacao))?;
+        Ok(Json(json!({
+            "operacao": req.operacao,
+            "pdf_base64": base64::engine::general_purpose::STANDARD.encode(pdf),
+        })))
     }
 
     /// Consulta uma NF-e pela chave.
     #[tool(description = "Consulta a situação de uma NF-e pela chave.")]
-    #[allow(clippy::needless_return)]
     fn consultar_nfe(
         &self,
         Parameters(req): Parameters<ConsultarNfeReq>,
     ) -> Result<Json<Value>, String> {
         let empresa = parse_empresa(&req.empresa)?;
         let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
-        #[cfg(feature = "nfe-sha1")]
-        {
-            let consulta = self.com_emissor(empresa, |emissor| emissor.consultar_nfe(&chave))?;
-            return Ok(Json(json!({
-                "chave": chave.as_str(),
-                "codigo": consulta.codigo,
-                "motivo": consulta.motivo,
-                "protocolo": consulta.protocolo.map(|p| p.numero),
-            })));
-        }
-        #[cfg(not(feature = "nfe-sha1"))]
-        {
-            let _ = (empresa, chave);
-            Err("NF-e requer a feature nfe-sha1".to_owned())
-        }
+        let consulta = self.com_emissor(empresa, |emissor| emissor.consultar_nfe(&chave))?;
+        Ok(Json(json!({
+            "chave": chave.as_str(),
+            "codigo": consulta.codigo,
+            "motivo": consulta.motivo,
+            "protocolo": consulta.protocolo.map(|p| p.numero),
+        })))
+    }
+
+    /// Prepara o cancelamento de uma NF-e sem enviar.
+    #[tool(
+        description = "Prepara o cancelamento de uma NF-e e devolve um token de uso único. Não envia à Sefaz."
+    )]
+    fn preparar_cancelamento_nfe(
+        &self,
+        Parameters(req): Parameters<PrepararCancelamentoNfeReq>,
+    ) -> Result<Json<Value>, String> {
+        let empresa = parse_empresa(&req.empresa)?;
+        let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
+        let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| erro.to_string())?;
+        let dh_evento = match req.dh_evento {
+            Some(valor) => valor,
+            None => bootstrap::agora_fiscal()
+                .map(|horario| horario.to_string())
+                .map_err(|erro| erro.to_string())?,
+        };
+        let seq = req.seq_evento.unwrap_or(1);
+        let protocolo = req.protocolo;
+        let justificativa = req.justificativa;
+        let chave_texto = chave.as_str().to_owned();
+        let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
+            let ambiente = emissor.ambiente().tp_amb();
+            let evento = EventoCancelamentoNfe {
+                ambiente,
+                uf,
+                cnpj: empresa,
+                chave: chave_texto,
+                protocolo,
+                dh_evento,
+                justificativa,
+                n_seq_evento: seq,
+            };
+            let preparada = emissor.preparar_cancelamento_nfe(&evento)?;
+            Ok((preparada.id(), ambiente))
+        })?;
+        let token = self
+            .preparacoes
+            .inserir(empresa, ambiente, Payload::CancelamentoNfe(operacao));
+        Ok(Json(json!({
+            "token": token,
+            "operacao": operacao,
+            "estado": "preparada",
+            "tipo": "cancelamento",
+            "chave": chave.as_str(),
+            "empresa": empresa.as_str(),
+            "ambiente": ambiente_texto(ambiente),
+            "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
+        })))
+    }
+
+    /// Confirma o cancelamento de NF-e preparado.
+    #[tool(
+        description = "Confirma o cancelamento de NF-e pelo token de preparação. O token é de uso único e expira."
+    )]
+    fn confirmar_cancelamento_nfe(
+        &self,
+        Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
+    ) -> Result<Json<Value>, String> {
+        let preparacao = self.preparacoes.conferir(&req.token)?;
+        let Payload::CancelamentoNfe(operacao) = preparacao.payload.clone() else {
+            return Err("token não é de cancelamento de NF-e".to_owned());
+        };
+        exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
+        let preparacao = self.preparacoes.retirar(&req.token)?;
+        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
+            emissor.confirmar_cancelamento_nfe(operacao)
+        })?;
+        Ok(Json(resultado_nfe(&resultado)))
+    }
+
+    /// Prepara a carta de correção da NF-e sem enviar.
+    #[tool(
+        description = "Prepara uma carta de correção de NF-e e devolve um token de uso único. Não envia à Sefaz."
+    )]
+    fn preparar_cce_nfe(
+        &self,
+        Parameters(req): Parameters<PrepararCceNfeReq>,
+    ) -> Result<Json<Value>, String> {
+        let empresa = parse_empresa(&req.empresa)?;
+        let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
+        let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| erro.to_string())?;
+        let dh_evento = match req.dh_evento {
+            Some(valor) => valor,
+            None => bootstrap::agora_fiscal()
+                .map(|horario| horario.to_string())
+                .map_err(|erro| erro.to_string())?,
+        };
+        let seq = req.seq_evento.unwrap_or(1);
+        let correcao = req.correcao;
+        let chave_texto = chave.as_str().to_owned();
+        let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
+            let ambiente = emissor.ambiente().tp_amb();
+            let evento = EventoCceNfe {
+                ambiente,
+                uf,
+                cnpj: empresa,
+                chave: chave_texto,
+                dh_evento,
+                correcao,
+                n_seq_evento: seq,
+            };
+            let preparada = emissor.preparar_cce_nfe(&evento)?;
+            Ok((preparada.id(), ambiente))
+        })?;
+        let token = self
+            .preparacoes
+            .inserir(empresa, ambiente, Payload::CceNfe(operacao));
+        Ok(Json(json!({
+            "token": token,
+            "operacao": operacao,
+            "estado": "preparada",
+            "tipo": "cce",
+            "chave": chave.as_str(),
+            "empresa": empresa.as_str(),
+            "ambiente": ambiente_texto(ambiente),
+            "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
+        })))
+    }
+
+    /// Confirma a carta de correção da NF-e preparada.
+    #[tool(
+        description = "Confirma a carta de correção de NF-e pelo token de preparação. O token é de uso único e expira."
+    )]
+    fn confirmar_cce_nfe(
+        &self,
+        Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
+    ) -> Result<Json<Value>, String> {
+        let preparacao = self.preparacoes.conferir(&req.token)?;
+        let Payload::CceNfe(operacao) = preparacao.payload.clone() else {
+            return Err("token não é de carta de correção de NF-e".to_owned());
+        };
+        exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
+        let preparacao = self.preparacoes.retirar(&req.token)?;
+        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
+            emissor.confirmar_cce_nfe(operacao)
+        })?;
+        Ok(Json(resultado_nfe(&resultado)))
+    }
+
+    /// Prepara a inutilização de NF-e sem enviar.
+    #[tool(
+        description = "Prepara a inutilização de numeração de NF-e e devolve um token de uso único. Não envia à Sefaz."
+    )]
+    fn preparar_inutilizacao_nfe(
+        &self,
+        Parameters(req): Parameters<PrepararInutilizacaoNfeReq>,
+    ) -> Result<Json<Value>, String> {
+        let empresa = parse_empresa(&req.empresa)?;
+        let uf = Uf::from_sigla(&req.uf)
+            .or_else(|_| Uf::from_codigo(req.uf.trim()))
+            .map_err(|erro| erro.to_string())?;
+        let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
+            let ambiente = emissor.ambiente().tp_amb();
+            let inutilizacao = InutilizacaoNfe {
+                ambiente,
+                uf,
+                cnpj: empresa,
+                ano: req.ano,
+                serie: req.serie,
+                numero_inicial: req.numero_inicial,
+                numero_final: req.numero_final,
+                justificativa: req.justificativa,
+            };
+            let preparada = emissor.preparar_inutilizacao_nfe(&inutilizacao)?;
+            Ok((preparada.id(), ambiente))
+        })?;
+        let token = self
+            .preparacoes
+            .inserir(empresa, ambiente, Payload::InutilizacaoNfe(operacao));
+        Ok(Json(json!({
+            "token": token,
+            "operacao": operacao,
+            "estado": "preparada",
+            "tipo": "inutilizacao",
+            "empresa": empresa.as_str(),
+            "ambiente": ambiente_texto(ambiente),
+            "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
+        })))
+    }
+
+    /// Confirma a inutilização de NF-e preparada.
+    #[tool(
+        description = "Confirma a inutilização de NF-e pelo token de preparação. O token é de uso único e expira."
+    )]
+    fn confirmar_inutilizacao_nfe(
+        &self,
+        Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
+    ) -> Result<Json<Value>, String> {
+        let preparacao = self.preparacoes.conferir(&req.token)?;
+        let Payload::InutilizacaoNfe(operacao) = preparacao.payload.clone() else {
+            return Err("token não é de inutilização de NF-e".to_owned());
+        };
+        exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
+        let preparacao = self.preparacoes.retirar(&req.token)?;
+        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
+            emissor.confirmar_inutilizacao_nfe(operacao)
+        })?;
+        Ok(Json(resultado_nfe(&resultado)))
+    }
+
+    /// Reconcilia uma operação de NF-e enviada ou desconhecida.
+    #[tool(
+        description = "Reconcilia uma operação de NF-e pelo identificador local, reenviando o XML assinado salvo quando necessário."
+    )]
+    fn reconciliar_nfe(
+        &self,
+        Parameters(req): Parameters<ReconciliarNfeReq>,
+    ) -> Result<Json<Value>, String> {
+        let empresa = parse_empresa(&req.empresa)?;
+        let resultado =
+            self.com_emissor(empresa, |emissor| emissor.reconciliar_nfe(req.operacao))?;
+        Ok(Json(resultado_nfe(&resultado)))
     }
 }
-
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ServidorCarimbar {
     fn get_info(&self) -> ServerConfig {
@@ -1130,6 +1395,20 @@ fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
             "estado": "cancelada",
             "operacao": operacao,
             "protocolo": protocolo,
+        }),
+        ResultadoNfe::EventoRegistrado {
+            operacao,
+            codigo,
+            motivo,
+            protocolo,
+            xml,
+        } => json!({
+            "estado": "autorizada",
+            "operacao": operacao,
+            "codigo": codigo,
+            "motivo": motivo,
+            "protocolo": protocolo,
+            "xml": xml,
         }),
     }
 }
@@ -1384,6 +1663,13 @@ mod tests {
                 .iter()
                 .any(|nome| nome.contains("perfil_empresa_configurar"))
         );
+        #[cfg(not(feature = "nfe-sha1"))]
+        assert!(
+            !nomes
+                .iter()
+                .any(|nome| nome.to_ascii_lowercase().contains("nfe")),
+            "{nomes:?}"
+        );
     }
 
     #[test]
@@ -1554,5 +1840,153 @@ mod tests_nfe {
             .expect("confirma NF-e");
         assert_eq!(resultado.0["estado"], "autorizada");
         assert_eq!(resultado.0["chave"], chave);
+    }
+
+    #[test]
+    fn prepara_confirma_eventos_nfe_em_duas_fases_sem_remontar_xml() {
+        let (config, dir) = cenario(
+            "nfe-eventos",
+            TpAmb::Homologacao,
+            Arc::new(carimbar::KillSwitchFixo(true)),
+        );
+        let chave =
+            carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000000112345678")
+                .expect("chave")
+                .as_str()
+                .to_owned();
+        let ret_evento = format!(
+            r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>135</cStat><xMotivo>Evento registrado</xMotivo><chNFe>{chave}</chNFe><tpEvento>110111</tpEvento><nProt>135260000000001</nProt></infEvento></retEvento></retEnvEvento>"#
+        );
+        let ret_inut = r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135260000000002</nProt></infInut></retInutNFe>"#;
+        let replay = json!({
+            "respostas": [
+                {"url_contem": "recepcaoevento", "status": 200, "corpo": ret_evento},
+                {"url_contem": "nfeinutilizacao4", "status": 200, "corpo": ret_inut}
+            ]
+        });
+        std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+        let servidor = ServidorCarimbar::novo(config);
+
+        let preparada = servidor
+            .preparar_cancelamento_nfe(Parameters(PrepararCancelamentoNfeReq {
+                empresa: CNPJ.to_owned(),
+                chave: chave.clone(),
+                protocolo: "135260000000001".to_owned(),
+                justificativa: "Cancelamento sintetico de teste".to_owned(),
+                seq_evento: Some(2),
+                dh_evento: Some("2026-11-09T10:00:00-03:00".to_owned()),
+            }))
+            .expect("prepara cancelamento");
+        let operacao = preparada.0["operacao"].as_i64().expect("operação");
+        let token = preparada.0["token"].as_str().expect("token").to_owned();
+        let antes = carimbar::Journal::abrir(dir.join("journal.db"))
+            .expect("journal")
+            .operacao(operacao)
+            .expect("operação preparada");
+        assert_eq!(antes.estado, carimbar::EstadoOperacao::Preparada);
+        let confirmada = servidor
+            .confirmar_cancelamento_nfe(Parameters(ConfirmarEmissaoNfeReq {
+                token: token.clone(),
+                confirmar_producao: None,
+            }))
+            .expect("confirma cancelamento");
+        assert_eq!(confirmada.0["operacao"].as_i64(), Some(operacao));
+        assert!(
+            servidor
+                .confirmar_cancelamento_nfe(Parameters(ConfirmarEmissaoNfeReq {
+                    token,
+                    confirmar_producao: None,
+                }))
+                .is_err()
+        );
+        let depois = carimbar::Journal::abrir(dir.join("journal.db"))
+            .expect("journal")
+            .operacao(operacao)
+            .expect("operação confirmada");
+        assert_eq!(depois.estado, carimbar::EstadoOperacao::Autorizada);
+        assert_eq!(antes.xml_preparado, depois.xml_preparado);
+        assert_eq!(antes.chave_operacao, depois.chave_operacao);
+        assert!(depois.xml_preparado.contains("<nSeqEvento>2</nSeqEvento>"));
+        assert!(
+            depois
+                .xml_enviado
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Signature")
+        );
+
+        let preparada = servidor
+            .preparar_cce_nfe(Parameters(PrepararCceNfeReq {
+                empresa: CNPJ.to_owned(),
+                chave: chave.clone(),
+                correcao: "Correcao sintetica de teste".to_owned(),
+                seq_evento: Some(4),
+                dh_evento: Some("2026-11-09T10:00:00-03:00".to_owned()),
+            }))
+            .expect("prepara CC-e");
+        let operacao_cce = preparada.0["operacao"].as_i64().expect("operação CC-e");
+        let token = preparada.0["token"].as_str().expect("token").to_owned();
+        let antes_cce = carimbar::Journal::abrir(dir.join("journal.db"))
+            .expect("journal")
+            .operacao(operacao_cce)
+            .expect("operação CC-e");
+        let confirmada = servidor
+            .confirmar_cce_nfe(Parameters(ConfirmarEmissaoNfeReq {
+                token,
+                confirmar_producao: None,
+            }))
+            .expect("confirma CC-e");
+        assert_eq!(confirmada.0["codigo"], 135);
+        let depois_cce = carimbar::Journal::abrir(dir.join("journal.db"))
+            .expect("journal")
+            .operacao(operacao_cce)
+            .expect("operação CC-e confirmada");
+        assert_eq!(depois_cce.estado, carimbar::EstadoOperacao::Autorizada);
+        assert_eq!(antes_cce.xml_preparado, depois_cce.xml_preparado);
+        assert_eq!(antes_cce.chave_operacao, depois_cce.chave_operacao);
+        assert!(
+            depois_cce
+                .xml_preparado
+                .contains("<nSeqEvento>4</nSeqEvento>")
+        );
+
+        let preparada = servidor
+            .preparar_inutilizacao_nfe(Parameters(PrepararInutilizacaoNfeReq {
+                empresa: CNPJ.to_owned(),
+                uf: "SP".to_owned(),
+                ano: 26,
+                serie: 1,
+                numero_inicial: 10,
+                numero_final: 12,
+                justificativa: "Inutilizacao sintetica de teste".to_owned(),
+            }))
+            .expect("prepara inutilização");
+        let operacao_inut = preparada.0["operacao"].as_i64().expect("operação inut");
+        let token = preparada.0["token"].as_str().expect("token").to_owned();
+        let antes_inut = carimbar::Journal::abrir(dir.join("journal.db"))
+            .expect("journal")
+            .operacao(operacao_inut)
+            .expect("operação inutilização");
+        let confirmada = servidor
+            .confirmar_inutilizacao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+                token,
+                confirmar_producao: None,
+            }))
+            .expect("confirma inutilização");
+        assert_eq!(confirmada.0["codigo"], 102);
+        let depois_inut = carimbar::Journal::abrir(dir.join("journal.db"))
+            .expect("journal")
+            .operacao(operacao_inut)
+            .expect("operação inutilização confirmada");
+        assert_eq!(depois_inut.estado, carimbar::EstadoOperacao::Autorizada);
+        assert_eq!(antes_inut.xml_preparado, depois_inut.xml_preparado);
+        assert_eq!(antes_inut.chave_operacao, depois_inut.chave_operacao);
+        assert!(
+            depois_inut
+                .xml_enviado
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Signature")
+        );
     }
 }

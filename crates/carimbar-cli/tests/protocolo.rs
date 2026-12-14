@@ -379,6 +379,28 @@ fn initialize_e_tools_list_respondem_em_stdout_limpo() {
     assert!(!nomes.iter().any(|nome| nome.contains("importar")));
     assert!(!nomes.iter().any(|nome| nome.contains("promover")));
     assert!(!nomes.iter().any(|nome| nome.contains("configurar")));
+    #[cfg(not(feature = "nfe-sha1"))]
+    assert!(
+        !nomes
+            .iter()
+            .any(|nome| nome.to_ascii_lowercase().contains("nfe")),
+        "{nomes:?}"
+    );
+    #[cfg(feature = "nfe-sha1")]
+    for esperado in [
+        "preparar_emissao_nfe",
+        "confirmar_emissao_nfe",
+        "gerar_danfe_nfe",
+        "consultar_nfe",
+        "preparar_cancelamento_nfe",
+        "confirmar_cancelamento_nfe",
+        "preparar_cce_nfe",
+        "confirmar_cce_nfe",
+        "preparar_inutilizacao_nfe",
+        "confirmar_inutilizacao_nfe",
+    ] {
+        assert!(nomes.contains(&esperado), "{esperado}: {nomes:?}");
+    }
     for ferramenta in ferramentas {
         assert!(ferramenta["inputSchema"].is_object(), "{ferramenta}");
     }

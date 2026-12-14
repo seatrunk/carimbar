@@ -277,6 +277,55 @@ def test_dps_invalida_falha(tmp_path, monkeypatch):
     assert preparada["operacao"] == 1
 
 
+def replay_evento_nfe(diretorio: Path, status: int = 200, cstat: int = 135) -> Path:
+    protocolo = "<nProt>135260000000001</nProt>" if cstat in (135, 136, 155) else ""
+    corpo = (
+        f'<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00">'
+        f'<idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo>'
+        f'<retEvento versao="1.00"><infEvento><cStat>{cstat}</cStat>'
+        f'<xMotivo>Motivo {cstat}</xMotivo><chNFe>{CHAVE_NFE}</chNFe>'
+        f'<tpEvento>110111</tpEvento>{protocolo}</infEvento></retEvento></retEnvEvento>'
+    )
+    caminho = diretorio / "replay-evento-nfe.json"
+    caminho.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {
+                        "url_contem": "recepcaoevento",
+                        "status": status,
+                        "corpo": corpo,
+                    }
+                ]
+            }
+        )
+    )
+    return caminho
+
+
+def replay_inutilizacao_nfe(diretorio: Path) -> Path:
+    corpo = (
+        '<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut>'
+        '<cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo>'
+        '<nProt>135260000000002</nProt></infInut></retInutNFe>'
+    )
+    caminho = diretorio / "replay-inut-nfe.json"
+    caminho.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {
+                        "url_contem": "nfeinutilizacao4",
+                        "status": 200,
+                        "corpo": corpo,
+                    }
+                ]
+            }
+        )
+    )
+    return caminho
+
+
 def test_nfe_com_replay_gera_danfe(tmp_path, monkeypatch):
     criar_cofre(tmp_path, monkeypatch)
     emissor = carimbar.Emissor.com_replay(
@@ -291,6 +340,67 @@ def test_nfe_com_replay_gera_danfe(tmp_path, monkeypatch):
     assert resultado["chave"] == CHAVE_NFE
     pdf = emissor.gerar_danfe_nfe(resultado["operacao"])
     assert pdf.startswith(b"%PDF")
+
+
+def test_nfe_eventos_e_inutilizacao_com_replay(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_evento_nfe(tmp_path)),
+    )
+    cancelamento = emissor.cancelar_nfe(
+        CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste"
+    )
+    assert cancelamento["estado"] == "cancelada"
+    assert (
+        emissor.estado_operacao(cancelamento["operacao"])["estado"]
+        == "autorizada"
+    )
+    cce = emissor.cce_nfe(CHAVE_NFE, "Correcao sintetica de teste", seq_evento=3)
+    assert cce["estado"] == "autorizada"
+    assert cce["codigo"] == 135
+    assert emissor.estado_operacao(cce["operacao"])["estado"] == "autorizada"
+
+    emissor_inut = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_inutilizacao_nfe(tmp_path)),
+    )
+    inutilizacao = emissor_inut.inutilizar_nfe(
+        "SP", 26, 1, 10, 12, "Inutilizacao sintetica de teste"
+    )
+    assert inutilizacao["estado"] == "autorizada"
+    assert inutilizacao["codigo"] == 102
+    assert (
+        emissor_inut.estado_operacao(inutilizacao["operacao"])["estado"]
+        == "autorizada"
+    )
+
+
+def test_nfe_reconciliacao_com_replay(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
+    caminho = replay_evento_nfe(tmp_path, status=500, cstat=135)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(caminho),
+    )
+    with pytest.raises(carimbar.ErroTransporteCarimbar):
+        emissor.cancelar_nfe(
+            CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste"
+        )
+    assert emissor.estado_operacao(1)["estado"] == "desconhecida"
+    replay_evento_nfe(tmp_path, status=200, cstat=573)
+    resultado = emissor.reconciliar_nfe(1)
+    assert resultado["operacao"] == 1
+    assert emissor.estado_operacao(1)["estado"] == "autorizada"
 
 
 def test_certificado_ambiguo_falha(tmp_path, monkeypatch):

@@ -660,6 +660,157 @@ fn fluxo_nfe_simulado_pela_cli() {
     assert!(dir.join("autorizada.xml").exists());
 }
 
+#[cfg(not(feature = "nfe-sha1"))]
+#[test]
+fn help_sem_nfe_sha1_nao_expoe_comandos_nfe() {
+    let dir = diretorio("help-sem-nfe");
+    let ajuda = rodar(&mut comando(&dir, &["--help"]));
+    assert!(ajuda.status.success());
+    let texto = String::from_utf8_lossy(&ajuda.stdout);
+    for comando_nfe in [
+        "emitir-nfe",
+        "danfe-nfe",
+        "consultar-nfe",
+        "cancelar-nfe",
+        "cce-nfe",
+        "inutilizar-nfe",
+        "reconciliar-nfe",
+    ] {
+        assert!(
+            !texto.contains(comando_nfe),
+            "{comando_nfe} não deveria aparecer sem nfe-sha1: {texto}"
+        );
+    }
+    assert!(!texto.to_ascii_lowercase().contains("nfe"), "{texto}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn comandos_de_eventos_nfe_pela_cli() {
+    let dir = diretorio("nfe-eventos");
+    preparar_empresa(&dir);
+    let chave = carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000000112345678")
+        .expect("chave")
+        .as_str()
+        .to_owned();
+    let ret_evento = format!(
+        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>135</cStat><xMotivo>Evento registrado</xMotivo><chNFe>{chave}</chNFe><tpEvento>110111</tpEvento><nProt>135260000000001</nProt></infEvento></retEvento></retEnvEvento>"#
+    );
+    let ret_inut = r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135260000000002</nProt></infInut></retInutNFe>"#;
+    let replay = json!({
+        "respostas": [
+            {"url_contem": "recepcaoevento", "status": 200, "corpo": ret_evento},
+            {"url_contem": "nfeinutilizacao4", "status": 200, "corpo": ret_inut}
+        ]
+    });
+    std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "cancelar-nfe",
+            "--chave",
+            &chave,
+            "--protocolo",
+            "135260000000001",
+            "--justificativa",
+            "Cancelamento sintetico de teste",
+            "--seq-evento",
+            "2",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "cancelar-nfe: stderr={} stdout={}",
+        String::from_utf8_lossy(&saida.stderr),
+        String::from_utf8_lossy(&saida.stdout)
+    );
+    let cancelamento: serde_json::Value =
+        serde_json::from_slice(&saida.stdout).expect("JSON cancelamento");
+    assert_eq!(cancelamento["estado"], "autorizada");
+    let operacao_cancelamento = cancelamento["operacao"].as_i64().expect("op cancelamento");
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "cce-nfe",
+            "--chave",
+            &chave,
+            "--correcao",
+            "Correcao sintetica de teste",
+            "--seq-evento",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "cce-nfe: stderr={} stdout={}",
+        String::from_utf8_lossy(&saida.stderr),
+        String::from_utf8_lossy(&saida.stdout)
+    );
+    let cce: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON CC-e");
+    assert_eq!(cce["estado"], "autorizada");
+    assert_eq!(cce["codigo"], 135);
+    let operacao_cce = cce["operacao"].as_i64().expect("op CC-e");
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "inutilizar-nfe",
+            "--uf",
+            "SP",
+            "--ano",
+            "26",
+            "--serie",
+            "1",
+            "--numero-inicial",
+            "10",
+            "--numero-final",
+            "12",
+            "--justificativa",
+            "Inutilizacao sintetica de teste",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "inutilizar-nfe: stderr={} stdout={}",
+        String::from_utf8_lossy(&saida.stderr),
+        String::from_utf8_lossy(&saida.stdout)
+    );
+    let inut: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON inutilizacao");
+    assert_eq!(inut["estado"], "autorizada");
+    assert_eq!(inut["codigo"], 102);
+    let operacao_inut = inut["operacao"].as_i64().expect("op inutilizacao");
+
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    for (operacao, tipo) in [
+        (operacao_cancelamento, carimbar::TipoOperacao::CancelarNfe),
+        (operacao_cce, carimbar::TipoOperacao::CceNfe),
+        (operacao_inut, carimbar::TipoOperacao::InutilizarNfe),
+    ] {
+        let persistida = journal.operacao(operacao).expect("operação");
+        assert_eq!(persistida.tipo, tipo);
+        assert_eq!(persistida.estado, carimbar::EstadoOperacao::Autorizada);
+        assert_eq!(persistida.empresa, empresa);
+    }
+}
+
 #[test]
 fn init_cli_usa_diretorio_padrao_chaveiro_em_memoria_e_e_idempotente() {
     let dir = diretorio("init-memoria");

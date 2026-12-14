@@ -22,7 +22,11 @@ use crate::endpoints::Uf;
 use crate::erro::ErroEmissor;
 use crate::journal::{EstadoOperacao, Journal, Operacao, TipoOperacao, hash_conteudo};
 #[cfg(feature = "nfe-sha1")]
-use crate::nfe::{ClienteNfe, Contingencia, Denegacao, ResultadoAutorizacao};
+use crate::nfe::{
+    ClienteNfe, Contingencia, Denegacao, ErroNfe, EventoCancelamento as EventoCancelamentoNfe,
+    EventoCce as EventoCceNfe, Inutilizacao as InutilizacaoNfe, ResultadoAutorizacao,
+    ResultadoEvento as ResultadoEventoNfe, ResultadoInutilizacao as ResultadoInutilizacaoNfe,
+};
 use crate::nfse::{
     CacheParametros, ChaveNfse, ClienteAdn, ClienteParametros, ClienteSefin, Dps, ErroFiscal,
     EventoCancelamento, Executor, IdDps, LoteDistribuicao, NumeroDps, ParametrosConvenio,
@@ -215,6 +219,19 @@ pub enum ResultadoNfe {
         operacao: i64,
         /// Protocolo.
         protocolo: Option<String>,
+    },
+    /// Evento de NF-e registrado pela SEFAZ.
+    EventoRegistrado {
+        /// Operação local.
+        operacao: i64,
+        /// Código de retorno do evento ou da inutilização.
+        codigo: u16,
+        /// Motivo correspondente ao código.
+        motivo: String,
+        /// Protocolo, quando houver.
+        protocolo: Option<String>,
+        /// XML de retorno recebido.
+        xml: String,
     },
 }
 
@@ -1136,6 +1153,12 @@ impl<'a> Emissor<'a> {
     #[cfg(feature = "nfe-sha1")]
     pub fn confirmar_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
+        if matches!(
+            operacao.tipo,
+            TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+        ) {
+            return self.confirmar_evento_nfe_operacao(id);
+        }
         self.conferir_operacao(&operacao, TipoOperacao::EmitirNfe)?;
         match operacao.estado {
             EstadoOperacao::Autorizada => return self.resultado_autorizada_nfe(&operacao),
@@ -1296,6 +1319,534 @@ impl<'a> Emissor<'a> {
         }
     }
 
+    /// Prepara o cancelamento de uma NF-e.
+    ///
+    /// Valida os campos e o kill switch antes de persistir a operação no
+    /// estado `preparada`, sem assinar nem enviar.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn preparar_cancelamento_nfe(
+        &mut self,
+        evento: &EventoCancelamentoNfe,
+    ) -> Result<OperacaoPreparada, ErroEmissor> {
+        let ambiente = self.ambiente().tp_amb();
+        if evento.ambiente != ambiente {
+            return Err(ErroEmissor::Divergencia {
+                campo: "evento.tpAmb",
+            });
+        }
+        if evento.cnpj != self.empresa {
+            return Err(ErroEmissor::Divergencia {
+                campo: "evento.CNPJ",
+            });
+        }
+        self.exigir_producao_permitida()?;
+        evento.validar().map_err(ErroEmissor::Nfe)?;
+        let xml = evento.para_xml()?;
+        let chave = evento.chave_operacao();
+        let hash = hash_conteudo(&xml);
+        let (operacao, nova) = self.journal.criar(
+            &self.empresa,
+            ambiente,
+            TipoOperacao::CancelarNfe,
+            &chave,
+            &hash,
+            &xml,
+        )?;
+        Ok(OperacaoPreparada { operacao, nova })
+    }
+
+    /// Prepara uma carta de correção eletrônica da NF-e.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn preparar_cce_nfe(
+        &mut self,
+        evento: &EventoCceNfe,
+    ) -> Result<OperacaoPreparada, ErroEmissor> {
+        let ambiente = self.ambiente().tp_amb();
+        if evento.ambiente != ambiente {
+            return Err(ErroEmissor::Divergencia {
+                campo: "evento.tpAmb",
+            });
+        }
+        if evento.cnpj != self.empresa {
+            return Err(ErroEmissor::Divergencia {
+                campo: "evento.CNPJ",
+            });
+        }
+        self.exigir_producao_permitida()?;
+        evento.validar().map_err(ErroEmissor::Nfe)?;
+        let xml = evento.para_xml()?;
+        let chave = evento.chave_operacao();
+        let hash = hash_conteudo(&xml);
+        let (operacao, nova) = self.journal.criar(
+            &self.empresa,
+            ambiente,
+            TipoOperacao::CceNfe,
+            &chave,
+            &hash,
+            &xml,
+        )?;
+        Ok(OperacaoPreparada { operacao, nova })
+    }
+
+    /// Prepara uma carta de correção eletrônica da NF-e.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn preparar_carta_correcao_nfe(
+        &mut self,
+        evento: &EventoCceNfe,
+    ) -> Result<OperacaoPreparada, ErroEmissor> {
+        self.preparar_cce_nfe(evento)
+    }
+
+    /// Prepara a inutilização de uma faixa de numeração da NF-e.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn preparar_inutilizacao_nfe(
+        &mut self,
+        inutilizacao: &InutilizacaoNfe,
+    ) -> Result<OperacaoPreparada, ErroEmissor> {
+        let ambiente = self.ambiente().tp_amb();
+        if inutilizacao.ambiente != ambiente {
+            return Err(ErroEmissor::Divergencia {
+                campo: "inutilizacao.tpAmb",
+            });
+        }
+        if inutilizacao.cnpj != self.empresa {
+            return Err(ErroEmissor::Divergencia {
+                campo: "inutilizacao.CNPJ",
+            });
+        }
+        self.exigir_producao_permitida()?;
+        inutilizacao.validar().map_err(ErroEmissor::Nfe)?;
+        let xml = inutilizacao.para_xml()?;
+        let chave = inutilizacao.chave_operacao();
+        let hash = hash_conteudo(&xml);
+        let (operacao, nova) = self.journal.criar(
+            &self.empresa,
+            ambiente,
+            TipoOperacao::InutilizarNfe,
+            &chave,
+            &hash,
+            &xml,
+        )?;
+        Ok(OperacaoPreparada { operacao, nova })
+    }
+
+    /// Confirma o cancelamento de NF-e preparado, assinando e enviando uma vez.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn confirmar_cancelamento_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        self.conferir_operacao(&operacao, TipoOperacao::CancelarNfe)?;
+        self.confirmar_evento_nfe_operacao(id)
+    }
+
+    /// Confirma a carta de correção preparada, assinando e enviando uma vez.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn confirmar_cce_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        self.conferir_operacao(&operacao, TipoOperacao::CceNfe)?;
+        self.confirmar_evento_nfe_operacao(id)
+    }
+
+    /// Confirma a carta de correção preparada, assinando e enviando uma vez.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn confirmar_carta_correcao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        self.confirmar_cce_nfe(id)
+    }
+
+    /// Confirma a inutilização preparada, assinando e enviando uma vez.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn confirmar_inutilizacao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        self.conferir_operacao(&operacao, TipoOperacao::InutilizarNfe)?;
+        self.confirmar_evento_nfe_operacao(id)
+    }
+
+    /// Confirma qualquer operação de evento de NF-e preparada.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn confirmar_evento_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        self.confirmar_evento_nfe_operacao(id)
+    }
+
+    /// Executa o cancelamento de NF-e: prepara e confirma.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn executar_cancelamento_nfe(
+        &mut self,
+        evento: &EventoCancelamentoNfe,
+    ) -> Result<ResultadoNfe, ErroEmissor> {
+        let preparada = self.preparar_cancelamento_nfe(evento)?;
+        self.confirmar_cancelamento_nfe(preparada.id())
+    }
+
+    /// Executa a carta de correção da NF-e: prepara e confirma.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn executar_cce_nfe(&mut self, evento: &EventoCceNfe) -> Result<ResultadoNfe, ErroEmissor> {
+        let preparada = self.preparar_cce_nfe(evento)?;
+        self.confirmar_cce_nfe(preparada.id())
+    }
+
+    /// Executa a inutilização da NF-e: prepara e confirma.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn executar_inutilizacao_nfe(
+        &mut self,
+        inutilizacao: &InutilizacaoNfe,
+    ) -> Result<ResultadoNfe, ErroEmissor> {
+        let preparada = self.preparar_inutilizacao_nfe(inutilizacao)?;
+        self.confirmar_inutilizacao_nfe(preparada.id())
+    }
+
+    /// Reconcilia o cancelamento de NF-e reenviando o XML assinado salvo.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn reconciliar_cancelamento_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        self.conferir_operacao(&operacao, TipoOperacao::CancelarNfe)?;
+        self.reconciliar_evento_nfe_operacao(id)
+    }
+
+    /// Reconcilia a carta de correção reenviando o XML assinado salvo.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn reconciliar_cce_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        self.conferir_operacao(&operacao, TipoOperacao::CceNfe)?;
+        self.reconciliar_evento_nfe_operacao(id)
+    }
+
+    /// Reconcilia a carta de correção reenviando o XML assinado salvo.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn reconciliar_carta_correcao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        self.reconciliar_cce_nfe(id)
+    }
+
+    /// Reconcilia a inutilização reenviando o XML assinado salvo.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn reconciliar_inutilizacao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        self.conferir_operacao(&operacao, TipoOperacao::InutilizarNfe)?;
+        self.reconciliar_evento_nfe_operacao(id)
+    }
+
+    /// Reconcilia qualquer operação de evento de NF-e enviada ou desconhecida.
+    #[cfg(feature = "nfe-sha1")]
+    pub fn reconciliar_evento_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        self.reconciliar_evento_nfe_operacao(id)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn confirmar_evento_nfe_operacao(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        self.conferir_operacao_evento_nfe(&operacao)?;
+        match operacao.estado {
+            EstadoOperacao::Autorizada => return self.resultado_evento_nfe(&operacao),
+            EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada_evento_nfe(&operacao)),
+            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
+                return self.reconciliar_evento_nfe_operacao(id);
+            }
+            EstadoOperacao::Preparada
+            | EstadoOperacao::FalhaAntesDoEnvio
+            | EstadoOperacao::NaoEncontrada => {}
+            EstadoOperacao::Cancelada | EstadoOperacao::Denegada => {
+                return Err(ErroEmissor::EstadoInvalido {
+                    id,
+                    estado: operacao.estado.as_str(),
+                    acao: "confirmar evento de NF-e",
+                });
+            }
+        }
+        self.exigir_producao_permitida()?;
+        let certificado = self.certificado_atual()?;
+        let xml_enviado = self.assinar_evento_nfe(&operacao, &certificado)?;
+        if !self.journal.reivindicar_envio(id, &xml_enviado)? {
+            let atual = self.journal.operacao(id)?;
+            return match atual.estado {
+                EstadoOperacao::Autorizada => self.resultado_evento_nfe(&atual),
+                EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada_evento_nfe(&atual)),
+                _ => Err(ErroEmissor::EmAndamento(id)),
+            };
+        }
+        let uf = uf_do_evento_nfe(&operacao.xml_preparado)?;
+        let cliente = ClienteNfe::novo(operacao.ambiente, uf, Contingencia::Normal, self.executor);
+        self.enviar_evento_nfe_operacao(id, &operacao, &cliente, &xml_enviado, false)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn reconciliar_evento_nfe_operacao(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        self.conferir_operacao_evento_nfe(&operacao)?;
+        if !matches!(
+            operacao.estado,
+            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida
+        ) {
+            return Err(ErroEmissor::EstadoInvalido {
+                id,
+                estado: operacao.estado.as_str(),
+                acao: "reconciliar evento de NF-e",
+            });
+        }
+        self.exigir_producao_permitida()?;
+        let xml_enviado = operacao
+            .xml_enviado
+            .clone()
+            .ok_or_else(|| ErroEmissor::Journal("operação sem XML assinado enviado".to_owned()))?;
+        let uf = uf_do_evento_nfe(&operacao.xml_preparado)?;
+        let cliente = ClienteNfe::novo(operacao.ambiente, uf, Contingencia::Normal, self.executor);
+        self.enviar_evento_nfe_operacao(id, &operacao, &cliente, &xml_enviado, true)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn conferir_operacao_evento_nfe(&self, operacao: &Operacao) -> Result<(), ErroEmissor> {
+        if operacao.empresa != self.empresa
+            || operacao.ambiente != self.ambiente().tp_amb()
+            || !matches!(
+                operacao.tipo,
+                TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+            )
+        {
+            return Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn assinar_evento_nfe(
+        &self,
+        operacao: &Operacao,
+        certificado: &CertificadoA1,
+    ) -> Result<String, ErroEmissor> {
+        let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
+        let raiz = documento.raiz().nome().local();
+        let assinado = if documento.caminhos_por_local("Signature").is_empty() {
+            crate::dsig::assinar_com_perfil(
+                &documento,
+                &operacao.chave_operacao,
+                certificado,
+                crate::dsig::PerfilAssinatura::NfeSha1,
+            )?
+            .to_xml()?
+        } else {
+            let verificacao = crate::dsig::verificar_com_perfil(
+                &documento,
+                crate::dsig::PerfilAssinatura::NfeSha1,
+            )?;
+            if verificacao.certificado_der() != certificado.certificado_der() {
+                return Err(ErroEmissor::CertificadoDeOutraEmpresa);
+            }
+            operacao.xml_preparado.clone()
+        };
+        if matches!(
+            operacao.tipo,
+            TipoOperacao::CancelarNfe | TipoOperacao::CceNfe
+        ) && raiz != "envEvento"
+        {
+            return Ok(crate::nfe::envelopar_evento(&assinado)?);
+        }
+        Ok(assinado)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn enviar_evento_nfe_operacao(
+        &mut self,
+        id: i64,
+        operacao: &Operacao,
+        cliente: &ClienteNfe<'_>,
+        xml_enviado: &str,
+        reconciliacao: bool,
+    ) -> Result<ResultadoNfe, ErroEmissor> {
+        if operacao.tipo == TipoOperacao::InutilizarNfe {
+            return match cliente.enviar_inutilizacao(xml_enviado) {
+                Ok(ResultadoInutilizacaoNfe::Homologada {
+                    codigo,
+                    motivo,
+                    protocolo,
+                    xml,
+                }) => {
+                    self.journal.marcar_autorizada(
+                        id,
+                        &operacao.chave_operacao,
+                        &xml,
+                        protocolo.as_deref(),
+                    )?;
+                    Ok(ResultadoNfe::EventoRegistrado {
+                        operacao: id,
+                        codigo,
+                        motivo,
+                        protocolo,
+                        xml,
+                    })
+                }
+                Ok(ResultadoInutilizacaoNfe::Rejeitada {
+                    codigo,
+                    motivo,
+                    xml,
+                }) => {
+                    if reconciliacao && codigo == 563 {
+                        let protocolo = Some(String::new());
+                        self.journal.marcar_autorizada(
+                            id,
+                            &operacao.chave_operacao,
+                            &xml,
+                            protocolo.as_deref(),
+                        )?;
+                        return Ok(ResultadoNfe::EventoRegistrado {
+                            operacao: id,
+                            codigo,
+                            motivo,
+                            protocolo,
+                            xml,
+                        });
+                    }
+                    let detalhe = format!("{codigo}: {motivo}");
+                    self.journal.marcar_rejeitada(id, &detalhe)?;
+                    Ok(ResultadoNfe::Rejeitada {
+                        operacao: id,
+                        codigo: codigo.to_string(),
+                        motivo,
+                    })
+                }
+                Err(erro) => self.tratar_erro_evento_nfe(id, erro, reconciliacao),
+            };
+        }
+        match cliente.enviar_evento(xml_enviado) {
+            Ok(ResultadoEventoNfe::Registrado { codigo, xml }) => {
+                let protocolo = protocolo_do_evento_nfe(&xml);
+                self.marcar_evento_autorizado_nfe(id, operacao, &xml, protocolo.as_deref())?;
+                if operacao.tipo == TipoOperacao::CancelarNfe {
+                    self.cancelar_emissao_local_nfe(operacao)?;
+                    return Ok(ResultadoNfe::Cancelada {
+                        operacao: id,
+                        protocolo,
+                    });
+                }
+                let motivo = motivo_do_evento_nfe(&xml).unwrap_or_default();
+                Ok(ResultadoNfe::EventoRegistrado {
+                    operacao: id,
+                    codigo,
+                    motivo,
+                    protocolo,
+                    xml,
+                })
+            }
+            Ok(ResultadoEventoNfe::Rejeitado {
+                codigo,
+                motivo,
+                xml,
+            }) => {
+                if reconciliacao && codigo == 573 {
+                    let protocolo = Some(String::new());
+                    self.marcar_evento_autorizado_nfe(id, operacao, &xml, protocolo.as_deref())?;
+                    if operacao.tipo == TipoOperacao::CancelarNfe {
+                        self.cancelar_emissao_local_nfe(operacao)?;
+                        return Ok(ResultadoNfe::Cancelada {
+                            operacao: id,
+                            protocolo,
+                        });
+                    }
+                    return Ok(ResultadoNfe::EventoRegistrado {
+                        operacao: id,
+                        codigo,
+                        motivo,
+                        protocolo,
+                        xml,
+                    });
+                }
+                let detalhe = format!("{codigo}: {motivo}");
+                self.journal.marcar_rejeitada(id, &detalhe)?;
+                Ok(ResultadoNfe::Rejeitada {
+                    operacao: id,
+                    codigo: codigo.to_string(),
+                    motivo,
+                })
+            }
+            Err(erro) => self.tratar_erro_evento_nfe(id, erro, reconciliacao),
+        }
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn marcar_evento_autorizado_nfe(
+        &mut self,
+        id: i64,
+        operacao: &Operacao,
+        xml: &str,
+        protocolo: Option<&str>,
+    ) -> Result<(), ErroEmissor> {
+        self.journal
+            .marcar_autorizada(id, &operacao.chave_operacao, xml, protocolo)
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn cancelar_emissao_local_nfe(&mut self, operacao: &Operacao) -> Result<(), ErroEmissor> {
+        if let Some(chave) = chave_do_evento_nfe(&operacao.xml_preparado) {
+            self.journal
+                .cancelar_emissao_nfe(&self.empresa, operacao.ambiente, &chave)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn tratar_erro_evento_nfe(
+        &mut self,
+        id: i64,
+        erro: ErroNfe,
+        reconciliacao: bool,
+    ) -> Result<ResultadoNfe, ErroEmissor> {
+        match erro {
+            ErroNfe::AntesDoEnvio(erro) if !reconciliacao => {
+                let detalhe = erro.to_string();
+                self.journal.marcar_falha_antes_envio(id, &detalhe)?;
+                Err(ErroEmissor::Nfe(ErroNfe::AntesDoEnvio(erro)))
+            }
+            erro => {
+                let detalhe = erro.to_string();
+                self.journal.marcar_desconhecida(id, &detalhe)?;
+                match erro {
+                    ErroNfe::ResultadoDesconhecido(_) | ErroNfe::Resposta(_) => {
+                        Ok(ResultadoNfe::Desconhecida {
+                            operacao: id,
+                            detalhe,
+                        })
+                    }
+                    outro => Err(ErroEmissor::Nfe(outro)),
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn resultado_evento_nfe(&self, operacao: &Operacao) -> Result<ResultadoNfe, ErroEmissor> {
+        match operacao.tipo {
+            TipoOperacao::CancelarNfe => Ok(ResultadoNfe::Cancelada {
+                operacao: operacao.id,
+                protocolo: operacao.protocolo.clone(),
+            }),
+            TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe => {
+                let xml = operacao
+                    .xml_retorno
+                    .clone()
+                    .ok_or_else(|| ErroEmissor::Journal("evento autorizado sem XML".to_owned()))?;
+                let (codigo, motivo) = codigo_e_motivo_evento_nfe(&xml);
+                Ok(ResultadoNfe::EventoRegistrado {
+                    operacao: operacao.id,
+                    codigo,
+                    motivo,
+                    protocolo: operacao.protocolo.clone(),
+                    xml,
+                })
+            }
+            _ => Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id)),
+        }
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn resultado_rejeitada_evento_nfe(&self, operacao: &Operacao) -> ResultadoNfe {
+        let detalhe = operacao.erro.clone().unwrap_or_default();
+        let (codigo, motivo) = match detalhe.split_once(": ") {
+            Some((codigo, motivo)) => (codigo.to_owned(), motivo.to_owned()),
+            None => (String::new(), detalhe),
+        };
+        ResultadoNfe::Rejeitada {
+            operacao: operacao.id,
+            codigo,
+            motivo,
+        }
+    }
+
     /// Reconcilia uma NF-e enviada/desconhecida pela consulta de protocolo.
     ///
     /// O `cStat` da consulta decide o estado: 100 e 150 gravam a autorização
@@ -1306,6 +1857,12 @@ impl<'a> Emissor<'a> {
     #[cfg(feature = "nfe-sha1")]
     pub fn reconciliar_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
+        if matches!(
+            operacao.tipo,
+            TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+        ) {
+            return self.reconciliar_evento_nfe_operacao(id);
+        }
         self.conferir_operacao(&operacao, TipoOperacao::EmitirNfe)?;
         if !matches!(
             operacao.estado,
@@ -1603,6 +2160,80 @@ impl<'a> Emissor<'a> {
                 .unwrap_or_else(|| "rejeição sem detalhe persistido".to_owned()),
         }
     }
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn elemento_por_local<'a>(
+    documento: &'a Documento,
+    local: &str,
+) -> Option<&'a crate::xml::Elemento> {
+    documento
+        .caminhos_por_local(local)
+        .first()
+        .and_then(|caminho| documento.elemento_em(caminho))
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn uf_do_evento_nfe(xml: &str) -> Result<Uf, ErroEmissor> {
+    let documento = Documento::parse(xml.as_bytes())?;
+    let inf = elemento_por_local(&documento, "infEvento")
+        .or_else(|| elemento_por_local(&documento, "infInut"))
+        .ok_or(ErroEmissor::Divergencia {
+            campo: "evento de NF-e",
+        })?;
+    let codigo = inf
+        .primeiro_filho("cOrgao")
+        .or_else(|| inf.primeiro_filho("cUF"))
+        .map(crate::xml::Elemento::texto)
+        .ok_or(ErroEmissor::Divergencia { campo: "cUF" })?;
+    Uf::from_codigo(&codigo).map_err(|erro| ErroEmissor::Nfe(ErroNfe::Endpoint(erro)))
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn chave_do_evento_nfe(xml: &str) -> Option<String> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    elemento_por_local(&documento, "infEvento")?
+        .primeiro_filho("chNFe")
+        .map(crate::xml::Elemento::texto)
+        .filter(|chave| !chave.is_empty())
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn protocolo_do_evento_nfe(xml: &str) -> Option<String> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    let inf = elemento_por_local(&documento, "infEvento")
+        .or_else(|| elemento_por_local(&documento, "infInut"))?;
+    inf.primeiro_filho("nProt")
+        .map(crate::xml::Elemento::texto)
+        .filter(|protocolo| !protocolo.is_empty())
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn motivo_do_evento_nfe(xml: &str) -> Option<String> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    let inf = elemento_por_local(&documento, "infEvento")
+        .or_else(|| elemento_por_local(&documento, "infInut"));
+    inf.and_then(|inf| inf.primeiro_filho("xMotivo"))
+        .or_else(|| documento.raiz().primeiro_filho("xMotivo"))
+        .map(crate::xml::Elemento::texto)
+        .filter(|motivo| !motivo.is_empty())
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn codigo_e_motivo_evento_nfe(xml: &str) -> (u16, String) {
+    let Ok(documento) = Documento::parse(xml.as_bytes()) else {
+        return (0, String::new());
+    };
+    let inf = elemento_por_local(&documento, "infEvento")
+        .or_else(|| elemento_por_local(&documento, "infInut"));
+    let codigo = inf
+        .and_then(|inf| inf.primeiro_filho("cStat"))
+        .or_else(|| documento.raiz().primeiro_filho("cStat"))
+        .map(crate::xml::Elemento::texto)
+        .and_then(|valor| valor.trim().parse().ok())
+        .unwrap_or(0);
+    let motivo = motivo_do_evento_nfe(xml).unwrap_or_default();
+    (codigo, motivo)
 }
 
 #[cfg(feature = "nfe-sha1")]
