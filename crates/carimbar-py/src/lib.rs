@@ -145,14 +145,14 @@ fn campo_texto(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<Option<String>
     if valor.is_none() {
         return Ok(None);
     }
-    valor.extract::<String>().map(Some).map_err(|_| {
-        erro_validacao(format!("campo {chave} deve ser texto"))
-    })
+    valor
+        .extract::<String>()
+        .map(Some)
+        .map_err(|_| erro_validacao(format!("campo {chave} deve ser texto")))
 }
 
 fn campo_texto_obrigatorio(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<String> {
-    campo_texto(dict, chave)?
-        .ok_or_else(|| erro_validacao(format!("campo {chave} é obrigatório")))
+    campo_texto(dict, chave)?.ok_or_else(|| erro_validacao(format!("campo {chave} é obrigatório")))
 }
 
 fn campo_inteiro(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<Option<u8>> {
@@ -163,13 +163,12 @@ fn campo_inteiro(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<Option<u8>> 
         return Ok(None);
     }
     if valor.is_instance_of::<PyBool>() {
-        return Err(erro_validacao(format!(
-            "campo {chave} deve ser inteiro"
-        )));
+        return Err(erro_validacao(format!("campo {chave} deve ser inteiro")));
     }
-    valor.extract::<u8>().map(Some).map_err(|_| {
-        erro_validacao(format!("campo {chave} deve ser inteiro entre 0 e 255"))
-    })
+    valor
+        .extract::<u8>()
+        .map(Some)
+        .map_err(|_| erro_validacao(format!("campo {chave} deve ser inteiro entre 0 e 255")))
 }
 
 fn campo_inteiro_obrigatorio(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<u8> {
@@ -206,24 +205,18 @@ fn perfil_de_dict(dict: &Bound<'_, PyDict>) -> PyResult<PerfilEmpresa> {
     };
     let p_tot_trib_sn = campo_texto(dict, "p_tot_trib_sn")?
         .map(|texto| {
-            percentual_de_texto(&texto)
-                .map_err(|erro| ErroCofre::new_err(erro.to_string()))
+            percentual_de_texto(&texto).map_err(|erro| ErroCofre::new_err(erro.to_string()))
         })
         .transpose()?;
-    let op_simp_nac = OpSimplesNacional::de_codigo(campo_inteiro_obrigatorio(
-        dict,
-        "op_simp_nac",
-    )?)
-    .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+    let op_simp_nac = OpSimplesNacional::de_codigo(campo_inteiro_obrigatorio(dict, "op_simp_nac")?)
+        .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
     let reg_ap_trib_sn = campo_inteiro(dict, "reg_ap_trib_sn")?
         .map(RegimeApuracaoSimples::de_codigo)
         .transpose()
         .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
-    let reg_esp_trib = RegimeEspecialTributacao::de_codigo(campo_inteiro_obrigatorio(
-        dict,
-        "reg_esp_trib",
-    )?)
-    .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+    let reg_esp_trib =
+        RegimeEspecialTributacao::de_codigo(campo_inteiro_obrigatorio(dict, "reg_esp_trib")?)
+            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
     Ok(PerfilEmpresa {
         razao_social: campo_texto_obrigatorio(dict, "razao_social")?,
         inscricao_municipal: campo_texto(dict, "inscricao_municipal")?,
@@ -324,11 +317,7 @@ impl CofrePy {
         metas.iter().map(|meta| meta_dict(py, meta)).collect()
     }
 
-    fn configurar_empresa(
-        &mut self,
-        empresa: &str,
-        perfil: &Bound<'_, PyDict>,
-    ) -> PyResult<()> {
+    fn configurar_empresa(&mut self, empresa: &str, perfil: &Bound<'_, PyDict>) -> PyResult<()> {
         let empresa = cnpj(empresa)?;
         let perfil = perfil_de_dict(perfil)?;
         self.cofre

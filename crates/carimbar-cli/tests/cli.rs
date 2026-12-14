@@ -741,8 +741,7 @@ fn empresa_configurar_e_perfil_me_epp_em_json() {
         "perfil: {}",
         String::from_utf8_lossy(&perfil.stderr)
     );
-    let valor: serde_json::Value =
-        serde_json::from_slice(&perfil.stdout).expect("JSON do perfil");
+    let valor: serde_json::Value = serde_json::from_slice(&perfil.stdout).expect("JSON do perfil");
     assert_eq!(valor["razao_social"], "Empresa Sintetica ME EPP");
     assert_eq!(valor["inscricao_municipal"], "12345");
     assert_eq!(valor["email"], "fiscal@exemplo.com.br");
@@ -795,8 +794,7 @@ fn empresa_configurar_e_perfil_mei_em_json() {
         "perfil: {}",
         String::from_utf8_lossy(&perfil.stderr)
     );
-    let valor: serde_json::Value =
-        serde_json::from_slice(&perfil.stdout).expect("JSON do perfil");
+    let valor: serde_json::Value = serde_json::from_slice(&perfil.stdout).expect("JSON do perfil");
     assert_eq!(valor["razao_social"], "Empresa Sintetica MEI");
     assert_eq!(valor["op_simp_nac"], 2);
     assert!(valor["reg_ap_trib_sn"].is_null());
@@ -808,7 +806,10 @@ fn empresa_configurar_e_perfil_mei_em_json() {
 fn empresa_perfil_sem_configuracao_falha() {
     let dir = diretorio("perfil-ausente");
     inicializar(&dir);
-    let perfil = rodar(&mut comando(&dir, &["--empresa", CNPJ, "empresa", "perfil"]));
+    let perfil = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "empresa", "perfil"],
+    ));
     let stderr = String::from_utf8_lossy(&perfil.stderr);
     assert_eq!(perfil.status.code(), Some(1), "stderr={stderr}");
     assert!(stderr.contains("perfil fiscal não configurado"), "{stderr}");

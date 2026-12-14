@@ -1,6 +1,5 @@
 //! Metadados públicos de certificados e perfil fiscal da empresa.
 
-use std::str::FromStr;
 use std::time::SystemTime;
 
 use crate::types::{Cnpj, Decimal};
@@ -297,8 +296,7 @@ impl PerfilEmpresa {
     /// Texto decimal do percentual com duas casas, quando configurado.
     #[must_use]
     pub fn p_tot_trib_sn_texto(&self) -> Option<String> {
-        self.p_tot_trib_sn
-            .map(|valor| format!("{valor:.2}"))
+        self.p_tot_trib_sn.map(|valor| format!("{valor:.2}"))
     }
 }
 
@@ -359,10 +357,13 @@ pub(crate) fn perfil_para_json(perfil: &PerfilEmpresa) -> Result<Vec<u8>, ErroCo
         reg_esp_trib: perfil.reg_esp_trib.codigo(),
         p_tot_trib_sn: perfil.p_tot_trib_sn_texto(),
         serie_padrao: perfil.serie_padrao,
-        servico_padrao: perfil.servico_padrao.as_ref().map(|servico| ServicoArmazenado {
-            codigo: servico.codigo.clone(),
-            descricao: servico.descricao.clone(),
-        }),
+        servico_padrao: perfil
+            .servico_padrao
+            .as_ref()
+            .map(|servico| ServicoArmazenado {
+                codigo: servico.codigo.clone(),
+                descricao: servico.descricao.clone(),
+            }),
     };
     serde_json::to_vec(&armazenado)
         .map_err(|_| ErroCofre::Formato("não foi possível serializar o perfil".to_owned()))
@@ -424,9 +425,7 @@ fn validar_digitos(campo: &'static str, valor: &str, tamanho: usize) -> Result<(
 fn validar_email(valor: &str) -> Result<(), ErroCofre> {
     let tamanho = valor.chars().count();
     if tamanho == 0 || tamanho > TAMANHO_MAXIMO_EMAIL || !email_valido(valor) {
-        return Err(ErroCofre::Parametro(format!(
-            "email inválido: {valor:?}"
-        )));
+        return Err(ErroCofre::Parametro(format!("email inválido: {valor:?}")));
     }
     Ok(())
 }

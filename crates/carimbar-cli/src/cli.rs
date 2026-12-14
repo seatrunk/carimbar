@@ -595,7 +595,10 @@ fn executar_empresa(
             imprimir(
                 cli.json,
                 &perfil_json(&empresa, &perfil),
-                &format!("perfil fiscal de {empresa} configurado: {}", perfil.razao_social),
+                &format!(
+                    "perfil fiscal de {empresa} configurado: {}",
+                    perfil.razao_social
+                ),
             );
             Ok(())
         }

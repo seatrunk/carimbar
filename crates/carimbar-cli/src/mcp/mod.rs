@@ -1121,7 +1121,11 @@ mod tests {
         assert!(!nomes.iter().any(|nome| nome.contains("importar")));
         assert!(!nomes.iter().any(|nome| nome.contains("promover")));
         assert!(!nomes.iter().any(|nome| nome.contains("configurar")));
-        assert!(!nomes.iter().any(|nome| nome.contains("perfil_empresa_configurar")));
+        assert!(
+            !nomes
+                .iter()
+                .any(|nome| nome.contains("perfil_empresa_configurar"))
+        );
     }
 
     #[test]

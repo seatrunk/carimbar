@@ -20,7 +20,6 @@ const SENHA: &str = "senha-sintetica-123";
 const CNPJ_A: &str = "00000001000136";
 const CNPJ_B: &str = "00000002000008";
 
-
 fn caminho(caminho: &Path) -> &str {
     caminho.to_str().expect("caminho UTF-8")
 }
@@ -123,7 +122,6 @@ fn agora() -> SystemTime {
     SystemTime::now()
 }
 
-
 struct ProvedorInstavel {
     interno: ChaveMestra,
     falhar_depois: usize,
@@ -153,7 +151,6 @@ impl ProvedorKek for ProvedorInstavel {
         self.interno.abrir(selado, aad)
     }
 }
-
 
 #[test]
 fn importa_lista_reabre_e_usa_certificado() {
@@ -634,7 +631,6 @@ fn metadados_de_certificado_nao_expoem_chave() {
     assert!(meta.importado_em.duration_since(UNIX_EPOCH).is_ok());
 }
 
-
 fn fixture_0_0_3() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -696,9 +692,15 @@ fn perfil_sobrevive_reabertura_e_rotacao_de_dek() {
         cofre
             .configurar_empresa(&empresa, &perfil)
             .expect("configura perfil");
-        assert_eq!(cofre.perfil(&empresa).expect("lê perfil"), Some(perfil.clone()));
+        assert_eq!(
+            cofre.perfil(&empresa).expect("lê perfil"),
+            Some(perfil.clone())
+        );
         assert_eq!(cofre.rotacionar_dek(&empresa).expect("rotaciona"), 1);
-        assert_eq!(cofre.perfil(&empresa).expect("lê após rotação"), Some(perfil.clone()));
+        assert_eq!(
+            cofre.perfil(&empresa).expect("lê após rotação"),
+            Some(perfil.clone())
+        );
         assert_eq!(
             cofre.certificado(&empresa, "a1").expect("cert").cnpj(),
             &empresa
@@ -708,7 +710,9 @@ fn perfil_sobrevive_reabertura_e_rotacao_de_dek() {
 
     let cofre = Cofre::abrir(&caminho, chave(30)).expect("reabre");
     assert_eq!(cofre.perfil(&empresa).expect("lê reaberto"), Some(perfil));
-    cofre.verificar_auditoria().expect("auditoria íntegra reaberta");
+    cofre
+        .verificar_auditoria()
+        .expect("auditoria íntegra reaberta");
 }
 
 #[test]
@@ -764,8 +768,16 @@ fn perfil_nao_aparece_em_claro_no_arquivo_e_na_auditoria() {
     }
 
     let arquivo = std::fs::read(&caminho).expect("lê arquivo do cofre");
-    assert!(!arquivo.windows(razao.len()).any(|janela| janela == razao.as_bytes()));
-    assert!(!arquivo.windows(email.len()).any(|janela| janela == email.as_bytes()));
+    assert!(
+        !arquivo
+            .windows(razao.len())
+            .any(|janela| janela == razao.as_bytes())
+    );
+    assert!(
+        !arquivo
+            .windows(email.len())
+            .any(|janela| janela == email.as_bytes())
+    );
 }
 
 #[test]
@@ -785,12 +797,16 @@ fn auditoria_registra_perfil_configurado_e_verifica_apos_rotacao() {
     assert!(eventos.contains(&EventoAuditoria::PerfilConfigurado));
     cofre.verificar_auditoria().expect("cadeia íntegra");
     cofre.rotacionar_dek(&empresa).expect("rotaciona");
-    assert!(cofre
-        .auditoria()
-        .expect("auditoria")
-        .iter()
-        .any(|registro| registro.evento == EventoAuditoria::PerfilConfigurado));
-    cofre.verificar_auditoria().expect("cadeia íntegra pós-rotação");
+    assert!(
+        cofre
+            .auditoria()
+            .expect("auditoria")
+            .iter()
+            .any(|registro| registro.evento == EventoAuditoria::PerfilConfigurado)
+    );
+    cofre
+        .verificar_auditoria()
+        .expect("cadeia íntegra pós-rotação");
 }
 
 #[test]
@@ -965,7 +981,10 @@ fn perfil_adulterado_e_recusado() {
     {
         let conexao = Connection::open(&caminho).expect("abre sqlite");
         conexao
-            .execute("UPDATE perfis SET perfil_selado = ?1 WHERE empresa = ?2", params![vec![0_u8; 64], CNPJ_A])
+            .execute(
+                "UPDATE perfis SET perfil_selado = ?1 WHERE empresa = ?2",
+                params![vec![0_u8; 64], CNPJ_A],
+            )
             .expect("adultera");
     }
     let cofre = Cofre::abrir(&caminho, chave(35)).expect("reabre");

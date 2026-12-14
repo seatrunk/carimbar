@@ -332,7 +332,6 @@ fn mcp_dois_certificados_sem_escolha_falha() {
     }
 }
 
-
 #[test]
 fn mcp_perfil_empresa_e_somente_leitura_e_retorna_perfil_configurado() {
     let dir = diretorio();
@@ -375,9 +374,11 @@ fn mcp_perfil_empresa_e_somente_leitura_e_retorna_perfil_configurado() {
         .collect::<Vec<_>>();
     assert!(nomes.contains(&"perfil_empresa"), "{nomes:?}");
     assert!(!nomes.iter().any(|nome| nome.contains("configurar")));
-    assert!(!nomes
-        .iter()
-        .any(|nome| nome.starts_with("configurar_") || nome.contains("perfil_configurar")));
+    assert!(
+        !nomes
+            .iter()
+            .any(|nome| nome.starts_with("configurar_") || nome.contains("perfil_configurar"))
+    );
 
     let chamada = json!({
         "jsonrpc": "2.0",

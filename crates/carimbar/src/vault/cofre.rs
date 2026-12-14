@@ -16,9 +16,7 @@ use crate::vault::crypto::{
 };
 use crate::vault::erro::ErroCofre;
 use crate::vault::kdf::{CustoKdf, Sal, TAMANHO_SAL};
-use crate::vault::modelo::{
-    MetadadosCertificado, PerfilEmpresa, perfil_de_json, perfil_para_json,
-};
+use crate::vault::modelo::{MetadadosCertificado, PerfilEmpresa, perfil_de_json, perfil_para_json};
 
 /// Versão do formato gravada no arquivo.
 pub const FORMATO: &str = "carimbar-vault/1";
@@ -550,8 +548,7 @@ impl Cofre {
         if let Some(selado) = perfil_selado {
             let claro = abrir_com_chave(&dek_antiga, &selado, &aad_perfil(cnpj, versao))
                 .map_err(|_| ErroCofre::RegistroAdulterado)?;
-            let novo =
-                selar_com_chave(&nova_dek, &claro, &aad_perfil(cnpj, nova_versao))?;
+            let novo = selar_com_chave(&nova_dek, &claro, &aad_perfil(cnpj, nova_versao))?;
             tx.execute(
                 "UPDATE perfis SET perfil_selado = ?2, atualizado_em = ?3 WHERE empresa = ?1",
                 params![cnpj, novo, agora],
@@ -738,10 +735,7 @@ impl Cofre {
         Ok(Self { conn, provedor })
     }
 
-    fn abrir_com(
-        mut conn: Connection,
-        provedor: Box<dyn ProvedorKek>,
-    ) -> Result<Self, ErroCofre> {
+    fn abrir_com(mut conn: Connection, provedor: Box<dyn ProvedorKek>) -> Result<Self, ErroCofre> {
         let versao = verificar_versao(&conn)?;
         let formato = meta_texto(&conn, "formato")?
             .ok_or_else(|| ErroCofre::Formato("meta do cofre ausente".to_owned()))?;
