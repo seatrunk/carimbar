@@ -93,6 +93,7 @@ mod evento;
 mod gzip;
 mod identificadores;
 mod parametros;
+mod pedido;
 mod tempo;
 
 pub use adn::{
@@ -118,5 +119,9 @@ pub use identificadores::{
 };
 pub use parametros::{
     Aliquota, CacheParametros, ClienteParametros, ConsultaAliquotas, ParametrosConvenio,
+};
+pub use pedido::{
+    EnderecoPedido, IntermediarioPedido, Pedido, PerfilFiscalPedido, ServicoPadraoPedido,
+    ServicoPedido, TomadorPedido, VERSAO_APLIC, identidade_pedido, ler_pedido,
 };
 pub use tempo::{DataFiscal, DataHoraFiscal};

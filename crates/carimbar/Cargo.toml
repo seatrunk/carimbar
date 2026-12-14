@@ -27,7 +27,7 @@ dsig = ["cert", "xml", "dep:base64", "dep:sha2"]
 transport = ["cert", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 vault = ["cert", "dep:aes-gcm", "dep:argon2", "dep:getrandom", "dep:keyring", "dep:rusqlite", "dep:serde", "dep:serde_json", "dep:sha2"]
 danfe = ["xml", "dep:barcoders", "dep:printpdf", "dep:qrcode"]
-nfse = ["dsig", "endpoints", "transport", "xml", "dep:flate2", "dep:serde_json"]
+nfse = ["dsig", "endpoints", "transport", "xml", "dep:flate2", "dep:serde", "dep:serde_json"]
 nfe = ["nfse", "dsig", "endpoints", "transport", "xml"]
 
 # Validação XSD (opt-in); o schema não é embutido.

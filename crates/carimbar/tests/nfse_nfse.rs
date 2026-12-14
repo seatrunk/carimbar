@@ -5,10 +5,11 @@ use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::nfse::{
     ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EnderecoNacional,
     ErroFiscal, ErroNfse, EventoCancelamento, Executor, InscricaoFederal, LocalPrestacao,
-    MotivoCancelamento, NumeroDps, OpSimplesNacional, Pessoa, Prestador, RegimeTributario,
-    ResultadoEmissao, ResultadoEvento, SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn,
+    MotivoCancelamento, NumeroDps, OpSimplesNacional, Pedido, PerfilFiscalPedido, Pessoa,
+    Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao, RegimeTributario, ResultadoEmissao,
+    ResultadoEvento, SerieDps, Servico, ServicoPadraoPedido, TipoEmitente, TipoRetencaoIssqn,
     TotalTributos, TotalTributosPercentual, TotalTributosValor, TribIssqn, TributoMunicipal,
-    Valores, comprimir_b64, descomprimir_b64,
+    VERSAO_APLIC, Valores, comprimir_b64, descomprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, Decimal, Dinheiro, TpAmb};
@@ -821,4 +822,316 @@ fn cliente_recusa_dps_de_outro_ambiente() {
             ..
         }
     ));
+}
+
+const INSTANTE_FIXO: u64 = 1_794_142_800;
+
+fn instante_fixo() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(INSTANTE_FIXO)
+}
+
+fn perfil_pedido_me_epp() -> PerfilFiscalPedido {
+    PerfilFiscalPedido {
+        razao_social: "Empresa Sintetica ME EPP".to_owned(),
+        inscricao_municipal: Some("12345".to_owned()),
+        email: Some("fiscal@exemplo.com.br".to_owned()),
+        municipio: MUNICIPIO.to_owned(),
+        op_simp_nac: OpSimplesNacional::MeEpp,
+        reg_ap_trib_sn: Some(RegimeApuracaoSimples::SimplesNacional),
+        reg_esp_trib: RegimeEspecialTributacao::Nenhum,
+        p_tot_trib_sn: Some(Decimal::new(1_250, 2)),
+        serie_padrao: 1,
+        servico_padrao: None,
+    }
+}
+
+fn perfil_pedido_mei() -> PerfilFiscalPedido {
+    PerfilFiscalPedido {
+        razao_social: "Empresa Sintetica MEI".to_owned(),
+        inscricao_municipal: None,
+        email: None,
+        municipio: MUNICIPIO.to_owned(),
+        op_simp_nac: OpSimplesNacional::Mei,
+        reg_ap_trib_sn: None,
+        reg_esp_trib: RegimeEspecialTributacao::Nenhum,
+        p_tot_trib_sn: None,
+        serie_padrao: 1,
+        servico_padrao: Some(ServicoPadraoPedido {
+            codigo: "010101".to_owned(),
+            descricao: "Servico padrao sintetico".to_owned(),
+        }),
+    }
+}
+
+fn pedido_json_completo() -> serde_json::Value {
+    serde_json::json!({
+        "id_venda": "venda-123",
+        "servico": {
+            "codigo": "010101",
+            "descricao": "Consultoria sintetica",
+            "codigo_municipal": "001"
+        },
+        "valor": "10.00",
+        "tomador": {
+            "documento": "52998224725",
+            "nome": "Tomador Sintetico",
+            "email": "tomador@exemplo.com.br",
+            "endereco": {
+                "cep": "01001000",
+                "municipio": "3550308",
+                "logradouro": "Rua A",
+                "numero": "100",
+                "complemento": "Sala 1",
+                "bairro": "Centro"
+            }
+        },
+        "intermediario": {
+            "documento": "12345678000195",
+            "nome": "Intermediario Sintetico",
+            "email": "interm@exemplo.com.br"
+        },
+        "local_prestacao": "3550308",
+        "serie": 1
+    })
+}
+
+fn perfil_empresa_mei() -> carimbar::vault::PerfilEmpresa {
+    carimbar::vault::PerfilEmpresa {
+        razao_social: "Empresa Sintetica MEI".to_owned(),
+        inscricao_municipal: None,
+        email: None,
+        municipio: MUNICIPIO.to_owned(),
+        op_simp_nac: carimbar::vault::OpSimplesNacional::Mei,
+        reg_ap_trib_sn: None,
+        reg_esp_trib: carimbar::vault::RegimeEspecialTributacao::Nenhum,
+        p_tot_trib_sn: None,
+        serie_padrao: 1,
+        servico_padrao: Some(carimbar::vault::ServicoPadrao {
+            codigo: "010101".to_owned(),
+            descricao: "Servico padrao sintetico".to_owned(),
+        }),
+    }
+}
+
+fn cofre_com_perfil_mei(empresa: &Cnpj) -> Cofre {
+    let mut cofre = cofre_com_certificado(empresa);
+    cofre
+        .configurar_empresa(empresa, &perfil_empresa_mei())
+        .expect("configura perfil");
+    cofre
+}
+
+#[test]
+fn pedido_me_epp_monta_dps_com_p_tot_trib_sn_e_campos_derivados() {
+    let texto = pedido_json_completo().to_string();
+    let pedido = Pedido::parse_json(&texto).expect("pedido valido");
+    let perfil = perfil_pedido_me_epp();
+    let empresa = empresa();
+    let dps = pedido
+        .montar_dps(
+            &empresa,
+            &perfil,
+            TpAmb::Homologacao,
+            NumeroDps::new(1).expect("numero"),
+            instante_fixo(),
+        )
+        .expect("DPS");
+    dps.validar().expect("regras fiscais");
+    assert_eq!(dps.dh_emi.to_string(), "2026-11-08T09:59:00-03:00");
+    assert_eq!(dps.d_compet.to_string(), "2026-11-08");
+    assert_eq!(dps.serie.get(), 1);
+    assert_eq!(dps.numero.get(), 1);
+    assert_eq!(dps.ver_aplic, VERSAO_APLIC);
+    assert_eq!(dps.tp_emit, TipoEmitente::Prestador);
+    assert_eq!(
+        dps.prestador.regime.op_simples_nacional,
+        OpSimplesNacional::MeEpp
+    );
+    assert_eq!(
+        dps.prestador.regime.regime_apuracao,
+        Some(RegimeApuracaoSimples::SimplesNacional)
+    );
+    assert_eq!(
+        dps.valores.total_tributos,
+        TotalTributos::PercentualSimplesNacional(Decimal::new(1_250, 2))
+    );
+    assert_eq!(
+        dps.valores.tributo_municipal.trib_issqn,
+        TribIssqn::Tributavel
+    );
+    assert_eq!(
+        dps.valores.tributo_municipal.tipo_retencao,
+        TipoRetencaoIssqn::NaoRetido
+    );
+    let xml = dps.para_xml().expect("XML");
+    assert!(xml.contains(&format!("<verAplic>{VERSAO_APLIC}</verAplic>")));
+    assert!(xml.contains("<opSimpNac>3</opSimpNac><regApTribSN>1</regApTribSN>"));
+    assert!(xml.contains("<pTotTribSN>12.50</pTotTribSN>"));
+    assert!(!xml.contains("<indTotTrib>"));
+    assert!(xml.contains("<tpEmit>1</tpEmit>"));
+    assert!(xml.contains("<tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN>"));
+    let pos = |trecho: &str| xml.find(trecho).expect(trecho);
+    assert!(pos("<xNome>Tomador Sintetico</xNome>") < pos("<end><endNac>"));
+    assert!(pos("</end>") < pos("<email>tomador@exemplo.com.br</email>"));
+    assert!(pos("<toma>") < pos("<interm>"));
+    assert!(pos("<interm>") < pos("<serv>"));
+}
+
+#[test]
+fn pedido_me_epp_aceita_sobrescrita_de_percentual() {
+    let mut valor = pedido_json_completo();
+    valor["percentual_tributos_sn"] = serde_json::json!("8.50");
+    let pedido = Pedido::parse_json(&valor.to_string()).expect("pedido valido");
+    let dps = pedido
+        .montar_dps(
+            &empresa(),
+            &perfil_pedido_me_epp(),
+            TpAmb::Producao,
+            NumeroDps::new(1).expect("numero"),
+            instante_fixo(),
+        )
+        .expect("DPS");
+    assert_eq!(
+        dps.valores.total_tributos,
+        TotalTributos::PercentualSimplesNacional(Decimal::new(850, 2))
+    );
+    let xml = dps.para_xml().expect("XML");
+    assert!(xml.contains("<pTotTribSN>8.50</pTotTribSN>"));
+    assert!(!xml.contains("<finNFSe>"));
+}
+
+#[test]
+fn pedido_mei_omite_reg_ap_trib_e_p_tot_trib_sn_e_usa_servico_padrao() {
+    let valor = serde_json::json!({
+        "id_venda": "venda-mei",
+        "valor": "25.50"
+    });
+    let pedido = Pedido::parse_json(&valor.to_string()).expect("pedido valido");
+    let perfil = perfil_pedido_mei();
+    let dps = pedido
+        .montar_dps(
+            &empresa(),
+            &perfil,
+            TpAmb::Homologacao,
+            NumeroDps::new(2).expect("numero"),
+            instante_fixo(),
+        )
+        .expect("DPS");
+    dps.validar().expect("regras fiscais");
+    assert_eq!(dps.servico.codigo_tributacao_nacional, "010101");
+    assert_eq!(dps.servico.descricao, "Servico padrao sintetico");
+    assert_eq!(
+        dps.servico.local_prestacao,
+        LocalPrestacao::Municipio(municipio())
+    );
+    assert_eq!(dps.valores.total_tributos, TotalTributos::IndicadorZero);
+    assert_eq!(dps.tomador, None);
+    assert!(dps.prestador.regime.regime_apuracao.is_none());
+    let xml = dps.para_xml().expect("XML");
+    assert!(xml.contains("<opSimpNac>2</opSimpNac><regEspTrib>0</regEspTrib>"));
+    assert!(!xml.contains("<regApTribSN>"));
+    assert!(!xml.contains("<pTotTribSN>"));
+    assert!(xml.contains("<indTotTrib>0</indTotTrib>"));
+    assert!(xml.contains("<cLocPrestacao>3550308</cLocPrestacao>"));
+}
+
+#[test]
+fn pedido_recusa_campos_desconhecidos_no_raiz_e_aninhados() {
+    let mut raiz = pedido_json_completo();
+    raiz["extra"] = serde_json::json!("nao permitido");
+    assert!(Pedido::parse_json(&raiz.to_string()).is_err());
+
+    let mut aninhado = pedido_json_completo();
+    aninhado["tomador"]["endereco"]["pais"] = serde_json::json!("BR");
+    assert!(Pedido::parse_json(&aninhado.to_string()).is_err());
+
+    let mut servico = pedido_json_completo();
+    servico["servico"]["nbs"] = serde_json::json!("123456789");
+    assert!(Pedido::parse_json(&servico.to_string()).is_err());
+}
+
+#[test]
+fn pedido_recusa_id_venda_invalido() {
+    let ids = [
+        String::new(),
+        "a".repeat(65),
+        "venda com espaco".to_owned(),
+        "venda/slash".to_owned(),
+        "venda@dominio".to_owned(),
+        "venda\ntexto".to_owned(),
+    ];
+    for id in ids {
+        let mut valor = pedido_json_completo();
+        valor["id_venda"] = serde_json::json!(id);
+        let erro = Pedido::parse_json(&valor.to_string()).expect_err("id invalido");
+        assert!(erro.to_string().contains("id_venda"), "{erro}");
+    }
+}
+
+#[test]
+fn pedido_recusa_valor_fora_do_contrato() {
+    for valor in ["0", "-1", "12.345", "1e2", "1,5", ".5", "10.", " 10.00"] {
+        let mut json = pedido_json_completo();
+        json["valor"] = serde_json::json!(valor);
+        assert!(
+            Pedido::parse_json(&json.to_string()).is_err(),
+            "valor aceito: {valor:?}"
+        );
+    }
+    let mut numero = pedido_json_completo();
+    numero["valor"] = serde_json::json!(10.0);
+    assert!(Pedido::parse_json(&numero.to_string()).is_err());
+}
+
+#[test]
+fn pedido_recusa_competencia_inexistente_e_serie_fora_do_intervalo() {
+    let mut competencia = pedido_json_completo();
+    competencia["competencia"] = serde_json::json!("2025-02-29");
+    assert!(Pedido::parse_json(&competencia.to_string()).is_err());
+    let mut serie = pedido_json_completo();
+    serie["serie"] = serde_json::json!(50_000);
+    assert!(Pedido::parse_json(&serie.to_string()).is_err());
+    let mut local = pedido_json_completo();
+    local["local_prestacao"] = serde_json::json!("355030");
+    assert!(Pedido::parse_json(&local.to_string()).is_err());
+}
+
+#[test]
+fn pedido_invalido_e_mei_com_percentual_falham_antes_do_journal_e_da_rede() {
+    let empresa = empresa();
+    let cofre = cofre_com_perfil_mei(&empresa);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::default();
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let invalidos = [
+        r#"{"id_venda":"venda-1","valor":"10.00","desconhecido":true}"#.to_owned(),
+        r#"{"id_venda":"com espaco","valor":"10.00"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"12.345"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"1e2"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"1,5"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"0"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"10.00","percentual_tributos_sn":"2.00"}"#.to_owned(),
+    ];
+    for (indice, texto) in invalidos.iter().enumerate() {
+        let erro = emissor.emitir_pedido(texto).expect_err("pedido invalido");
+        if indice == invalidos.len() - 1 {
+            assert!(erro.to_string().contains("E0710"), "{erro}");
+        }
+    }
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
+    assert!(executor.pedidos.borrow().is_empty());
+    let preparada = emissor
+        .preparar_pedido(r#"{"id_venda":"venda-ok","valor":"10.00"}"#)
+        .expect("pedido valido");
+    let operacao = emissor
+        .journal()
+        .operacao(preparada.id())
+        .expect("operacao");
+    assert!(operacao.xml_preparado.contains("<nDPS>1</nDPS>"));
 }

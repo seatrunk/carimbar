@@ -45,6 +45,9 @@ pub enum ErroEmissor {
     /// A empresa ainda não foi configurada no journal.
     #[error("empresa {0} não cadastrada")]
     EmpresaNaoEncontrada(Cnpj),
+    /// A empresa não possui perfil fiscal configurado no cofre.
+    #[error("perfil fiscal ausente para a empresa {0}")]
+    PerfilAusente(Cnpj),
     /// A operação não existe.
     #[error("operação {0} não encontrada")]
     OperacaoNaoEncontrada(i64),

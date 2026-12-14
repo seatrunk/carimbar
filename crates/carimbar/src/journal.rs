@@ -151,6 +151,27 @@ pub struct Operacao {
     pub criado_em: i64,
     /// Última atualização, em segundos desde a época.
     pub atualizado_em: i64,
+    /// Identificador da venda no cliente, quando a operação veio de pedido.
+    pub id_venda: Option<String>,
+    /// Identidade canônica do pedido, quando a operação veio de pedido.
+    pub identidade_pedido: Option<String>,
+}
+
+/// Salto de numeração da DPS registrado em retry E0014.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaltoDps {
+    /// Operação que mudou de número.
+    pub operacao: i64,
+    /// Número da tentativa de salto, de 1 a 5.
+    pub tentativa: u32,
+    /// Número anterior da DPS.
+    pub numero_anterior: u64,
+    /// Número novo reservado para a DPS.
+    pub numero_novo: u64,
+    /// Motivo do salto.
+    pub motivo: String,
+    /// Instante do salto, em segundos desde a época.
+    pub em: i64,
 }
 
 /// Documento do ADN persistido no journal.
@@ -215,8 +236,13 @@ impl Journal {
             }
             if versao < VERSAO_SCHEMA {
                 criar_schema(&tx)?;
+                garantir_schema_pedido(&tx)?;
                 tx.pragma_update(None, "user_version", VERSAO_SCHEMA)?;
             }
+            tx.commit()?;
+        } else if !schema_pedido_completo(&conn)? {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            garantir_schema_pedido(&tx)?;
             tx.commit()?;
         }
         Ok(Self { conn })
@@ -309,7 +335,7 @@ impl Journal {
             .query_row(
                 "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
                         xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
-                        criado_em, atualizado_em
+                        criado_em, atualizado_em, id_venda, identidade_pedido
                  FROM operacoes
                  WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3 AND chave_operacao = ?4",
                 params![
@@ -343,7 +369,7 @@ impl Journal {
             .query_row(
                 "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
                         xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
-                        criado_em, atualizado_em
+                        criado_em, atualizado_em, id_venda, identidade_pedido
                  FROM operacoes
                  WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3 AND chave_operacao = ?4",
                 params![
@@ -387,6 +413,100 @@ impl Journal {
         Ok((operacao, true))
     }
 
+    /// Busca a operação ativa de um pedido pelo `id_venda`.
+    ///
+    /// Operações rejeitadas ficam no histórico e não bloqueiam o mesmo
+    /// `id_venda`.
+    pub fn buscar_por_id_venda(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        id_venda: &str,
+    ) -> Result<Option<Operacao>, ErroEmissor> {
+        let linha = self
+            .conn
+            .query_row(
+                "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+                        xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
+                        criado_em, atualizado_em, id_venda, identidade_pedido
+                 FROM operacoes
+                 WHERE empresa = ?1 AND ambiente = ?2 AND id_venda = ?3
+                   AND estado != 'rejeitada'
+                 LIMIT 1",
+                params![empresa.as_str(), ambiente_str(ambiente), id_venda],
+                ler_linha,
+            )
+            .optional()?;
+        linha.transpose()
+    }
+
+    /// Cria a operação de um pedido ou devolve a ativa com a mesma identidade.
+    ///
+    /// O índice único parcial de `id_venda` impede duas operações ativas com
+    /// a mesma venda no mesmo ambiente e empresa; identidade divergente
+    /// retorna [`ErroEmissor::ConflitoIdempotencia`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn criar_pedido(
+        &mut self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        tipo: TipoOperacao,
+        chave_operacao: &str,
+        id_venda: &str,
+        identidade_pedido: &str,
+        hash_conteudo: &str,
+        xml_preparado: &str,
+    ) -> Result<(Operacao, bool), ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existente = tx
+            .query_row(
+                "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+                        xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
+                        criado_em, atualizado_em, id_venda, identidade_pedido
+                 FROM operacoes
+                 WHERE empresa = ?1 AND ambiente = ?2 AND id_venda = ?3
+                   AND estado != 'rejeitada'
+                 LIMIT 1",
+                params![empresa.as_str(), ambiente_str(ambiente), id_venda],
+                ler_linha,
+            )
+            .optional()?;
+        if let Some(linha) = existente {
+            let operacao = linha?;
+            if operacao.identidade_pedido.as_deref() != Some(identidade_pedido) {
+                return Err(ErroEmissor::ConflitoIdempotencia {
+                    chave: id_venda.to_owned(),
+                });
+            }
+            tx.commit()?;
+            return Ok((operacao, false));
+        }
+        let agora = agora();
+        tx.execute(
+            "INSERT INTO operacoes
+             (empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+              xml_preparado, criado_em, atualizado_em, id_venda, identidade_pedido)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'preparada', ?6, ?7, ?7, ?8, ?9)",
+            params![
+                empresa.as_str(),
+                ambiente_str(ambiente),
+                tipo.as_str(),
+                chave_operacao,
+                hash_conteudo,
+                xml_preparado,
+                agora,
+                id_venda,
+                identidade_pedido
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        let operacao = self.operacao(id)?;
+        Ok((operacao, true))
+    }
+
     /// Lê a operação pelo identificador local.
     pub fn operacao(&self, id: i64) -> Result<Operacao, ErroEmissor> {
         let linha = self
@@ -394,7 +514,7 @@ impl Journal {
             .query_row(
                 "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
                         xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
-                        criado_em, atualizado_em
+                        criado_em, atualizado_em, id_venda, identidade_pedido
                  FROM operacoes WHERE id = ?1",
                 [id],
                 ler_linha,
@@ -534,6 +654,152 @@ impl Journal {
             estado: estado.as_str(),
             acao,
         })
+    }
+
+    /// Reserva o próximo número da DPS para empresa/ambiente/série.
+    ///
+    /// Usa o modelo `DPS` na tabela `numeracao`, independente do modelo `55`
+    /// da NF-e, com reserva atômica no SQLite inclusive entre conexões.
+    pub fn reservar_numero_dps(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        serie: u32,
+    ) -> Result<u64, ErroEmissor> {
+        if !(1..=49_999).contains(&serie) {
+            return Err(ErroEmissor::Journal(format!(
+                "série de DPS fora de 1..=49999: {serie}"
+            )));
+        }
+        let numero: i64 = self.conn.query_row(
+            "INSERT INTO numeracao (empresa, ambiente, modelo, serie, ultimo)
+             VALUES (?1, ?2, 'DPS', ?3, 1)
+             ON CONFLICT(empresa, ambiente, modelo, serie)
+             DO UPDATE SET ultimo = ultimo + 1
+             RETURNING ultimo",
+            params![empresa.as_str(), ambiente_str(ambiente), i64::from(serie)],
+            |row| row.get(0),
+        )?;
+        let numero = u64::try_from(numero)
+            .map_err(|_| ErroEmissor::Journal("numeração da DPS negativa".to_owned()))?;
+        if numero > 999_999_999_999_999 {
+            return Err(ErroEmissor::Journal(
+                "numeração da DPS acima do limite".to_owned(),
+            ));
+        }
+        Ok(numero)
+    }
+
+    /// Registra um salto de numeração da DPS e troca a chave/XML da operação
+    /// na mesma transação.
+    ///
+    /// Só aceita a transição `enviada -> enviada`; qualquer outro estado falha
+    /// sem alterar a operação nem gravar o salto.
+    #[allow(clippy::too_many_arguments)]
+    pub fn registrar_salto_dps(
+        &mut self,
+        id: i64,
+        tentativa: u32,
+        numero_anterior: u64,
+        numero_novo: u64,
+        motivo: &str,
+        chave_operacao: &str,
+        xml_preparado: &str,
+        xml_enviado: &str,
+    ) -> Result<(), ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let estado: Option<String> = tx
+            .query_row("SELECT estado FROM operacoes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(estado) = estado else {
+            return Err(ErroEmissor::OperacaoNaoEncontrada(id));
+        };
+        let estado = EstadoOperacao::from_str(&estado)?;
+        if estado != EstadoOperacao::Enviada {
+            return Err(ErroEmissor::EstadoInvalido {
+                id,
+                estado: estado.as_str(),
+                acao: "registrar salto de DPS",
+            });
+        }
+        let agora = agora();
+        let hash = hash_conteudo(xml_preparado);
+        let alteradas = tx.execute(
+            "UPDATE operacoes
+             SET chave_operacao = ?2, hash_conteudo = ?3, xml_preparado = ?4,
+                 xml_enviado = ?5, estado = 'enviada', atualizado_em = ?6
+             WHERE id = ?1 AND estado = 'enviada'",
+            params![id, chave_operacao, hash, xml_preparado, xml_enviado, agora],
+        )?;
+        if alteradas != 1 {
+            return Err(ErroEmissor::EstadoInvalido {
+                id,
+                estado: estado.as_str(),
+                acao: "registrar salto de DPS",
+            });
+        }
+        tx.execute(
+            "INSERT INTO saltos_dps
+             (operacao, tentativa, numero_anterior, numero_novo, motivo, em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                i64::from(tentativa),
+                i64::try_from(numero_anterior).map_err(|_| {
+                    ErroEmissor::Journal("número anterior fora de i64".to_owned())
+                })?,
+                i64::try_from(numero_novo)
+                    .map_err(|_| ErroEmissor::Journal("número novo fora de i64".to_owned()))?,
+                motivo,
+                agora
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saltos de numeração registrados para a operação, em ordem de tentativa.
+    pub fn saltos_dps(&self, operacao: i64) -> Result<Vec<SaltoDps>, ErroEmissor> {
+        let mut stmt = self.conn.prepare(
+            "SELECT operacao, tentativa, numero_anterior, numero_novo, motivo, em
+             FROM saltos_dps WHERE operacao = ?1 ORDER BY tentativa",
+        )?;
+        let linhas = stmt
+            .query_map([operacao], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        linhas
+            .into_iter()
+            .map(
+                |(operacao, tentativa, numero_anterior, numero_novo, motivo, em)| {
+                    Ok(SaltoDps {
+                        operacao,
+                        tentativa: u32::try_from(tentativa).map_err(|_| {
+                            ErroEmissor::Journal("tentativa de salto inválida".to_owned())
+                        })?,
+                        numero_anterior: u64::try_from(numero_anterior).map_err(|_| {
+                            ErroEmissor::Journal("número anterior inválido".to_owned())
+                        })?,
+                        numero_novo: u64::try_from(numero_novo)
+                            .map_err(|_| ErroEmissor::Journal("número novo inválido".to_owned()))?,
+                        motivo,
+                        em,
+                    })
+                },
+            )
+            .collect()
     }
 
     /// Reserva o próximo número da NF-e para empresa/ambiente/modelo/série.
@@ -685,6 +951,8 @@ fn criar_schema(conn: &Connection) -> Result<(), ErroEmissor> {
              erro TEXT,
              criado_em INTEGER NOT NULL,
              atualizado_em INTEGER NOT NULL,
+             id_venda TEXT,
+             identidade_pedido TEXT,
              UNIQUE (empresa, ambiente, tipo, chave_operacao)
          );
          CREATE INDEX IF NOT EXISTS operacoes_empresa_estado
@@ -718,6 +986,58 @@ fn criar_schema(conn: &Connection) -> Result<(), ErroEmissor> {
          );",
     )?;
     Ok(())
+}
+
+fn garantir_schema_pedido(conn: &Connection) -> Result<(), ErroEmissor> {
+    let mut stmt = conn.prepare("PRAGMA table_info(operacoes)")?;
+    let colunas = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !colunas.iter().any(|nome| nome == "id_venda") {
+        conn.execute_batch("ALTER TABLE operacoes ADD COLUMN id_venda TEXT;")?;
+    }
+    if !colunas.iter().any(|nome| nome == "identidade_pedido") {
+        conn.execute_batch("ALTER TABLE operacoes ADD COLUMN identidade_pedido TEXT;")?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS saltos_dps (
+             operacao INTEGER NOT NULL,
+             tentativa INTEGER NOT NULL,
+             numero_anterior INTEGER NOT NULL,
+             numero_novo INTEGER NOT NULL,
+             motivo TEXT NOT NULL,
+             em INTEGER NOT NULL,
+             PRIMARY KEY (operacao, tentativa)
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS operacoes_id_venda_ativa
+             ON operacoes (empresa, ambiente, id_venda)
+             WHERE id_venda IS NOT NULL AND estado != 'rejeitada';",
+    )?;
+    Ok(())
+}
+
+fn schema_pedido_completo(conn: &Connection) -> Result<bool, ErroEmissor> {
+    let mut stmt = conn.prepare("PRAGMA table_info(operacoes)")?;
+    let colunas = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !colunas.iter().any(|nome| nome == "id_venda")
+        || !colunas.iter().any(|nome| nome == "identidade_pedido")
+    {
+        return Ok(false);
+    }
+    let tabela: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'saltos_dps'",
+        [],
+        |row| row.get(0),
+    )?;
+    let indice: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'index' AND name = 'operacoes_id_venda_ativa'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(tabela == 1 && indice == 1)
 }
 
 fn ler_linha(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Operacao, ErroEmissor>> {
@@ -762,6 +1082,8 @@ fn ler_linha(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Operacao, ErroE
         erro: row.get(12)?,
         criado_em: row.get(13)?,
         atualizado_em: row.get(14)?,
+        id_venda: row.get(15)?,
+        identidade_pedido: row.get(16)?,
     }))
 }
 
@@ -1064,5 +1386,238 @@ mod tests_numeracao {
         assert_eq!(unicos.len(), 20);
         assert_eq!(unicos.iter().next(), Some(&1));
         assert_eq!(unicos.iter().next_back(), Some(&20));
+    }
+}
+
+#[cfg(test)]
+mod tests_pedido {
+    use super::*;
+
+    fn cnpj() -> Cnpj {
+        Cnpj::parse("00000001000136").expect("CNPJ sintético")
+    }
+
+    #[test]
+    fn numeracao_dps_e_independente_da_nfe_e_por_serie() {
+        let journal = Journal::em_memoria().expect("journal");
+        let empresa = cnpj();
+        journal.garantir_empresa(&empresa).expect("empresa");
+        assert_eq!(
+            journal
+                .reservar_numero_nfe(&empresa, TpAmb::Homologacao, 1)
+                .expect("NF-e 1"),
+            1
+        );
+        assert_eq!(
+            journal
+                .reservar_numero_dps(&empresa, TpAmb::Homologacao, 1)
+                .expect("DPS 1"),
+            1
+        );
+        assert_eq!(
+            journal
+                .reservar_numero_nfe(&empresa, TpAmb::Homologacao, 1)
+                .expect("NF-e 2"),
+            2
+        );
+        assert_eq!(
+            journal
+                .reservar_numero_dps(&empresa, TpAmb::Homologacao, 1)
+                .expect("DPS 2"),
+            2
+        );
+        assert_eq!(
+            journal
+                .reservar_numero_dps(&empresa, TpAmb::Homologacao, 2)
+                .expect("DPS série 2"),
+            1
+        );
+    }
+
+    #[test]
+    fn salto_dps_exige_enviada_e_e_atomico() {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let empresa = cnpj();
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                "DPS1",
+                &hash_conteudo("<DPS>1</DPS>"),
+                "<DPS>1</DPS>",
+            )
+            .expect("cria");
+        let erro = journal
+            .registrar_salto_dps(
+                operacao.id,
+                1,
+                1,
+                2,
+                "E0014",
+                "DPS2",
+                "<DPS>2</DPS>",
+                "<DPS assinada/>",
+            )
+            .expect_err("preparada recusa salto");
+        assert!(matches!(
+            erro,
+            ErroEmissor::EstadoInvalido {
+                estado: "preparada",
+                ..
+            }
+        ));
+        assert!(journal.saltos_dps(operacao.id).expect("saltos").is_empty());
+        let inalterada = journal.operacao(operacao.id).expect("op");
+        assert_eq!(inalterada.chave_operacao, "DPS1");
+        assert_eq!(inalterada.xml_preparado, "<DPS>1</DPS>");
+        assert_eq!(inalterada.estado, EstadoOperacao::Preparada);
+
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<DPS assinada 1/>")
+                .expect("envia")
+        );
+        journal
+            .registrar_salto_dps(
+                operacao.id,
+                1,
+                1,
+                2,
+                "E0014: número utilizado",
+                "DPS2",
+                "<DPS>2</DPS>",
+                "<DPS assinada 2/>",
+            )
+            .expect("salto");
+        let atualizada = journal.operacao(operacao.id).expect("op");
+        assert_eq!(atualizada.estado, EstadoOperacao::Enviada);
+        assert_eq!(atualizada.chave_operacao, "DPS2");
+        assert_eq!(atualizada.xml_preparado, "<DPS>2</DPS>");
+        assert_eq!(atualizada.xml_enviado.as_deref(), Some("<DPS assinada 2/>"));
+        assert_eq!(atualizada.hash_conteudo, hash_conteudo("<DPS>2</DPS>"));
+        let saltos = journal.saltos_dps(operacao.id).expect("saltos");
+        assert_eq!(saltos.len(), 1);
+        assert_eq!(saltos[0].operacao, operacao.id);
+        assert_eq!(saltos[0].tentativa, 1);
+        assert_eq!(saltos[0].numero_anterior, 1);
+        assert_eq!(saltos[0].numero_novo, 2);
+        assert!(saltos[0].motivo.contains("E0014"));
+
+        journal
+            .marcar_autorizada(operacao.id, "chave", "<NFSe/>", None)
+            .expect("autoriza");
+        let erro = journal
+            .registrar_salto_dps(
+                operacao.id,
+                2,
+                2,
+                3,
+                "E0014",
+                "DPS3",
+                "<DPS>3</DPS>",
+                "<DPS assinada 3/>",
+            )
+            .expect_err("autorizada recusa salto");
+        assert!(matches!(
+            erro,
+            ErroEmissor::EstadoInvalido {
+                estado: "autorizada",
+                ..
+            }
+        ));
+        assert_eq!(journal.saltos_dps(operacao.id).expect("saltos").len(), 1);
+    }
+
+    #[test]
+    fn id_venda_ativo_e_unico_e_rejeitada_libera_novo_pedido() {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let empresa = cnpj();
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (primeira, nova) = journal
+            .criar_pedido(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                "DPS1",
+                "venda-1",
+                "identidade-a",
+                &hash_conteudo("<DPS>1</DPS>"),
+                "<DPS>1</DPS>",
+            )
+            .expect("cria pedido");
+        assert!(nova);
+        assert_eq!(primeira.id_venda.as_deref(), Some("venda-1"));
+        let (mesma, nova) = journal
+            .criar_pedido(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                "DPS2",
+                "venda-1",
+                "identidade-a",
+                &hash_conteudo("<DPS>2</DPS>"),
+                "<DPS>2</DPS>",
+            )
+            .expect("repete pedido");
+        assert!(!nova);
+        assert_eq!(mesma.id, primeira.id);
+        let erro = journal
+            .criar_pedido(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                "DPS3",
+                "venda-1",
+                "identidade-b",
+                &hash_conteudo("<DPS>3</DPS>"),
+                "<DPS>3</DPS>",
+            )
+            .expect_err("identidade divergente");
+        assert!(matches!(
+            erro,
+            ErroEmissor::ConflitoIdempotencia { chave } if chave == "venda-1"
+        ));
+        assert_eq!(
+            journal
+                .total_operacoes(&empresa, TpAmb::Homologacao)
+                .expect("total"),
+            1
+        );
+        assert!(
+            journal
+                .reivindicar_envio(primeira.id, "<assinada/>")
+                .expect("envia")
+        );
+        journal
+            .marcar_rejeitada(primeira.id, "E0001: rejeitada")
+            .expect("rejeita");
+        let (segunda, nova) = journal
+            .criar_pedido(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                "DPS4",
+                "venda-1",
+                "identidade-b",
+                &hash_conteudo("<DPS>4</DPS>"),
+                "<DPS>4</DPS>",
+            )
+            .expect("cria após rejeição");
+        assert!(nova);
+        assert_ne!(segunda.id, primeira.id);
+        assert_eq!(
+            journal.operacao(primeira.id).expect("histórico").estado,
+            EstadoOperacao::Rejeitada
+        );
+        assert_eq!(
+            journal
+                .buscar_por_id_venda(&empresa, TpAmb::Homologacao, "venda-1")
+                .expect("busca")
+                .expect("ativa")
+                .id,
+            segunda.id
+        );
     }
 }
