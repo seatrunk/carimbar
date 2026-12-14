@@ -989,7 +989,7 @@ fn envelope_de_evento_preserva_assinatura_xmldsig() {
     let evento = EventoCancelamento {
         ambiente: TpAmb::Homologacao,
         uf: Uf::SaoPaulo,
-        cnpj: cnpj.clone(),
+        cnpj,
         chave: CHAVE_EVENTO.to_owned(),
         protocolo: "135260000000001".to_owned(),
         dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
@@ -1010,8 +1010,6 @@ fn envelope_de_evento_preserva_assinatura_xmldsig() {
         correcao: "Correcao sintetica de teste".to_owned(),
         n_seq_evento: 1,
     };
-    let cce = evento_cce
-        .env_evento(&certificado)
-        .expect("envEvento CC-e");
+    let cce = evento_cce.env_evento(&certificado).expect("envEvento CC-e");
     validar_assinatura_do_evento(&cce);
 }
