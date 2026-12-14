@@ -203,13 +203,16 @@ impl fmt::Debug for IdentidadeTls<'_> {
 fn importar(pfx: &[u8], senha: &str) -> Result<KeyStore, ErroCertificado> {
     match KeyStore::from_pkcs12(pfx, senha, Pkcs12ImportPolicy::Strict) {
         Ok(armazem) => Ok(armazem),
-        Err(erro) => match legado::sem_rc2_40(pfx, senha)? {
-            Some(normalizado) => {
-                KeyStore::from_pkcs12(&normalizado, senha, Pkcs12ImportPolicy::Strict)
-                    .map_err(erro_de_importacao)
+        Err(erro) if matches!(erro, p12_keystore::error::Error::InvalidLength) => {
+            match legado::sem_rc2_40(pfx, senha)? {
+                Some(normalizado) => {
+                    KeyStore::from_pkcs12(&normalizado, senha, Pkcs12ImportPolicy::Strict)
+                        .map_err(erro_de_importacao)
+                }
+                None => Err(erro_de_importacao(erro)),
             }
-            None => Err(erro_de_importacao(erro)),
-        },
+        }
+        Err(erro) => Err(erro_de_importacao(erro)),
     }
 }
 
