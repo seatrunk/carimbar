@@ -91,7 +91,7 @@ pub fn raizes_padrao() -> RaizesPadrao {
     let mut titulares = Vec::new();
 
     for ancora in webpki_roots::TLS_SERVER_ROOTS {
-        if let Some(titular) = nome_comum(ancora.subject.as_ref()) {
+        if let Some(titular) = nome_comum_do_conteudo(ancora.subject.as_ref()) {
             titulares.push(titular);
         }
     }
@@ -161,11 +161,33 @@ pub fn carregar_diretorio(diretorio: &Path) -> Result<Vec<Vec<u8>>, ErroTranspor
 
 fn titular_do_certificado(der: &[u8]) -> Option<String> {
     let (_, certificado) = X509Certificate::from_der(der).ok()?;
-    nome_comum(certificado.subject().as_raw())
+    nome_comum(certificado.subject())
 }
 
-fn nome_comum(nome_der: &[u8]) -> Option<String> {
-    let (_, nome) = X509Name::from_der(nome_der).ok()?;
+/// Extrai o CN de um `TrustAnchor.subject`, que guarda apenas o conteúdo do
+/// `Name` (a sequência de RDNs), sem a tag `SEQUENCE` externa.
+fn nome_comum_do_conteudo(conteudo: &[u8]) -> Option<String> {
+    let mut der = Vec::with_capacity(conteudo.len() + 5);
+    der.push(0x30);
+    let tamanho = conteudo.len();
+    if tamanho < 0x80 {
+        der.push(u8::try_from(tamanho).ok()?);
+    } else if tamanho <= 0xff {
+        der.push(0x81);
+        der.push(u8::try_from(tamanho).ok()?);
+    } else if tamanho <= 0xffff {
+        der.push(0x82);
+        der.extend_from_slice(&u16::try_from(tamanho).ok()?.to_be_bytes());
+    } else {
+        return None;
+    }
+    der.extend_from_slice(conteudo);
+
+    let (_, nome) = X509Name::from_der(&der).ok()?;
+    nome_comum(&nome)
+}
+
+fn nome_comum(nome: &X509Name<'_>) -> Option<String> {
     nome.iter_common_name()
         .next()
         .and_then(|atributo| atributo.as_str().ok())
