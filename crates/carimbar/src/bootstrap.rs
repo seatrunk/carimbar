@@ -5,13 +5,16 @@
 //! explícito, variável de ambiente, configuração criada por `init` (diretório
 //! padrão e chaveiro do sistema), erro.
 
+#[cfg(any(debug_assertions, feature = "replay"))]
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(debug_assertions, feature = "replay"))]
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+#[cfg(any(debug_assertions, feature = "replay"))]
 use serde_json::Value;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -20,9 +23,10 @@ use crate::cert::CertificadoA1;
 use crate::erro::ErroEmissor;
 use crate::journal::Journal;
 use crate::nfse::{DataHoraFiscal, ErroNfse, Executor};
+#[cfg(any(debug_assertions, feature = "replay"))]
+use crate::transport::{ErroEnvio, Requisicao, Resposta};
 use crate::transport::{
-    ClienteMtls, ErroEnvio, ErroTransporte, Identidade, Opcoes as OpcoesTransporte, Requisicao,
-    Resposta, SondaMtls,
+    ClienteMtls, ErroTransporte, Identidade, Opcoes as OpcoesTransporte, SondaMtls,
 };
 use crate::types::Cnpj;
 use crate::vault::{
@@ -70,6 +74,7 @@ pub enum ErroBootstrap {
     #[error("gerador aleatório indisponível: {0}")]
     Aleatorio(String),
     /// Respostas simuladas inválidas.
+    #[cfg(any(debug_assertions, feature = "replay"))]
     #[error("{0}")]
     Replay(String),
     /// Falha no cofre.
@@ -171,6 +176,7 @@ pub struct Opcoes {
     /// Identificador explícito do certificado.
     pub certificado: Option<String>,
     /// Arquivo de respostas simuladas.
+    #[cfg(any(debug_assertions, feature = "replay"))]
     pub replay: Option<PathBuf>,
 }
 
@@ -184,14 +190,16 @@ impl Opcoes {
 
 impl fmt::Debug for Opcoes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Opcoes")
+        let mut debug = f.debug_struct("Opcoes");
+        debug
             .field("cofre", &self.cofre)
             .field("journal", &self.journal)
             .field("kek", &self.kek.as_ref().map(|_| "<oculta>"))
             .field("raizes", &self.raizes)
-            .field("certificado", &self.certificado)
-            .field("replay", &self.replay)
-            .finish()
+            .field("certificado", &self.certificado);
+        #[cfg(any(debug_assertions, feature = "replay"))]
+        debug.field("replay", &self.replay);
+        debug.finish()
     }
 }
 
@@ -411,6 +419,7 @@ impl<'a> Bootstrap<'a> {
         empresa: &Cnpj,
         certificado_id: &str,
     ) -> Result<Box<dyn Executor>, ErroBootstrap> {
+        #[cfg(any(debug_assertions, feature = "replay"))]
         if let Some(caminho) = &self.opcoes.replay {
             return Ok(Box::new(ExecutorReplay::de_arquivo(caminho)?));
         }
@@ -432,6 +441,7 @@ impl<'a> Bootstrap<'a> {
         empresa: &Cnpj,
         certificado_id: Option<&str>,
     ) -> Result<Box<dyn Executor>, ErroBootstrap> {
+        #[cfg(any(debug_assertions, feature = "replay"))]
         if let Some(caminho) = &self.opcoes.replay {
             return Ok(Box::new(ExecutorReplay::de_arquivo(caminho)?));
         }
@@ -527,6 +537,7 @@ impl<'a> Bootstrap<'a> {
     }
 
     /// Caminho de replay configurado, quando houver.
+    #[cfg(any(debug_assertions, feature = "replay"))]
     pub fn replay(&self) -> Option<&Path> {
         self.opcoes.replay.as_deref()
     }
@@ -622,6 +633,7 @@ fn criar_diretorio_pai(caminho: &Path) -> Result<(), ErroBootstrap> {
     Ok(())
 }
 
+#[cfg(any(debug_assertions, feature = "replay"))]
 #[derive(Debug, Clone)]
 struct RespostaReplay {
     url_contem: Option<String>,
@@ -630,11 +642,13 @@ struct RespostaReplay {
 }
 
 /// Executor de respostas simuladas para testes de protocolo.
+#[cfg(any(debug_assertions, feature = "replay"))]
 #[derive(Debug)]
 pub struct ExecutorReplay {
     respostas: Mutex<VecDeque<RespostaReplay>>,
 }
 
+#[cfg(any(debug_assertions, feature = "replay"))]
 impl ExecutorReplay {
     /// Lê o arquivo `{"respostas":[{"url_contem":"/nfse","status":201,"corpo":"..."}]}`.
     pub fn de_arquivo(caminho: impl AsRef<Path>) -> Result<Self, ErroBootstrap> {
@@ -677,6 +691,7 @@ impl ExecutorReplay {
     }
 }
 
+#[cfg(any(debug_assertions, feature = "replay"))]
 impl Executor for ExecutorReplay {
     fn executar(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
         let mut respostas = self.respostas.lock().expect("replay");

@@ -33,7 +33,9 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+#[cfg(debug_assertions)]
+use std::time::{Duration, UNIX_EPOCH};
 
 const CODIGO_OPERACIONAL: u8 = 1;
 const CODIGO_USO: u8 = 2;
@@ -172,9 +174,11 @@ struct Cli {
     #[arg(long, global = true, env = "CARIMBAR_CERTIFICADO")]
     certificado: Option<String>,
     /// Respostas simuladas (somente build de depuração).
+    #[cfg(debug_assertions)]
     #[arg(long, global = true, hide = true)]
     replay: Option<PathBuf>,
     /// Relógio fixo em segundos Unix (somente build de depuração).
+    #[cfg(debug_assertions)]
     #[arg(long, global = true, hide = true)]
     relogio: Option<u64>,
     #[command(subcommand)]
@@ -188,7 +192,9 @@ struct Config {
     json: bool,
     raizes: Option<PathBuf>,
     certificado: Option<String>,
+    #[cfg(debug_assertions)]
     replay: Option<PathBuf>,
+    #[cfg(debug_assertions)]
     relogio: Option<u64>,
 }
 
@@ -200,20 +206,26 @@ impl Config {
             json: cli.json,
             raizes: cli.raizes.clone(),
             certificado: cli.certificado.clone(),
+            #[cfg(debug_assertions)]
             replay: cli.replay.clone(),
+            #[cfg(debug_assertions)]
             relogio: cli.relogio,
         }
     }
 
     fn opcoes(&self) -> bootstrap::Opcoes {
-        bootstrap::Opcoes {
+        let mut opcoes = bootstrap::Opcoes {
             cofre: self.cofre.clone(),
             journal: self.journal.clone(),
             kek: None,
             raizes: self.raizes.clone(),
             certificado: self.certificado.clone(),
-            replay: self.replay.clone(),
+        };
+        #[cfg(debug_assertions)]
+        {
+            opcoes.replay = self.replay.clone();
         }
+        opcoes
     }
 }
 
@@ -579,16 +591,6 @@ fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Re
     let empresa = cli
         .empresa
         .ok_or_else(|| ErroCli::uso("--empresa é obrigatório"))?;
-    if config.replay.is_some() && !cfg!(debug_assertions) {
-        return Err(ErroCli::operacional(
-            "replay disponível apenas em build de depuração",
-        ));
-    }
-    if config.relogio.is_some() && !cfg!(debug_assertions) {
-        return Err(ErroCli::operacional(
-            "relógio fixo disponível apenas em build de depuração",
-        ));
-    }
 
     match cli.comando {
         Comando::Empresa { acao } => executar_empresa(&bootstrap, &config, cofre, empresa, acao),
@@ -608,33 +610,21 @@ fn executar_diagnostico(
     empresa: Option<Cnpj>,
     ambiente: Option<&str>,
 ) -> Result<(), ErroCli> {
-    if cli.replay.is_some() && !cfg!(debug_assertions) {
-        return Err(ErroCli::operacional(
-            "replay disponível apenas em build de depuração",
-        ));
-    }
-    if cli.relogio.is_some() && !cfg!(debug_assertions) {
-        return Err(ErroCli::operacional(
-            "relógio fixo disponível apenas em build de depuração",
-        ));
-    }
     let urls = UrlsSonda::do_ambiente();
-    if urls.configurada() && !cfg!(debug_assertions) {
-        return Err(ErroCli::operacional(
-            "URL de sonda de diagnóstico disponível apenas em build de depuração",
-        ));
-    }
     let empresa = empresa.ok_or_else(|| ErroCli::uso("--empresa é obrigatório"))?;
     let forcado = match ambiente {
         Some(texto) => Some(ambiente_de_texto(texto).map_err(ErroCli::uso)?),
         None => None,
     };
+    #[cfg(debug_assertions)]
     let relogio = match cli.relogio {
         Some(segundos) => UNIX_EPOCH
             .checked_add(Duration::from_secs(segundos))
             .ok_or_else(|| ErroCli::uso("relógio inválido"))?,
         None => SystemTime::now(),
     };
+    #[cfg(not(debug_assertions))]
+    let relogio = SystemTime::now();
 
     let (cofre, falha_cofre) = match bootstrap.abrir_cofre() {
         Ok(cofre) => (Some(cofre), None),
@@ -915,6 +905,7 @@ fn executar_fiscal(
     let executor = bootstrap.criar_executor(&cofre, &empresa, &certificado)?;
     let mut emissor = Emissor::novo(cofre, journal, empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
+    #[cfg(debug_assertions)]
     if let Some(segundos) = cli.relogio {
         let instante = UNIX_EPOCH
             .checked_add(Duration::from_secs(segundos))

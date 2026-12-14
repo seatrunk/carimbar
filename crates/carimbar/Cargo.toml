@@ -30,6 +30,8 @@ danfe = ["xml", "dep:barcoders", "dep:printpdf", "dep:qrcode"]
 nfse = ["dsig", "endpoints", "transport", "xml", "dep:flate2", "dep:serde", "dep:serde_json"]
 nfe = ["nfse", "dsig", "endpoints", "transport", "xml"]
 
+# Respostas simuladas de transporte para testes de protocolo (opt-in).
+replay = []
 # Validação XSD (opt-in); o schema não é embutido.
 xsd = ["xml", "dep:xsd-schema"]
 # RSA-SHA1 do contrato legado da NF-e (opt-in; OpenSSL não entra no grafo padrão).
