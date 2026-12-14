@@ -3,14 +3,15 @@
 
 use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::nfse::{
-    ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroFiscal,
-    ErroNfse, EventoCancelamento, Executor, InscricaoFederal, LocalPrestacao, MotivoCancelamento,
-    NumeroDps, Prestador, RegimeTributario, ResultadoEmissao, ResultadoEvento, SerieDps, Servico,
-    TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
-    comprimir_b64, descomprimir_b64,
+    ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EnderecoNacional,
+    ErroFiscal, ErroNfse, EventoCancelamento, Executor, InscricaoFederal, LocalPrestacao,
+    MotivoCancelamento, NumeroDps, OpSimplesNacional, Pessoa, Prestador, RegimeTributario,
+    ResultadoEmissao, ResultadoEvento, SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn,
+    TotalTributos, TotalTributosPercentual, TotalTributosValor, TribIssqn, TributoMunicipal,
+    Valores, comprimir_b64, descomprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
-use carimbar::types::{Cnpj, Dinheiro, TpAmb};
+use carimbar::types::{Cnpj, Decimal, Dinheiro, TpAmb};
 use carimbar::vault::{ChaveMestra, Cofre};
 use carimbar::{Emissor, EstadoOperacao, Journal};
 use std::cell::RefCell;
@@ -129,7 +130,7 @@ fn dps(ambiente: TpAmb) -> Dps {
             inscricao_municipal: None,
             nome: Some("Empresa Sintetica".to_owned()),
             email: None,
-            regime: RegimeTributario::nao_optante(),
+            regime: RegimeTributario::mei(),
         },
         tomador: None,
         intermediario: None,
@@ -161,6 +162,35 @@ fn dps(ambiente: TpAmb) -> Dps {
 fn chave(ambiente: TpAmb) -> ChaveNfse {
     let valor = format!("{}{}{}", "355030", CNPJ, "0".repeat(30));
     ChaveNfse::parse(&valor, ambiente).expect("chave sintética")
+}
+
+fn pessoa(email: &str) -> Pessoa {
+    Pessoa {
+        inscricao: InscricaoFederal::parse("52998224725").expect("CPF"),
+        inscricao_municipal: None,
+        nome: Some("Pessoa Sintetica".to_owned()),
+        endereco: None,
+        email: Some(email.to_owned()),
+    }
+}
+
+fn endereco_nacional() -> EnderecoNacional {
+    EnderecoNacional {
+        municipio: municipio(),
+        cep: "01001000".to_owned(),
+        logradouro: "Rua A".to_owned(),
+        numero: "100".to_owned(),
+        complemento: Some("Sala 1".to_owned()),
+        bairro: "Centro".to_owned(),
+    }
+}
+
+fn assert_codigo(erro: ErroNfse, codigo: &str) {
+    let mensagem = erro.to_string();
+    assert!(
+        mensagem.contains(codigo),
+        "mensagem sem o código {codigo}: {mensagem}"
+    );
 }
 
 fn evento(ambiente: TpAmb) -> EventoCancelamento {
@@ -258,6 +288,181 @@ fn dps_de_producao_omite_fin_nfse() {
     let xml = dps(TpAmb::Producao).para_xml().expect("XML");
     assert!(!xml.contains("<finNFSe>"));
     assert!(xml.contains("<tpAmb>1</tpAmb>"));
+}
+
+#[test]
+fn serie_fora_do_intervalo_falha_com_e0010() {
+    for valor in [0, 50_000] {
+        let erro = SerieDps::new(valor).expect_err("série fora de 1..=49999");
+        assert_codigo(erro, "E0010");
+    }
+    assert_eq!(SerieDps::new(1).expect("série mínima").get(), 1);
+    assert_eq!(SerieDps::new(49_999).expect("série máxima").get(), 49_999);
+}
+
+#[test]
+fn mei_com_total_de_tributos_do_simples_falha_com_e0710() {
+    let mut invalida = dps(TpAmb::Homologacao);
+    invalida.valores.total_tributos =
+        TotalTributos::PercentualSimplesNacional(Decimal::new(150, 2));
+    assert_codigo(invalida.validar().expect_err("MEI com pTotTribSN"), "E0710");
+}
+
+#[test]
+fn me_epp_com_indicador_de_total_de_tributos_falha_com_e0712() {
+    let mut invalida = dps(TpAmb::Homologacao);
+    invalida.prestador.regime.op_simples_nacional = OpSimplesNacional::MeEpp;
+    assert_codigo(
+        invalida.validar().expect_err("ME/EPP com indTotTrib"),
+        "E0712",
+    );
+}
+
+#[test]
+fn nao_optante_com_total_do_simples_falha_com_e0713() {
+    let mut com_indicador = dps(TpAmb::Homologacao);
+    com_indicador.prestador.regime = RegimeTributario::nao_optante();
+    com_indicador.valores.total_tributos = TotalTributos::IndicadorZero;
+    assert_codigo(
+        com_indicador
+            .validar()
+            .expect_err("não optante com indTotTrib"),
+        "E0713",
+    );
+
+    let mut com_percentual = dps(TpAmb::Homologacao);
+    com_percentual.prestador.regime = RegimeTributario::nao_optante();
+    com_percentual.valores.total_tributos =
+        TotalTributos::PercentualSimplesNacional(Decimal::new(150, 2));
+    assert_codigo(
+        com_percentual
+            .validar()
+            .expect_err("não optante com pTotTribSN"),
+        "E0713",
+    );
+}
+
+#[test]
+fn nao_optante_com_aproximacao_por_valor_e_por_percentual_e_aceito() {
+    let mut por_valor = dps(TpAmb::Homologacao);
+    por_valor.prestador.regime = RegimeTributario::nao_optante();
+    por_valor.valores.total_tributos = TotalTributos::Valor(TotalTributosValor {
+        federal: "1.00".parse::<Dinheiro>().expect("federal"),
+        estadual: "0.50".parse::<Dinheiro>().expect("estadual"),
+        municipal: "0.25".parse::<Dinheiro>().expect("municipal"),
+    });
+    let xml = por_valor.para_xml().expect("XML com vTotTrib");
+    assert!(
+        xml.contains("<vTotTrib><vTotTribFed>1.00</vTotTribFed><vTotTribEst>0.50</vTotTribEst>"),
+        "sem vTotTrib: {xml}"
+    );
+
+    let mut por_percentual = dps(TpAmb::Homologacao);
+    por_percentual.prestador.regime = RegimeTributario::nao_optante();
+    por_percentual.valores.total_tributos = TotalTributos::Percentual(TotalTributosPercentual {
+        federal: Decimal::new(150, 2),
+        estadual: Decimal::new(50, 2),
+        municipal: Decimal::new(25, 2),
+    });
+    let xml = por_percentual.para_xml().expect("XML com pTotTrib");
+    assert!(
+        xml.contains("<pTotTrib><pTotTribFed>1.50</pTotTribFed><pTotTribEst>0.50</pTotTribEst>"),
+        "sem pTotTrib: {xml}"
+    );
+}
+
+#[test]
+fn me_epp_com_percentual_do_simples_e_aceito() {
+    let mut valida = dps(TpAmb::Homologacao);
+    valida.prestador.regime.op_simples_nacional = OpSimplesNacional::MeEpp;
+    valida.valores.total_tributos = TotalTributos::PercentualSimplesNacional(Decimal::new(150, 2));
+    let xml = valida.para_xml().expect("XML de ME/EPP");
+    assert!(xml.contains("<pTotTribSN>1.50</pTotTribSN>"), "XML: {xml}");
+}
+
+#[test]
+fn email_invalido_do_prestador_falha_com_e0148() {
+    let mut invalida = dps(TpAmb::Homologacao);
+    invalida.prestador.email = Some("empresa.sem-arroba".to_owned());
+    assert_codigo(
+        invalida.validar().expect_err("e-mail do prestador"),
+        "E0148",
+    );
+}
+
+#[test]
+fn email_invalido_do_tomador_falha_com_e0247() {
+    let mut invalida = dps(TpAmb::Homologacao);
+    invalida.tomador = Some(pessoa("tomador.invalido"));
+    assert_codigo(invalida.validar().expect_err("e-mail do tomador"), "E0247");
+}
+
+#[test]
+fn email_invalido_do_intermediario_falha_com_e0300() {
+    let mut invalida = dps(TpAmb::Homologacao);
+    invalida.intermediario = Some(pessoa("intermediario@sem-dominio"));
+    assert_codigo(
+        invalida.validar().expect_err("e-mail do intermediário"),
+        "E0300",
+    );
+}
+
+#[test]
+fn emails_validos_de_prestador_tomador_e_intermediario_passam() {
+    let mut valida = dps(TpAmb::Homologacao);
+    valida.prestador.email = Some("empresa@exemplo.com.br".to_owned());
+    valida.tomador = Some(pessoa("tomador@exemplo.com.br"));
+    valida.intermediario = Some(pessoa("intermediario@exemplo.com.br"));
+    valida.validar().expect("e-mails válidos");
+}
+
+#[test]
+fn pessoa_com_endereco_nacional_serializa_end_antes_de_email() {
+    let mut valida = dps(TpAmb::Homologacao);
+    let mut tomador = pessoa("tomador@exemplo.com.br");
+    tomador.endereco = Some(endereco_nacional());
+    valida.tomador = Some(tomador);
+    let xml = valida.para_xml().expect("XML com endereço");
+    let pos = |trecho: &str| xml.find(trecho).expect(trecho);
+    assert!(
+        pos(
+            "<end><endNac><cMun>3550308</cMun><CEP>01001000</CEP></endNac><xLgr>Rua A</xLgr><nro>100</nro><xCpl>Sala 1</xCpl><xBairro>Centro</xBairro></end>"
+        ) < pos("<email>tomador@exemplo.com.br</email>"),
+        "end precisa vir antes de email: {xml}"
+    );
+}
+
+#[test]
+fn endereco_nacional_invalido_e_recusado() {
+    let mut com_cep = dps(TpAmb::Homologacao);
+    let mut tomador = pessoa("tomador@exemplo.com.br");
+    tomador.endereco = Some(EnderecoNacional {
+        cep: "0100100".to_owned(),
+        ..endereco_nacional()
+    });
+    com_cep.tomador = Some(tomador);
+    assert!(matches!(
+        com_cep.validar().expect_err("CEP com 7 dígitos"),
+        ErroNfse::Campo {
+            campo: "end/endNac/CEP",
+            ..
+        }
+    ));
+
+    let mut sem_logradouro = dps(TpAmb::Homologacao);
+    let mut tomador = pessoa("tomador@exemplo.com.br");
+    tomador.endereco = Some(EnderecoNacional {
+        logradouro: String::new(),
+        ..endereco_nacional()
+    });
+    sem_logradouro.tomador = Some(tomador);
+    assert!(matches!(
+        sem_logradouro.validar().expect_err("logradouro vazio"),
+        ErroNfse::Campo {
+            campo: "end/xLgr",
+            ..
+        }
+    ));
 }
 
 #[test]

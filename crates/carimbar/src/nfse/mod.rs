@@ -20,9 +20,10 @@
 //! `docs/contratos-fiscais.md`).
 //!
 //! A DPS cobre os grupos obrigatórios e os campos opcionais mais usados de
-//! prestador, tomador, intermediário, serviço, valores e IBS/CBS. Endereço,
-//! telefone, comércio exterior, obra, evento, benefício municipal e os grupos
-//! de crédito presumido/diferimento do IBS/CBS ficam para incremento.
+//! prestador, tomador, intermediário, serviço, valores e IBS/CBS, incluindo o
+//! endereço nacional do tomador e do intermediário. Telefone, comércio
+//! exterior, endereço no exterior, obra, evento, benefício municipal e os
+//! grupos de crédito presumido/diferimento do IBS/CBS ficam para incremento.
 //!
 //! # Exemplo
 //!
@@ -47,7 +48,7 @@
 //!         inscricao_municipal: None,
 //!         nome: None,
 //!         email: None,
-//!         regime: RegimeTributario::nao_optante(),
+//!         regime: RegimeTributario::mei(),
 //!     },
 //!     tomador: None,
 //!     intermediario: None,
@@ -103,10 +104,11 @@ pub use api::{
     NfseConsultada, Rejeicao, ResultadoEmissao, ResultadoEvento,
 };
 pub use dps::{
-    Destinatario, Dps, IbsCbs, LocalPrestacao, MotivoEmissaoTi, MotivoSubstituicao, NS_NFSE,
-    OpSimplesNacional, Pessoa, Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao,
-    RegimeTributario, Servico, Substituicao, TipoEmitente, TipoRetencaoIssqn, TotalTributos,
-    TribIssqn, TributoMunicipal, VERSAO_LEIAUTE, Valores,
+    Destinatario, Dps, EnderecoNacional, IbsCbs, LocalPrestacao, MotivoEmissaoTi,
+    MotivoSubstituicao, NS_NFSE, OpSimplesNacional, Pessoa, Prestador, RegimeApuracaoSimples,
+    RegimeEspecialTributacao, RegimeTributario, Servico, Substituicao, TipoEmitente,
+    TipoRetencaoIssqn, TotalTributos, TotalTributosPercentual, TotalTributosValor, TribIssqn,
+    TributoMunicipal, VERSAO_LEIAUTE, Valores,
 };
 pub use erro::ErroNfse;
 pub use evento::{CODIGO_CANCELAMENTO, EventoCancelamento, MotivoCancelamento};

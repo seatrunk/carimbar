@@ -141,20 +141,24 @@ impl fmt::Display for InscricaoFederal {
     }
 }
 
-/// Série da DPS, com até 5 posições e teto de `89999`.
+/// Série da DPS, com até 5 posições e teto de `49999`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SerieDps(u32);
 
 impl SerieDps {
-    /// Maior série aceita pelo schema (`TSSerieDPS`).
-    pub const MAXIMA: u32 = 89_999;
+    /// Menor série aceita pela regra de validação `E0010`.
+    pub const MINIMA: u32 = 1;
+
+    /// Maior série aceita pela regra de validação `E0010`.
+    pub const MAXIMA: u32 = 49_999;
 
     /// Valida a série.
     pub fn new(valor: u32) -> Result<Self, ErroNfse> {
-        if valor > Self::MAXIMA {
-            return Err(ErroNfse::campo(
+        if !(Self::MINIMA..=Self::MAXIMA).contains(&valor) {
+            return Err(ErroNfse::regra(
+                "E0010",
                 "serie",
-                format!("série acima de {}: {valor}", Self::MAXIMA),
+                format!("esperado {}..={}: {valor}", Self::MINIMA, Self::MAXIMA),
             ));
         }
         Ok(Self(valor))

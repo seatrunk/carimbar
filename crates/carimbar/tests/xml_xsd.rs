@@ -77,7 +77,7 @@ fn dps_sintetica_completa_passa_no_xsd_oficial() {
     <prest>
       <CNPJ>00000001000136</CNPJ>
       <regTrib>
-        <opSimpNac>1</opSimpNac>
+        <opSimpNac>2</opSimpNac>
         <regEspTrib>0</regEspTrib>
       </regTrib>
     </prest>
@@ -144,7 +144,7 @@ fn dps_sintetica(cnpj: &str, id: &str) -> String {
     <prest>
       <CNPJ>{cnpj}</CNPJ>
       <regTrib>
-        <opSimpNac>1</opSimpNac>
+        <opSimpNac>2</opSimpNac>
         <regEspTrib>0</regEspTrib>
       </regTrib>
     </prest>
