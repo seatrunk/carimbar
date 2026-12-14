@@ -26,6 +26,7 @@ use crate::transport::{
 use crate::types::Cnpj;
 use crate::vault::{
     ChaveMestra, Chaveiro, Cofre, ErroCofre, SERVICO_CHAVEIRO, SystemChaveiro, TAMANHO_CHAVE,
+    decodificar_kek_hex,
 };
 
 /// Falha ao resolver ou inicializar o ambiente local.
@@ -56,9 +57,14 @@ pub enum ErroBootstrap {
     Chaveiro(String),
     /// O chaveiro não tem entrada para o cofre resolvido.
     #[error(
-        "KEK de {0} não encontrada no chaveiro: rode carimbar init ou defina CARIMBAR_KEK com 64 caracteres hexadecimais"
+        "KEK de {0} não encontrada no chaveiro: defina CARIMBAR_KEK com 64 caracteres hexadecimais"
     )]
     ChaveSemEntrada(PathBuf),
+    /// O chaveiro já tem entrada para um cofre que não existe no caminho.
+    #[error(
+        "já existe KEK no chaveiro para o cofre ausente {0}: a entrada existente não foi sobrescrita nem apagada"
+    )]
+    ChaveJaExistente(PathBuf),
     /// Falha ao gerar entropia para a KEK.
     #[error("gerador aleatório indisponível: {0}")]
     Aleatorio(String),
@@ -80,14 +86,14 @@ pub enum ErroBootstrap {
 }
 
 /// Variáveis de ambiente relevantes ao bootstrap, capturadas em um snapshot.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AmbienteVars {
     /// `CARIMBAR_COFRE`.
     pub carimbar_cofre: Option<PathBuf>,
     /// `CARIMBAR_JOURNAL`.
     pub carimbar_journal: Option<PathBuf>,
     /// `CARIMBAR_KEK`.
-    pub carimbar_kek: Option<String>,
+    pub carimbar_kek: Option<Zeroizing<String>>,
     /// `CARIMBAR_RAIZES`.
     pub carimbar_raizes: Option<PathBuf>,
     /// `XDG_DATA_HOME`.
@@ -100,6 +106,11 @@ pub struct AmbienteVars {
 
 impl AmbienteVars {
     /// Lê o snapshot do processo atual.
+    ///
+    /// `CARIMBAR_COFRE`, `CARIMBAR_JOURNAL` e as demais variáveis de caminho
+    /// definidas e vazias contam como ausentes. Já `CARIMBAR_KEK` definida e
+    /// vazia é KEK inválida: a resolução falha de forma explícita, sem cair no
+    /// chaveiro do sistema.
     pub fn do_processo() -> Self {
         Self {
             carimbar_cofre: std::env::var_os("CARIMBAR_COFRE")
@@ -108,7 +119,7 @@ impl AmbienteVars {
             carimbar_journal: std::env::var_os("CARIMBAR_JOURNAL")
                 .map(PathBuf::from)
                 .filter(|caminho| !caminho.as_os_str().is_empty()),
-            carimbar_kek: std::env::var("CARIMBAR_KEK").ok(),
+            carimbar_kek: std::env::var("CARIMBAR_KEK").ok().map(Zeroizing::new),
             carimbar_raizes: std::env::var_os("CARIMBAR_RAIZES")
                 .map(PathBuf::from)
                 .filter(|caminho| !caminho.as_os_str().is_empty()),
@@ -122,6 +133,20 @@ impl AmbienteVars {
                 .map(PathBuf::from)
                 .filter(|caminho| !caminho.as_os_str().is_empty()),
         }
+    }
+}
+
+impl fmt::Debug for AmbienteVars {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AmbienteVars")
+            .field("carimbar_cofre", &self.carimbar_cofre)
+            .field("carimbar_journal", &self.carimbar_journal)
+            .field("carimbar_kek", &self.carimbar_kek.as_ref().map(|_| "<oculta>"))
+            .field("carimbar_raizes", &self.carimbar_raizes)
+            .field("xdg_data_home", &self.xdg_data_home)
+            .field("home", &self.home)
+            .field("appdata", &self.appdata)
+            .finish()
     }
 }
 
@@ -266,7 +291,7 @@ impl<'a> Bootstrap<'a> {
             return Ok(kek.clone());
         }
         if let Some(texto) = &self.ambiente.carimbar_kek {
-            return parse_kek(texto)
+            return decodificar_kek_hex(texto)
                 .map_err(|erro| ErroBootstrap::Kek(format!("CARIMBAR_KEK: {erro}")));
         }
         let conta = conta_chaveiro(cofre)?;
@@ -317,14 +342,19 @@ impl<'a> Bootstrap<'a> {
             (kek.clone(), false, None)
         } else if let Some(texto) = &self.ambiente.carimbar_kek {
             (
-                parse_kek(texto)
+                decodificar_kek_hex(texto)
                     .map_err(|erro| ErroBootstrap::Kek(format!("CARIMBAR_KEK: {erro}")))?,
                 false,
                 None,
             )
         } else {
-            let kek = gerar_kek()?;
             let conta = conta_chaveiro(&cofre)?;
+            match self.chaveiro.obter(SERVICO_CHAVEIRO, &conta) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(ErroBootstrap::ChaveJaExistente(cofre)),
+                Err(erro) => return Err(ErroBootstrap::Chaveiro(erro.to_string())),
+            }
+            let kek = gerar_kek()?;
             self.chaveiro
                 .gravar(SERVICO_CHAVEIRO, &conta, &kek)
                 .map_err(|erro| ErroBootstrap::Chaveiro(erro.to_string()))?;
@@ -446,7 +476,7 @@ pub fn conta_chaveiro(cofre: &Path) -> Result<String, ErroBootstrap> {
 
 /// Decodifica uma KEK hexadecimal de 32 bytes, aceitando prefixo `0x`.
 pub fn kek_de_hex(texto: &str) -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, ErroBootstrap> {
-    parse_kek(texto).map_err(ErroBootstrap::Kek)
+    decodificar_kek_hex(texto).map_err(ErroBootstrap::Kek)
 }
 
 /// Relógio fiscal seguro atual: 60 segundos atrás, em `-03:00`.
@@ -467,20 +497,6 @@ pub fn dh_emi_em(instante: SystemTime) -> Result<DataHoraFiscal, ErroBootstrap> 
 /// Formata um instante em UTC no padrão aceito pela CLI.
 pub fn formatar_tempo(instante: SystemTime) -> String {
     DataHoraFiscal::formatar_utc(instante).unwrap_or_default()
-}
-
-fn parse_kek(texto: &str) -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, String> {
-    let texto = texto.strip_prefix("0x").unwrap_or(texto);
-    if texto.len() != TAMANHO_CHAVE * 2 {
-        return Err("KEK deve ter 64 caracteres hexadecimais".to_owned());
-    }
-    let mut chave = Zeroizing::new([0_u8; TAMANHO_CHAVE]);
-    for (indice, par) in texto.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let par = std::str::from_utf8(par).map_err(|_| "KEK não é hexadecimal".to_owned())?;
-        chave[indice] =
-            u8::from_str_radix(par, 16).map_err(|_| "KEK não é hexadecimal".to_owned())?;
-    }
-    Ok(chave)
 }
 
 fn gerar_kek() -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, ErroBootstrap> {

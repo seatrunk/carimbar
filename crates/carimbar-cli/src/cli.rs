@@ -418,17 +418,13 @@ fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Re
         );
         return Ok(());
     }
-    let empresa = cli.empresa.ok_or_else(|| {
-        ErroCli::uso(
-            "--empresa é obrigatório; se o ambiente ainda não foi inicializado, rode carimbar init",
-        )
-    })?;
+    let cofre = bootstrap.abrir_cofre()?;
+    let empresa = cli.empresa.ok_or_else(|| ErroCli::uso("--empresa é obrigatório"))?;
     if config.replay.is_some() && !cfg!(debug_assertions) {
         return Err(ErroCli::operacional(
             "replay disponível apenas em build de depuração",
         ));
     }
-    let cofre = bootstrap.abrir_cofre()?;
 
     match cli.comando {
         Comando::Empresa { acao } => executar_empresa(&bootstrap, &config, cofre, empresa, acao),

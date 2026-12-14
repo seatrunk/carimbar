@@ -367,4 +367,20 @@ mod tests {
             "2026-02-28T23:29:00-03:00"
         );
     }
+
+    #[test]
+    fn relogio_fiscal_cruza_meia_noite_e_recusa_instante_curto() {
+        let marco = UNIX_EPOCH + std::time::Duration::from_secs(1_772_334_030);
+        assert_eq!(
+            DataHoraFiscal::fiscal_em(marco).expect("virada de mes").to_string(),
+            "2026-02-28T23:59:30-03:00"
+        );
+        let ano = UNIX_EPOCH + std::time::Duration::from_secs(1_767_236_415);
+        assert_eq!(
+            DataHoraFiscal::fiscal_em(ano).expect("virada de ano").to_string(),
+            "2025-12-31T23:59:15-03:00"
+        );
+        let curto = UNIX_EPOCH + std::time::Duration::from_secs(30);
+        assert!(DataHoraFiscal::fiscal_em(curto).is_err());
+    }
 }

@@ -202,9 +202,24 @@ fn help_e_version_funcionam() {
 #[test]
 fn falta_de_empresa_tem_codigo_de_uso() {
     let dir = diretorio("sem-empresa");
+    inicializar(&dir);
     let saida = rodar(&mut comando(&dir, &["empresa", "listar"]));
-    assert_eq!(saida.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&saida.stderr).contains("--empresa"));
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    assert_eq!(saida.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("--empresa é obrigatório"), "{stderr}");
+    assert!(!stderr.contains("carimbar init"), "{stderr}");
+}
+
+#[test]
+fn sem_empresa_e_sem_cofre_falha_no_init_sem_criar_arquivo() {
+    let dir = diretorio("sem-empresa-sem-cofre");
+    let saida = rodar(&mut comando(&dir, &["empresa", "listar"]));
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    assert_ne!(saida.status.code(), Some(0), "stderr={stderr}");
+    assert!(stderr.contains("rode carimbar init"), "{stderr}");
+    assert!(!stderr.contains("--empresa é obrigatório"), "{stderr}");
+    assert!(!dir.join("cofre.db").exists());
+    assert!(!dir.join("journal.db").exists());
 }
 
 #[test]
@@ -535,6 +550,12 @@ fn init_cli_usa_diretorio_padrao_chaveiro_em_memoria_e_e_idempotente() {
     assert!(cofre_path.is_file());
     assert!(journal_path.is_file());
 
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    Journal::abrir(&journal_path)
+        .expect("journal do primeiro init")
+        .garantir_empresa(&empresa)
+        .expect("empresa gravada no journal");
+
     let conta = bootstrap::conta_chaveiro(&cofre_path).expect("conta");
     let kek_antes = chaveiro
         .obter(SERVICO_CHAVEIRO, &conta)
@@ -548,6 +569,13 @@ fn init_cli_usa_diretorio_padrao_chaveiro_em_memoria_e_e_idempotente() {
     assert_eq!(&kek_antes[..], &kek_depois[..]);
     assert!(cofre_path.is_file());
     assert!(journal_path.is_file());
+    assert!(
+        Journal::abrir(&journal_path)
+            .expect("journal do segundo init")
+            .ambiente_empresa(&empresa)
+            .is_ok(),
+        "a empresa gravada antes do segundo init precisa continuar no journal"
+    );
 
     cli::executar_com_ambiente(
         ["carimbar", "--empresa", CNPJ, "empresa", "listar"],

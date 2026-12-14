@@ -149,18 +149,20 @@ impl Chaveiro for ChaveiroMemoria {
 }
 
 pub(crate) fn hex_para_chave(texto: &str) -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, ErroCofre> {
+    decodificar_kek_hex(texto).map_err(ErroCofre::Chaveiro)
+}
+
+/// Decodifica uma KEK hexadecimal de 32 bytes, aceitando prefixo `0x`.
+pub(crate) fn decodificar_kek_hex(texto: &str) -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, String> {
     let texto = texto.strip_prefix("0x").unwrap_or(texto);
     if texto.len() != TAMANHO_CHAVE * 2 {
-        return Err(ErroCofre::Chaveiro(
-            "entrada do chaveiro não tem 64 caracteres hexadecimais".to_owned(),
-        ));
+        return Err("KEK deve ter 64 caracteres hexadecimais".to_owned());
     }
     let mut chave = Zeroizing::new([0_u8; TAMANHO_CHAVE]);
     for (indice, par) in texto.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let par = std::str::from_utf8(par)
-            .map_err(|_| ErroCofre::Chaveiro("entrada do chaveiro não é hexadecimal".to_owned()))?;
-        chave[indice] = u8::from_str_radix(par, 16)
-            .map_err(|_| ErroCofre::Chaveiro("entrada do chaveiro não é hexadecimal".to_owned()))?;
+        let par = std::str::from_utf8(par).map_err(|_| "KEK não é hexadecimal".to_owned())?;
+        chave[indice] =
+            u8::from_str_radix(par, 16).map_err(|_| "KEK não é hexadecimal".to_owned())?;
     }
     Ok(chave)
 }

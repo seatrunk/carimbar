@@ -8,7 +8,6 @@
 #![allow(clippy::print_stdout)]
 
 pub mod cli;
-pub mod replay;
 
 #[cfg(feature = "mcp")]
 pub mod mcp;

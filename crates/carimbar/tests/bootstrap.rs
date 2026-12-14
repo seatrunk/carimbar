@@ -1,12 +1,16 @@
 //! Testes do bootstrap único, do chaveiro em memória e do relógio fiscal.
 
-use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, Opcoes};
+use carimbar::Journal;
+use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
 use carimbar::types::Cnpj;
 use carimbar::vault::{Chaveiro, ChaveiroMemoria, ErroCofre, SERVICO_CHAVEIRO, TAMANHO_CHAVE};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 use zeroize::Zeroizing;
+
+const FILHO: &str = "CARIMBAR_TESTE_AMBIENTE_FILHO";
 
 struct ChaveiroFalho;
 
@@ -58,9 +62,10 @@ fn init_cria_diretorio_cofre_journal_e_grava_kek_no_chaveiro() {
     let chaveiro = ChaveiroMemoria::novo();
     let bootstrap = Bootstrap::novo(Opcoes::default(), env.clone(), &chaveiro);
     let inicial = bootstrap.inicializar().expect("init");
-    let diretorio_dados = bootstrap::diretorio_dados(&env).expect("diretório de dados");
-    assert_eq!(inicial.cofre, diretorio_dados.join("cofre.db"));
-    assert_eq!(inicial.journal, diretorio_dados.join("journal.db"));
+    let cofre_esperado = dir.join("xdg").join("carimbar").join("cofre.db");
+    let journal_esperado = dir.join("xdg").join("carimbar").join("journal.db");
+    assert_eq!(inicial.cofre, cofre_esperado);
+    assert_eq!(inicial.journal, journal_esperado);
     assert!(inicial.criado);
     assert!(inicial.cofre.is_file());
     assert!(inicial.journal.is_file());
@@ -79,12 +84,25 @@ fn init_cria_diretorio_cofre_journal_e_grava_kek_no_chaveiro() {
         .expect("entrada gravada pelo init");
     assert!(kek_antes.iter().any(|byte| *byte != 0));
 
+    let empresa = Cnpj::parse("00000001000136").expect("CNPJ");
+    Journal::abrir(&inicial.journal)
+        .expect("journal do init")
+        .garantir_empresa(&empresa)
+        .expect("empresa gravada no journal");
+
     let segundo = Bootstrap::novo(Opcoes::default(), env.clone(), &chaveiro)
         .inicializar()
         .expect("segundo init");
     assert!(!segundo.criado);
     assert_eq!(segundo.cofre, inicial.cofre);
     assert_eq!(segundo.journal, inicial.journal);
+    assert!(
+        Journal::abrir(&segundo.journal)
+            .expect("journal do segundo init")
+            .ambiente_empresa(&empresa)
+            .is_ok(),
+        "a empresa gravada antes do segundo init precisa continuar no journal"
+    );
     let kek_depois = chaveiro
         .obter(SERVICO_CHAVEIRO, &conta)
         .expect("lê chaveiro")
@@ -94,7 +112,6 @@ fn init_cria_diretorio_cofre_journal_e_grava_kek_no_chaveiro() {
     let cofre = Bootstrap::novo(Opcoes::default(), env, &chaveiro)
         .abrir_cofre()
         .expect("abre cofre existente");
-    let empresa = Cnpj::parse("00000001000136").expect("CNPJ");
     assert!(cofre.listar(&empresa).expect("lista").is_empty());
 }
 
@@ -142,7 +159,7 @@ fn init_com_carimbar_kek_env_dispensa_chaveiro() {
     let dir = diretorio("env-kek");
     let mut env = ambiente(&dir);
     let kek_hex = "44".repeat(32);
-    env.carimbar_kek = Some(kek_hex);
+    env.carimbar_kek = Some(Zeroizing::new(kek_hex));
     let inicial = Bootstrap::novo(Opcoes::default(), env.clone(), &ChaveiroFalho)
         .inicializar()
         .expect("init com CARIMBAR_KEK");
@@ -152,6 +169,164 @@ fn init_com_carimbar_kek_env_dispensa_chaveiro() {
         .expect("abre com CARIMBAR_KEK");
     let empresa = Cnpj::parse("00000001000136").expect("CNPJ");
     assert!(cofre.listar(&empresa).expect("lista").is_empty());
+}
+
+#[test]
+fn debug_de_ambiente_vars_nao_expoe_a_kek() {
+    let dir = diretorio("debug-kek");
+    let kek_hex = "5f".repeat(32);
+    let mut env = ambiente(&dir);
+    env.carimbar_kek = Some(Zeroizing::new(kek_hex.clone()));
+    let texto = format!("{env:?}");
+    assert!(!texto.contains(&kek_hex), "{texto}");
+    assert!(!texto.contains("5f5f"), "{texto}");
+    assert!(texto.contains("<oculta>"), "{texto}");
+    assert!(texto.contains("carimbar_cofre"), "{texto}");
+}
+
+#[test]
+fn carimbar_kek_vazia_falha_sem_consultar_o_chaveiro() {
+    let dir = diretorio("kek-vazia");
+    let mut env = ambiente(&dir);
+    env.carimbar_kek = Some(Zeroizing::new(String::new()));
+    let chaveiro = ChaveiroMemoria::novo();
+    let erro = match Bootstrap::novo(Opcoes::default(), env.clone(), &chaveiro).inicializar() {
+        Ok(inicial) => panic!("CARIMBAR_KEK vazia deveria falhar: {inicial:?}"),
+        Err(erro) => erro,
+    };
+    assert!(matches!(erro, ErroBootstrap::Kek(_)), "{erro}");
+    let mensagem = erro.to_string();
+    assert!(mensagem.contains("CARIMBAR_KEK"), "{mensagem}");
+    let cofre = bootstrap::diretorio_dados(&env).expect("dados").join("cofre.db");
+    assert!(!cofre.exists());
+    let conta = bootstrap::conta_chaveiro(&cofre).expect("conta");
+    let sem_entrada = chaveiro
+        .obter(SERVICO_CHAVEIRO, &conta)
+        .expect("lê chaveiro")
+        .is_none();
+    assert!(sem_entrada, "CARIMBAR_KEK vazia não pode gravar no chaveiro");
+    let erro = Bootstrap::novo(Opcoes::default(), env, &ChaveiroFalho)
+        .resolver_kek(&cofre)
+        .expect_err("resolver_kek com CARIMBAR_KEK vazia");
+    assert!(matches!(erro, ErroBootstrap::Kek(_)), "{erro}");
+    assert!(!erro.to_string().contains("chaveiro do sistema"), "{erro}");
+}
+
+#[test]
+fn ambiente_do_processo_descarta_entradas_vazias_e_falha_fechado_na_kek() {
+    let dir = diretorio("ambiente-vazio");
+    let saida = Command::new(std::env::current_exe().expect("binário de teste"))
+        .args(["ambiente_vars_do_processo_filho", "--exact"])
+        .env(FILHO, "1")
+        .env("CARIMBAR_COFRE", "")
+        .env("CARIMBAR_JOURNAL", "")
+        .env("CARIMBAR_RAIZES", "")
+        .env("CARIMBAR_KEK", "")
+        .env("HOME", "")
+        .env("APPDATA", "")
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .output()
+        .expect("processo filho");
+    let stdout = String::from_utf8_lossy(&saida.stdout);
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    assert!(saida.status.success(), "filho: {stdout}{stderr}");
+    assert!(stdout.contains("1 passed"), "filho não executou: {stdout}{stderr}");
+}
+
+#[test]
+fn ambiente_vars_do_processo_filho() {
+    if std::env::var_os(FILHO).is_none() {
+        return;
+    }
+    let ambiente = AmbienteVars::do_processo();
+    assert!(ambiente.carimbar_cofre.is_none());
+    assert!(ambiente.carimbar_journal.is_none());
+    assert!(ambiente.carimbar_raizes.is_none());
+    assert!(ambiente.home.is_none());
+    assert!(ambiente.appdata.is_none());
+    assert_eq!(ambiente.carimbar_kek.as_deref().map(String::as_str), Some(""));
+    let cofre = Bootstrap::novo(Opcoes::default(), ambiente.clone(), &ChaveiroMemoria::novo())
+        .resolver_cofre()
+        .expect("cofre padrão");
+    assert!(cofre.ends_with("carimbar/cofre.db"), "{}", cofre.display());
+    let erro = match Bootstrap::novo(Opcoes::default(), ambiente, &ChaveiroFalho).inicializar() {
+        Ok(inicial) => panic!("CARIMBAR_KEK vazia deveria falhar: {inicial:?}"),
+        Err(erro) => erro,
+    };
+    assert!(matches!(erro, ErroBootstrap::Kek(_)), "{erro}");
+    assert!(erro.to_string().contains("CARIMBAR_KEK"), "{erro}");
+    assert!(!cofre.exists());
+}
+
+#[test]
+fn init_recusa_chaveiro_com_entrada_para_cofre_ausente() {
+    let dir = diretorio("chaveiro-existente");
+    let env = ambiente(&dir);
+    let cofre = bootstrap::diretorio_dados(&env).expect("dados").join("cofre.db");
+    let conta = bootstrap::conta_chaveiro(&cofre).expect("conta");
+    let preexistente = [0x5a; TAMANHO_CHAVE];
+    let chaveiro = ChaveiroMemoria::novo();
+    chaveiro
+        .gravar(SERVICO_CHAVEIRO, &conta, &preexistente)
+        .expect("grava entrada pré-existente");
+    let erro = match Bootstrap::novo(Opcoes::default(), env, &chaveiro).inicializar() {
+        Ok(inicial) => panic!("init não pode sobrescrever o chaveiro: {inicial:?}"),
+        Err(erro) => erro,
+    };
+    assert!(matches!(erro, ErroBootstrap::ChaveJaExistente(_)), "{erro}");
+    assert!(erro.to_string().contains(&cofre.display().to_string()), "{erro}");
+    let preservada = chaveiro
+        .obter(SERVICO_CHAVEIRO, &conta)
+        .expect("lê chaveiro")
+        .expect("entrada preservada");
+    assert_eq!(&preservada[..], &preexistente[..]);
+    assert!(!cofre.exists());
+}
+
+#[test]
+fn init_remove_do_chaveiro_a_kek_gravada_quando_a_criacao_falha() {
+    let dir = diretorio("rollback");
+    let ocupado = dir.join("ocupado");
+    std::fs::write(&ocupado, b"arquivo").expect("arquivo no lugar do diretório");
+    let cofre = ocupado.join("cofre.db");
+    let opcoes = Opcoes {
+        cofre: Some(cofre.clone()),
+        journal: Some(dir.join("journal.db")),
+        ..Opcoes::default()
+    };
+    let chaveiro = ChaveiroMemoria::novo();
+    let erro = match Bootstrap::novo(opcoes, ambiente(&dir), &chaveiro).inicializar() {
+        Ok(inicial) => panic!("init deveria falhar: {inicial:?}"),
+        Err(erro) => erro,
+    };
+    assert!(!matches!(erro, ErroBootstrap::ChaveJaExistente(_)), "{erro}");
+    let conta = bootstrap::conta_chaveiro(&cofre).expect("conta");
+    let depois = chaveiro.obter(SERVICO_CHAVEIRO, &conta).expect("lê chaveiro");
+    assert!(depois.is_none(), "a KEK desta chamada precisa sair no rollback");
+    assert!(!cofre.exists());
+}
+
+#[test]
+fn cofre_existente_sem_chaveiro_orienta_carimbar_kek() {
+    let dir = diretorio("sem-entrada");
+    let env = ambiente(&dir);
+    let chaveiro = ChaveiroMemoria::novo();
+    Bootstrap::novo(Opcoes::default().com_kek([0x21; TAMANHO_CHAVE]), env.clone(), &chaveiro)
+        .inicializar()
+        .expect("init com KEK explícita");
+    let erro = match Bootstrap::novo(Opcoes::default(), env.clone(), &chaveiro).abrir_cofre() {
+        Ok(_) => panic!("cofre existente sem entrada no chaveiro deveria falhar"),
+        Err(erro) => erro,
+    };
+    assert!(matches!(erro, ErroBootstrap::ChaveSemEntrada(_)), "{erro}");
+    let mensagem = erro.to_string();
+    assert!(mensagem.contains("CARIMBAR_KEK"), "{mensagem}");
+    assert!(!mensagem.contains("carimbar init"), "{mensagem}");
+    let erro = match Bootstrap::novo(Opcoes::default(), env, &chaveiro).inicializar() {
+        Ok(_) => panic!("init de cofre existente sem entrada deveria falhar"),
+        Err(erro) => erro,
+    };
+    assert!(matches!(erro, ErroBootstrap::ChaveSemEntrada(_)), "{erro}");
 }
 
 #[test]
@@ -181,7 +356,7 @@ fn precedencia_argumento_env_chaveiro_e_padrao() {
     let env = AmbienteVars {
         carimbar_cofre: Some(cofre_env.clone()),
         carimbar_journal: Some(journal_env.clone()),
-        carimbar_kek: Some(kek_env.clone()),
+        carimbar_kek: Some(Zeroizing::new(kek_env.clone())),
         carimbar_raizes: Some(raizes_env.clone()),
         ..env_base.clone()
     };
