@@ -83,6 +83,7 @@ pub struct Inutilizacao {
 #[cfg(feature = "nfe-sha1")]
 impl EventoCancelamento {
     /// Valida os campos obrigatórios antes de persistir a operação.
+    #[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
     pub(crate) fn validar(&self) -> Result<(), ErroNfe> {
         validar_chave(&self.chave, self.uf)?;
         if self.protocolo.trim().is_empty() {
@@ -128,6 +129,7 @@ impl EventoCancelamento {
     }
 
     /// Monta o `evento` sem assinatura.
+    #[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
     pub(crate) fn para_xml(&self) -> Result<String, ErroNfe> {
         Ok(self.documento().to_xml()?)
     }
@@ -147,6 +149,7 @@ impl EventoCancelamento {
 #[cfg(feature = "nfe-sha1")]
 impl EventoCce {
     /// Valida os campos obrigatórios antes de persistir a operação.
+    #[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
     pub(crate) fn validar(&self) -> Result<(), ErroNfe> {
         validar_chave(&self.chave, self.uf)?;
         if self.dh_evento.trim().is_empty() {
@@ -195,6 +198,7 @@ impl EventoCce {
     }
 
     /// Monta o `evento` sem assinatura.
+    #[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
     pub(crate) fn para_xml(&self) -> Result<String, ErroNfe> {
         Ok(self.documento().to_xml()?)
     }
@@ -214,6 +218,7 @@ impl EventoCce {
 #[cfg(feature = "nfe-sha1")]
 impl Inutilizacao {
     /// Valida os campos obrigatórios antes de persistir a operação.
+    #[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
     pub(crate) fn validar(&self) -> Result<(), ErroNfe> {
         if self.ano > 99 {
             return Err(ErroNfe::campo("ano", "fora de 0..=99"));
@@ -268,6 +273,7 @@ impl Inutilizacao {
     }
 
     /// Monta o `inutNFe` sem assinatura.
+    #[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
     pub(crate) fn para_xml(&self) -> Result<String, ErroNfe> {
         Ok(self.documento().to_xml()?)
     }
@@ -279,7 +285,7 @@ impl Inutilizacao {
     }
 }
 
-#[cfg(feature = "nfe-sha1")]
+#[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
 fn validar_seq_evento(n_seq_evento: u8) -> Result<(), ErroNfe> {
     if !(1..=20).contains(&n_seq_evento) {
         return Err(ErroNfe::campo("nSeqEvento", "fora de 1..=20"));
@@ -287,7 +293,7 @@ fn validar_seq_evento(n_seq_evento: u8) -> Result<(), ErroNfe> {
     Ok(())
 }
 
-#[cfg(feature = "nfe-sha1")]
+#[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
 fn validar_texto(texto: &str, campo: &'static str, maximo: usize) -> Result<(), ErroNfe> {
     let tamanho = texto.chars().count();
     if !(15..=maximo).contains(&tamanho) {
@@ -299,7 +305,7 @@ fn validar_texto(texto: &str, campo: &'static str, maximo: usize) -> Result<(), 
     Ok(())
 }
 
-#[cfg(feature = "nfe-sha1")]
+#[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
 fn validar_chave(chave: &str, uf: Uf) -> Result<(), ErroNfe> {
     if chave.len() != 44 {
         return Err(ErroNfe::campo("chNFe", "deve ter 44 posições"));
@@ -338,7 +344,7 @@ fn id_inutilizacao(
 }
 
 /// Monta o `envEvento` com o `evento` já assinado como filho.
-#[cfg(feature = "nfe-sha1")]
+#[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
 pub(crate) fn envelopar_evento(evento: &str) -> Result<String, ErroNfe> {
     envelope_evento(evento)
 }
