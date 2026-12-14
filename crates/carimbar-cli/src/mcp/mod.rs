@@ -18,7 +18,10 @@ use carimbar::nfse::{
 };
 use carimbar::types::{ChaveAcesso, Cnpj, TpAmb};
 use carimbar::vault::SystemChaveiro;
-use carimbar::{Emissor, ErroEmissor, KillSwitch, KillSwitchAmbiente, ResultadoNfse};
+use carimbar::xml::Documento;
+use carimbar::{
+    Emissor, ErroEmissor, EstadoOperacao, KillSwitch, KillSwitchAmbiente, ResultadoNfse,
+};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{ServerCapabilities, ServerConfig};
@@ -28,7 +31,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Configuração do servidor MCP.
 pub struct Config {
@@ -49,6 +52,8 @@ pub struct Config {
     pub ttl_preparacao: Duration,
     /// Kill switch compartilhado.
     pub kill_switch: Arc<dyn KillSwitch>,
+    /// Relógio fixo usado em testes determinísticos.
+    pub relogio: Option<SystemTime>,
 }
 
 impl std::fmt::Debug for Config {
@@ -94,6 +99,7 @@ impl Config {
             .ok()
             .and_then(|valor| valor.parse::<u64>().ok())
             .unwrap_or(300);
+        let relogio = relogio_de_ambiente()?;
         Ok(Self {
             cofre,
             journal,
@@ -103,6 +109,7 @@ impl Config {
             replay,
             ttl_preparacao: Duration::from_secs(ttl),
             kill_switch: Arc::new(KillSwitchAmbiente),
+            relogio,
         })
     }
 
@@ -126,6 +133,7 @@ impl Config {
 #[derive(Debug, Clone)]
 enum Payload {
     Emissao(String),
+    EmissaoPedido(i64),
     EmissaoNfe(String),
     Cancelamento(EventoCancelamento),
 }
@@ -280,16 +288,40 @@ impl ServidorCarimbar {
         )
         .map_err(|erro| erro.to_string())?;
         emissor.selecionar_certificado(certificado);
+        if let Some(relogio) = self.config.relogio {
+            emissor = emissor.com_relogio(relogio);
+        }
         f(&mut emissor).map_err(|erro| erro.to_string())
     }
+}
+
+fn relogio_de_ambiente() -> Result<Option<SystemTime>, String> {
+    let Ok(texto) = std::env::var("CARIMBAR_RELOGIO") else {
+        return Ok(None);
+    };
+    if !cfg!(debug_assertions) {
+        return Err("relógio fixo disponível apenas em build de depuração".to_owned());
+    }
+    let segundos = texto
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| "CARIMBAR_RELOGIO deve ser inteiro em segundos".to_owned())?;
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(segundos))
+        .map(Some)
+        .ok_or_else(|| "CARIMBAR_RELOGIO fora do intervalo".to_owned())
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PrepararEmissaoReq {
     #[schemars(description = "CNPJ da empresa")]
     empresa: String,
-    #[schemars(description = "XML da DPS, assinado ou não")]
-    dps_xml: String,
+    #[schemars(description = "XML da DPS, assinado ou não. Alternativo a pedido.")]
+    #[serde(default)]
+    dps_xml: Option<String>,
+    #[schemars(description = "Pedido simples de emissão em JSON. Alternativo a dps_xml.")]
+    #[serde(default)]
+    pedido: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -389,33 +421,72 @@ struct GerarDanfeNfeReq {
 impl ServidorCarimbar {
     /// Prepara uma emissão de NFS-e sem enviar.
     #[tool(
-        description = "Prepara uma DPS para emissão e devolve um token de uso único. Não envia à Sefin."
+        description = "Prepara uma emissão (DPS em XML ou pedido simples) e devolve um token de uso único. Não envia à Sefin."
     )]
     fn preparar_emissao(
         &self,
         Parameters(req): Parameters<PrepararEmissaoReq>,
     ) -> Result<Json<Value>, String> {
         let empresa = parse_empresa(&req.empresa)?;
-        let dps_xml = req.dps_xml;
-        let (operacao, estado, ambiente) = self.com_emissor(empresa, |emissor| {
-            let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
-            Ok((
-                preparada.id(),
-                preparada.estado(),
-                emissor.ambiente().tp_amb(),
-            ))
-        })?;
-        let token = self
-            .preparacoes
-            .inserir(empresa, ambiente, Payload::Emissao(dps_xml));
-        Ok(Json(json!({
-            "token": token,
-            "operacao": operacao,
-            "estado": estado.as_str(),
-            "empresa": empresa.as_str(),
-            "ambiente": ambiente_texto(ambiente),
-            "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
-        })))
+        match (req.dps_xml, req.pedido) {
+            (Some(dps_xml), None) => {
+                let (operacao, estado, ambiente) = self.com_emissor(empresa, |emissor| {
+                    let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
+                    Ok((
+                        preparada.id(),
+                        preparada.estado(),
+                        emissor.ambiente().tp_amb(),
+                    ))
+                })?;
+                let token = self
+                    .preparacoes
+                    .inserir(empresa, ambiente, Payload::Emissao(dps_xml));
+                Ok(Json(json!({
+                    "token": token,
+                    "operacao": operacao,
+                    "estado": estado.as_str(),
+                    "empresa": empresa.as_str(),
+                    "ambiente": ambiente_texto(ambiente),
+                    "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
+                })))
+            }
+            (None, Some(pedido)) => {
+                let pedido = pedido.to_string();
+                let (operacao, estado, nova, chave, numero_dps, id_venda, ambiente) =
+                    self.com_emissor(empresa, |emissor| {
+                        let preparada = emissor.preparar_pedido(&pedido)?;
+                        let numero_dps = numero_dps_do_xml(&preparada.operacao.xml_preparado)
+                            .ok_or_else(|| {
+                                ErroEmissor::Journal("operação sem número de DPS".to_owned())
+                            })?;
+                        Ok((
+                            preparada.id(),
+                            preparada.estado().as_str(),
+                            preparada.nova,
+                            preparada.operacao.chave_operacao.clone(),
+                            numero_dps,
+                            preparada.operacao.id_venda.clone(),
+                            emissor.ambiente().tp_amb(),
+                        ))
+                    })?;
+                let token = self
+                    .preparacoes
+                    .inserir(empresa, ambiente, Payload::EmissaoPedido(operacao));
+                Ok(Json(json!({
+                    "token": token,
+                    "operacao": operacao,
+                    "estado": estado,
+                    "nova": nova,
+                    "chave": chave,
+                    "numero_dps": numero_dps,
+                    "id_venda": id_venda,
+                    "empresa": empresa.as_str(),
+                    "ambiente": ambiente_texto(ambiente),
+                    "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
+                })))
+            }
+            _ => Err("informe exatamente um de dps_xml ou pedido".to_owned()),
+        }
     }
 
     /// Confirma a emissão preparada.
@@ -427,16 +498,76 @@ impl ServidorCarimbar {
         Parameters(req): Parameters<ConfirmarEmissaoReq>,
     ) -> Result<Json<Value>, String> {
         let preparacao = self.preparacoes.conferir(&req.token)?;
-        let Payload::Emissao(dps_xml) = preparacao.payload.clone() else {
+        let payload = preparacao.payload.clone();
+        if !matches!(&payload, Payload::Emissao(_) | Payload::EmissaoPedido(_)) {
             return Err("token não é de emissão".to_owned());
-        };
+        }
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
-        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
-            let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
-            emissor.confirmar_nfse(preparada.id())
-        })?;
-        Ok(Json(resultado_nfse(&resultado)))
+        match payload {
+            Payload::Emissao(dps_xml) => {
+                let resultado = self.com_emissor(preparacao.empresa, |emissor| {
+                    let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
+                    emissor.confirmar_nfse(preparada.id())
+                })?;
+                Ok(Json(resultado_nfse(&resultado)))
+            }
+            Payload::EmissaoPedido(operacao_id) => {
+                let (resultado, id_venda, numero_dps) =
+                    self.com_emissor(preparacao.empresa, |emissor| {
+                        let operacao = emissor.journal().operacao(operacao_id)?;
+                        let resultado = match operacao.estado {
+                            EstadoOperacao::Preparada
+                            | EstadoOperacao::FalhaAntesDoEnvio
+                            | EstadoOperacao::NaoEncontrada => {
+                                emissor.confirmar_nfse(operacao_id)?
+                            }
+                            EstadoOperacao::Autorizada => {
+                                resultado_autorizada_da_operacao(&operacao)?
+                            }
+                            EstadoOperacao::Rejeitada => ResultadoNfse::Rejeitada {
+                                operacao: operacao.id,
+                                erros: Vec::new(),
+                                detalhe: operacao.erro.clone().unwrap_or_else(|| {
+                                    "rejeição sem detalhe persistido".to_owned()
+                                }),
+                            },
+                            EstadoOperacao::Cancelada => ResultadoNfse::Cancelada {
+                                operacao: operacao.id,
+                                xml_evento: operacao.xml_retorno.clone().unwrap_or_default(),
+                            },
+                            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
+                                ResultadoNfse::Desconhecido {
+                                    operacao: operacao.id,
+                                    detalhe: operacao
+                                        .erro
+                                        .clone()
+                                        .unwrap_or_else(|| "operação já enviada".to_owned()),
+                                }
+                            }
+                            EstadoOperacao::Denegada => {
+                                return Err(ErroEmissor::EstadoInvalido {
+                                    id: operacao.id,
+                                    estado: operacao.estado.as_str(),
+                                    acao: "confirmar emissão",
+                                });
+                            }
+                        };
+                        let atual = emissor.journal().operacao(operacao_id)?;
+                        let numero_dps = numero_dps_do_xml(&atual.xml_preparado).ok_or_else(
+                            || ErroEmissor::Journal("operação sem número de DPS".to_owned()),
+                        )?;
+                        Ok((resultado, atual.id_venda, numero_dps))
+                    })?;
+                let mut valor = resultado_nfse(&resultado);
+                if let Some(objeto) = valor.as_object_mut() {
+                    objeto.insert("id_venda".to_owned(), json!(id_venda));
+                    objeto.insert("numero_dps".to_owned(), json!(numero_dps));
+                }
+                Ok(Json(valor))
+            }
+            _ => Err("token não é de emissão".to_owned()),
+        }
     }
 
     /// Consulta uma NFS-e pela chave.
@@ -770,6 +901,31 @@ fn exigir_confirmacao_producao(
     Ok(())
 }
 
+fn numero_dps_do_xml(xml: &str) -> Option<u64> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    let inf = documento.raiz().primeiro_filho("infDPS")?;
+    inf.primeiro_filho("nDPS")?.texto().parse().ok()
+}
+
+fn resultado_autorizada_da_operacao(
+    operacao: &carimbar::Operacao,
+) -> Result<ResultadoNfse, ErroEmissor> {
+    let chave = operacao
+        .chave_nfse
+        .as_deref()
+        .ok_or_else(|| ErroEmissor::Journal("operação autorizada sem chave".to_owned()))?;
+    let chave = ChaveNfse::parse(chave, operacao.ambiente).map_err(ErroEmissor::Nfse)?;
+    let xml_nfse = operacao
+        .xml_retorno
+        .clone()
+        .ok_or_else(|| ErroEmissor::Journal("operação autorizada sem XML".to_owned()))?;
+    Ok(ResultadoNfse::Autorizada {
+        operacao: operacao.id,
+        chave,
+        xml_nfse,
+    })
+}
+
 fn resultado_nfse(resultado: &ResultadoNfse) -> Value {
     match resultado {
         ResultadoNfse::Autorizada {
@@ -1066,6 +1222,7 @@ mod tests {
             replay: Some(replay_path),
             ttl_preparacao: Duration::from_secs(300),
             kill_switch,
+            relogio: None,
         };
         (config, dir)
     }
@@ -1135,7 +1292,8 @@ mod tests {
         let preparada = servidor
             .preparar_emissao(Parameters(PrepararEmissaoReq {
                 empresa: CNPJ.to_owned(),
-                dps_xml: dps_xml(2),
+                dps_xml: Some(dps_xml(2)),
+                pedido: None,
             }))
             .expect("prepara");
         let token = preparada.0["token"].as_str().expect("token").to_owned();
@@ -1186,7 +1344,8 @@ mod tests {
         let servidor = ServidorCarimbar::novo(config);
         let erro = match servidor.preparar_emissao(Parameters(PrepararEmissaoReq {
             empresa: CNPJ.to_owned(),
-            dps_xml: dps_xml_invalida(2),
+            dps_xml: Some(dps_xml_invalida(2)),
+            pedido: None,
         })) {
             Ok(_) => panic!("DPS inválida deveria falhar"),
             Err(erro) => erro,
@@ -1208,7 +1367,8 @@ mod tests {
         let preparada = servidor
             .preparar_emissao(Parameters(PrepararEmissaoReq {
                 empresa: CNPJ.to_owned(),
-                dps_xml: dps_xml(1),
+                dps_xml: Some(dps_xml(1)),
+                pedido: None,
             }))
             .expect("prepara");
         let token = preparada.0["token"].as_str().expect("token").to_owned();
@@ -1236,7 +1396,8 @@ mod tests {
         let preparada = servidor
             .preparar_emissao(Parameters(PrepararEmissaoReq {
                 empresa: CNPJ.to_owned(),
-                dps_xml: dps_xml(1),
+                dps_xml: Some(dps_xml(1)),
+                pedido: None,
             }))
             .expect("prepara");
         let token = preparada.0["token"].as_str().expect("token").to_owned();

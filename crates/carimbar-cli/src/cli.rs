@@ -14,13 +14,16 @@ use carimbar::vault::{
     Chaveiro, Cofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
     RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
 };
+use carimbar::xml::Documento;
 use carimbar::{Emissor, ErroEmissor, ResultadoNfse};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
 
 const CODIGO_OPERACIONAL: u8 = 1;
 const CODIGO_USO: u8 = 2;
@@ -161,6 +164,9 @@ struct Cli {
     /// Respostas simuladas (somente build de depuração).
     #[arg(long, global = true, hide = true)]
     replay: Option<PathBuf>,
+    /// Relógio fixo em segundos Unix (somente build de depuração).
+    #[arg(long, global = true, hide = true)]
+    relogio: Option<u64>,
     #[command(subcommand)]
     comando: Comando,
 }
@@ -173,6 +179,7 @@ struct Config {
     raizes: Option<PathBuf>,
     certificado: Option<String>,
     replay: Option<PathBuf>,
+    relogio: Option<u64>,
 }
 
 impl Config {
@@ -184,6 +191,7 @@ impl Config {
             raizes: cli.raizes.clone(),
             certificado: cli.certificado.clone(),
             replay: cli.replay.clone(),
+            relogio: cli.relogio,
         }
     }
 
@@ -208,11 +216,14 @@ enum Comando {
         #[command(subcommand)]
         acao: EmpresaAcao,
     },
-    /// Emite uma DPS em XML.
+    /// Emite uma DPS em XML ou um pedido JSON.
     Emitir {
         /// Arquivo XML da DPS.
-        #[arg(long)]
-        dps: PathBuf,
+        #[arg(long, conflicts_with = "pedido")]
+        dps: Option<PathBuf>,
+        /// Arquivo JSON do pedido, ou `-` para ler da entrada padrão.
+        #[arg(long, conflicts_with = "dps")]
+        pedido: Option<PathBuf>,
         /// Onde gravar o XML autorizado.
         #[arg(long)]
         xml_saida: Option<PathBuf>,
@@ -459,6 +470,14 @@ fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Re
         );
         return Ok(());
     }
+    if let Comando::Emitir {
+        dps: None,
+        pedido: None,
+        ..
+    } = &cli.comando
+    {
+        return Err(ErroCli::uso("informe exatamente um de --dps ou --pedido"));
+    }
     let cofre = bootstrap.abrir_cofre()?;
     let empresa = cli
         .empresa
@@ -466,6 +485,11 @@ fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Re
     if config.replay.is_some() && !cfg!(debug_assertions) {
         return Err(ErroCli::operacional(
             "replay disponível apenas em build de depuração",
+        ));
+    }
+    if config.relogio.is_some() && !cfg!(debug_assertions) {
+        return Err(ErroCli::operacional(
+            "relógio fixo disponível apenas em build de depuração",
         ));
     }
 
@@ -654,65 +678,143 @@ fn executar_fiscal(
     let executor = bootstrap.criar_executor(&cofre, &empresa, &certificado)?;
     let mut emissor = Emissor::novo(cofre, journal, empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
+    if let Some(segundos) = cli.relogio {
+        let instante = UNIX_EPOCH
+            .checked_add(Duration::from_secs(segundos))
+            .ok_or_else(|| ErroCli::uso("relógio inválido"))?;
+        emissor = emissor.com_relogio(instante);
+    }
     match comando {
         Comando::Emitir {
             dps,
+            pedido,
             xml_saida,
             pdf_saida,
-        } => {
-            let xml = fs::read_to_string(&dps).map_err(|erro| {
-                ErroCli::uso(format!("não foi possível ler {}: {erro}", dps.display()))
-            })?;
-            let preparada = emissor.preparar_nfse_xml(&xml)?;
-            let operacao = preparada.id();
-            match emissor.confirmar_nfse(operacao)? {
-                ResultadoNfse::Autorizada {
-                    chave, xml_nfse, ..
-                } => {
-                    if let Some(caminho) = &xml_saida {
-                        fs::write(caminho, &xml_nfse).map_err(|erro| {
-                            ErroCli::operacional(format!(
-                                "não foi possível gravar {}: {erro}",
-                                caminho.display()
-                            ))
-                        })?;
+        } => match (dps, pedido) {
+            (Some(dps), None) => {
+                let xml = fs::read_to_string(&dps).map_err(|erro| {
+                    ErroCli::uso(format!("não foi possível ler {}: {erro}", dps.display()))
+                })?;
+                let preparada = emissor.preparar_nfse_xml(&xml)?;
+                let operacao = preparada.id();
+                let numero_dps = numero_dps_da_operacao(&emissor, operacao)?;
+                match emissor.confirmar_nfse(operacao)? {
+                    ResultadoNfse::Autorizada {
+                        chave, xml_nfse, ..
+                    } => {
+                        if let Some(caminho) = &xml_saida {
+                            fs::write(caminho, &xml_nfse).map_err(|erro| {
+                                ErroCli::operacional(format!(
+                                    "não foi possível gravar {}: {erro}",
+                                    caminho.display()
+                                ))
+                            })?;
+                        }
+                        if let Some(caminho) = &pdf_saida {
+                            let pdf = emissor.gerar_danfse(operacao)?;
+                            fs::write(caminho, pdf).map_err(|erro| {
+                                ErroCli::operacional(format!(
+                                    "não foi possível gravar {}: {erro}",
+                                    caminho.display()
+                                ))
+                            })?;
+                        }
+                        imprimir(
+                            cli.json,
+                            &json!({
+                                "operacao": operacao,
+                                "estado": "autorizada",
+                                "chave": chave.as_str(),
+                                "numero_dps": numero_dps,
+                                "xml_saida": xml_saida.map(|p| p.display().to_string()),
+                                "pdf_saida": pdf_saida.map(|p| p.display().to_string()),
+                            }),
+                            &format!("NFS-e autorizada: {chave} (operação {operacao})"),
+                        );
+                        Ok(())
                     }
-                    if let Some(caminho) = &pdf_saida {
-                        let pdf = emissor.gerar_danfse(operacao)?;
-                        fs::write(caminho, pdf).map_err(|erro| {
-                            ErroCli::operacional(format!(
-                                "não foi possível gravar {}: {erro}",
-                                caminho.display()
-                            ))
-                        })?;
+                    ResultadoNfse::Rejeitada { detalhe, .. } => {
+                        Err(ErroCli::fiscal(format!("NFS-e rejeitada: {detalhe}")))
                     }
-                    imprimir(
-                        cli.json,
-                        &json!({
-                            "operacao": operacao,
-                            "estado": "autorizada",
-                            "chave": chave.as_str(),
-                            "xml_saida": xml_saida.map(|p| p.display().to_string()),
-                            "pdf_saida": pdf_saida.map(|p| p.display().to_string()),
-                        }),
-                        &format!("NFS-e autorizada: {chave} (operação {operacao})"),
-                    );
-                    Ok(())
+                    ResultadoNfse::Desconhecido { detalhe, .. } => {
+                        Err(ErroCli::transporte(format!(
+                            "resultado desconhecido na operação {operacao}: {detalhe}"
+                        )))
+                    }
+                    ResultadoNfse::NaoEncontrada { detalhe, .. } => {
+                        Err(ErroCli::transporte(format!(
+                            "operação {operacao} não encontrada na reconciliação: {detalhe}"
+                        )))
+                    }
+                    ResultadoNfse::Cancelada { .. } => Err(ErroCli::operacional(
+                        "operação de emissão retornou cancelamento",
+                    )),
                 }
-                ResultadoNfse::Rejeitada { detalhe, .. } => {
-                    Err(ErroCli::fiscal(format!("NFS-e rejeitada: {detalhe}")))
-                }
-                ResultadoNfse::Desconhecido { detalhe, .. } => Err(ErroCli::transporte(format!(
-                    "resultado desconhecido na operação {operacao}: {detalhe}"
-                ))),
-                ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
-                    "operação {operacao} não encontrada na reconciliação: {detalhe}"
-                ))),
-                ResultadoNfse::Cancelada { .. } => Err(ErroCli::operacional(
-                    "operação de emissão retornou cancelamento",
-                )),
             }
-        }
+            (None, Some(pedido)) => {
+                let texto = ler_pedido(&pedido)?;
+                let resultado = emissor.emitir_pedido(&texto)?;
+                let operacao = operacao_do_resultado(&resultado);
+                let (id_venda, numero_dps) = metadados_da_operacao(&emissor, operacao)?;
+                match resultado {
+                    ResultadoNfse::Autorizada {
+                        chave, xml_nfse, ..
+                    } => {
+                        if let Some(caminho) = &xml_saida {
+                            fs::write(caminho, &xml_nfse).map_err(|erro| {
+                                ErroCli::operacional(format!(
+                                    "não foi possível gravar {}: {erro}",
+                                    caminho.display()
+                                ))
+                            })?;
+                        }
+                        if let Some(caminho) = &pdf_saida {
+                            let pdf = emissor.gerar_danfse(operacao)?;
+                            fs::write(caminho, pdf).map_err(|erro| {
+                                ErroCli::operacional(format!(
+                                    "não foi possível gravar {}: {erro}",
+                                    caminho.display()
+                                ))
+                            })?;
+                        }
+                        imprimir(
+                            cli.json,
+                            &json!({
+                                "operacao": operacao,
+                                "estado": "autorizada",
+                                "chave": chave.as_str(),
+                                "numero_dps": numero_dps,
+                                "id_venda": id_venda.clone(),
+                                "xml_saida": xml_saida.map(|p| p.display().to_string()),
+                                "pdf_saida": pdf_saida.map(|p| p.display().to_string()),
+                            }),
+                            &format!(
+                                "NFS-e autorizada: {chave} (operação {operacao}, DPS {numero_dps}, venda {})",
+                                id_venda.unwrap_or_default()
+                            ),
+                        );
+                        Ok(())
+                    }
+                    ResultadoNfse::Rejeitada { detalhe, .. } => {
+                        Err(ErroCli::fiscal(format!("NFS-e rejeitada: {detalhe}")))
+                    }
+                    ResultadoNfse::Desconhecido { detalhe, .. } => {
+                        Err(ErroCli::transporte(format!(
+                            "resultado desconhecido na operação {operacao}: {detalhe}"
+                        )))
+                    }
+                    ResultadoNfse::NaoEncontrada { detalhe, .. } => {
+                        Err(ErroCli::transporte(format!(
+                            "operação {operacao} não encontrada na reconciliação: {detalhe}"
+                        )))
+                    }
+                    ResultadoNfse::Cancelada { .. } => Err(ErroCli::operacional(
+                        "operação de emissão retornou cancelamento",
+                    )),
+                }
+            }
+            _ => Err(ErroCli::uso("informe exatamente um de --dps ou --pedido")),
+        },
         #[cfg(feature = "nfe-sha1")]
         Comando::EmitirNfe { nfe, saida } => {
             let xml = fs::read_to_string(&nfe).map_err(|erro| {
@@ -994,6 +1096,52 @@ fn erro_do_certificado(erro: ErroEmissor, empresa: &Cnpj) -> ErroCli {
         }
         outro => ErroCli::from(outro),
     }
+}
+
+fn numero_dps_do_xml(xml: &str) -> Option<u64> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    let inf = documento.raiz().primeiro_filho("infDPS")?;
+    inf.primeiro_filho("nDPS")?.texto().parse().ok()
+}
+
+fn metadados_da_operacao(
+    emissor: &Emissor<'_>,
+    operacao: i64,
+) -> Result<(Option<String>, u64), ErroCli> {
+    let operacao = emissor.journal().operacao(operacao)?;
+    let numero = numero_dps_do_xml(&operacao.xml_preparado)
+        .ok_or_else(|| ErroCli::operacional("operação sem número de DPS"))?;
+    Ok((operacao.id_venda, numero))
+}
+
+fn numero_dps_da_operacao(emissor: &Emissor<'_>, operacao: i64) -> Result<u64, ErroCli> {
+    Ok(metadados_da_operacao(emissor, operacao)?.1)
+}
+
+fn operacao_do_resultado(resultado: &ResultadoNfse) -> i64 {
+    match resultado {
+        ResultadoNfse::Autorizada { operacao, .. }
+        | ResultadoNfse::Rejeitada { operacao, .. }
+        | ResultadoNfse::Desconhecido { operacao, .. }
+        | ResultadoNfse::NaoEncontrada { operacao, .. }
+        | ResultadoNfse::Cancelada { operacao, .. } => *operacao,
+    }
+}
+
+fn ler_pedido(caminho: &std::path::Path) -> Result<String, ErroCli> {
+    if caminho == std::path::Path::new("-") {
+        let mut texto = String::new();
+        std::io::stdin()
+            .read_to_string(&mut texto)
+            .map_err(|erro| ErroCli::uso(format!("não foi possível ler o pedido: {erro}")))?;
+        return Ok(texto);
+    }
+    fs::read_to_string(caminho).map_err(|erro| {
+        ErroCli::uso(format!(
+            "não foi possível ler {}: {erro}",
+            caminho.display()
+        ))
+    })
 }
 
 fn motivo_cancelamento(codigo: u8) -> Result<MotivoCancelamento, ErroCli> {

@@ -14,13 +14,16 @@ use carimbar::vault::{
     ChaveMestra, Cofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
     RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
 };
+use carimbar::xml::Documento;
 use carimbar::{Emissor, ErroEmissor, Journal, ResultadoNfse};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList};
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 create_exception!(_carimbar, ErroCarimbar, PyException);
 create_exception!(_carimbar, ErroValidacao, ErroCarimbar);
@@ -83,6 +86,66 @@ fn kek(texto: &str) -> PyResult<[u8; 32]> {
 
 fn cnpj(texto: &str) -> PyResult<Cnpj> {
     Cnpj::parse(texto).map_err(|erro| ErroValidacao::new_err(erro.to_string()))
+}
+
+fn py_para_json(valor: &Bound<'_, PyAny>) -> PyResult<Value> {
+    if valor.is_none() {
+        return Ok(Value::Null);
+    }
+    if valor.is_instance_of::<PyBool>() {
+        let booleano: bool = valor
+            .extract()
+            .map_err(|_| erro_validacao("booleano inválido no pedido"))?;
+        return Ok(Value::Bool(booleano));
+    }
+    if valor.is_instance_of::<PyFloat>() {
+        return Err(erro_validacao(
+            "use texto para valores decimais; float não é aceito em campo fiscal",
+        ));
+    }
+    if let Ok(texto) = valor.extract::<String>() {
+        return Ok(Value::String(texto));
+    }
+    if let Ok(numero) = valor.extract::<i64>() {
+        return Ok(Value::from(numero));
+    }
+    if let Ok(dicionario) = valor.cast::<PyDict>() {
+        let mut objeto = serde_json::Map::new();
+        for (chave, item) in dicionario.iter() {
+            let chave: String = chave
+                .extract()
+                .map_err(|_| erro_validacao("chaves do pedido devem ser texto"))?;
+            objeto.insert(chave, py_para_json(&item)?);
+        }
+        return Ok(Value::Object(objeto));
+    }
+    if let Ok(lista) = valor.cast::<PyList>() {
+        let mut itens = Vec::new();
+        for item in lista.iter() {
+            itens.push(py_para_json(&item)?);
+        }
+        return Ok(Value::Array(itens));
+    }
+    Err(erro_validacao(
+        "tipo não suportado no pedido; use dict, list, texto, inteiro ou booleano",
+    ))
+}
+
+fn pedido_json_de_py(pedido: &Bound<'_, PyAny>) -> PyResult<String> {
+    if !pedido.is_instance_of::<PyDict>() {
+        return Err(erro_validacao("pedido deve ser um dict"));
+    }
+    let valor = py_para_json(pedido)?;
+    serde_json::to_string(&valor)
+        .map_err(|erro| erro_validacao(format!("pedido não pôde ser serializado: {erro}")))
+}
+
+fn instante_de_segundos(segundos: i64) -> PyResult<SystemTime> {
+    let segundos = u64::try_from(segundos)
+        .map_err(|_| erro_validacao("relogio deve ser inteiro não negativo"))?;
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(segundos))
+        .ok_or_else(|| erro_validacao("relogio fora do intervalo"))
 }
 
 fn erro_bootstrap_cofre(erro: ErroBootstrap) -> PyErr {
@@ -385,6 +448,7 @@ struct ConfigPy {
     certificado: Option<String>,
     raizes: Option<PathBuf>,
     replay: Option<PathBuf>,
+    relogio: Option<SystemTime>,
 }
 
 impl ConfigPy {
@@ -435,6 +499,9 @@ fn executar_com_config<T>(
         .map_err(erro_bootstrap_emissor)?;
     let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
+    if let Some(relogio) = config.relogio {
+        emissor = emissor.com_relogio(relogio);
+    }
     f(&mut emissor)
 }
 
@@ -476,6 +543,7 @@ impl EmissorPy {
             certificado,
             raizes: raizes.map(PathBuf::from),
             replay: None,
+            relogio: None,
         };
         validar_config(&config)?;
         Ok(Self { config })
@@ -483,13 +551,14 @@ impl EmissorPy {
 
     /// Cria o emissor com um arquivo de respostas simuladas (somente testes).
     #[staticmethod]
-    #[pyo3(signature = (cofre, journal, empresa, kek_hex, replay))]
+    #[pyo3(signature = (cofre, journal, empresa, kek_hex, replay, relogio=None))]
     fn com_replay(
         cofre: &str,
         journal: &str,
         empresa: &str,
         kek_hex: Option<&str>,
         replay: &str,
+        relogio: Option<i64>,
     ) -> PyResult<Self> {
         let config = ConfigPy {
             cofre: PathBuf::from(cofre),
@@ -499,6 +568,7 @@ impl EmissorPy {
             certificado: None,
             raizes: None,
             replay: Some(PathBuf::from(replay)),
+            relogio: relogio.map(instante_de_segundos).transpose()?,
         };
         validar_config(&config)?;
         Ok(Self { config })
@@ -564,6 +634,70 @@ impl EmissorPy {
         dict.set_item("operacao", operacao)?;
         dict.set_item("estado", estado)?;
         Ok(dict.unbind())
+    }
+
+    fn preparar_pedido(
+        &self,
+        py: Python<'_>,
+        pedido: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyDict>> {
+        let pedido_json = pedido_json_de_py(pedido)?;
+        let config = self.config.clone();
+        let (operacao, estado, nova, chave, numero_dps, id_venda) = py
+            .detach(move || {
+                executar_com_config(&config, |emissor| {
+                    let preparada = emissor.preparar_pedido(&pedido_json)?;
+                    let numero_dps = numero_dps_do_xml(&preparada.operacao.xml_preparado)
+                        .ok_or_else(|| {
+                            ErroEmissor::Journal("operação sem número de DPS".to_owned())
+                        })?;
+                    Ok((
+                        preparada.id(),
+                        preparada.estado().as_str(),
+                        preparada.nova,
+                        preparada.operacao.chave_operacao.clone(),
+                        numero_dps,
+                        preparada.operacao.id_venda.clone(),
+                    ))
+                })
+            })
+            .map_err(erro_py)?;
+        let dict = PyDict::new(py);
+        dict.set_item("operacao", operacao)?;
+        dict.set_item("estado", estado)?;
+        dict.set_item("nova", nova)?;
+        dict.set_item("chave", chave)?;
+        dict.set_item("numero_dps", numero_dps)?;
+        dict.set_item("id_venda", id_venda)?;
+        Ok(dict.unbind())
+    }
+
+    #[pyo3(signature = (pedido, confirmar_producao=false))]
+    fn emitir_pedido(
+        &self,
+        py: Python<'_>,
+        pedido: &Bound<'_, PyAny>,
+        confirmar_producao: bool,
+    ) -> PyResult<Py<PyDict>> {
+        let pedido_json = pedido_json_de_py(pedido)?;
+        let config = self.config.clone();
+        let (resultado, id_venda, numero_dps) = py
+            .detach(move || {
+                executar_com_config(&config, |emissor| {
+                    if emissor.ambiente().eh_producao() && !confirmar_producao {
+                        return Err(ErroEmissor::ProducaoBloqueada);
+                    }
+                    let resultado = emissor.emitir_pedido(&pedido_json)?;
+                    let operacao_id = operacao_do_resultado(&resultado);
+                    let operacao = emissor.journal().operacao(operacao_id)?;
+                    let numero_dps = numero_dps_do_xml(&operacao.xml_preparado).ok_or_else(
+                        || ErroEmissor::Journal("operação sem número de DPS".to_owned()),
+                    )?;
+                    Ok((resultado, operacao.id_venda, numero_dps))
+                })
+            })
+            .map_err(erro_py)?;
+        resultado_nfse_pedido(py, resultado, id_venda, numero_dps)
     }
 
     #[pyo3(signature = (dps_xml, confirmar_producao=false))]
@@ -826,6 +960,64 @@ impl EmissorPy {
             })
             .map_err(erro_py)?;
         Ok(PyBytes::new(py, &pdf).unbind())
+    }
+}
+
+fn numero_dps_do_xml(xml: &str) -> Option<u64> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    let inf = documento.raiz().primeiro_filho("infDPS")?;
+    inf.primeiro_filho("nDPS")?.texto().parse().ok()
+}
+
+fn operacao_do_resultado(resultado: &ResultadoNfse) -> i64 {
+    match resultado {
+        ResultadoNfse::Autorizada { operacao, .. }
+        | ResultadoNfse::Rejeitada { operacao, .. }
+        | ResultadoNfse::Desconhecido { operacao, .. }
+        | ResultadoNfse::NaoEncontrada { operacao, .. }
+        | ResultadoNfse::Cancelada { operacao, .. } => *operacao,
+    }
+}
+
+fn resultado_nfse_pedido(
+    py: Python<'_>,
+    resultado: ResultadoNfse,
+    id_venda: Option<String>,
+    numero_dps: u64,
+) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    match resultado {
+        ResultadoNfse::Autorizada {
+            operacao,
+            chave,
+            xml_nfse,
+        } => {
+            dict.set_item("estado", "autorizada")?;
+            dict.set_item("operacao", operacao)?;
+            dict.set_item("chave", chave.as_str())?;
+            dict.set_item("xml_nfse", xml_nfse)?;
+            dict.set_item("numero_dps", numero_dps)?;
+            dict.set_item("id_venda", id_venda)?;
+            Ok(dict.unbind())
+        }
+        ResultadoNfse::Rejeitada { detalhe, .. } => Err(ErroFiscal::new_err(detalhe)),
+        ResultadoNfse::Desconhecido { detalhe, .. } => {
+            Err(ErroTransporteCarimbar::new_err(detalhe))
+        }
+        ResultadoNfse::NaoEncontrada { detalhe, .. } => {
+            Err(ErroTransporteCarimbar::new_err(detalhe))
+        }
+        ResultadoNfse::Cancelada {
+            operacao,
+            xml_evento,
+        } => {
+            dict.set_item("estado", "cancelada")?;
+            dict.set_item("operacao", operacao)?;
+            dict.set_item("xml_evento", xml_evento)?;
+            dict.set_item("numero_dps", numero_dps)?;
+            dict.set_item("id_venda", id_venda)?;
+            Ok(dict.unbind())
+        }
     }
 }
 

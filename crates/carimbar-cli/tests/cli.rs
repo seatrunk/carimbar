@@ -988,3 +988,390 @@ fn empresa_configurar_recusa_argumentos_invalidos() {
     assert_eq!(perfil.status.code(), Some(1), "stderr={stderr}");
     assert!(stderr.contains("perfil fiscal não configurado"), "{stderr}");
 }
+
+const INSTANTE_FIXO: &str = "1794142800";
+
+const XML_PEDIDO_EQUIVALENCIA: &str = concat!(
+    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+    r#"<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">"#,
+    r#"<infDPS Id="DPS355030810000000100013600001000000000000001">"#,
+    r#"<tpAmb>2</tpAmb>"#,
+    r#"<dhEmi>2026-11-08T09:59:00-03:00</dhEmi>"#,
+    r#"<verAplic>carimbar-0.0.4</verAplic>"#,
+    r#"<serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet>"#,
+    r#"<tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi>"#,
+    r#"<prest><CNPJ>00000001000136</CNPJ>"#,
+    r#"<xNome>Empresa Sintetica MEI</xNome>"#,
+    r#"<regTrib><opSimpNac>2</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest>"#,
+    r#"<toma><CPF>52998224725</CPF><xNome>Tomador Sintetico</xNome></toma>"#,
+    r#"<serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest>"#,
+    r#"<cServ><cTribNac>010101</cTribNac>"#,
+    r#"<xDescServ>Servico sintetico de teste</xDescServ></cServ></serv>"#,
+    r#"<valores><vServPrest><vServ>10.00</vServ></vServPrest>"#,
+    r#"<trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun>"#,
+    r#"<totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores>"#,
+    r#"</infDPS></DPS>"#
+);
+
+fn pedido_equivalencia() -> serde_json::Value {
+    json!({
+        "id_venda": "venda-equivalencia",
+        "servico": {
+            "codigo": "010101",
+            "descricao": "Servico sintetico de teste"
+        },
+        "valor": "10.00",
+        "tomador": {
+            "documento": "52998224725",
+            "nome": "Tomador Sintetico"
+        }
+    })
+}
+
+fn pedido_com(id_venda: &str, valor: &str) -> serde_json::Value {
+    let mut pedido = pedido_equivalencia();
+    pedido["id_venda"] = json!(id_venda);
+    pedido["valor"] = json!(valor);
+    pedido
+}
+
+fn configurar_perfil_mei(dir: &Path) {
+    let saida = rodar(&mut comando(
+        dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica MEI",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "2",
+            "--serie",
+            "1",
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "configurar perfil: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+fn rodar_com_stdin(comando: &mut Command, entrada: &str) -> Output {
+    use std::io::Write as _;
+    let mut filho = comando
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("executa carimbar");
+    filho
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(entrada.as_bytes())
+        .expect("escreve stdin");
+    filho.wait_with_output().expect("saída do carimbar")
+}
+
+fn replay_rejeitado(dir: &Path) {
+    let corpo = json!({
+        "idDps": ID_DPS,
+        "erros": [{"codigo": "E0001", "descricao": "DPS invalida"}]
+    })
+    .to_string();
+    let replay = json!({
+        "respostas": [
+            {"url_contem": "/nfse", "status": 400, "corpo": corpo}
+        ]
+    });
+    std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+}
+
+fn replay_vazio(dir: &Path) {
+    std::fs::write(
+        dir.join("replay.json"),
+        json!({"respostas": []}).to_string(),
+    )
+    .expect("replay");
+}
+
+#[test]
+fn emitir_pedido_arquivo_devolve_campos_e_xml_esperado() {
+    let dir = diretorio("emitir-pedido-arquivo");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    std::fs::write(
+        dir.join("pedido.json"),
+        pedido_equivalencia().to_string(),
+    )
+    .expect("pedido");
+    replay_autorizado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--pedido",
+            "pedido.json",
+            "--xml-saida",
+            "autorizada.xml",
+            "--pdf-saida",
+            "danfse.pdf",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "emitir --pedido: stderr={} stdout={}",
+        String::from_utf8_lossy(&saida.stderr),
+        String::from_utf8_lossy(&saida.stdout)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada");
+    assert_eq!(json["chave"], chave());
+    assert_eq!(json["id_venda"], "venda-equivalencia");
+    assert_eq!(json["numero_dps"], 1);
+    let operacao = json["operacao"].as_i64().expect("operação");
+    assert_eq!(json["xml_saida"], "autorizada.xml");
+    assert_eq!(json["pdf_saida"], "danfse.pdf");
+    assert!(dir.join("autorizada.xml").is_file());
+    assert!(std::fs::read(dir.join("danfse.pdf"))
+        .expect("pdf")
+        .starts_with(b"%PDF"));
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    let persistida = journal.operacao(operacao).expect("operação");
+    assert_eq!(persistida.id_venda.as_deref(), Some("venda-equivalencia"));
+    assert_eq!(persistida.xml_preparado, XML_PEDIDO_EQUIVALENCIA);
+}
+
+#[test]
+fn emitir_pedido_le_json_da_entrada_padrao() {
+    let dir = diretorio("emitir-pedido-stdin");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    replay_autorizado(&dir);
+    let pedido = pedido_equivalencia().to_string();
+    let saida = rodar_com_stdin(
+        &mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "emitir",
+                "--pedido",
+                "-",
+                "--replay",
+                "replay.json",
+                "--relogio",
+                INSTANTE_FIXO,
+            ],
+        ),
+        &pedido,
+    );
+    assert!(
+        saida.status.success(),
+        "emitir --pedido -: stderr={} stdout={}",
+        String::from_utf8_lossy(&saida.stderr),
+        String::from_utf8_lossy(&saida.stdout)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada");
+    assert_eq!(json["id_venda"], "venda-equivalencia");
+    assert_eq!(json["numero_dps"], 1);
+    assert_eq!(json["operacao"], 1);
+}
+
+#[test]
+fn emitir_pedido_exige_exatamente_um_de_dps_e_pedido() {
+    let dir = diretorio("emitir-pedido-exclusivo");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    std::fs::write(
+        dir.join("pedido.json"),
+        pedido_equivalencia().to_string(),
+    )
+    .expect("pedido");
+    replay_vazio(&dir);
+
+    let ambos = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--pedido",
+            "pedido.json",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&ambos.stderr);
+    assert_eq!(ambos.status.code(), Some(2), "stderr={stderr}");
+
+    let nenhum = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "emitir", "--replay", "replay.json"],
+    ));
+    let stderr = String::from_utf8_lossy(&nenhum.stderr);
+    assert_eq!(nenhum.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("--dps") && stderr.contains("--pedido"),
+        "{stderr}"
+    );
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal
+            .total_operacoes(&Cnpj::parse(CNPJ).expect("CNPJ"), TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
+}
+
+#[test]
+fn emitir_pedido_idempotente_nao_toca_rede_e_conflito_nao_reserva_numero() {
+    let dir = diretorio("emitir-pedido-idem");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    std::fs::write(
+        dir.join("pedido.json"),
+        pedido_equivalencia().to_string(),
+    )
+    .expect("pedido");
+    replay_autorizado(&dir);
+    let args = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "emitir",
+        "--pedido",
+        "pedido.json",
+        "--replay",
+        "replay.json",
+        "--relogio",
+        INSTANTE_FIXO,
+    ];
+    let primeira = rodar(&mut comando(&dir, &args));
+    assert!(
+        primeira.status.success(),
+        "primeira: {}",
+        String::from_utf8_lossy(&primeira.stderr)
+    );
+    let primeira: serde_json::Value =
+        serde_json::from_slice(&primeira.stdout).expect("JSON da primeira");
+    replay_vazio(&dir);
+    let repetida = rodar(&mut comando(&dir, &args));
+    assert!(
+        repetida.status.success(),
+        "repetida sem rede: stderr={} stdout={}",
+        String::from_utf8_lossy(&repetida.stderr),
+        String::from_utf8_lossy(&repetida.stdout)
+    );
+    let repetida: serde_json::Value =
+        serde_json::from_slice(&repetida.stdout).expect("JSON da repetida");
+    assert_eq!(repetida["operacao"], primeira["operacao"]);
+    assert_eq!(repetida["estado"], "autorizada");
+    assert_eq!(repetida["numero_dps"], 1);
+    assert_eq!(repetida["id_venda"], "venda-equivalencia");
+
+    std::fs::write(
+        dir.join("pedido.json"),
+        pedido_com("venda-equivalencia", "99.00").to_string(),
+    )
+    .expect("pedido divergente");
+    let conflito = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&conflito.stderr);
+    assert_eq!(conflito.status.code(), Some(6), "stderr={stderr}");
+    assert!(stderr.contains("conflito"), "{stderr}");
+
+    std::fs::write(
+        dir.join("pedido.json"),
+        pedido_com("venda-outra", "10.00").to_string(),
+    )
+    .expect("pedido novo");
+    replay_autorizado(&dir);
+    let nova = rodar(&mut comando(&dir, &args));
+    assert!(
+        nova.status.success(),
+        "pedido novo: {}",
+        String::from_utf8_lossy(&nova.stderr)
+    );
+    let nova: serde_json::Value = serde_json::from_slice(&nova.stdout).expect("JSON da nova");
+    assert_eq!(nova["numero_dps"], 2);
+    assert_eq!(nova["id_venda"], "venda-outra");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal
+            .total_operacoes(&Cnpj::parse(CNPJ).expect("CNPJ"), TpAmb::Homologacao)
+            .expect("total"),
+        2
+    );
+}
+
+#[test]
+fn emitir_pedido_apos_rejeicao_cria_nova_operacao_com_numero_novo() {
+    let dir = diretorio("emitir-pedido-rejeicao");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    std::fs::write(
+        dir.join("pedido.json"),
+        pedido_equivalencia().to_string(),
+    )
+    .expect("pedido");
+    replay_rejeitado(&dir);
+    let args = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "emitir",
+        "--pedido",
+        "pedido.json",
+        "--replay",
+        "replay.json",
+        "--relogio",
+        INSTANTE_FIXO,
+    ];
+    let rejeitada = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&rejeitada.stderr);
+    assert_eq!(rejeitada.status.code(), Some(3), "stderr={stderr}");
+    assert!(stderr.contains("rejeitada"), "{stderr}");
+
+    replay_autorizado(&dir);
+    let autorizada = rodar(&mut comando(&dir, &args));
+    assert!(
+        autorizada.status.success(),
+        "segunda emissão: {}",
+        String::from_utf8_lossy(&autorizada.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&autorizada.stdout).expect("JSON da segunda");
+    assert_eq!(json["estado"], "autorizada");
+    assert_eq!(json["numero_dps"], 2);
+    assert_eq!(json["id_venda"], "venda-equivalencia");
+    assert_eq!(json["operacao"], 2);
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal
+            .total_operacoes(&Cnpj::parse(CNPJ).expect("CNPJ"), TpAmb::Homologacao)
+            .expect("total"),
+        2
+    );
+    let historico = journal.operacao(1).expect("histórico");
+    assert_eq!(historico.estado, carimbar::EstadoOperacao::Rejeitada);
+    assert!(historico.xml_preparado.contains("<nDPS>1</nDPS>"));
+    let nova = journal.operacao(2).expect("nova");
+    assert_eq!(nova.estado, carimbar::EstadoOperacao::Autorizada);
+    assert!(nova.xml_preparado.contains("<nDPS>2</nDPS>"));
+}
