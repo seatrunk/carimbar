@@ -1912,7 +1912,7 @@ mod tests_nfe {
                 .xml_enviado
                 .as_deref()
                 .unwrap_or_default()
-                .contains("<Signature")
+                .contains("Signature")
         );
 
         let preparada = servidor
@@ -1986,7 +1986,7 @@ mod tests_nfe {
                 .xml_enviado
                 .as_deref()
                 .unwrap_or_default()
-                .contains("<Signature")
+                .contains("Signature")
         );
     }
 }

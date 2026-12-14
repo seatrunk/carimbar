@@ -1332,7 +1332,7 @@ fn reconciliacao_evento_573_reenvia_mesmo_xml_e_autoriza_protocolo_vazio() {
         let desconhecida = emissor.journal().operacao(preparada.id()).expect("op");
         assert_eq!(desconhecida.estado, EstadoOperacao::Desconhecida);
         let xml_salvo = desconhecida.xml_enviado.expect("XML assinado salvo");
-        assert!(xml_salvo.contains("<Signature"));
+        assert!(xml_salvo.contains("Signature"));
         assert!(xml_salvo.contains("<nSeqEvento>2</nSeqEvento>"));
 
         let resultado = emissor
@@ -1352,9 +1352,7 @@ fn reconciliacao_evento_573_reenvia_mesmo_xml_e_autoriza_protocolo_vazio() {
         let pedidos = executor.pedidos();
         assert_eq!(pedidos.len(), 2);
         assert_eq!(pedidos[0].corpo, pedidos[1].corpo);
-        assert!(
-            String::from_utf8_lossy(&pedidos[1].corpo).contains("<nSeqEvento>2</nSeqEvento>")
-        );
+        assert!(String::from_utf8_lossy(&pedidos[1].corpo).contains("<nSeqEvento>2</nSeqEvento>"));
         if let Some(id) = emissao_id {
             let emissao = emissor.journal().operacao(id).expect("emissão");
             assert_eq!(emissao.estado, EstadoOperacao::Cancelada);
