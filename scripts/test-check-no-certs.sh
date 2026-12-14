@@ -31,6 +31,8 @@ openssl pkcs12 -export -inkey "$tmp/k.pem" -in "$tmp/c.pem" -passout pass:teste 
   -out "$tmp/sintetico.p12" 2>/dev/null
 openssl pkcs12 -export -inkey "$tmp/k.pem" -in "$tmp/c.pem" -passout pass:teste \
   -legacy -out "$tmp/legado.p12" 2>/dev/null || cp "$tmp/sintetico.p12" "$tmp/legado.p12"
+openssl pkcs12 -export -inkey "$tmp/k.pem" -in "$tmp/c.pem" -passout pass: \
+  -out "$tmp/senha-vazia.p12" 2>/dev/null
 
 # Binários que não são PKCS#12.
 head -c 4096 /dev/urandom >"$tmp/aleatorio.bin"
@@ -68,8 +70,29 @@ caso "chave PKCS#8 em .der"           1 "$tmp/chave-pkcs8.der" crates/carimbar/r
 caso "chave PKCS#8 cifrada em .der"   1 "$tmp/chave-pkcs8-enc.der" crates/carimbar/raizes/chave-pkcs8-enc.der
 caso "chave EC SEC1 em .der"          1 "$tmp/chave-sec1.der"  crates/carimbar/raizes/chave-sec1.der
 caso "p12 renomeado .der"             1 "$tmp/sintetico.p12" crates/carimbar/raizes/p12-disfarcado.der
+caso "p12 senha vazia renomeado .der" 1 "$tmp/senha-vazia.p12" crates/carimbar/raizes/p12-senha-vazia.der
 caso "PEM renomeado .der"             1 "$tmp/c.pem"        crates/carimbar/raizes/pem-disfarcado.der
 caso ".der em subpasta de raizes"     1 "$tmp/cert.der"     crates/carimbar/raizes/sub/raiz.der
+
+# Fora do CI, com PTY real (/dev/tty disponível): PKCS#12 com senha renomeado
+# para .der deve falhar imediatamente com exit 1, nunca bloquear no prompt
+# (exit 124 de timeout) nem passar (exit 0).
+repo_pty=$(mktemp -d -p "$tmp")
+git -C "$repo_pty" init -q
+mkdir -p "$repo_pty/crates/carimbar/raizes"
+cp "$tmp/sintetico.p12" "$repo_pty/crates/carimbar/raizes/p12-pty.der"
+git -C "$repo_pty" add -f -- crates/carimbar/raizes/p12-pty.der
+cmd_pty="env -u CI -u GITHUB_ACTIONS $(printf '%q ' "$script" "$repo_pty")"
+set +e
+timeout 5 script -qefc "$cmd_pty" /dev/null >/dev/null 2>&1
+obtido_pty=$?
+set -e
+if [[ $obtido_pty == 1 ]]; then
+  echo "ok   p12 com senha em .der não bloqueia em PTY real"
+else
+  echo "FAIL p12 com senha em .der não bloqueia em PTY real (esperado exit 1, obtido $obtido_pty)"
+  falhas=$((falhas + 1))
+fi
 
 echo "falhas: $falhas"
 ((falhas == 0))

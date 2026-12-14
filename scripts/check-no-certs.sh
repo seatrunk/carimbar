@@ -22,20 +22,6 @@ por_nome=$(git ls-files -z | tr '\0' '\n' \
   | grep -iE '\.(pfx|p12|pem|key|crt|cer|der|jks|keystore)$|(^|/)\.env(\..*)?$' \
   | grep -ivE "$excecao_der" || true)
 
-# A exceção só vale para certificado X.509 público em DER: chave privada
-# (PKCS#8 cru ou cifrado, PKCS#1, SEC1) e qualquer outro conteúdo em .der
-# falham no `openssl x509` e continuam bloqueados. Sem openssl, falha fechado.
-der_sem_x509=()
-while IFS= read -r f; do
-  [[ -n $f ]] || continue
-  openssl x509 -inform DER -noout -in "$f" >/dev/null 2>&1 || der_sem_x509+=("$f")
-done < <(git ls-files -z | tr '\0' '\n' | grep -iE "$excecao_der" || true)
-
-# PEM. Este script fica fora da busca porque contém o próprio marcador.
-marcador='-----BEGIN [A-Z ]*(PRIVATE KEY|CERTIFICATE)-----'
-por_pem=$(git ls-files -z -- ':!scripts/check-no-certs.sh' \
-  | xargs -0 grep -lIE -- "$marcador" 2>/dev/null || true)
-
 # Cabeçalho DER de um PFX: 30 <len> 02 01 03 30 <len> 06 09 <oid pkcs7-data>.
 # <len> é curto (< 0x80), longo (0x81..0x84 + 1..4 bytes) ou indefinido (0x80, BER).
 eh_pkcs12() {
@@ -51,6 +37,38 @@ eh_pkcs12() {
   [[ $hex == *06092a864886f70d010701* ]]
 }
 
+# Valida X.509 em DER sem terminal e com limite de tempo. Em OpenSSL 3.x o
+# `openssl x509` pode abrir /dev/tty e pedir senha ao encontrar PKCS#12, por
+# isso o PKCS#12 é detectado antes e aqui qualquer erro/timeout falha fechado.
+validar_x509_der() {
+  local -a cmd=(openssl x509 -inform DER -noout -passin pass: -in "$1")
+  if command -v setsid >/dev/null 2>&1 && setsid -w true >/dev/null 2>&1; then
+    cmd=(setsid -w "${cmd[@]}")
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    cmd=(timeout 5 "${cmd[@]}")
+  fi
+  "${cmd[@]}" </dev/null >/dev/null 2>&1
+}
+
+# A exceção só vale para certificado X.509 público em DER: chave privada
+# (PKCS#8 cru ou cifrado, PKCS#1, SEC1), PKCS#12 e qualquer outro conteúdo em
+# .der continuam bloqueados. Sem openssl, falha fechado.
+der_sem_x509=()
+while IFS= read -r f; do
+  [[ -n $f ]] || continue
+  if eh_pkcs12 "$f"; then
+    der_sem_x509+=("$f")
+    continue
+  fi
+  validar_x509_der "$f" || der_sem_x509+=("$f")
+done < <(git ls-files -z | tr '\0' '\n' | grep -iE "$excecao_der" || true)
+
+# PEM. Este script fica fora da busca porque contém o próprio marcador.
+marcador='-----BEGIN [A-Z ]*(PRIVATE KEY|CERTIFICATE)-----'
+por_pem=$(git ls-files -z -- ':!scripts/check-no-certs.sh' \
+  | xargs -0 grep -lIE -- "$marcador" 2>/dev/null || true)
+
 por_p12=()
 while IFS= read -r -d '' f; do
   case "$f" in
@@ -65,7 +83,8 @@ done < <(git ls-files -z)
 
 if [[ -n "$por_nome$por_pem${por_p12[*]:-}${der_sem_x509[*]:-}" ]]; then
   echo "ERRO: arquivos de certificado/chave/segredo rastreados:" >&2
-  printf '%s\n' $por_nome $por_pem "${por_p12[@]}" "${der_sem_x509[@]}" \
+  printf '%s\n' $por_nome $por_pem \
+    ${por_p12[@]+"${por_p12[@]}"} ${der_sem_x509[@]+"${der_sem_x509[@]}"} \
     | sed '/^$/d' | sort -u >&2
   exit 1
 fi
