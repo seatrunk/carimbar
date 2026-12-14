@@ -11,6 +11,7 @@ caso() { # nome esperado(0|1) arquivo-origem destino
   local nome=$1 esperado=$2 origem=$3 destino=$4 repo
   repo=$(mktemp -d -p "$tmp")
   git -C "$repo" init -q
+  mkdir -p "$(dirname "$repo/$destino")"
   cp "$origem" "$repo/$destino"
   git -C "$repo" add -f -- "$destino"
   local obtido=0
@@ -50,6 +51,12 @@ caso "certificado DER como .bin"     0 "$tmp/cert.der"      c.bin
 caso "SEQUENCE+v3 sem OID"           0 "$tmp/quase.bin"     q.bin
 caso "XSD real do repo"              0 "$(dirname "$script")/../schemas/PL_010b_v1.30/nfe_v4.00.xsd" n.xsd
 caso "texto comum"                   0 "$tmp/texto.txt"     t.txt
+# Exceção restrita: só certificado X.509 público em DER sob crates/carimbar/raizes/.
+caso "DER público em carimbar/raizes" 0 "$tmp/cert.der" crates/carimbar/raizes/raiz-publica.der
+caso "DER fora de carimbar/raizes"    1 "$tmp/cert.der" raiz-publica.der
+caso "PEM em carimbar/raizes"         1 "$tmp/c.pem"    crates/carimbar/raizes/raiz.pem
+caso "p12 em carimbar/raizes"         1 "$tmp/sintetico.p12" crates/carimbar/raizes/raiz.p12
+caso "chave em carimbar/raizes"       1 "$tmp/k.pem"    crates/carimbar/raizes/raiz.key
 
 echo "falhas: $falhas"
 ((falhas == 0))

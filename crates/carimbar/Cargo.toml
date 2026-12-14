@@ -11,7 +11,7 @@ documentation = "https://docs.rs/carimbar"
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-include = ["src/**/*.rs", "examples/**/*.rs", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**/*.rs", "examples/**/*.rs", "raizes/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [features]
 default = ["fachada"]
@@ -24,7 +24,7 @@ cert = ["dep:p12-keystore", "dep:ring", "dep:x509-parser", "dep:zeroize"]
 endpoints = []
 xml = ["dep:quick-xml"]
 dsig = ["cert", "xml", "dep:base64", "dep:sha2"]
-transport = ["cert", "dep:rustls", "dep:rustls-pki-types"]
+transport = ["cert", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 vault = ["cert", "dep:aes-gcm", "dep:argon2", "dep:getrandom", "dep:rusqlite", "dep:sha2"]
 danfe = ["xml", "dep:barcoders", "dep:printpdf", "dep:qrcode"]
 nfse = ["dsig", "endpoints", "transport", "xml", "dep:flate2", "dep:serde_json"]
@@ -50,6 +50,7 @@ xsd-schema = { version = "0.3.1", default-features = false, optional = true }
 base64 = { version = "0.22", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 rustls-pki-types = { version = "1", optional = true }
+webpki-roots = { version = "1.0", optional = true }
 aes-gcm = { version = "0.11", optional = true }
 argon2 = { version = "0.6", optional = true }
 getrandom = { version = "0.4", optional = true }

@@ -14,10 +14,10 @@
 //!
 //! # Limites
 //!
-//! O crate não embute raízes de confiança, certificados nem schemas oficiais.
-//! O chamador fornece o `ClienteMtls` de `carimbar::transport` e, quando quiser
-//! validar antes do envio, o caminho do XSD oficial (veja `schemas/` e
-//! `docs/contratos-fiscais.md`).
+//! O módulo não embute certificados nem schemas oficiais. O transporte traz um
+//! conjunto padrão de raízes de confiança, que o chamador pode substituir ao
+//! construir o `ClienteMtls`; o caminho do XSD oficial continua sendo fornecido
+//! pelo chamador (veja `schemas/` e `docs/contratos-fiscais.md`).
 //!
 //! A DPS cobre os grupos obrigatórios e os campos opcionais mais usados de
 //! prestador, tomador, intermediário, serviço, valores e IBS/CBS. Endereço,

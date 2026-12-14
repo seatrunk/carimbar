@@ -3,6 +3,9 @@
 #
 # Detecta:
 #  1. por nome: .pfx .p12 .pem .key .crt .cer .der .jks .keystore e .env*;
+#     exceção: .der público sob crates/carimbar/raizes/ (raízes X.509
+#     vendorizadas; PKCS#12 e PEM continuam bloqueados pela checagem de
+#     conteúdo e por extensão em qualquer lugar);
 #  2. por conteúdo PEM: marcador BEGIN ... PRIVATE KEY / CERTIFICATE em arquivo de texto;
 #  3. por conteúdo PKCS#12 (qualquer extensão): DER que começa com SEQUENCE (0x30),
 #     seguido de `version INTEGER 3` (02 01 03) e do OID pkcs7-data
@@ -13,7 +16,8 @@ set -euo pipefail
 cd "${1:-$(git rev-parse --show-toplevel)}"
 
 por_nome=$(git ls-files -z | tr '\0' '\n' \
-  | grep -iE '\.(pfx|p12|pem|key|crt|cer|der|jks|keystore)$|(^|/)\.env(\..*)?$' || true)
+  | grep -iE '\.(pfx|p12|pem|key|crt|cer|der|jks|keystore)$|(^|/)\.env(\..*)?$' \
+  | grep -ivE '^crates/carimbar/raizes/[^/]+\.der$' || true)
 
 # PEM. Este script fica fora da busca porque contém o próprio marcador.
 marcador='-----BEGIN [A-Z ]*(PRIVATE KEY|CERTIFICATE)-----'

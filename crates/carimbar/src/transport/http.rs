@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use zeroize::Zeroizing;
 
 use crate::transport::erro::{ErroEnvio, ErroTransporte};
+use crate::transport::raizes::{carregar_diretorio, raizes_padrao};
 use crate::transport::requisicao::{Metodo, Requisicao};
 
 /// Limite padrão de resposta: 8 MiB.
@@ -128,11 +130,12 @@ impl Resposta {
     }
 }
 
-/// Cliente HTTP/1.1 sobre TLS mútuo, com raízes de confiança explícitas.
+/// Cliente HTTP/1.1 sobre TLS mútuo.
 ///
-/// Não há raízes embutidas: a cadeia ICP-Brasil (ou a CA de teste) é fornecida
-/// pelo chamador em DER. Toda conexão usa `Connection: close` e um único par
-/// requisição/resposta.
+/// O cliente pode usar o conjunto padrão embutido (raízes da Mozilla e
+/// ICP-Brasil) ou uma lista explícita de raízes em DER. Raízes explícitas
+/// substituem o conjunto padrão por completo: nada é misturado. Toda conexão
+/// usa `Connection: close` e um único par requisição/resposta.
 pub struct ClienteMtls {
     config: Arc<ClientConfig>,
     opcoes: Opcoes,
@@ -147,7 +150,10 @@ impl std::fmt::Debug for ClienteMtls {
 }
 
 impl ClienteMtls {
-    /// Cria o cliente com identidade, raízes DER e opções.
+    /// Cria o cliente com identidade, raízes DER explícitas e opções.
+    ///
+    /// A lista informada é a única fonte de confiança; o conjunto padrão não é
+    /// consultado.
     pub fn novo(
         identidade: Identidade,
         raizes: &[Vec<u8>],
@@ -158,6 +164,46 @@ impl ClienteMtls {
                 "nenhuma raiz de confiança informada".to_owned(),
             ));
         }
+
+        let mut store = RootCertStore::empty();
+        for der in raizes {
+            store
+                .add(CertificateDer::from(der.clone()))
+                .map_err(|e| ErroTransporte::Configuracao(format!("raiz inválida: {e}")))?;
+        }
+
+        Self::com_store(identidade, store, opcoes)
+    }
+
+    /// Cria o cliente com o conjunto padrão embutido de raízes.
+    ///
+    /// O conjunto cobre as raízes da Mozilla, incluindo GlobalSign Root R46 e
+    /// ISRG Root X1, e as raízes ICP-Brasil vendorizadas.
+    pub fn com_raizes_padrao(
+        identidade: Identidade,
+        opcoes: Opcoes,
+    ) -> Result<Self, ErroTransporte> {
+        Self::com_store(identidade, raizes_padrao().store(), opcoes)
+    }
+
+    /// Cria o cliente com as raízes `.der` de um diretório explícito.
+    ///
+    /// As raízes do diretório substituem o conjunto padrão por completo. O
+    /// diretório precisa conter ao menos um arquivo `.der`.
+    pub fn com_diretorio_raizes(
+        identidade: Identidade,
+        diretorio: &Path,
+        opcoes: Opcoes,
+    ) -> Result<Self, ErroTransporte> {
+        let raizes = carregar_diretorio(diretorio)?;
+        Self::novo(identidade, &raizes, opcoes)
+    }
+
+    fn com_store(
+        identidade: Identidade,
+        store: RootCertStore,
+        opcoes: Opcoes,
+    ) -> Result<Self, ErroTransporte> {
         if opcoes.limite_resposta == 0 {
             return Err(ErroTransporte::Configuracao(
                 "limite de resposta deve ser maior que zero".to_owned(),
@@ -167,13 +213,6 @@ impl ClienteMtls {
             return Err(ErroTransporte::Configuracao(
                 "tentativas deve ser pelo menos 1".to_owned(),
             ));
-        }
-
-        let mut store = RootCertStore::empty();
-        for der in raizes {
-            store
-                .add(CertificateDer::from(der.clone()))
-                .map_err(|e| ErroTransporte::Configuracao(format!("raiz inválida: {e}")))?;
         }
 
         let cadeia: Vec<CertificateDer<'static>> = identidade

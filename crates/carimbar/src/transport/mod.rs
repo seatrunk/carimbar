@@ -2,8 +2,9 @@
 //!
 //! O transporte é a camada D3 do `docs/contratos-fiscais.md`:
 //!
-//! - handshake mTLS com `rustls`, usando a cadeia ICP-Brasil fornecida pelo
-//!   chamador em DER (nenhuma raiz é embutida no crate);
+//! - handshake mTLS com `rustls`; sem raízes explícitas, o cliente usa o
+//!   conjunto padrão embutido (raízes da Mozilla e ICP-Brasil em DER), e uma
+//!   lista ou diretório explícito de raízes substitui esse conjunto;
 //! - HTTP/1.1 mínimo e estrito, sem redirecionamento e sem reuso de conexão;
 //! - corpo SOAP 1.2 ou JSON já serializado;
 //! - classificação de falhas entre "ainda não enviei" e "resultado
@@ -49,8 +50,10 @@
 
 mod erro;
 mod http;
+mod raizes;
 mod requisicao;
 
 pub use erro::{ErroEnvio, ErroTransporte};
 pub use http::{ClienteMtls, Identidade, LIMITE_PADRAO, Opcoes, Resposta};
+pub use raizes::{RaizesPadrao, carregar_diretorio, raizes_padrao};
 pub use requisicao::{Metodo, Requisicao, envelope_soap12};
