@@ -24,12 +24,14 @@ use crate::journal::{EstadoOperacao, Journal, Operacao, TipoOperacao, hash_conte
 use crate::nfe::{ClienteNfe, Contingencia, Denegacao, ResultadoAutorizacao};
 use crate::nfse::{
     CacheParametros, ChaveNfse, ClienteAdn, ClienteParametros, ClienteSefin, Dps, ErroFiscal,
-    EventoCancelamento, Executor, IdDps, LoteDistribuicao, ParametrosConvenio, Rejeicao,
-    ResultadoEmissao, ResultadoEvento, StatusDistribuicao,
+    EventoCancelamento, Executor, IdDps, LoteDistribuicao, NumeroDps, ParametrosConvenio,
+    PerfilFiscalPedido, Rejeicao, ResultadoEmissao, ResultadoEvento, StatusDistribuicao,
+    identidade_pedido, ler_pedido,
 };
 use crate::types::{Ambiente, ChaveAcesso, Cnpj, ConfirmacaoProducao, ModeloDocumento, TpAmb};
 use crate::vault::{Cofre, MetadadosCertificado};
 use crate::xml::Documento;
+use std::time::SystemTime;
 
 /// Política do kill switch de produção.
 pub trait KillSwitch: Send + Sync {
@@ -88,6 +90,11 @@ impl OperacaoPreparada {
     pub fn estado(&self) -> EstadoOperacao {
         self.operacao.estado
     }
+
+    /// Identificador da venda, quando a operação veio de um pedido.
+    pub fn id_venda(&self) -> Option<&str> {
+        self.operacao.id_venda.as_deref()
+    }
 }
 
 /// Resultado de uma operação de NFS-e.
@@ -132,6 +139,19 @@ pub enum ResultadoNfse {
         /// XML do evento.
         xml_evento: String,
     },
+}
+
+impl ResultadoNfse {
+    /// Identificador local da operação associada ao resultado.
+    pub fn operacao(&self) -> i64 {
+        match self {
+            Self::Autorizada { operacao, .. }
+            | Self::Rejeitada { operacao, .. }
+            | Self::Desconhecido { operacao, .. }
+            | Self::NaoEncontrada { operacao, .. }
+            | Self::Cancelada { operacao, .. } => *operacao,
+        }
+    }
 }
 
 /// Resultado de uma rodada de sincronização do ADN.
@@ -222,6 +242,7 @@ pub struct Emissor<'a> {
     kill_switch: Box<dyn KillSwitch>,
     certificado_id: Option<String>,
     cache_parametros: CacheParametros,
+    relogio: Option<SystemTime>,
 }
 
 impl std::fmt::Debug for Emissor<'_> {
@@ -268,7 +289,29 @@ impl<'a> Emissor<'a> {
             kill_switch,
             certificado_id: None,
             cache_parametros: CacheParametros::padrao(),
+            relogio: None,
         })
+    }
+
+    /// Fixa o relógio usado nos pedidos (para testes determinísticos).
+    pub fn com_relogio(mut self, instante: SystemTime) -> Self {
+        self.relogio = Some(instante);
+        self
+    }
+
+    /// Define ou libera o relógio injetado; `None` usa o relógio do sistema.
+    pub fn definir_relogio(&mut self, instante: Option<SystemTime>) {
+        self.relogio = instante;
+    }
+
+    /// Identificador da venda persistido para a operação, se houver.
+    pub fn id_venda_da_operacao(&self, operacao: i64) -> Result<Option<String>, ErroEmissor> {
+        Ok(self.journal.operacao(operacao)?.id_venda)
+    }
+
+    /// Atalho para consultar o `id_venda` de uma operação persistida.
+    pub fn id_venda(&self, operacao: i64) -> Result<Option<String>, ErroEmissor> {
+        self.id_venda_da_operacao(operacao)
     }
 
     /// Empresa emitente.
@@ -464,10 +507,105 @@ impl<'a> Emissor<'a> {
         Ok(OperacaoPreparada { operacao, nova })
     }
 
+    /// Prepara um pedido simples, numerando a DPS automaticamente.
+    ///
+    /// A identidade canônica é calculada antes do número e do `dhEmi`. Se já
+    /// existir operação ativa com o mesmo `id_venda` e a mesma identidade, ela
+    /// é devolvida sem reservar número nem tocar a rede; identidade divergente
+    /// retorna [`ErroEmissor::ConflitoIdempotencia`]. As regras fiscais são
+    /// validadas antes de qualquer registro no journal.
+    pub fn preparar_pedido(&mut self, pedido_json: &str) -> Result<OperacaoPreparada, ErroEmissor> {
+        let ambiente = self.ambiente().tp_amb();
+        let (pedido, canonico) = ler_pedido(pedido_json)?;
+        let identidade = identidade_pedido(&canonico, &self.empresa, ambiente);
+        let perfil = self.perfil_fiscal()?;
+        if let Some(existente) =
+            self.journal
+                .buscar_por_id_venda(&self.empresa, ambiente, &pedido.id_venda)?
+        {
+            if existente.identidade_pedido.as_deref() != Some(identidade.as_str()) {
+                return Err(ErroEmissor::ConflitoIdempotencia {
+                    chave: pedido.id_venda,
+                });
+            }
+            return Ok(OperacaoPreparada {
+                operacao: existente,
+                nova: false,
+            });
+        }
+        let relogio = self.relogio();
+        let numero_validacao = NumeroDps::new(1)?;
+        pedido.montar_dps(
+            &self.empresa,
+            &perfil,
+            ambiente,
+            numero_validacao,
+            relogio,
+        )?;
+        let serie = pedido.serie.unwrap_or(perfil.serie_padrao);
+        let numero = self
+            .journal
+            .reservar_numero_dps(&self.empresa, ambiente, serie)?;
+        let numero = NumeroDps::new(numero)?;
+        let dps = pedido.montar_dps(&self.empresa, &perfil, ambiente, numero, relogio)?;
+        let xml = dps.para_xml()?;
+        let chave = dps.id()?;
+        let hash = hash_conteudo(&xml);
+        let (operacao, nova) = self.journal.criar_pedido(
+            &self.empresa,
+            ambiente,
+            TipoOperacao::EmitirNfse,
+            chave.as_str(),
+            &pedido.id_venda,
+            &identidade,
+            &hash,
+            &xml,
+        )?;
+        Ok(OperacaoPreparada { operacao, nova })
+    }
+
+    /// Prepara e confirma um pedido simples com numeração automática e retry
+    /// E0014.
+    ///
+    /// Quando o pedido já tem operação ativa com a mesma identidade, devolve o
+    /// resultado existente sem nova emissão nem nova reserva de número.
+    pub fn emitir_pedido(&mut self, pedido_json: &str) -> Result<ResultadoNfse, ErroEmissor> {
+        let preparada = self.preparar_pedido(pedido_json)?;
+        if preparada.nova {
+            return self.confirmar_nfse(preparada.id());
+        }
+        let operacao = &preparada.operacao;
+        match operacao.estado {
+            EstadoOperacao::Autorizada => self.resultado_autorizada(operacao),
+            EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada(operacao)),
+            EstadoOperacao::Preparada
+            | EstadoOperacao::FalhaAntesDoEnvio
+            | EstadoOperacao::NaoEncontrada => self.confirmar_nfse(operacao.id),
+            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
+                Ok(ResultadoNfse::Desconhecido {
+                    operacao: operacao.id,
+                    detalhe: operacao
+                        .erro
+                        .clone()
+                        .unwrap_or_else(|| "operação já enviada".to_owned()),
+                })
+            }
+            EstadoOperacao::Cancelada | EstadoOperacao::Denegada => {
+                Err(ErroEmissor::EstadoInvalido {
+                    id: operacao.id,
+                    estado: operacao.estado.as_str(),
+                    acao: "confirmar emissão",
+                })
+            }
+        }
+    }
+
     /// Confirma a operação, assinando e enviando no máximo uma vez.
     ///
     /// Estados já autorizados ou rejeitados são devolvidos sem rede. Estados de
-    /// envio pendente são reconciliados, nunca reenviados às cegas.
+    /// envio pendente são reconciliados, nunca reenviados às cegas. Pedidos
+    /// recebem numeração nova e reenvio automático quando a Sefin responde
+    /// E0014, limitados a cinco saltos.
     pub fn confirmar_nfse(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
         self.conferir_operacao(&operacao, TipoOperacao::EmitirNfse)?;
@@ -517,52 +655,82 @@ impl<'a> Emissor<'a> {
             };
         }
 
-        let cliente = ClienteSefin::new(operacao.ambiente, self.executor);
-        match cliente.emitir_xml(&xml) {
-            Ok(ResultadoEmissao::Autorizada(autorizada)) => {
-                self.journal.marcar_autorizada(
-                    id,
-                    autorizada.chave.as_str(),
-                    &autorizada.xml_nfse,
-                    autorizada.data_hora_processamento.as_deref(),
-                )?;
-                Ok(ResultadoNfse::Autorizada {
-                    operacao: id,
-                    chave: autorizada.chave,
-                    xml_nfse: autorizada.xml_nfse,
-                })
-            }
-            Ok(ResultadoEmissao::Rejeitada(rejeicao)) => {
-                let detalhe = formatar_rejeicao(&rejeicao);
-                self.journal.marcar_rejeitada(id, &detalhe)?;
-                Ok(ResultadoNfse::Rejeitada {
-                    operacao: id,
-                    erros: rejeicao.erros,
-                    detalhe,
-                })
-            }
-            Ok(ResultadoEmissao::Duplicidade(rejeicao)) => {
-                self.journal.marcar_desconhecida(
-                    id,
-                    &format!("duplicidade: {}", formatar_rejeicao(&rejeicao)),
-                )?;
-                self.reconciliar_nfse(id)
-            }
-            Ok(ResultadoEmissao::Desconhecido { detalhe }) => {
-                self.journal.marcar_desconhecida(id, &detalhe)?;
-                Ok(ResultadoNfse::Desconhecido {
-                    operacao: id,
-                    detalhe,
-                })
-            }
-            Err(crate::nfse::ErroNfse::AntesDoEnvio(erro)) => {
-                let detalhe = erro.to_string();
-                self.journal.marcar_falha_antes_envio(id, &detalhe)?;
-                Err(ErroEmissor::Nfse(crate::nfse::ErroNfse::AntesDoEnvio(erro)))
-            }
-            Err(erro) => {
-                self.journal.marcar_desconhecida(id, &erro.to_string())?;
-                Err(ErroEmissor::Nfse(erro))
+        let ambiente = operacao.ambiente;
+        let eh_pedido = operacao.id_venda.is_some();
+        const MAX_SALTOS_DPS: u32 = 5;
+        let mut saltos = 0_u32;
+        let mut xml = xml;
+        loop {
+            let resposta = {
+                let cliente = ClienteSefin::new(ambiente, self.executor);
+                cliente.emitir_xml(&xml)
+            };
+            match resposta {
+                Ok(ResultadoEmissao::Autorizada(autorizada)) => {
+                    self.journal.marcar_autorizada(
+                        id,
+                        autorizada.chave.as_str(),
+                        &autorizada.xml_nfse,
+                        autorizada.data_hora_processamento.as_deref(),
+                    )?;
+                    return Ok(ResultadoNfse::Autorizada {
+                        operacao: id,
+                        chave: autorizada.chave,
+                        xml_nfse: autorizada.xml_nfse,
+                    });
+                }
+                Ok(ResultadoEmissao::Rejeitada(rejeicao)) => {
+                    if eh_pedido
+                        && rejeicao.contem_codigo("E0014")
+                        && saltos < MAX_SALTOS_DPS
+                    {
+                        saltos += 1;
+                        let motivo = formatar_rejeicao(&rejeicao);
+                        xml = self.saltar_numero_dps(id, saltos, &motivo, &certificado)?;
+                        continue;
+                    }
+                    let detalhe = formatar_rejeicao(&rejeicao);
+                    self.journal.marcar_rejeitada(id, &detalhe)?;
+                    return Ok(ResultadoNfse::Rejeitada {
+                        operacao: id,
+                        erros: rejeicao.erros,
+                        detalhe,
+                    });
+                }
+                Ok(ResultadoEmissao::Duplicidade(rejeicao)) => {
+                    if eh_pedido
+                        && rejeicao.contem_codigo("E0014")
+                        && saltos < MAX_SALTOS_DPS
+                    {
+                        saltos += 1;
+                        let motivo = formatar_rejeicao(&rejeicao);
+                        xml = self.saltar_numero_dps(id, saltos, &motivo, &certificado)?;
+                        continue;
+                    }
+                    self.journal.marcar_desconhecida(
+                        id,
+                        &format!("duplicidade: {}", formatar_rejeicao(&rejeicao)),
+                    )?;
+                    return self.reconciliar_nfse(id);
+                }
+                Ok(ResultadoEmissao::Desconhecido { detalhe }) => {
+                    self.journal.marcar_desconhecida(id, &detalhe)?;
+                    return Ok(ResultadoNfse::Desconhecido {
+                        operacao: id,
+                        detalhe,
+                    });
+                }
+                Err(crate::nfse::ErroNfse::AntesDoEnvio(erro)) => {
+                    let detalhe = erro.to_string();
+                    self.journal.marcar_falha_antes_envio(id, &detalhe)?;
+                    return Err(ErroEmissor::Nfse(crate::nfse::ErroNfse::AntesDoEnvio(
+                        erro,
+                    )));
+                }
+                Err(erro) => {
+                    self.journal.marcar_desconhecida(id, &erro.to_string())?;
+                    return Err(ErroEmissor::Nfse(erro));
+                }
             }
         }
     }
@@ -1290,6 +1458,52 @@ impl<'a> Emissor<'a> {
             codigo: denegacao.codigo.clone(),
             motivo: denegacao.motivo.clone(),
         })
+    }
+
+    fn relogio(&self) -> SystemTime {
+        self.relogio.unwrap_or_else(SystemTime::now)
+    }
+
+    fn perfil_fiscal(&self) -> Result<PerfilFiscalPedido, ErroEmissor> {
+        let perfil = self
+            .cofre
+            .perfil(&self.empresa)?
+            .ok_or(ErroEmissor::PerfilAusente(self.empresa))?;
+        Ok(PerfilFiscalPedido::from(&perfil))
+    }
+
+    fn saltar_numero_dps(
+        &mut self,
+        id: i64,
+        tentativa: u32,
+        motivo: &str,
+        certificado: &CertificadoA1,
+    ) -> Result<String, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
+        let mut dps = Dps::ler(&documento)?;
+        let numero_anterior = dps.numero.get();
+        let serie = dps.serie.get();
+        let numero_novo =
+            self.journal
+                .reservar_numero_dps(&self.empresa, operacao.ambiente, serie)?;
+        dps.numero = NumeroDps::new(numero_novo)?;
+        let novo_xml_preparado = dps.para_xml()?;
+        let novo_id = dps.id()?;
+        let documento_novo = Documento::parse(novo_xml_preparado.as_bytes())?;
+        let novo_xml_enviado =
+            assinar(&documento_novo, novo_id.as_str(), certificado)?.to_xml()?;
+        self.journal.registrar_salto_dps(
+            id,
+            tentativa,
+            numero_anterior,
+            numero_novo,
+            motivo,
+            novo_id.as_str(),
+            &novo_xml_preparado,
+            &novo_xml_enviado,
+        )?;
+        Ok(novo_xml_enviado)
     }
 
     fn exigir_producao_permitida(&self) -> Result<(), ErroEmissor> {

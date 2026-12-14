@@ -41,9 +41,17 @@ fn fotografar(caminho: &Path) -> Vec<String> {
         "numeracao",
         "adn_documentos",
     ] {
-        let mut stmt = conn
-            .prepare(&format!("SELECT * FROM {tabela}"))
-            .expect("prepara consulta");
+        let sql = if tabela == "operacoes" {
+            "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado, xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro, criado_em, atualizado_em FROM operacoes"
+        } else {
+            ""
+        };
+        let consulta = if sql.is_empty() {
+            format!("SELECT * FROM {tabela}")
+        } else {
+            sql.to_owned()
+        };
+        let mut stmt = conn.prepare(&consulta).expect("prepara consulta");
         let colunas = stmt.column_count();
         let linhas = stmt
             .query_map([], |row| {
@@ -117,6 +125,40 @@ fn migra_journal_0_0_3_preservando_registros() {
     assert_eq!(user_version(&caminho), 1);
     let depois = fotografar(&caminho);
     assert_eq!(depois, antes);
+
+    let conn = Connection::open(&caminho).expect("abre migrado");
+    let mut stmt = conn.prepare("PRAGMA table_info(operacoes)").expect("pragma");
+    let colunas = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("colunas")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("lê colunas");
+    assert!(colunas.iter().any(|nome| nome == "id_venda"), "{colunas:?}");
+    assert!(
+        colunas.iter().any(|nome| nome == "identidade_pedido"),
+        "{colunas:?}"
+    );
+    let tabela_saltos: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'saltos_dps'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("tabela saltos");
+    assert_eq!(tabela_saltos, 1);
+    let indice: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'operacoes_id_venda_ativa'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("índice id_venda");
+    assert_eq!(indice, 1);
+    let saltos: i64 = conn
+        .query_row("SELECT COUNT(*) FROM saltos_dps", [], |row| row.get(0))
+        .expect("conta saltos");
+    assert_eq!(saltos, 0);
 
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     assert_eq!(

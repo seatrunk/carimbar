@@ -10,15 +10,16 @@
 use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::nfse::{
     ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EnderecoNacional,
-    EventoCancelamento, InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps, Pessoa,
-    Prestador, RegimeTributario, SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn, TotalTributos,
-    TribIssqn, TributoMunicipal, Valores,
+    EventoCancelamento, InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps,
+    OpSimplesNacional, Pedido, PerfilFiscalPedido, Pessoa, RegimeApuracaoSimples,
+    RegimeEspecialTributacao, RegimeTributario, SerieDps, Servico, ServicoPadraoPedido,
+    TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
 };
 #[cfg(feature = "xsd")]
 use carimbar::nfse::{ClienteSefin, Executor};
 #[cfg(feature = "xsd")]
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
-use carimbar::types::{Dinheiro, TpAmb};
+use carimbar::types::{Cnpj, Decimal, Dinheiro, TpAmb};
 use std::path::{Path, PathBuf};
 
 struct AssinanteFalso;
@@ -213,4 +214,160 @@ fn cliente_valida_o_xml_antes_de_enviar() {
         .emitir_validando(&dps(TpAmb::Homologacao), &AssinanteFalso, &esquema_producao)
         .expect_err("finNFSe não existe no XSD de produção");
     assert!(matches!(erro, carimbar::nfse::ErroNfse::Xsd(_)));
+}
+
+
+const INSTANTE_PEDIDO: u64 = 1_794_142_800;
+
+fn relogio_pedido() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(INSTANTE_PEDIDO)
+}
+
+fn perfil_xsd(mei: bool) -> PerfilFiscalPedido {
+    if mei {
+        PerfilFiscalPedido {
+            razao_social: "Empresa Sintetica MEI".to_owned(),
+            inscricao_municipal: None,
+            email: None,
+            municipio: "3550308".to_owned(),
+            op_simp_nac: OpSimplesNacional::Mei,
+            reg_ap_trib_sn: None,
+            reg_esp_trib: RegimeEspecialTributacao::Nenhum,
+            p_tot_trib_sn: None,
+            serie_padrao: 1,
+            servico_padrao: Some(ServicoPadraoPedido {
+                codigo: "010101".to_owned(),
+                descricao: "Servico padrao sintetico".to_owned(),
+            }),
+        }
+    } else {
+        PerfilFiscalPedido {
+            razao_social: "Empresa Sintetica ME EPP".to_owned(),
+            inscricao_municipal: Some("12345".to_owned()),
+            email: Some("fiscal@exemplo.com.br".to_owned()),
+            municipio: "3550308".to_owned(),
+            op_simp_nac: OpSimplesNacional::MeEpp,
+            reg_ap_trib_sn: Some(RegimeApuracaoSimples::SimplesNacional),
+            reg_esp_trib: RegimeEspecialTributacao::Nenhum,
+            p_tot_trib_sn: Some(Decimal::new(1_250, 2)),
+            serie_padrao: 1,
+            servico_padrao: None,
+        }
+    }
+}
+
+fn validar_pedido_nos_dois_xsd(
+    esquema_restrito: &Path,
+    esquema_producao: &Path,
+    mei: bool,
+    pedido: serde_json::Value,
+) -> (String, String) {
+    let empresa = Cnpj::parse("00000001000136").expect("CNPJ");
+    let pedido = Pedido::parse_json(&pedido.to_string()).expect("pedido valido");
+    let perfil = perfil_xsd(mei);
+    let mut xmls = Vec::new();
+    for (ambiente, schema) in [
+        (TpAmb::Homologacao, esquema_restrito),
+        (TpAmb::Producao, esquema_producao),
+    ] {
+        let dps = pedido
+            .montar_dps(
+                &empresa,
+                &perfil,
+                ambiente,
+                NumeroDps::new(1).expect("numero"),
+                relogio_pedido(),
+            )
+            .expect("DPS");
+        dps.validar().expect("regras fiscais");
+        assert_eq!(dps.dh_emi.to_string(), "2026-11-08T09:59:00-03:00");
+        let xml = dps.para_xml().expect("XML");
+        carimbar::xml::xsd::validar(xml.as_bytes(), schema).expect("XSD v1.01");
+        xmls.push(xml);
+    }
+    let restrito = xmls.remove(0);
+    let producao = xmls.remove(0);
+    (restrito, producao)
+}
+
+#[test]
+fn pedidos_validos_passam_no_xsd_nas_duas_versoes() {
+    let restrito = esquema("nfse_v1.01_20261020", "DPS_v1.01.xsd");
+    let producao = esquema("nfse_v1.01_20260209", "DPS_v1.01.xsd");
+    let com_endereco = serde_json::json!({
+        "id_venda": "venda-xsd-1",
+        "servico": {"codigo": "010101", "descricao": "Consultoria sintetica"},
+        "valor": "10.00",
+        "tomador": {
+            "documento": "52998224725",
+            "nome": "Tomador Sintetico",
+            "email": "tomador@exemplo.com.br",
+            "endereco": {
+                "cep": "01001000",
+                "municipio": "3550308",
+                "logradouro": "Rua A",
+                "numero": "100",
+                "complemento": "Sala 1",
+                "bairro": "Centro"
+            }
+        },
+        "intermediario": {
+            "documento": "12345678000195",
+            "nome": "Intermediario Sintetico",
+            "email": "interm@exemplo.com.br"
+        }
+    });
+    let (xml_restrito, xml_producao) =
+        validar_pedido_nos_dois_xsd(&restrito, &producao, false, com_endereco);
+    for xml in [&xml_restrito, &xml_producao] {
+        assert!(xml.contains("<opSimpNac>3</opSimpNac><regApTribSN>1</regApTribSN>"));
+        assert!(xml.contains("<pTotTribSN>12.50</pTotTribSN>"));
+        assert!(!xml.contains("<indTotTrib>"));
+        assert!(xml.contains("<interm>"));
+        let pos = |trecho: &str| xml.find(trecho).expect(trecho);
+        assert!(pos("</end>") < pos("<email>tomador@exemplo.com.br</email>"));
+    }
+
+    let sem_endereco = serde_json::json!({
+        "id_venda": "venda-xsd-2",
+        "servico": {"codigo": "010101", "descricao": "Consultoria sintetica"},
+        "valor": "10.00",
+        "tomador": {
+            "documento": "52998224725",
+            "nome": "Tomador Sintetico",
+            "email": "tomador@exemplo.com.br"
+        }
+    });
+    let (xml_restrito, xml_producao) =
+        validar_pedido_nos_dois_xsd(&restrito, &producao, false, sem_endereco);
+    assert!(!xml_restrito.contains("<end>"));
+    assert!(!xml_producao.contains("<end>"));
+
+    let sem_tomador = serde_json::json!({
+        "id_venda": "venda-xsd-3",
+        "servico": {"codigo": "010101", "descricao": "Consultoria sintetica"},
+        "valor": "10.00",
+        "intermediario": {
+            "documento": "12345678000195",
+            "nome": "Intermediario Sintetico"
+        }
+    });
+    let (xml_restrito, xml_producao) =
+        validar_pedido_nos_dois_xsd(&restrito, &producao, false, sem_tomador);
+    assert!(!xml_restrito.contains("<toma>"));
+    assert!(xml_restrito.contains("<interm>"));
+    assert!(!xml_producao.contains("<toma>"));
+    assert!(xml_producao.contains("<interm>"));
+
+    let mei = serde_json::json!({
+        "id_venda": "venda-xsd-mei",
+        "valor": "25.50"
+    });
+    let (xml_restrito, xml_producao) = validar_pedido_nos_dois_xsd(&restrito, &producao, true, mei);
+    for xml in [&xml_restrito, &xml_producao] {
+        assert!(xml.contains("<opSimpNac>2</opSimpNac>"));
+        assert!(!xml.contains("<regApTribSN>"));
+        assert!(!xml.contains("<pTotTribSN>"));
+        assert!(xml.contains("<indTotTrib>0</indTotTrib>"));
+    }
 }
