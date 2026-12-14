@@ -4,7 +4,7 @@
 //! teste pelo CLI `openssl`. Nenhum certificado, chave ou senha é versionado, e
 //! nenhuma conexão sai da máquina local.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -16,11 +16,13 @@ use std::time::Duration;
 
 use carimbar::transport::{
     ClienteMtls, ErroEnvio, ErroTransporte, Identidade, Metodo, Opcoes, Requisicao, Resposta,
-    envelope_soap12,
+    carregar_diretorio, envelope_soap12, raizes_padrao,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use sha2::{Digest, Sha256};
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 const ACAO_STATUS: &str =
     "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4/nfeStatusServicoNF";
@@ -800,4 +802,122 @@ fn resposta_de_erro_preserva_cabecalhos() {
         resposta.exigir_sucesso(),
         Err(ErroTransporte::Status { status: 400 })
     );
+}
+
+// ---------------------------------------------------------------------------
+// Raízes de confiança embutidas
+// ---------------------------------------------------------------------------
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn raizes_padrao_cobrem_endpoints_e_icp_brasil() {
+    let raizes = raizes_padrao();
+    for titular in [
+        "GlobalSign Root R46",
+        "ISRG Root X1",
+        "Autoridade Certificadora Raiz Brasileira v2",
+        "Autoridade Certificadora Raiz Brasileira v5",
+        "Autoridade Certificadora Raiz Brasileira v10",
+        "Autoridade Certificadora Raiz Brasileira v11",
+        "Autoridade Certificadora Raiz Brasileira v12",
+    ] {
+        assert!(
+            raizes.contem(titular),
+            "raiz {titular} ausente do conjunto padrão"
+        );
+    }
+    assert!(
+        raizes.total() >= 100,
+        "conjunto padrão pequeno demais: {}",
+        raizes.total()
+    );
+    assert!(!raizes.titulares().is_empty());
+}
+
+#[test]
+fn diretorio_explicito_substitui_o_conjunto_embutido() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("raizes-explicitas");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("cria diretório de raízes");
+    std::fs::write(dir.join("ca-sintetica.der"), &pki().ca_confiavel).expect("grava raiz");
+    std::fs::write(dir.join("ignorado.txt"), b"nao e raiz").expect("grava texto");
+
+    let raizes = carregar_diretorio(&dir).expect("diretório de raízes legível");
+    assert_eq!(
+        raizes.len(),
+        1,
+        "diretório explícito entrega só o .der, sem somar o conjunto padrão"
+    );
+
+    let servidor = Servidor::iniciar(true, vec![]);
+    let requisicao = Requisicao::get(servidor.url("/consulta"));
+
+    let cliente_explicito = ClienteMtls::com_diretorio_raizes(
+        identidade(&pki().cliente_certificado, &pki().cliente_chave),
+        &dir,
+        opcoes(),
+    )
+    .expect("cliente com raízes explícitas");
+    let resposta = cliente_explicito
+        .executar(&requisicao)
+        .expect("CA sintética do diretório é confiada");
+    assert_eq!(resposta.status, 200);
+    assert_eq!(servidor.total(), 1);
+
+    let cliente_padrao = ClienteMtls::com_raizes_padrao(
+        identidade(&pki().cliente_certificado, &pki().cliente_chave),
+        opcoes(),
+    )
+    .expect("cliente com raízes padrão");
+    let erro = cliente_padrao
+        .executar(&requisicao)
+        .expect_err("CA sintética não está no conjunto padrão");
+    assert!(
+        matches!(erro, ErroEnvio::AntesDoEnvio(ErroTransporte::Tls(_))),
+        "{erro:?}"
+    );
+    assert_eq!(
+        servidor.total(),
+        1,
+        "tentativa com o conjunto padrão não pode ter sido aceita"
+    );
+}
+
+#[test]
+fn raizes_der_vendorizadas_batem_com_sha256sums() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("raizes");
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS"))
+        .expect("raizes/SHA256SUMS existe no pacote");
+
+    let mut listados = BTreeSet::new();
+    for linha in sums.lines().filter(|linha| !linha.trim().is_empty()) {
+        let (esperado, nome) = linha.split_once("  ").expect("formato sha256sum");
+        assert!(nome.ends_with(".der"), "{nome} não é DER");
+        let dados = std::fs::read(dir.join(nome)).expect("arquivo listado existe");
+        assert_eq!(hex(&Sha256::digest(&dados)), esperado, "{nome} mudou");
+        let (resto, cert) =
+            X509Certificate::from_der(&dados).unwrap_or_else(|e| panic!("{nome} não é DER: {e}"));
+        assert!(resto.is_empty(), "{nome} tem bytes sobrando no DER");
+        assert_eq!(cert.subject(), cert.issuer(), "{nome} não é autoassinado");
+        assert!(cert.is_ca(), "{nome} não é certificado de CA");
+        listados.insert(nome.to_owned());
+    }
+
+    let presentes: BTreeSet<String> = std::fs::read_dir(&dir)
+        .expect("raizes/ legível")
+        .map(|entrada| {
+            entrada
+                .expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|nome| nome.ends_with(".der"))
+        .collect();
+
+    assert_eq!(presentes, listados, "DER fora do SHA256SUMS");
+    assert_eq!(listados.len(), 5, "esperava as cinco raízes ICP-Brasil");
 }
