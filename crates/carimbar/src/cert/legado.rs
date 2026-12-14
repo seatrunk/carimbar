@@ -910,17 +910,26 @@ mod testes {
         let digest = digest_esperado(AlgoritmoResumo::Sha1, 1);
         let mac = mac_data(AlgoritmoResumo::Sha1, Some(1), &digest);
         let valido = pfx_com_mac(AUTH_SAFE, Some(&mac));
-        assert!(matches!(desembrulhar(&valido, SENHA_TESTE), Desembrulho::Intacto));
+        assert!(matches!(
+            desembrulhar(&valido, SENHA_TESTE),
+            Desembrulho::Intacto
+        ));
         let mut adulterado = digest;
         adulterado[0] ^= 0x01;
         let mac = mac_data(AlgoritmoResumo::Sha1, Some(1), &adulterado);
         let pfx = pfx_com_mac(AUTH_SAFE, Some(&mac));
-        assert!(matches!(desembrulhar(&pfx, SENHA_TESTE), Desembrulho::SenhaIncorreta));
+        assert!(matches!(
+            desembrulhar(&pfx, SENHA_TESTE),
+            Desembrulho::SenhaIncorreta
+        ));
     }
 
     #[test]
     fn desembrulho_sem_mac_data_fica_intacto() {
         let pfx = pfx_com_mac(AUTH_SAFE, None);
-        assert!(matches!(desembrulhar(&pfx, SENHA_TESTE), Desembrulho::Intacto));
+        assert!(matches!(
+            desembrulhar(&pfx, SENHA_TESTE),
+            Desembrulho::Intacto
+        ));
     }
 }
