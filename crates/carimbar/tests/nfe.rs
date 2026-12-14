@@ -2,7 +2,8 @@
 
 #![cfg(feature = "nfe-sha1")]
 
-use carimbar::dsig::{ErroDsig, Signer};
+use carimbar::cert::CertificadoA1;
+use carimbar::dsig::{ErroDsig, PerfilAssinatura, Signer, verificar_com_perfil};
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
     Destinatario, Emitente, Endereco, EventoCancelamento, EventoCce, IbsCbsItem, Inutilizacao,
@@ -965,4 +966,52 @@ fn inutilizacao_completa_ano_serie_e_numeros_com_zero_a_esquerda() {
     assert_eq!(&id[22..25], "012");
     assert_eq!(&id[25..34], "000000007");
     assert_eq!(&id[34..43], "000012345");
+}
+
+fn validar_assinatura_do_evento(env_evento: &str) {
+    let documento = Documento::parse(env_evento.as_bytes()).expect("envEvento");
+    let evento = documento
+        .raiz()
+        .primeiro_filho("evento")
+        .expect("filho evento")
+        .clone();
+    verificar_com_perfil(&Documento::new(evento), PerfilAssinatura::NfeSha1)
+        .expect("assinatura XMLDSig válida após envelope");
+}
+
+#[test]
+fn envelope_de_evento_preserva_assinatura_xmldsig() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nfe-envelope-assinatura");
+    std::fs::create_dir_all(&dir).expect("diretório");
+    let cnpj = Cnpj::parse(CNPJ).expect("CNPJ");
+    let certificado = CertificadoA1::abrir(&pfx(&dir), SENHA, &cnpj).expect("A1");
+
+    let evento = EventoCancelamento {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: cnpj.clone(),
+        chave: CHAVE_EVENTO.to_owned(),
+        protocolo: "135260000000001".to_owned(),
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        justificativa: "Cancelamento sintetico de teste".to_owned(),
+        n_seq_evento: 1,
+    };
+    let cancelamento = evento
+        .env_evento(&certificado)
+        .expect("envEvento cancelamento");
+    validar_assinatura_do_evento(&cancelamento);
+
+    let evento_cce = EventoCce {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj,
+        chave: CHAVE_EVENTO.to_owned(),
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        n_seq_evento: 1,
+    };
+    let cce = evento_cce
+        .env_evento(&certificado)
+        .expect("envEvento CC-e");
+    validar_assinatura_do_evento(&cce);
 }

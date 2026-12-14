@@ -119,10 +119,11 @@ impl<'a> ClienteNfe<'a> {
 
     /// Envia uma NF-e assinada com `indSinc=1`.
     pub fn autorizar_xml(&self, xml_assinado: &str) -> Result<ResultadoAutorizacao, ErroNfe> {
+        let xml_assinado = sem_declaracao_xml(xml_assinado);
         let envelope = format!(
             "<enviNFe xmlns=\"{}\" versao=\"4.00\"><idLote>1</idLote><indSinc>1</indSinc>{}</enviNFe>",
             crate::nfe::modelo::NS_NFE,
-            xml_assinado.trim()
+            xml_assinado
         );
         let resposta = self.soap(ServicoNfe::Autorizacao, &envelope)?;
         let documento = Documento::parse(&resposta.corpo)?;
@@ -212,6 +213,7 @@ impl<'a> ClienteNfe<'a> {
             consulta = consulta.em_contingencia(contingencia);
         }
         let url = resolver_nfe(&consulta)?.url;
+        let conteudo = sem_declaracao_xml(conteudo);
         let corpo = format!("<nfeDadosMsg xmlns=\"{namespace}\">{conteudo}</nfeDadosMsg>");
         let requisicao = Requisicao::post_soap12(url, acao, &corpo)?;
         let resposta = match self.executor.executar(&requisicao) {
@@ -240,6 +242,20 @@ impl<'a> ClienteNfe<'a> {
             Contingencia::SvcRs => Some(crate::endpoints::Contingencia::SvcRs),
         }
     }
+}
+
+fn sem_declaracao_xml(xml: &str) -> &str {
+    let xml = xml.trim();
+    let Some(resto) = xml.strip_prefix("<?xml") else {
+        return xml;
+    };
+    if !resto.starts_with(char::is_whitespace) {
+        return xml;
+    }
+    let Some(fim) = resto.find("?>") else {
+        return xml;
+    };
+    resto[fim + 2..].trim_start()
 }
 
 fn acao(servico: ServicoNfe) -> (&'static str, &'static str) {

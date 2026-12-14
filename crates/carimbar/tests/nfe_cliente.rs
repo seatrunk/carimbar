@@ -7,6 +7,7 @@ use carimbar::nfe::{
 };
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
 use carimbar::types::{Cnpj, TpAmb};
+use carimbar::xml::Documento;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -448,4 +449,150 @@ fn eventos_e_inutilizacao_modelam_campos() {
         numero_final: 2,
         justificativa: "Inutilizacao sintetica de teste".to_owned(),
     };
+}
+
+fn validar_envelope_soap(corpo: &[u8]) {
+    let texto = std::str::from_utf8(corpo).expect("UTF-8");
+    assert_eq!(
+        texto.matches("<?xml").count(),
+        1,
+        "declaração XML duplicada no envelope: {texto}"
+    );
+    assert_eq!(texto.find("<?xml"), Some(0));
+    Documento::parse(corpo).expect("envelope SOAP bem-formado");
+}
+
+#[test]
+fn autorizar_xml_com_declaracao_xml_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let assinado = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{NFE}");
+    cliente.autorizar_xml(&assinado).expect("autorização");
+    validar_envelope_soap(&executor.pedidos()[0].corpo);
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn certificado_sintetico() -> carimbar::cert::CertificadoA1 {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nfe-cliente-a1");
+    std::fs::create_dir_all(&dir).expect("diretório");
+    let chave = dir.join("chave.pem");
+    let cert = dir.join("cert.pem");
+    let pfx = dir.join("a1.p12");
+    let senha = "senha-sintetica-123";
+    let saida = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-nodes",
+            "-sha256",
+            "-days",
+            "3650",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            chave.to_str().expect("utf-8"),
+            "-out",
+            cert.to_str().expect("utf-8"),
+            "-subj",
+            "/CN=EMPRESA SINTETICA NFE CLIENTE",
+            "-addext",
+            "subjectAltName=otherName:2.16.76.1.3.3;UTF8:00000001000136",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("openssl");
+    assert!(
+        saida.status.success(),
+        "openssl req: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let saida = Command::new("openssl")
+        .args([
+            "pkcs12",
+            "-export",
+            "-in",
+            cert.to_str().expect("utf-8"),
+            "-inkey",
+            chave.to_str().expect("utf-8"),
+            "-out",
+            pfx.to_str().expect("utf-8"),
+            "-passout",
+            "env:CARIMBAR_SENHA_TESTE",
+        ])
+        .env("CARIMBAR_SENHA_TESTE", senha)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("openssl");
+    assert!(
+        saida.status.success(),
+        "openssl pkcs12: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let bytes = std::fs::read(pfx).expect("pfx");
+    let cnpj = Cnpj::parse("00000001000136").expect("CNPJ");
+    carimbar::cert::CertificadoA1::abrir(&bytes, senha, &cnpj).expect("A1")
+}
+
+#[test]
+#[cfg(feature = "nfe-sha1")]
+fn eventos_e_inutilizacao_reais_produzem_soap_bem_formado() {
+    let cert = certificado_sintetico();
+    let evento = EventoCancelamento {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse("00000001000136").expect("CNPJ"),
+        chave: CHAVE.to_owned(),
+        protocolo: "135".to_owned(),
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        justificativa: "Cancelamento sintetico de teste".to_owned(),
+        n_seq_evento: 1,
+    };
+    let cancelamento = evento.env_evento(&cert).expect("envEvento cancelamento");
+    assert!(cancelamento.starts_with("<?xml"));
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("135")))]);
+    let cliente = cliente_homologacao(&executor);
+    cliente.enviar_evento(&cancelamento).expect("evento");
+    validar_envelope_soap(&executor.pedidos()[0].corpo);
+
+    let evento_cce = carimbar::nfe::EventoCce {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse("00000001000136").expect("CNPJ"),
+        chave: CHAVE.to_owned(),
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        n_seq_evento: 1,
+    };
+    let cce = evento_cce.env_evento(&cert).expect("envEvento CC-e");
+    assert!(cce.starts_with("<?xml"));
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("135")))]);
+    let cliente = cliente_homologacao(&executor);
+    cliente.enviar_evento(&cce).expect("evento");
+    validar_envelope_soap(&executor.pedidos()[0].corpo);
+
+    let dados_inutilizacao = Inutilizacao {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse("00000001000136").expect("CNPJ"),
+        ano: 26,
+        serie: 1,
+        numero_inicial: 1,
+        numero_final: 2,
+        justificativa: "Inutilizacao sintetica de teste".to_owned(),
+    };
+    let inutilizacao = dados_inutilizacao.assinar(&cert).expect("inutNFe");
+    assert!(inutilizacao.starts_with("<?xml"));
+    let executor = ExecutorFalso::com(vec![resposta(ret_inut("102"))]);
+    let cliente = cliente_homologacao(&executor);
+    cliente
+        .enviar_inutilizacao(&inutilizacao)
+        .expect("inutilização");
+    validar_envelope_soap(&executor.pedidos()[0].corpo);
 }
