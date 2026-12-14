@@ -197,7 +197,7 @@ impl Journal {
     fn iniciar(mut conn: Connection) -> Result<Self, ErroEmissor> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let versao: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if versao < 0 || versao > VERSAO_SCHEMA {
+        if !(0..=VERSAO_SCHEMA).contains(&versao) {
             return Err(ErroEmissor::VersaoJournalIncompativel {
                 encontrada: versao,
                 suportada: VERSAO_SCHEMA,

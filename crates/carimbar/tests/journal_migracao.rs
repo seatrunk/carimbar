@@ -393,7 +393,10 @@ fn matriz_de_transicoes_por_metodo() {
             if caso.permitidas.contains(&origem) {
                 assert!(resultado.is_ok(), "{metodo} deveria aceitar {origem:?}");
                 let depois = journal.operacao(id).expect("lê");
-                assert_eq!(depois.estado, caso.destino, "{metodo} a partir de {origem:?}");
+                assert_eq!(
+                    depois.estado, caso.destino,
+                    "{metodo} a partir de {origem:?}"
+                );
                 continue;
             }
             let erro = resultado.err().expect("origem proibida recusada");
@@ -408,7 +411,11 @@ fn matriz_de_transicoes_por_metodo() {
                 ),
                 "{metodo} de {origem:?}: {erro:?}"
             );
-            assert_eq!(journal.operacao(id).expect("lê"), antes, "{metodo} de {origem:?}");
+            assert_eq!(
+                journal.operacao(id).expect("lê"),
+                antes,
+                "{metodo} de {origem:?}"
+            );
         }
     }
 }
