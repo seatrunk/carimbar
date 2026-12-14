@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::vault::erro::ErroCofre;
 
 const TAMANHO_MAXIMO_RAZAO_SOCIAL: usize = 300;
+const TAMANHO_MAXIMO_INSCRICAO_MUNICIPAL: usize = 15;
 const TAMANHO_MAXIMO_EMAIL: usize = 80;
 const TAMANHO_MAXIMO_DESCRICAO_SERVICO: usize = 2_000;
 const PERCENTUAL_MAXIMO: Decimal = Decimal::from_parts(9_999, 0, 0, false, 2);
@@ -142,6 +143,8 @@ pub enum RegimeEspecialTributacao {
     ProfissionalAutonomo,
     /// `6` — sociedade de profissionais.
     SociedadeProfissionais,
+    /// `9` — outros.
+    Outros,
 }
 
 impl RegimeEspecialTributacao {
@@ -156,14 +159,15 @@ impl RegimeEspecialTributacao {
             Self::Notario => 4,
             Self::ProfissionalAutonomo => 5,
             Self::SociedadeProfissionais => 6,
+            Self::Outros => 9,
         }
     }
 
-    /// Converte o código numérico, aceitando de `0` a `6`.
+    /// Converte o código numérico, aceitando de `0` a `6` e também `9`.
     ///
     /// # Errors
     ///
-    /// Retorna [`ErroCofre::Parametro`] para códigos fora de `0..=6`.
+    /// Retorna [`ErroCofre::Parametro`] para códigos fora de `0..=6` e de `9`.
     pub fn de_codigo(codigo: u8) -> Result<Self, ErroCofre> {
         match codigo {
             0 => Ok(Self::Nenhum),
@@ -173,8 +177,9 @@ impl RegimeEspecialTributacao {
             4 => Ok(Self::Notario),
             5 => Ok(Self::ProfissionalAutonomo),
             6 => Ok(Self::SociedadeProfissionais),
+            9 => Ok(Self::Outros),
             outro => Err(ErroCofre::Parametro(format!(
-                "reg_esp_trib deve estar entre 0 e 6, recebido {outro}"
+                "reg_esp_trib deve ser 0 a 6 ou 9, recebido {outro}"
             ))),
         }
     }
@@ -202,7 +207,8 @@ pub struct ServicoPadrao {
 pub struct PerfilEmpresa {
     /// Razão social ou nome, com 1 a 300 caracteres.
     pub razao_social: String,
-    /// Inscrição municipal opcional; quando presente, não pode ser vazia.
+    /// Inscrição municipal opcional; quando presente, não pode ser vazia e tem
+    /// no máximo 15 caracteres.
     pub inscricao_municipal: Option<String>,
     /// E-mail opcional; quando presente, precisa ter formato válido.
     pub email: Option<String>,
@@ -212,7 +218,7 @@ pub struct PerfilEmpresa {
     pub op_simp_nac: OpSimplesNacional,
     /// Regime de apuração, obrigatório para ME/EPP e proibido para MEI.
     pub reg_ap_trib_sn: Option<RegimeApuracaoSimples>,
-    /// Regime especial de tributação (`0` a `6`).
+    /// Regime especial de tributação (`0` a `6` ou `9`).
     pub reg_esp_trib: RegimeEspecialTributacao,
     /// Percentual de tributos do Simples, obrigatório para ME/EPP e proibido
     /// para MEI; faixa de `0.00` a `99.99` com até 2 casas decimais.
@@ -236,12 +242,17 @@ impl PerfilEmpresa {
             &self.razao_social,
             TAMANHO_MAXIMO_RAZAO_SOCIAL,
         )?;
-        if let Some(inscricao) = &self.inscricao_municipal
-            && inscricao.trim().is_empty()
-        {
-            return Err(ErroCofre::Parametro(
-                "inscricao_municipal não pode ser vazia".to_owned(),
-            ));
+        if let Some(inscricao) = &self.inscricao_municipal {
+            if inscricao.trim().is_empty() {
+                return Err(ErroCofre::Parametro(
+                    "inscricao_municipal não pode ser vazia".to_owned(),
+                ));
+            }
+            if inscricao.chars().count() > TAMANHO_MAXIMO_INSCRICAO_MUNICIPAL {
+                return Err(ErroCofre::Parametro(format!(
+                    "inscricao_municipal deve ter no máximo {TAMANHO_MAXIMO_INSCRICAO_MUNICIPAL} caracteres"
+                )));
+            }
         }
         if let Some(email) = &self.email {
             validar_email(email)?;
@@ -308,11 +319,14 @@ impl PerfilEmpresa {
 /// inválidos ou fora da faixa de `0.00` a `99.99`.
 pub fn percentual_de_texto(texto: &str) -> Result<Decimal, ErroCofre> {
     let limpo = texto.trim();
-    if limpo.is_empty()
-        || !limpo
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
+    let apenas_digitos_e_ponto = limpo
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    let comeca_com_digito = limpo
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_digit());
+    if !apenas_digitos_e_ponto || !comeca_com_digito {
         return Err(ErroCofre::Parametro(format!(
             "p_tot_trib_sn inválido: {texto:?}"
         )));
@@ -460,4 +474,159 @@ fn validar_percentual(valor: Decimal) -> Result<(), ErroCofre> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod testes {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        ErroCofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
+        RegimeEspecialTributacao, percentual_de_texto,
+    };
+    use crate::types::Decimal;
+
+    const VERSOES_XSD: [&str; 2] = ["nfse_v1.01_20260209", "nfse_v1.01_20261020"];
+
+    fn decimal(texto: &str) -> Decimal {
+        texto.parse::<Decimal>().expect("decimal")
+    }
+
+    fn caminho_xsd(versao: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join(versao)
+            .join("tiposSimples_v1.01.xsd")
+    }
+
+    fn enumeracoes_do_xsd(caminho: &Path, tipo: &str) -> Vec<u8> {
+        let texto = std::fs::read_to_string(caminho).expect("lê o XSD vendorizado");
+        let marcador = format!("name=\"{tipo}\"");
+        let Some(inicio) = texto.find(&marcador) else {
+            panic!("tipo {tipo} ausente em {}", caminho.display());
+        };
+        let bloco = &texto[inicio..];
+        let Some(fim) = bloco.find("</xs:simpleType>") else {
+            panic!("simpleType {tipo} sem fechamento");
+        };
+        let mut resto = &bloco[..fim];
+        let mut valores = Vec::new();
+        while let Some(posicao) = resto.find("enumeration value=\"") {
+            let cauda = &resto[posicao + "enumeration value=\"".len()..];
+            let Some(fim_valor) = cauda.find('"') else {
+                panic!("atributo value sem fechamento em {tipo}");
+            };
+            valores.push(cauda[..fim_valor].parse::<u8>().expect("código ASCII"));
+            resto = &cauda[fim_valor..];
+        }
+        valores
+    }
+
+    fn perfil_me_epp() -> PerfilEmpresa {
+        PerfilEmpresa {
+            razao_social: "Empresa Sintetica ME EPP".to_owned(),
+            inscricao_municipal: Some("12345".to_owned()),
+            email: Some("fiscal@exemplo.com.br".to_owned()),
+            municipio: "3550308".to_owned(),
+            op_simp_nac: OpSimplesNacional::MeEpp,
+            reg_ap_trib_sn: Some(RegimeApuracaoSimples::SimplesNacional),
+            reg_esp_trib: RegimeEspecialTributacao::Nenhum,
+            p_tot_trib_sn: Some(decimal("12.50")),
+            serie_padrao: 1,
+            servico_padrao: None,
+        }
+    }
+
+    #[test]
+    fn regime_especial_aceita_de_zero_a_seis_e_nove() {
+        for codigo in [0_u8, 1, 2, 3, 4, 5, 6, 9] {
+            let regime = RegimeEspecialTributacao::de_codigo(codigo).expect("código aceito");
+            assert_eq!(regime.codigo(), codigo);
+        }
+        assert_eq!(RegimeEspecialTributacao::Outros.codigo(), 9);
+        for codigo in [7_u8, 8, 10, 255] {
+            let erro = RegimeEspecialTributacao::de_codigo(codigo).expect_err("código recusado");
+            assert!(matches!(erro, ErroCofre::Parametro(_)), "{erro}");
+        }
+    }
+
+    #[test]
+    fn regimes_casam_com_as_enumeracoes_do_xsd_vendorizado() {
+        for versao in VERSOES_XSD {
+            let caminho = caminho_xsd(versao);
+            let especial = enumeracoes_do_xsd(&caminho, "TSRegEspTrib");
+            assert_eq!(especial, vec![0, 1, 2, 3, 4, 5, 6, 9], "{versao}");
+            let apuracao = enumeracoes_do_xsd(&caminho, "TSRegimeApuracaoSimpNac");
+            assert_eq!(apuracao, vec![1, 2, 3], "{versao}");
+            for codigo in 0..=u8::MAX {
+                assert_eq!(
+                    RegimeEspecialTributacao::de_codigo(codigo).is_ok(),
+                    especial.contains(&codigo),
+                    "reg_esp_trib {codigo} divergiu do XSD em {versao}"
+                );
+                assert_eq!(
+                    RegimeApuracaoSimples::de_codigo(codigo).is_ok(),
+                    apuracao.contains(&codigo),
+                    "reg_ap_trib_sn {codigo} divergiu do XSD em {versao}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn percentual_de_texto_recusa_textos_invalidos() {
+        for texto in ["12.345", "1e3", "-1", "1,5", ".5", "", "   ", "0.5."] {
+            let erro = percentual_de_texto(texto).expect_err("texto recusado");
+            assert!(matches!(erro, ErroCofre::Parametro(_)), "{texto}: {erro}");
+        }
+        for texto in ["100.00", "99.991", "1.234"] {
+            assert!(percentual_de_texto(texto).is_err(), "{texto}");
+        }
+    }
+
+    #[test]
+    fn percentual_de_texto_aceita_ate_duas_casas() {
+        for (texto, esperado) in [("12.5", "12.50"), ("0", "0.00"), ("99.99", "99.99")] {
+            let mut perfil = perfil_me_epp();
+            perfil.p_tot_trib_sn = Some(percentual_de_texto(texto).expect("texto aceito"));
+            perfil.validar().expect("perfil válido");
+            assert_eq!(perfil.p_tot_trib_sn_texto().as_deref(), Some(esperado));
+        }
+    }
+
+    #[test]
+    fn perfil_recusa_percentual_com_mais_de_duas_casas() {
+        let mut perfil = perfil_me_epp();
+        perfil.p_tot_trib_sn = Some(decimal("12.345"));
+        let erro = perfil.validar().expect_err("três casas decimais");
+        assert!(matches!(erro, ErroCofre::Parametro(_)), "{erro}");
+        assert!(erro.to_string().contains("2 casas decimais"), "{erro}");
+    }
+
+    #[test]
+    fn perfil_valida_inscricao_municipal() {
+        let mut perfil = perfil_me_epp();
+        perfil.inscricao_municipal = Some("1".repeat(15));
+        perfil.validar().expect("15 caracteres aceitos");
+
+        perfil.inscricao_municipal = Some("1".repeat(16));
+        let erro = perfil.validar().expect_err("16 caracteres recusados");
+        assert!(matches!(erro, ErroCofre::Parametro(_)), "{erro}");
+
+        perfil.inscricao_municipal = Some(String::new());
+        assert!(perfil.validar().is_err());
+        perfil.inscricao_municipal = Some("   ".to_owned());
+        assert!(perfil.validar().is_err());
+        perfil.inscricao_municipal = None;
+        perfil.validar().expect("inscrição ausente é aceita");
+    }
+
+    #[test]
+    fn perfil_aceita_regime_especial_outros() {
+        let mut perfil = perfil_me_epp();
+        perfil.reg_esp_trib = RegimeEspecialTributacao::Outros;
+        perfil.validar().expect("regime especial 9 aceito");
+    }
 }

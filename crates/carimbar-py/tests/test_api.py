@@ -314,14 +314,15 @@ def test_cofre_configurar_e_ler_perfil_fiscal(tmp_path, monkeypatch):
     reaberto = carimbar.Cofre(str(tmp_path / "cofre.db"), KEK)
     assert reaberto.perfil(CNPJ) == perfil
 
-    for invalido in [
-        {**perfil, "campo_desconhecido": "x"},
-        {**perfil, "op_simp_nac": 1},
-        {**perfil, "p_tot_trib_sn": 12.5},
-        {**perfil, "municipio": "355030"},
-        {**perfil, "serie_padrao": 50000},
-    ]:
-        with pytest.raises((carimbar.ErroValidacao, carimbar.ErroCofre)):
+    invalidos = [
+        ({**perfil, "campo_desconhecido": "x"}, carimbar.ErroValidacao),
+        ({**perfil, "op_simp_nac": 1}, carimbar.ErroCofre),
+        ({**perfil, "p_tot_trib_sn": 12.5}, carimbar.ErroValidacao),
+        ({**perfil, "municipio": "355030"}, carimbar.ErroCofre),
+        ({**perfil, "serie_padrao": 50000}, carimbar.ErroCofre),
+    ]
+    for invalido, esperado in invalidos:
+        with pytest.raises(esperado):
             cofre.configurar_empresa(CNPJ, invalido)
 
     perfil_mei = {
@@ -338,3 +339,47 @@ def test_cofre_configurar_e_ler_perfil_fiscal(tmp_path, monkeypatch):
     assert lido_mei["reg_ap_trib_sn"] is None
     assert lido_mei["p_tot_trib_sn"] is None
     assert lido_mei["serie_padrao"] == 7
+
+def test_perfil_recusa_bool_em_campos_inteiros(tmp_path, monkeypatch):
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    perfil = {
+        "razao_social": "Empresa Sintetica Bool",
+        "municipio": "3550308",
+        "op_simp_nac": 3,
+        "reg_ap_trib_sn": 1,
+        "reg_esp_trib": 0,
+        "p_tot_trib_sn": "12.50",
+        "serie_padrao": 1,
+    }
+    cofre.configurar_empresa(CNPJ, perfil)
+    for campo in ("op_simp_nac", "reg_ap_trib_sn", "reg_esp_trib", "serie_padrao"):
+        for valor in (True, False):
+            with pytest.raises(carimbar.ErroValidacao):
+                cofre.configurar_empresa(CNPJ, {**perfil, campo: valor})
+    assert cofre.perfil(CNPJ) == perfil
+
+
+def test_perfil_reg_esp_trib_opcional_e_recusa_codigos_invalidos(tmp_path, monkeypatch):
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    perfil = {
+        "razao_social": "Empresa Sintetica Regime",
+        "municipio": "3550308",
+        "op_simp_nac": 2,
+        "serie_padrao": 1,
+    }
+    cofre.configurar_empresa(CNPJ, perfil)
+    assert cofre.perfil(CNPJ)["reg_esp_trib"] == 0
+
+    cofre.configurar_empresa(CNPJ, {**perfil, "reg_esp_trib": None})
+    assert cofre.perfil(CNPJ)["reg_esp_trib"] == 0
+
+    for codigo in (0, 1, 2, 3, 4, 5, 6, 9):
+        cofre.configurar_empresa(CNPJ, {**perfil, "reg_esp_trib": codigo})
+        assert cofre.perfil(CNPJ)["reg_esp_trib"] == codigo
+
+    for codigo in (7, 8, 10):
+        with pytest.raises(carimbar.ErroCofre):
+            cofre.configurar_empresa(CNPJ, {**perfil, "reg_esp_trib": codigo})
+
+    with pytest.raises(carimbar.ErroValidacao):
+        cofre.configurar_empresa(CNPJ, {**perfil, "reg_esp_trib": "9"})

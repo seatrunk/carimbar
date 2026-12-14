@@ -336,7 +336,7 @@ enum EmpresaAcao {
         /// Regime de apuração: 1, 2 ou 3 (obrigatório para ME/EPP).
         #[arg(long)]
         reg_ap_trib_sn: Option<u8>,
-        /// Regime especial de tributação (0 a 6).
+        /// Regime especial de tributação (0 a 6 ou 9).
         #[arg(long, default_value_t = 0)]
         reg_esp_trib: u8,
         /// Percentual de tributos do Simples (0.00 a 99.99).

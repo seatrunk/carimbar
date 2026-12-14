@@ -215,7 +215,7 @@ fn perfil_de_dict(dict: &Bound<'_, PyDict>) -> PyResult<PerfilEmpresa> {
         .transpose()
         .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
     let reg_esp_trib =
-        RegimeEspecialTributacao::de_codigo(campo_inteiro_obrigatorio(dict, "reg_esp_trib")?)
+        RegimeEspecialTributacao::de_codigo(campo_inteiro(dict, "reg_esp_trib")?.unwrap_or(0))
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
     Ok(PerfilEmpresa {
         razao_social: campo_texto_obrigatorio(dict, "razao_social")?,

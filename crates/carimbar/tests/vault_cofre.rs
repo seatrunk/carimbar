@@ -20,6 +20,10 @@ const SENHA: &str = "senha-sintetica-123";
 const CNPJ_A: &str = "00000001000136";
 const CNPJ_B: &str = "00000002000008";
 
+// ---------------------------------------------------------------------------
+// PKI sintética
+// ---------------------------------------------------------------------------
+
 fn caminho(caminho: &Path) -> &str {
     caminho.to_str().expect("caminho UTF-8")
 }
@@ -44,6 +48,8 @@ fn diretorio(nome: &str) -> PathBuf {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let id = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("vault-{nome}-{id}"));
+    // O mesmo caminho pode ter sobrado de uma execução anterior; começar limpo
+    // mantém o teste repetível.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("cria diretório temporário");
     dir
@@ -122,6 +128,10 @@ fn agora() -> SystemTime {
     SystemTime::now()
 }
 
+// ---------------------------------------------------------------------------
+// Provedor com falha injetada
+// ---------------------------------------------------------------------------
+
 struct ProvedorInstavel {
     interno: ChaveMestra,
     falhar_depois: usize,
@@ -151,6 +161,10 @@ impl ProvedorKek for ProvedorInstavel {
         self.interno.abrir(selado, aad)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Testes
+// ---------------------------------------------------------------------------
 
 #[test]
 fn importa_lista_reabre_e_usa_certificado() {
@@ -283,6 +297,7 @@ fn certificado_de_outra_empresa_nao_e_importado() {
     assert!(matches!(erro, ErroCofre::Certificado(_)), "{erro}");
     assert!(cofre.listar(&b).expect("lista b").is_empty());
 
+    // A validação acontece antes da transação: nenhuma empresa é criada.
     let empresas: i64 = {
         let conexao = Connection::open(&caminho).expect("abre sqlite");
         conexao
@@ -368,6 +383,8 @@ fn segredo_nao_e_gravado_em_claro_no_arquivo() {
             .expect("importa");
     }
 
+    // O cofre usa WAL: força o checkpoint para que o conteúdo esteja no
+    // arquivo principal antes de procurar segredos em claro.
     {
         let conexao = Connection::open(&caminho).expect("abre sqlite");
         conexao
@@ -562,12 +579,14 @@ fn falha_de_escrita_nao_deixa_estado_parcial() {
             .importar(&empresa, "a1", &pfx, SENHA)
             .expect("importa");
 
+        // O primeiro selo (verificador) passa; o segundo (DEK da empresa) falha.
         let instavel = ProvedorInstavel::novo(19, 1);
         let erro = cofre
             .rotacionar_kek(Box::new(instavel))
             .expect_err("falha injetada");
         assert!(matches!(erro, ErroCofre::Cripto), "{erro}");
 
+        // A KEK original continua valendo e o certificado continua legível.
         assert_eq!(
             cofre.certificado(&empresa, "a1").expect("cert").cnpj(),
             &empresa
@@ -742,8 +761,10 @@ fn perfil_nao_aparece_em_claro_no_arquivo_e_na_auditoria() {
     let empresa = cnpj(CNPJ_A);
     let razao = "Razao Social Ultra Secreta 987";
     let email = "contato-secreto-987@exemplo.com.br";
+    let inscricao = "987654321098765";
     let perfil = PerfilEmpresa {
         razao_social: razao.to_owned(),
+        inscricao_municipal: Some(inscricao.to_owned()),
         email: Some(email.to_owned()),
         ..perfil_mei(razao)
     };
@@ -757,6 +778,7 @@ fn perfil_nao_aparece_em_claro_no_arquivo_e_na_auditoria() {
         for registro in eventos {
             assert!(!registro.detalhe.contains(razao));
             assert!(!registro.detalhe.contains(email));
+            assert!(!registro.detalhe.contains(inscricao));
         }
     }
 
@@ -778,6 +800,32 @@ fn perfil_nao_aparece_em_claro_no_arquivo_e_na_auditoria() {
             .windows(email.len())
             .any(|janela| janela == email.as_bytes())
     );
+    assert!(
+        !arquivo
+            .windows(inscricao.len())
+            .any(|janela| janela == inscricao.as_bytes())
+    );
+}
+
+#[test]
+fn perfil_com_regime_especial_outros_e_aceito() {
+    let caminho = banco("perfil-regime-outros");
+    let empresa = cnpj(CNPJ_A);
+    let mut perfil = perfil_me_epp();
+    perfil.reg_esp_trib = RegimeEspecialTributacao::Outros;
+
+    {
+        let mut cofre = Cofre::criar(&caminho, chave(37)).expect("cria");
+        cofre
+            .configurar_empresa(&empresa, &perfil)
+            .expect("aceita reg_esp_trib = 9");
+    }
+
+    let cofre = Cofre::abrir(&caminho, chave(37)).expect("reabre");
+    let lido = cofre.perfil(&empresa).expect("lê").expect("perfil gravado");
+    assert_eq!(lido.reg_esp_trib, RegimeEspecialTributacao::Outros);
+    assert_eq!(lido.reg_esp_trib.codigo(), 9);
+    assert_eq!(lido, perfil);
 }
 
 #[test]
@@ -944,28 +992,152 @@ fn migracao_fixture_0_0_3_exige_kek_correta_e_preserva_dados() {
 }
 
 #[test]
+fn aplicar_user_version(caminho: &Path, versao: i64) {
+    let conexao = Connection::open(caminho).expect("abre sqlite");
+    conexao
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .expect("checkpoint do WAL");
+    conexao
+        .pragma_update(None, "user_version", versao)
+        .expect("aplica user_version");
+    conexao
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .expect("checkpoint final do WAL");
+}
+
+fn erro_de_versao_de_schema(resultado: Result<Cofre, ErroCofre>) {
+    let erro = resultado.expect_err("recusa versão de schema inválida");
+    match &erro {
+        ErroCofre::Formato(mensagem) => {
+            assert!(mensagem.contains("versão de schema"), "{mensagem}");
+        }
+        outro => panic!("esperado ErroCofre::Formato, veio {outro:?}"),
+    }
+}
+
+#[test]
 fn versao_de_schema_invalida_falha_sem_alterar_arquivo() {
     for (nome, versao) in [("futura", 99_i64), ("negativa", -1_i64)] {
-        let caminho = banco(&format!("schema-{nome}"));
-        {
-            let conexao = Connection::open(&caminho).expect("cria sqlite");
-            conexao
-                .execute_batch(&format!(
-                    "CREATE TABLE meta (chave TEXT PRIMARY KEY, valor BLOB NOT NULL) STRICT;
-                     PRAGMA user_version = {versao};"
-                ))
-                .expect("prepara versão inválida");
+        for com_senha in [false, true] {
+            let caminho = banco(&format!("schema-{nome}-{com_senha}"));
+            {
+                if com_senha {
+                    Cofre::criar_com_senha(&caminho, SENHA, CustoKdf::rapido()).expect("cria");
+                } else {
+                    Cofre::criar(&caminho, chave(1)).expect("cria");
+                }
+            }
+            aplicar_user_version(&caminho, versao);
+            assert_eq!(user_version(&caminho), versao);
+            let bytes_antes = std::fs::read(&caminho).expect("lê bytes");
+
+            erro_de_versao_de_schema(Cofre::abrir(&caminho, chave(1)));
+            assert_eq!(std::fs::read(&caminho).expect("lê bytes"), bytes_antes);
+            assert_eq!(user_version(&caminho), versao);
+
+            erro_de_versao_de_schema(Cofre::abrir_com_senha(&caminho, SENHA));
+            assert_eq!(std::fs::read(&caminho).expect("lê bytes"), bytes_antes);
+            assert_eq!(user_version(&caminho), versao);
         }
-        let bytes_antes = std::fs::read(&caminho).expect("lê bytes");
-        let erro = Cofre::abrir(&caminho, chave(1)).expect_err("recusa versão inválida");
-        assert!(matches!(erro, ErroCofre::Formato(_)), "{erro}");
-        assert_eq!(std::fs::read(&caminho).expect("lê bytes"), bytes_antes);
-        assert_eq!(user_version(&caminho), versao);
-        let erro_senha =
-            Cofre::abrir_com_senha(&caminho, "senha").expect_err("recusa versão inválida");
-        assert!(matches!(erro_senha, ErroCofre::Formato(_)), "{erro_senha}");
-        assert_eq!(std::fs::read(&caminho).expect("lê bytes"), bytes_antes);
     }
+}
+
+#[test]
+fn migracao_com_senha_preserva_certificado_e_exige_senha_correta() {
+    let caminho = banco("schema-migracao-senha");
+    let empresa = cnpj(CNPJ_A);
+    let pfx = pfx("schema-migracao-senha", CNPJ_A, SENHA);
+    {
+        let mut cofre =
+            Cofre::criar_com_senha(&caminho, "senha-forte", CustoKdf::rapido()).expect("cria");
+        cofre
+            .importar(&empresa, "a1", &pfx, SENHA)
+            .expect("importa");
+    }
+
+    {
+        let conexao = Connection::open(&caminho).expect("abre sqlite");
+        conexao
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("checkpoint do WAL");
+        conexao
+            .execute_batch("DROP TABLE perfis; PRAGMA user_version = 0;")
+            .expect("rebaixa o schema para v0");
+        conexao
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("checkpoint final do WAL");
+        let tem_perfis: i64 = conexao
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'perfis'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("consulta schema");
+        assert_eq!(tem_perfis, 0);
+    }
+    assert_eq!(user_version(&caminho), 0);
+    let bytes_antes = std::fs::read(&caminho).expect("lê bytes");
+
+    let erro = Cofre::abrir_com_senha(&caminho, "senha-errada").expect_err("senha errada");
+    assert!(matches!(erro, ErroCofre::ChaveIncorreta), "{erro}");
+    assert_eq!(std::fs::read(&caminho).expect("lê bytes"), bytes_antes);
+    assert_eq!(user_version(&caminho), 0);
+
+    let mut cofre = Cofre::abrir_com_senha(&caminho, "senha-forte").expect("abre e migra");
+    assert_eq!(user_version(&caminho), i64::from(VERSAO_SCHEMA));
+    {
+        let conexao = Connection::open(&caminho).expect("abre sqlite");
+        let tem_perfis: i64 = conexao
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'perfis'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("consulta schema");
+        assert_eq!(tem_perfis, 1);
+    }
+    assert_eq!(
+        cofre.certificado(&empresa, "a1").expect("cert").cnpj(),
+        &empresa
+    );
+    cofre.verificar_auditoria().expect("auditoria preservada");
+    let perfil = perfil_mei("Empresa Migrada Com Senha");
+    cofre
+        .configurar_empresa(&empresa, &perfil)
+        .expect("grava perfil após migração");
+    assert_eq!(cofre.perfil(&empresa).expect("lê"), Some(perfil));
+}
+
+#[test]
+fn perfil_de_outra_empresa_e_recusado_pelo_aad() {
+    let caminho = banco("perfil-aad-cruzado");
+    let a = cnpj(CNPJ_A);
+    let b = cnpj(CNPJ_B);
+    {
+        let mut cofre = Cofre::criar(&caminho, chave(36)).expect("cria");
+        cofre
+            .configurar_empresa(&a, &perfil_mei("Empresa A"))
+            .expect("perfil A");
+        cofre
+            .configurar_empresa(&b, &perfil_mei("Empresa B"))
+            .expect("perfil B");
+    }
+    {
+        let conexao = Connection::open(&caminho).expect("abre sqlite");
+        conexao
+            .execute(
+                "UPDATE perfis SET perfil_selado = (SELECT perfil_selado FROM perfis WHERE empresa = ?1) WHERE empresa = ?2",
+                params![CNPJ_A, CNPJ_B],
+            )
+            .expect("copia perfil selado de A para B");
+    }
+    let cofre = Cofre::abrir(&caminho, chave(36)).expect("reabre");
+    let erro = cofre.perfil(&b).expect_err("perfil de outra empresa");
+    assert!(matches!(erro, ErroCofre::RegistroAdulterado), "{erro}");
+    assert_eq!(
+        cofre.perfil(&a).expect("perfil A intacto"),
+        Some(perfil_mei("Empresa A"))
+    );
 }
 
 #[test]
