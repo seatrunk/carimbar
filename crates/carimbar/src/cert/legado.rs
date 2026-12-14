@@ -21,9 +21,12 @@ use zeroize::{Zeroize, Zeroizing};
 const OID_PKCS7_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
 const OID_PKCS7_ENCRYPTED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x06];
 const OID_PBE_SHA1_RC2_40: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x06];
-const OID_KEY_BAG: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01];
-const OID_PKCS8_SHROUDED_KEY_BAG: &[u8] =
-    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x02];
+const OID_KEY_BAG: &[u8] = &[
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01,
+];
+const OID_PKCS8_SHROUDED_KEY_BAG: &[u8] = &[
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x02,
+];
 const OIDS_PBE_NAO_SUPORTADOS: [&[u8]; 4] = [
     &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x01],
     &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x02],
@@ -515,14 +518,7 @@ fn decifrar_rc2_40(
         CHAVE_RC2_40,
         AlgoritmoResumo::Sha1,
     );
-    let iv = kdf_pkcs12(
-        senha,
-        salt,
-        ID_IV,
-        iteracoes,
-        BLOCO,
-        AlgoritmoResumo::Sha1,
-    );
+    let iv = kdf_pkcs12(senha, salt, ID_IV, iteracoes, BLOCO, AlgoritmoResumo::Sha1);
     let escalonada = chave_rc2(chave.as_slice())?;
     let mut anterior = Zeroizing::new(<[u8; BLOCO]>::try_from(iv.as_slice()).ok()?);
     let mut claro = Zeroizing::new(Vec::with_capacity(dados.len()));
@@ -665,11 +661,9 @@ fn repetir(dados: &[u8], tamanho: usize) -> Vec<u8> {
 fn resumir(algoritmo: AlgoritmoResumo, dados: &[u8]) -> Zeroizing<Vec<u8>> {
     match algoritmo {
         AlgoritmoResumo::Sha1 => Zeroizing::new(sha1(dados).to_vec()),
-        AlgoritmoResumo::Sha256 => Zeroizing::new(
-            digest::digest(&digest::SHA256, dados)
-                .as_ref()
-                .to_vec(),
-        ),
+        AlgoritmoResumo::Sha256 => {
+            Zeroizing::new(digest::digest(&digest::SHA256, dados).as_ref().to_vec())
+        }
     }
 }
 
@@ -987,27 +981,15 @@ mod testes {
         let der_vazio = der(TAG_SEQUENCIA, &[]);
         let vazio = elemento_mac(&der_vazio);
         assert!(parametros_mac(&vazio).is_none());
-        assert_eq!(
-            verificar_mac(&vazio, AUTH_SAFE, senha.as_slice()),
-            None
-        );
+        assert_eq!(verificar_mac(&vazio, AUTH_SAFE, senha.as_slice()), None);
         let oid_desconhecido = mac_data_com_oid(OID_PBE_SHA1_RC2_40, None, &digest);
         let elemento = elemento_mac(&oid_desconhecido);
-        assert_eq!(
-            verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()),
-            None
-        );
+        assert_eq!(verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()), None);
         let digest_curto = mac_data(AlgoritmoResumo::Sha1, None, &digest[..10]);
         let elemento = elemento_mac(&digest_curto);
-        assert_eq!(
-            verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()),
-            None
-        );
+        assert_eq!(verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()), None);
         let iteracoes_zero = mac_data(AlgoritmoResumo::Sha1, Some(0), &digest);
         let elemento = elemento_mac(&iteracoes_zero);
-        assert_eq!(
-            verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()),
-            None
-        );
+        assert_eq!(verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()), None);
     }
 }

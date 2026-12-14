@@ -748,8 +748,8 @@ fn cofre_importa_rc2_40_e_3des_e_recusa_rc2_128() {
         );
         assert!(erro.to_string().contains("openssl pkcs12"), "{erro}");
     }
-    let cofre = Cofre::abrir(&caminho, Box::new(ChaveMestra::de_bytes([7_u8; 32])))
-        .expect("reabre cofre");
+    let cofre =
+        Cofre::abrir(&caminho, Box::new(ChaveMestra::de_bytes([7_u8; 32]))).expect("reabre cofre");
     assert_eq!(
         cofre
             .certificado(&empresa, "rc2-40")
@@ -758,10 +758,7 @@ fn cofre_importa_rc2_40_e_3des_e_recusa_rc2_128() {
         &empresa
     );
     assert_eq!(
-        cofre
-            .certificado(&empresa, "3des")
-            .expect("lê 3DES")
-            .cnpj(),
+        cofre.certificado(&empresa, "3des").expect("lê 3DES").cnpj(),
         &empresa
     );
 }
