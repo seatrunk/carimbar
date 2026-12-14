@@ -507,7 +507,7 @@ fn executar_com_config<T>(
 }
 
 fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String> {
-    let urls = UrlsSonda::do_ambiente()?;
+    let urls = UrlsSonda::do_ambiente();
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),

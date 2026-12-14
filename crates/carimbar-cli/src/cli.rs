@@ -532,7 +532,12 @@ fn executar_diagnostico(
             "relógio fixo disponível apenas em build de depuração",
         ));
     }
-    let urls = UrlsSonda::do_ambiente().map_err(ErroCli::operacional)?;
+    let urls = UrlsSonda::do_ambiente();
+    if urls.configurada() && !cfg!(debug_assertions) {
+        return Err(ErroCli::operacional(
+            "URL de sonda de diagnóstico disponível apenas em build de depuração",
+        ));
+    }
     let empresa = empresa.ok_or_else(|| ErroCli::uso("--empresa é obrigatório"))?;
     let forcado = match ambiente {
         Some(texto) => Some(ambiente_de_texto(texto).map_err(ErroCli::uso)?),

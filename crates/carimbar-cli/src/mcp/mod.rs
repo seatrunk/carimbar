@@ -55,6 +55,8 @@ pub struct Config {
     pub kill_switch: Arc<dyn KillSwitch>,
     /// Relógio fixo usado em testes determinísticos.
     pub relogio: Option<SystemTime>,
+    /// URLs de teste das sondas do diagnóstico.
+    pub urls_sonda: UrlsSonda,
 }
 
 impl std::fmt::Debug for Config {
@@ -67,6 +69,7 @@ impl std::fmt::Debug for Config {
             .field("certificado", &self.certificado)
             .field("replay", &self.replay)
             .field("ttl_preparacao", &self.ttl_preparacao)
+            .field("urls_sonda", &self.urls_sonda)
             .finish_non_exhaustive()
     }
 }
@@ -101,6 +104,11 @@ impl Config {
             .and_then(|valor| valor.parse::<u64>().ok())
             .unwrap_or(300);
         let relogio = relogio_de_ambiente()?;
+        let urls_sonda = UrlsSonda::do_ambiente();
+        if urls_sonda.configurada() && !cfg!(debug_assertions) {
+            let motivo = "URL de sonda de diagnóstico disponível apenas em build de depuração";
+            return Err(motivo.to_owned());
+        }
         Ok(Self {
             cofre,
             journal,
@@ -111,6 +119,7 @@ impl Config {
             ttl_preparacao: Duration::from_secs(ttl),
             kill_switch: Arc::new(KillSwitchAmbiente),
             relogio,
+            urls_sonda,
         })
     }
 
@@ -742,7 +751,7 @@ impl ServidorCarimbar {
         Parameters(req): Parameters<DiagnosticarReq>,
     ) -> Result<Json<Value>, String> {
         let empresa = parse_empresa(&req.empresa)?;
-        let urls = UrlsSonda::do_ambiente()?;
+        let urls = self.config.urls_sonda.clone();
         let bootstrap = Bootstrap::novo(
             self.config.opcoes(),
             AmbienteVars::do_processo(),
@@ -1280,6 +1289,7 @@ mod tests {
             ttl_preparacao: Duration::from_secs(300),
             kill_switch,
             relogio: None,
+            urls_sonda: UrlsSonda::default(),
         };
         (config, dir)
     }

@@ -162,10 +162,10 @@ pub struct UrlsSonda {
 impl UrlsSonda {
     /// Lê as URLs de teste das variáveis de ambiente.
     ///
-    /// Variáveis definidas e vazias contam como ausentes. Qualquer valor só é
-    /// aceito em build de depuração: em release a leitura falha, para que um
-    /// desvio de endereço nunca chegue ao binário publicado.
-    pub fn do_ambiente() -> Result<Self, String> {
+    /// Variáveis definidas e vazias contam como ausentes. Como o replay e o
+    /// relógio fixo, o desvio de endereço é recusado em release pelos pontos de
+    /// entrada que decidem a política: a CLI e o servidor MCP.
+    pub fn do_ambiente() -> Self {
         let sefin = std::env::var(VARIAVEL_SONDA_SEFIN)
             .ok()
             .map(|valor| valor.trim().to_owned())
@@ -174,12 +174,12 @@ impl UrlsSonda {
             .ok()
             .map(|valor| valor.trim().to_owned())
             .filter(|valor| !valor.is_empty());
-        if (sefin.is_some() || adn.is_some()) && !cfg!(debug_assertions) {
-            return Err(format!(
-                "{VARIAVEL_SONDA_SEFIN} e {VARIAVEL_SONDA_ADN} só valem em build de depuração"
-            ));
-        }
-        Ok(Self { sefin, adn })
+        Self { sefin, adn }
+    }
+
+    /// `true` quando alguma URL de teste foi configurada.
+    pub fn configurada(&self) -> bool {
+        self.sefin.is_some() || self.adn.is_some()
     }
 }
 

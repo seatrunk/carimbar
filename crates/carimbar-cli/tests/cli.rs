@@ -1516,6 +1516,7 @@ fn servidor_tls(dir: &Path, nome: &str, exigir_cliente: bool) -> ServidorTls {
         .stderr(Stdio::null());
     if exigir_cliente {
         comando
+            .arg("-tls1_2")
             .arg("-Verify")
             .arg("1")
             .arg("-verify_return_error")
@@ -1619,7 +1620,7 @@ fn diagnostico_json_aprova_ambiente_completo() {
     replay_convenio(&dir, 200, &corpo_convenio());
 
     let saida = rodar(
-        &mut comando(
+        comando(
             &dir,
             &[
                 "--empresa",
@@ -1699,7 +1700,7 @@ fn diagnostico_reprova_certificado_vencido_e_segue_verificando() {
     replay_convenio(&dir, 200, &corpo_convenio());
 
     let saida = rodar(
-        &mut comando(
+        comando(
             &dir,
             &[
                 "--empresa",
@@ -1747,7 +1748,7 @@ fn diagnostico_reprova_municipio_sem_convenio() {
     replay_convenio(&dir, 404, "{\"mensagem\":\"municipio sem parametros\"}");
 
     let saida = rodar(
-        &mut comando(
+        comando(
             &dir,
             &[
                 "--empresa",
@@ -1784,7 +1785,7 @@ fn diagnostico_reprova_falha_de_tls() {
     replay_convenio(&dir, 200, &corpo_convenio());
 
     let saida = rodar(
-        &mut comando(
+        comando(
             &dir,
             &[
                 "--empresa",
@@ -1832,7 +1833,7 @@ fn diagnostico_reprova_certificado_recusado() {
     replay_convenio(&dir, 200, &corpo_convenio());
 
     let saida = rodar(
-        &mut comando(
+        comando(
             &dir,
             &[
                 "--empresa",

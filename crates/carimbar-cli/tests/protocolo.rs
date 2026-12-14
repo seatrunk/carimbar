@@ -1018,7 +1018,7 @@ fn iniciar_com_ambiente(
 fn cofre_com_perfil(dir: &Path) {
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     let mut cofre = Cofre::criar(
-        &dir.join("cofre.db"),
+        dir.join("cofre.db"),
         Box::new(ChaveMestra::de_bytes([9; 32])),
     )
     .expect("cria cofre");
@@ -1143,7 +1143,7 @@ fn mcp_diagnostico_com_falhas_devolve_relatorio_completo() {
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     {
         let mut cofre = Cofre::criar(
-            &dir.join("cofre.db"),
+            dir.join("cofre.db"),
             Box::new(ChaveMestra::de_bytes([9; 32])),
         )
         .expect("cria cofre");

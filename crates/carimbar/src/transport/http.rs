@@ -609,8 +609,16 @@ fn alerta_de_certificado(alerta: rustls::AlertDescription) -> bool {
 }
 
 /// Procura um [`rustls::Error`] na cadeia de causas de um erro de I/O.
+///
+/// O `rustls` embrulha o próprio erro em [`std::io::Error`], e `source()` de um
+/// erro de I/O personalizado começa na causa interna: o erro embrulhado precisa
+/// ser consultado antes da cadeia.
 fn erro_rustls(erro: &std::io::Error) -> Option<&rustls::Error> {
-    let mut atual: Option<&(dyn std::error::Error + 'static)> = Some(erro);
+    let interno = erro.get_ref()?;
+    if let Some(rustls) = interno.downcast_ref::<rustls::Error>() {
+        return Some(rustls);
+    }
+    let mut atual = interno.source();
     while let Some(fonte) = atual {
         if let Some(rustls) = fonte.downcast_ref::<rustls::Error>() {
             return Some(rustls);
