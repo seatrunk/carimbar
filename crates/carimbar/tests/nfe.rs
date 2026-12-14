@@ -5,8 +5,8 @@
 use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
-    Destinatario, Emitente, Endereco, EventoCce, EventoCancelamento, IbsCbsItem, Inutilizacao, Item,
-    NotaFiscal, Pagamento, TotalIbsCbs,
+    Destinatario, Emitente, Endereco, EventoCancelamento, EventoCce, IbsCbsItem, Inutilizacao,
+    Item, NotaFiscal, Pagamento, TotalIbsCbs,
 };
 use carimbar::nfse::Executor;
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
@@ -877,9 +877,9 @@ impl Signer for AssinanteFalso {
 
 fn id_do_elemento(xml: &str, local: &str) -> String {
     let documento = Documento::parse(xml.as_bytes()).expect("XML assinado");
-    documento
-        .raiz()
-        .primeiro_filho(local)
+    let raiz = documento.raiz();
+    let pai = raiz.primeiro_filho("evento").unwrap_or(raiz);
+    pai.primeiro_filho(local)
         .and_then(|elemento| elemento.atributo("Id"))
         .expect("atributo Id")
         .to_owned()

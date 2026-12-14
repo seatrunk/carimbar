@@ -321,7 +321,10 @@ fn inutilizacao_102_homologa() {
     let executor = ExecutorFalso::com(vec![resposta(ret_inut("102"))]);
     let cliente = cliente_homologacao(&executor);
     let resultado = cliente.enviar_inutilizacao("<inutNFe/>").expect("inut");
-    let ResultadoInutilizacao::Homologada { codigo, protocolo, .. } = resultado else {
+    let ResultadoInutilizacao::Homologada {
+        codigo, protocolo, ..
+    } = resultado
+    else {
         panic!("102 homologa: {resultado:?}");
     };
     assert_eq!(codigo, 102);
@@ -340,7 +343,12 @@ fn inutilizacao_563_e_256_devolvem_codigo_estruturado() {
     let cliente = cliente_homologacao(&executor);
     for esperado in [563u16, 256] {
         let resultado = cliente.enviar_inutilizacao("<inutNFe/>").expect("inut");
-        let ResultadoInutilizacao::Rejeitada { codigo, motivo, xml } = resultado else {
+        let ResultadoInutilizacao::Rejeitada {
+            codigo,
+            motivo,
+            xml,
+        } = resultado
+        else {
             panic!("{esperado} rejeita: {resultado:?}");
         };
         assert_eq!(codigo, esperado);
@@ -379,7 +387,12 @@ fn evento_573_rejeita_mesmo_com_lote_128() {
     let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("573")))]);
     let cliente = cliente_homologacao(&executor);
     let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
-    let ResultadoEvento::Rejeitado { codigo, motivo, xml } = resultado else {
+    let ResultadoEvento::Rejeitado {
+        codigo,
+        motivo,
+        xml,
+    } = resultado
+    else {
         panic!("573 rejeita: {resultado:?}");
     };
     assert_eq!(codigo, 573);

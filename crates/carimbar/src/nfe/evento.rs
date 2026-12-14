@@ -112,11 +112,7 @@ impl EventoCancelamento {
     /// Monta o `envEvento` assinado.
     #[cfg(feature = "nfe-sha1")]
     pub fn env_evento(&self, assinante: &dyn crate::dsig::Signer) -> Result<String, ErroNfe> {
-        let evento = self.assinar(assinante)?;
-        Ok(format!(
-            "<envEvento xmlns=\"{}\" versao=\"1.00\"><idLote>1</idLote>{evento}</envEvento>",
-            crate::nfe::modelo::NS_NFE
-        ))
+        envelope_evento(&self.assinar(assinante)?)
     }
 }
 
@@ -152,11 +148,8 @@ impl EventoCce {
             .com_namespace(None, crate::nfe::modelo::NS_NFE)
             .com_atributo_texto("versao", "1.00")
             .com_filho(No::Elemento(inf));
-        let evento = assinar_elemento(Documento::new(raiz), &id, assinante)?;
-        Ok(format!(
-            "<envEvento xmlns=\"{}\" versao=\"1.00\"><idLote>1</idLote>{evento}</envEvento>",
-            crate::nfe::modelo::NS_NFE
-        ))
+        let assinado = assinar_elemento(Documento::new(raiz), &id, assinante)?;
+        envelope_evento(&assinado)
     }
 }
 
@@ -213,6 +206,18 @@ fn id_inutilizacao(
         "ID{}{ano:02}{cnpj}{MODELO_NFE:02}{serie:03}{numero_inicial:09}{numero_final:09}",
         uf.codigo()
     )
+}
+
+/// Monta o `envEvento` com o `evento` já assinado como filho.
+#[cfg(feature = "nfe-sha1")]
+fn envelope_evento(evento: &str) -> Result<String, ErroNfe> {
+    let assinado = Documento::parse(evento.as_bytes())?;
+    let raiz = el("envEvento")
+        .com_namespace(None, crate::nfe::modelo::NS_NFE)
+        .com_atributo_texto("versao", "1.00")
+        .com_filho(No::Elemento(txt("idLote", 1)))
+        .com_filho(No::Elemento(assinado.raiz().clone()));
+    Ok(Documento::new(raiz).to_xml()?)
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -278,7 +283,11 @@ pub fn interpretar_ret_evento(corpo: &[u8]) -> Result<ResultadoEvento, ErroNfe> 
     if matches!(codigo, 135 | 136 | 155) {
         return Ok(ResultadoEvento::Registrado { codigo, xml });
     }
-    Ok(ResultadoEvento::Rejeitado { codigo, motivo, xml })
+    Ok(ResultadoEvento::Rejeitado {
+        codigo,
+        motivo,
+        xml,
+    })
 }
 
 /// Resultado da inutilização.
@@ -323,7 +332,11 @@ pub fn interpretar_ret_inut(corpo: &[u8]) -> Result<ResultadoInutilizacao, ErroN
             xml,
         });
     }
-    Ok(ResultadoInutilizacao::Rejeitada { codigo, motivo, xml })
+    Ok(ResultadoInutilizacao::Rejeitada {
+        codigo,
+        motivo,
+        xml,
+    })
 }
 
 /// `cStat` do lote de eventos quando todos foram processados.
@@ -531,7 +544,10 @@ mod testes {
             motivo: "Ambiente difere do cadastrado".to_owned(),
             xml: corpo.to_owned(),
         };
-        assert_eq!(interpretar_ret_evento(corpo.as_bytes()).expect("interpreta"), esperado);
+        assert_eq!(
+            interpretar_ret_evento(corpo.as_bytes()).expect("interpreta"),
+            esperado
+        );
     }
 
     #[test]
@@ -544,7 +560,10 @@ mod testes {
     #[test]
     fn inutilizacao_102_homologa() {
         let resultado = interpretar_ret_inut(&ret_inut(102)).expect("interpreta");
-        let ResultadoInutilizacao::Homologada { codigo, protocolo, .. } = resultado else {
+        let ResultadoInutilizacao::Homologada {
+            codigo, protocolo, ..
+        } = resultado
+        else {
             panic!("102 homologa: {resultado:?}");
         };
         assert_eq!(codigo, 102);
