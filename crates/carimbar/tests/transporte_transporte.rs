@@ -988,12 +988,8 @@ fn sonda_classifica_identidade_recusada_pelo_servidor() {
     let servidor = Servidor::iniciar(true, vec![]);
     let pki = pki();
     let intruso = identidade(&pki.intruso_certificado, &pki.intruso_chave);
-    let cliente = ClienteMtls::novo(
-        intruso,
-        std::slice::from_ref(&pki.ca_confiavel),
-        opcoes(),
-    )
-    .expect("cliente mTLS");
+    let cliente = ClienteMtls::novo(intruso, std::slice::from_ref(&pki.ca_confiavel), opcoes())
+        .expect("cliente mTLS");
 
     let resultado = cliente.sondar(&servidor.url("/nfse"));
 

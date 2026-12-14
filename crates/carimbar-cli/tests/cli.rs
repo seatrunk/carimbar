@@ -1646,7 +1646,15 @@ fn diagnostico_json_aprova_ambiente_completo() {
     );
     assert_eq!(relatorio["ok"], true, "{relatorio}");
     assert_eq!(relatorio["ambiente"], "homologacao");
-    for chave in ["cofre", "perfil", "certificado", "ambiente", "convenio", "sefin", "adn"] {
+    for chave in [
+        "cofre",
+        "perfil",
+        "certificado",
+        "ambiente",
+        "convenio",
+        "sefin",
+        "adn",
+    ] {
         assert_eq!(verificacao(&relatorio, chave)["status"], "ok", "{chave}");
     }
     assert_eq!(verificacao(&relatorio, "sefin")["classificacao"], "ok");
@@ -1676,7 +1684,10 @@ fn diagnostico_reprova_ambiente_sem_cofre_e_ainda_verifica_o_ambiente() {
     assert_eq!(verificacao(&relatorio, "perfil")["status"], "falha");
     assert_eq!(verificacao(&relatorio, "certificado")["status"], "falha");
     assert_eq!(verificacao(&relatorio, "ambiente")["status"], "ok");
-    assert_eq!(relatorio["verificacoes"].as_array().expect("lista").len(), 7);
+    assert_eq!(
+        relatorio["verificacoes"].as_array().expect("lista").len(),
+        7
+    );
 }
 
 #[test]
@@ -1785,13 +1796,22 @@ fn diagnostico_reprova_falha_de_tls() {
             ],
         )
         .env("CARIMBAR_REPLAY", dir.join("replay.json"))
-        .env("CARIMBAR_SONDA_SEFIN", format!("https://127.0.0.1:{}/nfse", cru.porta))
-        .env("CARIMBAR_SONDA_ADN", format!("{}/contribuintes/DFe/0", servidor.url)),
+        .env(
+            "CARIMBAR_SONDA_SEFIN",
+            format!("https://127.0.0.1:{}/nfse", cru.porta),
+        )
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
     );
 
     let relatorio = relatorio_de(&saida);
     assert_eq!(saida.status.code(), Some(1), "{relatorio}");
-    assert_eq!(verificacao(&relatorio, "sefin")["classificacao"], "falha_tls");
+    assert_eq!(
+        verificacao(&relatorio, "sefin")["classificacao"],
+        "falha_tls"
+    );
     assert!(
         verificacao(&relatorio, "sefin")["detalhe"]
             .as_str()

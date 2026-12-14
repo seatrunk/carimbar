@@ -132,7 +132,8 @@ impl RelatorioDiagnostico {
 
     /// Situação de uma verificação pela chave; `None` quando ela não existe.
     pub fn status(&self, chave: &str) -> Option<StatusVerificacao> {
-        self.verificacao(chave).map(|verificacao| verificacao.status)
+        self.verificacao(chave)
+            .map(|verificacao| verificacao.status)
     }
 
     /// `true` quando a verificação existe e falhou.
@@ -250,9 +251,7 @@ impl<'a> Diagnostico<'a> {
             self.verificar_sonda(ChaveSonda::Sefin),
             self.verificar_sonda(ChaveSonda::Adn),
         ];
-        let ok = verificacoes
-            .iter()
-            .all(VerificacaoDiagnostico::sucesso);
+        let ok = verificacoes.iter().all(VerificacaoDiagnostico::sucesso);
         RelatorioDiagnostico {
             ok,
             empresa: self.empresa.as_str().to_owned(),
@@ -329,9 +328,7 @@ impl<'a> Diagnostico<'a> {
             },
         };
         match cofre.certificado(&self.empresa, &id) {
-            Ok(certificado) => {
-                avaliar_certificado(&certificado, &id, &self.empresa, self.relogio)
-            }
+            Ok(certificado) => avaliar_certificado(&certificado, &id, &self.empresa, self.relogio),
             Err(erro) => falha(CHAVE_CERTIFICADO, format!("certificado {id}: {erro}")),
         }
     }
@@ -362,10 +359,7 @@ impl<'a> Diagnostico<'a> {
         }
     }
 
-    fn verificar_convenio(
-        &self,
-        perfil: &Result<PerfilEmpresa, String>,
-    ) -> VerificacaoDiagnostico {
+    fn verificar_convenio(&self, perfil: &Result<PerfilEmpresa, String>) -> VerificacaoDiagnostico {
         let perfil = match perfil {
             Ok(perfil) => perfil,
             Err(motivo) => return falha(CHAVE_CONVENIO, motivo.clone()),

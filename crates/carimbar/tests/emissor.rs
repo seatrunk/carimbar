@@ -1,15 +1,15 @@
 //! Testes de integração da fachada com PKI sintética e transporte simulado.
 //! Nada acessa SEFAZ, Sefin ou ADN.
 
+use carimbar::cert::CertificadoA1;
+use carimbar::diagnostico::{
+    CHAVE_ADN, CHAVE_AMBIENTE, CHAVE_CERTIFICADO, CHAVE_COFRE, CHAVE_CONVENIO, CHAVE_PERFIL,
+    CHAVE_SEFIN, StatusVerificacao, avaliar_certificado,
+};
 use carimbar::nfse::{
     ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroNfse, Executor, IbsCbs,
     InscricaoFederal, LocalPrestacao, NumeroDps, Prestador, RegimeTributario, SerieDps, Servico,
     TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
-};
-use carimbar::cert::CertificadoA1;
-use carimbar::diagnostico::{
-    CHAVE_ADN, CHAVE_AMBIENTE, CHAVE_CERTIFICADO, CHAVE_CONVENIO, CHAVE_COFRE, CHAVE_PERFIL,
-    CHAVE_SEFIN, StatusVerificacao, avaliar_certificado,
 };
 use carimbar::transport::{
     ErroEnvio, ErroTransporte, Requisicao, Resposta, ResultadoSonda, SondaMtls,
@@ -1771,7 +1771,10 @@ fn diagnostico_aprova_ambiente_completo() {
     );
     assert!(urls[1].ends_with("/contribuintes/DFe/0"), "{}", urls[1]);
     assert_eq!(
-        relatorio.verificacao(CHAVE_SEFIN).expect("sonda").classificacao,
+        relatorio
+            .verificacao(CHAVE_SEFIN)
+            .expect("sonda")
+            .classificacao,
         Some("ok")
     );
 }
@@ -1793,8 +1796,14 @@ fn diagnostico_reporta_certificado_vencido_e_segue_verificando() {
 
     assert!(!relatorio.ok);
     assert!(relatorio.falhou(CHAVE_CERTIFICADO));
-    let certificado = relatorio.verificacao(CHAVE_CERTIFICADO).expect("certificado");
-    assert!(certificado.detalhe.contains("vencido"), "{}", certificado.detalhe);
+    let certificado = relatorio
+        .verificacao(CHAVE_CERTIFICADO)
+        .expect("certificado");
+    assert!(
+        certificado.detalhe.contains("vencido"),
+        "{}",
+        certificado.detalhe
+    );
     assert!(relatorio.passou(CHAVE_COFRE));
     assert!(relatorio.passou(CHAVE_PERFIL));
     assert!(relatorio.passou(CHAVE_AMBIENTE));
@@ -1837,20 +1846,34 @@ fn diagnostico_recusa_certificado_de_outro_cnpj() {
     let verificacao = avaliar_certificado(&certificado, "a1", &empresa(), SystemTime::now());
 
     assert_eq!(verificacao.status, StatusVerificacao::Falha);
-    assert!(verificacao.detalhe.contains("titular"), "{}", verificacao.detalhe);
-    assert!(verificacao.detalhe.contains(CNPJ_OUTRO), "{}", verificacao.detalhe);
+    assert!(
+        verificacao.detalhe.contains("titular"),
+        "{}",
+        verificacao.detalhe
+    );
+    assert!(
+        verificacao.detalhe.contains(CNPJ_OUTRO),
+        "{}",
+        verificacao.detalhe
+    );
     assert!(!verificacao.sucesso());
 }
 
 #[test]
 fn diagnostico_reporta_classificacao_das_sondas() {
     let casos = [
-        (ResultadoSonda::renegociacao("pedido repetido"), "renegociacao"),
+        (
+            ResultadoSonda::renegociacao("pedido repetido"),
+            "renegociacao",
+        ),
         (
             ResultadoSonda::certificado_recusado(Some(403), "certificado recusado"),
             "certificado_recusado",
         ),
-        (ResultadoSonda::falha_de_rede("host inexistente"), "falha_de_rede"),
+        (
+            ResultadoSonda::falha_de_rede("host inexistente"),
+            "falha_de_rede",
+        ),
     ];
     for (resultado, esperado) in casos {
         let empresa = empresa();
@@ -1905,7 +1928,7 @@ fn diagnostico_avisa_renegociacao_em_falha_de_tls() {
 fn diagnostico_reprova_producao_com_kill_switch_bloqueado() {
     let empresa = empresa();
     let cofre = cofre_para_diagnostico("diag-producao", true);
-    let mut journal = Journal::em_memoria().expect("journal");
+    let journal = Journal::em_memoria().expect("journal");
     journal.garantir_empresa(&empresa).expect("empresa");
     journal
         .promover_empresa(&empresa, "a1")

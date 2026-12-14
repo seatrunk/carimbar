@@ -398,7 +398,11 @@ impl<'a> Bootstrap<'a> {
         if let Some(caminho) = &self.opcoes.replay {
             return Ok(Box::new(ExecutorReplay::de_arquivo(caminho)?));
         }
-        Ok(Box::new(self.cliente_mtls(cofre, empresa, certificado_id)?))
+        Ok(Box::new(self.cliente_mtls(
+            cofre,
+            empresa,
+            certificado_id,
+        )?))
     }
 
     /// Cria a sonda mTLS do diagnóstico, sempre com o transporte real.
@@ -411,7 +415,11 @@ impl<'a> Bootstrap<'a> {
         empresa: &Cnpj,
         certificado_id: &str,
     ) -> Result<Box<dyn SondaMtls>, ErroBootstrap> {
-        Ok(Box::new(self.cliente_mtls(cofre, empresa, certificado_id)?))
+        Ok(Box::new(self.cliente_mtls(
+            cofre,
+            empresa,
+            certificado_id,
+        )?))
     }
 
     fn cliente_mtls(
@@ -425,9 +433,7 @@ impl<'a> Bootstrap<'a> {
         let opcoes = OpcoesTransporte::default();
         match self.resolver_raizes()? {
             Some(diretorio) => Ok(ClienteMtls::com_diretorio_raizes(
-                identidade,
-                &diretorio,
-                opcoes,
+                identidade, &diretorio, opcoes,
             )?),
             None => Ok(ClienteMtls::com_raizes_padrao(identidade, opcoes)?),
         }

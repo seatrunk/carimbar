@@ -361,7 +361,8 @@ impl ClienteMtls {
 }
 
 /// Aviso obrigatório nas falhas de TLS posteriores ao handshake.
-const AVISO_RENEGOCIACAO_TLS12: &str = "em TLS 1.2 com rustls isso pode ser renegociação recusada pelo servidor";
+const AVISO_RENEGOCIACAO_TLS12: &str =
+    "em TLS 1.2 com rustls isso pode ser renegociação recusada pelo servidor";
 
 /// Categoria canônica de uma sonda mTLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1188,16 +1189,10 @@ mod tests {
             ClassificacaoSonda::CertificadoRecusado.as_str(),
             "certificado_recusado"
         );
-        assert_eq!(
-            ClassificacaoSonda::Renegociacao.as_str(),
-            "renegociacao"
-        );
+        assert_eq!(ClassificacaoSonda::Renegociacao.as_str(), "renegociacao");
         assert_eq!(ClassificacaoSonda::FalhaTls.as_str(), "falha_tls");
         assert_eq!(ClassificacaoSonda::FalhaDeRede.as_str(), "falha_de_rede");
-        assert_eq!(
-            ResultadoSonda::ok(Some(404)).classificacao.as_str(),
-            "ok"
-        );
+        assert_eq!(ResultadoSonda::ok(Some(404)).classificacao.as_str(), "ok");
     }
 
     #[test]

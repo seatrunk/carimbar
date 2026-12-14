@@ -1092,7 +1092,10 @@ fn mcp_diagnostico_aprova_ambiente_completo() {
     let (mut filho, recebido, mut entrada) = iniciar_com_ambiente(
         &dir,
         &[
-            ("CARIMBAR_REPLAY", caminho(&dir.join("replay.json")).to_owned()),
+            (
+                "CARIMBAR_REPLAY",
+                caminho(&dir.join("replay.json")).to_owned(),
+            ),
             ("CARIMBAR_RAIZES", caminho(&servidor.raizes).to_owned()),
             ("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url)),
             (
