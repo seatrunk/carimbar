@@ -170,6 +170,8 @@ pub struct DocumentoAdnArmazenado {
     pub data_hora_geracao: Option<String>,
 }
 
+const VERSAO_SCHEMA: i64 = 1;
+
 /// Journal SQLite de operações e empresas.
 pub struct Journal {
     conn: Connection,
@@ -192,65 +194,31 @@ impl Journal {
         Self::iniciar(Connection::open_in_memory()?)
     }
 
-    fn iniciar(conn: Connection) -> Result<Self, ErroEmissor> {
+    fn iniciar(mut conn: Connection) -> Result<Self, ErroEmissor> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS empresas (
-                 cnpj TEXT PRIMARY KEY,
-                 ambiente TEXT NOT NULL CHECK (ambiente IN ('homologacao','producao')),
-                 certificado_id TEXT,
-                 criado_em INTEGER NOT NULL,
-                 atualizado_em INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS operacoes (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 empresa TEXT NOT NULL,
-                 ambiente TEXT NOT NULL CHECK (ambiente IN ('producao','homologacao')),
-                 tipo TEXT NOT NULL,
-                 chave_operacao TEXT NOT NULL,
-                 hash_conteudo TEXT NOT NULL,
-                 estado TEXT NOT NULL,
-                 xml_preparado TEXT NOT NULL,
-                 xml_enviado TEXT,
-                 xml_retorno TEXT,
-                 chave_nfse TEXT,
-                 protocolo TEXT,
-                 erro TEXT,
-                 criado_em INTEGER NOT NULL,
-                 atualizado_em INTEGER NOT NULL,
-                 UNIQUE (empresa, ambiente, tipo, chave_operacao)
-             );
-             CREATE INDEX IF NOT EXISTS operacoes_empresa_estado
-                 ON operacoes (empresa, ambiente, estado);
-             CREATE TABLE IF NOT EXISTS adn_cursor (
-                 empresa TEXT NOT NULL,
-                 ambiente TEXT NOT NULL,
-                 ultimo_nsu INTEGER NOT NULL,
-                 atualizado_em INTEGER NOT NULL,
-                 PRIMARY KEY (empresa, ambiente)
-             );
-             CREATE TABLE IF NOT EXISTS numeracao (
-                 empresa TEXT NOT NULL,
-                 ambiente TEXT NOT NULL,
-                 modelo TEXT NOT NULL,
-                 serie INTEGER NOT NULL,
-                 ultimo INTEGER NOT NULL,
-                 PRIMARY KEY (empresa, ambiente, modelo, serie)
-             );
-             CREATE TABLE IF NOT EXISTS adn_documentos (
-                 empresa TEXT NOT NULL,
-                 ambiente TEXT NOT NULL,
-                 nsu INTEGER NOT NULL,
-                 chave_acesso TEXT,
-                 tipo_documento TEXT NOT NULL,
-                 tipo_evento TEXT,
-                 xml TEXT NOT NULL,
-                 data_hora_geracao TEXT,
-                 criado_em INTEGER NOT NULL,
-                 PRIMARY KEY (empresa, ambiente, nsu)
-             );",
-        )?;
+        let versao: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !(0..=VERSAO_SCHEMA).contains(&versao) {
+            return Err(ErroEmissor::VersaoJournalIncompativel {
+                encontrada: versao,
+                suportada: VERSAO_SCHEMA,
+            });
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        if versao < VERSAO_SCHEMA {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let versao: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if versao > VERSAO_SCHEMA {
+                return Err(ErroEmissor::VersaoJournalIncompativel {
+                    encontrada: versao,
+                    suportada: VERSAO_SCHEMA,
+                });
+            }
+            if versao < VERSAO_SCHEMA {
+                criar_schema(&tx)?;
+                tx.pragma_update(None, "user_version", VERSAO_SCHEMA)?;
+            }
+            tx.commit()?;
+        }
         Ok(Self { conn })
     }
 
@@ -461,67 +429,67 @@ impl Journal {
         xml_retorno: &str,
         protocolo: Option<&str>,
     ) -> Result<(), ErroEmissor> {
-        self.conn.execute(
+        let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'autorizada', chave_nfse = ?2, xml_retorno = ?3, protocolo = ?4,
                  erro = NULL, atualizado_em = ?5
-             WHERE id = ?1 AND estado != 'denegada'",
+             WHERE id = ?1 AND estado IN ('preparada','enviada','desconhecida')",
             params![id, chave_nfse, xml_retorno, protocolo, agora()],
         )?;
-        Ok(())
+        self.exigir_transicao(id, alteradas, "marcar autorizada")
     }
 
     /// Persiste uma rejeição.
     pub fn marcar_rejeitada(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
-        self.conn.execute(
+        let alteradas = self.conn.execute(
             "UPDATE operacoes SET estado = 'rejeitada', erro = ?2, atualizado_em = ?3
-             WHERE id = ?1 AND estado != 'denegada'",
+             WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
             params![id, erro, agora()],
         )?;
-        Ok(())
+        self.exigir_transicao(id, alteradas, "marcar rejeitada")
     }
 
     /// Persiste uma falha antes do envio.
     pub fn marcar_falha_antes_envio(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
-        self.conn.execute(
+        let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'falha_antes_envio', erro = ?2, atualizado_em = ?3
-             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','enviada','desconhecida')",
+             WHERE id = ?1 AND estado IN ('enviada')",
             params![id, erro, agora()],
         )?;
-        Ok(())
+        self.exigir_transicao(id, alteradas, "marcar falha antes do envio")
     }
 
     /// Persiste um resultado desconhecido.
     pub fn marcar_desconhecida(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
-        self.conn.execute(
+        let alteradas = self.conn.execute(
             "UPDATE operacoes SET estado = 'desconhecida', erro = ?2, atualizado_em = ?3
-             WHERE id = ?1 AND estado != 'denegada'",
+             WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
             params![id, erro, agora()],
         )?;
-        Ok(())
+        self.exigir_transicao(id, alteradas, "marcar desconhecida")
     }
 
     /// Persiste que a operação não foi encontrada na reconciliação.
     pub fn marcar_nao_encontrada(&mut self, id: i64, detalhe: &str) -> Result<(), ErroEmissor> {
-        self.conn.execute(
+        let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'nao_encontrada', erro = ?2, atualizado_em = ?3
              WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
             params![id, detalhe, agora()],
         )?;
-        Ok(())
+        self.exigir_transicao(id, alteradas, "marcar não encontrada")
     }
 
     /// Persiste um evento de cancelamento registrado.
     pub fn marcar_cancelada(&mut self, id: i64, xml_evento: &str) -> Result<(), ErroEmissor> {
-        self.conn.execute(
+        let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'cancelada', xml_retorno = ?2, erro = NULL, atualizado_em = ?3
-             WHERE id = ?1 AND estado != 'denegada'",
+             WHERE id = ?1 AND estado IN ('autorizada','enviada','desconhecida')",
             params![id, xml_evento, agora()],
         )?;
-        Ok(())
+        self.exigir_transicao(id, alteradas, "marcar cancelada")
     }
 
     /// Persiste a denegação com a chave e o protocolo, quando houver.
@@ -532,14 +500,40 @@ impl Journal {
         protocolo: Option<&str>,
         erro: &str,
     ) -> Result<(), ErroEmissor> {
-        self.conn.execute(
+        let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'denegada', chave_nfse = ?2, protocolo = ?3, erro = ?4,
                  atualizado_em = ?5
-             WHERE id = ?1 AND estado NOT IN ('denegada','autorizada','cancelada')",
+             WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
             params![id, chave, protocolo, erro, agora()],
         )?;
-        Ok(())
+        self.exigir_transicao(id, alteradas, "marcar denegada")
+    }
+
+    fn exigir_transicao(
+        &self,
+        id: i64,
+        alteradas: usize,
+        acao: &'static str,
+    ) -> Result<(), ErroEmissor> {
+        if alteradas == 1 {
+            return Ok(());
+        }
+        let estado: Option<String> = self
+            .conn
+            .query_row("SELECT estado FROM operacoes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(estado) = estado else {
+            return Err(ErroEmissor::OperacaoNaoEncontrada(id));
+        };
+        let estado = EstadoOperacao::from_str(&estado)?;
+        Err(ErroEmissor::EstadoInvalido {
+            id,
+            estado: estado.as_str(),
+            acao,
+        })
     }
 
     /// Reserva o próximo número da NF-e para empresa/ambiente/modelo/série.
@@ -664,6 +658,66 @@ impl Journal {
             |row| row.get(0),
         )?)
     }
+}
+
+fn criar_schema(conn: &Connection) -> Result<(), ErroEmissor> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS empresas (
+             cnpj TEXT PRIMARY KEY,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('homologacao','producao')),
+             certificado_id TEXT,
+             criado_em INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS operacoes (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('producao','homologacao')),
+             tipo TEXT NOT NULL,
+             chave_operacao TEXT NOT NULL,
+             hash_conteudo TEXT NOT NULL,
+             estado TEXT NOT NULL,
+             xml_preparado TEXT NOT NULL,
+             xml_enviado TEXT,
+             xml_retorno TEXT,
+             chave_nfse TEXT,
+             protocolo TEXT,
+             erro TEXT,
+             criado_em INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL,
+             UNIQUE (empresa, ambiente, tipo, chave_operacao)
+         );
+         CREATE INDEX IF NOT EXISTS operacoes_empresa_estado
+             ON operacoes (empresa, ambiente, estado);
+         CREATE TABLE IF NOT EXISTS adn_cursor (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             ultimo_nsu INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente)
+         );
+         CREATE TABLE IF NOT EXISTS numeracao (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             modelo TEXT NOT NULL,
+             serie INTEGER NOT NULL,
+             ultimo INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente, modelo, serie)
+         );
+         CREATE TABLE IF NOT EXISTS adn_documentos (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             nsu INTEGER NOT NULL,
+             chave_acesso TEXT,
+             tipo_documento TEXT NOT NULL,
+             tipo_evento TEXT,
+             xml TEXT NOT NULL,
+             data_hora_geracao TEXT,
+             criado_em INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente, nsu)
+         );",
+    )?;
+    Ok(())
 }
 
 fn ler_linha(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Operacao, ErroEmissor>> {
@@ -837,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn denegada_ignora_promocoes_posteriores() {
+    fn denegada_recusa_promocoes_posteriores() {
         let mut journal = Journal::em_memoria().expect("journal");
         journal.garantir_empresa(&cnpj()).expect("empresa");
         let (operacao, _) = journal
@@ -864,27 +918,24 @@ mod tests {
                 .reivindicar_envio(operacao.id, "<outra/>")
                 .expect("reivindica")
         );
-        journal
-            .marcar_autorizada(operacao.id, "DPS1", "<nfeProc/>", Some("135"))
-            .expect("autorizada");
-        journal
-            .marcar_rejeitada(operacao.id, "539: rejeicao")
-            .expect("rejeitada");
-        journal
-            .marcar_falha_antes_envio(operacao.id, "falha de transporte")
-            .expect("falha");
-        journal
-            .marcar_desconhecida(operacao.id, "108: paralisado")
-            .expect("desconhecida");
-        journal
-            .marcar_nao_encontrada(operacao.id, "217: nao consta")
-            .expect("nao encontrada");
-        journal
-            .marcar_cancelada(operacao.id, "<evento/>")
-            .expect("cancelada");
-        journal
-            .marcar_denegada(operacao.id, "DPS1", Some("135"), "301: outra denegacao")
-            .expect("denegada de novo");
+        let tentativas = vec![
+            journal.marcar_autorizada(operacao.id, "DPS1", "<nfeProc/>", Some("135")),
+            journal.marcar_rejeitada(operacao.id, "539: rejeicao"),
+            journal.marcar_falha_antes_envio(operacao.id, "falha de transporte"),
+            journal.marcar_desconhecida(operacao.id, "108: paralisado"),
+            journal.marcar_nao_encontrada(operacao.id, "217: nao consta"),
+            journal.marcar_cancelada(operacao.id, "<evento/>"),
+            journal.marcar_denegada(operacao.id, "DPS1", Some("135"), "301: outra denegacao"),
+        ];
+        for tentativa in tentativas {
+            assert!(matches!(
+                tentativa,
+                Err(ErroEmissor::EstadoInvalido {
+                    estado: "denegada",
+                    ..
+                })
+            ));
+        }
 
         let estado = journal.operacao(operacao.id).expect("lê");
         assert_eq!(estado.estado, EstadoOperacao::Denegada);
