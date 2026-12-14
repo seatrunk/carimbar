@@ -1448,19 +1448,13 @@ impl<'a> Emissor<'a> {
 
     /// Confirma a carta de correção preparada, assinando e enviando uma vez.
     #[cfg(feature = "nfe-sha1")]
-    pub fn confirmar_carta_correcao_nfe(
-        &mut self,
-        id: i64,
-    ) -> Result<ResultadoNfe, ErroEmissor> {
+    pub fn confirmar_carta_correcao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         self.confirmar_cce_nfe(id)
     }
 
     /// Confirma a inutilização preparada, assinando e enviando uma vez.
     #[cfg(feature = "nfe-sha1")]
-    pub fn confirmar_inutilizacao_nfe(
-        &mut self,
-        id: i64,
-    ) -> Result<ResultadoNfe, ErroEmissor> {
+    pub fn confirmar_inutilizacao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
         self.conferir_operacao(&operacao, TipoOperacao::InutilizarNfe)?;
         self.confirmar_evento_nfe_operacao(id)
@@ -1484,10 +1478,7 @@ impl<'a> Emissor<'a> {
 
     /// Executa a carta de correção da NF-e: prepara e confirma.
     #[cfg(feature = "nfe-sha1")]
-    pub fn executar_cce_nfe(
-        &mut self,
-        evento: &EventoCceNfe,
-    ) -> Result<ResultadoNfe, ErroEmissor> {
+    pub fn executar_cce_nfe(&mut self, evento: &EventoCceNfe) -> Result<ResultadoNfe, ErroEmissor> {
         let preparada = self.preparar_cce_nfe(evento)?;
         self.confirmar_cce_nfe(preparada.id())
     }
@@ -1520,19 +1511,13 @@ impl<'a> Emissor<'a> {
 
     /// Reconcilia a carta de correção reenviando o XML assinado salvo.
     #[cfg(feature = "nfe-sha1")]
-    pub fn reconciliar_carta_correcao_nfe(
-        &mut self,
-        id: i64,
-    ) -> Result<ResultadoNfe, ErroEmissor> {
+    pub fn reconciliar_carta_correcao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         self.reconciliar_cce_nfe(id)
     }
 
     /// Reconcilia a inutilização reenviando o XML assinado salvo.
     #[cfg(feature = "nfe-sha1")]
-    pub fn reconciliar_inutilizacao_nfe(
-        &mut self,
-        id: i64,
-    ) -> Result<ResultadoNfe, ErroEmissor> {
+    pub fn reconciliar_inutilizacao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
         self.conferir_operacao(&operacao, TipoOperacao::InutilizarNfe)?;
         self.reconciliar_evento_nfe_operacao(id)
@@ -1582,10 +1567,7 @@ impl<'a> Emissor<'a> {
     }
 
     #[cfg(feature = "nfe-sha1")]
-    fn reconciliar_evento_nfe_operacao(
-        &mut self,
-        id: i64,
-    ) -> Result<ResultadoNfe, ErroEmissor> {
+    fn reconciliar_evento_nfe_operacao(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
         self.conferir_operacao_evento_nfe(&operacao)?;
         if !matches!(
@@ -1727,7 +1709,10 @@ impl<'a> Emissor<'a> {
                 self.marcar_evento_autorizado_nfe(id, operacao, &xml, protocolo.as_deref())?;
                 if operacao.tipo == TipoOperacao::CancelarNfe {
                     self.cancelar_emissao_local_nfe(operacao)?;
-                    return Ok(ResultadoNfe::Cancelada { operacao: id, protocolo });
+                    return Ok(ResultadoNfe::Cancelada {
+                        operacao: id,
+                        protocolo,
+                    });
                 }
                 let motivo = motivo_do_evento_nfe(&xml).unwrap_or_default();
                 Ok(ResultadoNfe::EventoRegistrado {
@@ -1745,15 +1730,13 @@ impl<'a> Emissor<'a> {
             }) => {
                 if reconciliacao && codigo == 573 {
                     let protocolo = Some(String::new());
-                    self.marcar_evento_autorizado_nfe(
-                        id,
-                        operacao,
-                        &xml,
-                        protocolo.as_deref(),
-                    )?;
+                    self.marcar_evento_autorizado_nfe(id, operacao, &xml, protocolo.as_deref())?;
                     if operacao.tipo == TipoOperacao::CancelarNfe {
                         self.cancelar_emissao_local_nfe(operacao)?;
-                        return Ok(ResultadoNfe::Cancelada { operacao: id, protocolo });
+                        return Ok(ResultadoNfe::Cancelada {
+                            operacao: id,
+                            protocolo,
+                        });
                     }
                     return Ok(ResultadoNfe::EventoRegistrado {
                         operacao: id,

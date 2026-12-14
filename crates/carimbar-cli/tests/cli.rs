@@ -689,12 +689,10 @@ fn help_sem_nfe_sha1_nao_expoe_comandos_nfe() {
 fn comandos_de_eventos_nfe_pela_cli() {
     let dir = diretorio("nfe-eventos");
     preparar_empresa(&dir);
-    let chave = carimbar::types::ChaveAcesso::com_dv(
-        "3526110000000100013655001000000000112345678",
-    )
-    .expect("chave")
-    .as_str()
-    .to_owned();
+    let chave = carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000000112345678")
+        .expect("chave")
+        .as_str()
+        .to_owned();
     let ret_evento = format!(
         r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>135</cStat><xMotivo>Evento registrado</xMotivo><chNFe>{chave}</chNFe><tpEvento>110111</tpEvento><nProt>135260000000001</nProt></infEvento></retEvento></retEnvEvento>"#
     );

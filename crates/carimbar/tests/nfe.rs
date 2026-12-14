@@ -1014,7 +1014,6 @@ fn envelope_de_evento_preserva_assinatura_xmldsig() {
     validar_assinatura_do_evento(&cce);
 }
 
-
 fn evento_cancelamento_nf(seq: u8) -> EventoCancelamento {
     EventoCancelamento {
         ambiente: TpAmb::Homologacao,
@@ -1085,11 +1084,7 @@ fn resposta_inutilizacao_nf(cstat: u16) -> Resposta {
     }
 }
 
-fn criar_emissao_local_nfe(
-    journal: &mut Journal,
-    chave: &str,
-    estado: EstadoOperacao,
-) -> i64 {
+fn criar_emissao_local_nfe(journal: &mut Journal, chave: &str, estado: EstadoOperacao) -> i64 {
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     journal.garantir_empresa(&empresa).expect("empresa");
     let xml = "<NFe/>";
@@ -1134,16 +1129,9 @@ fn cancelamento_135_136_155_autoriza_operacao_e_cancela_emissao_local() {
         let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
         let cofre = cofre_com_a1(&dir, &empresa);
         let mut journal = Journal::em_memoria().expect("journal");
-        let emissao_id = criar_emissao_local_nfe(
-            &mut journal,
-            CHAVE_EVENTO,
-            EstadoOperacao::Autorizada,
-        );
-        let executor = ExecutorFalso::com(vec![resposta_evento_nf(
-            128,
-            codigo,
-            CHAVE_EVENTO,
-        )]);
+        let emissao_id =
+            criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada);
+        let executor = ExecutorFalso::com(vec![resposta_evento_nf(128, codigo, CHAVE_EVENTO)]);
         let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
         let preparada = emissor
             .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
@@ -1328,9 +1316,9 @@ fn reconciliacao_evento_573_reenvia_mesmo_xml_e_autoriza_protocolo_vazio() {
             None
         };
         let executor = ExecutorFalso::com_resultados(vec![
-            Err(ErroEnvio::ResultadoDesconhecido(
-                ErroTransporte::Timeout("leitura"),
-            )),
+            Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                "leitura",
+            ))),
             Ok(resposta_evento_nf(128, 573, CHAVE_EVENTO)),
         ]);
         let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
@@ -1364,7 +1352,9 @@ fn reconciliacao_evento_573_reenvia_mesmo_xml_e_autoriza_protocolo_vazio() {
         let pedidos = executor.pedidos();
         assert_eq!(pedidos.len(), 2);
         assert_eq!(pedidos[0].corpo, pedidos[1].corpo);
-        assert!(pedidos[1].corpo.contains("<nSeqEvento>2</nSeqEvento>"));
+        assert!(
+            String::from_utf8_lossy(&pedidos[1].corpo).contains("<nSeqEvento>2</nSeqEvento>")
+        );
         if let Some(id) = emissao_id {
             let emissao = emissor.journal().operacao(id).expect("emissão");
             assert_eq!(emissao.estado, EstadoOperacao::Cancelada);
@@ -1380,9 +1370,9 @@ fn reconciliacao_inutilizacao_563_autoriza_e_256_rejeita() {
         let cofre = cofre_com_a1(&dir, &empresa);
         let journal = Journal::em_memoria().expect("journal");
         let executor = ExecutorFalso::com_resultados(vec![
-            Err(ErroEnvio::ResultadoDesconhecido(
-                ErroTransporte::Timeout("leitura"),
-            )),
+            Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                "leitura",
+            ))),
             Ok(resposta_inutilizacao_nf(codigo)),
         ]);
         let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
@@ -1477,7 +1467,7 @@ fn eventos_validam_entrada_e_kill_switch_antes_de_criar_operacao() {
         0
     );
 
-    let mut journal = Journal::em_memoria().expect("journal");
+    let journal = Journal::em_memoria().expect("journal");
     journal.garantir_empresa(&empresa).expect("empresa");
     journal.promover_empresa(&empresa, "a1").expect("produção");
     let cofre = cofre_com_a1(&dir, &empresa);

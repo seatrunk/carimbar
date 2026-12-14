@@ -6,17 +6,17 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
+use carimbar::diagnostico::{
+    Diagnostico, RelatorioDiagnostico, UrlsSonda, resolver_certificado_diagnostico,
+};
 #[cfg(feature = "nfe-sha1")]
 use carimbar::endpoints::Uf;
+use carimbar::nfe::ErroNfe as ErroNfeModelo;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::nfe::{
     EventoCancelamento as EventoCancelamentoNfe, EventoCce as EventoCceNfe,
     Inutilizacao as InutilizacaoNfe,
 };
-use carimbar::diagnostico::{
-    Diagnostico, RelatorioDiagnostico, UrlsSonda, resolver_certificado_diagnostico,
-};
-use carimbar::nfe::ErroNfe as ErroNfeModelo;
 use carimbar::nfse::{ChaveNfse, ErroNfse, EventoCancelamento, Executor, MotivoCancelamento};
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{ChaveAcesso, Cnpj, Dinheiro, TpAmb};

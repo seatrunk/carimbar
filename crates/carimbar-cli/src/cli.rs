@@ -3,15 +3,15 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap};
+use carimbar::diagnostico::{
+    Diagnostico, UrlsSonda, ambiente_de_texto, resolver_certificado_diagnostico,
+};
 #[cfg(feature = "nfe-sha1")]
 use carimbar::endpoints::Uf;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::nfe::{
     EventoCancelamento as EventoCancelamentoNfe, EventoCce as EventoCceNfe,
     Inutilizacao as InutilizacaoNfe,
-};
-use carimbar::diagnostico::{
-    Diagnostico, UrlsSonda, ambiente_de_texto, resolver_certificado_diagnostico,
 };
 use carimbar::nfse::{
     ChaveNfse, ErroNfse, EventoCancelamento, Executor, InscricaoFederal, MotivoCancelamento,
@@ -284,7 +284,12 @@ enum Comando {
         #[arg(long, alias = "descricao")]
         justificativa: String,
         /// Sequencial do evento (1 a 20).
-        #[arg(long = "seq-evento", alias = "n-seq-evento", alias = "seq", default_value_t = 1)]
+        #[arg(
+            long = "seq-evento",
+            alias = "n-seq-evento",
+            alias = "seq",
+            default_value_t = 1
+        )]
         seq_evento: u8,
         /// Data/hora do evento; padrão é o relógio fiscal.
         #[arg(long, alias = "dh-evento")]
@@ -300,7 +305,12 @@ enum Comando {
         #[arg(long, alias = "descricao", alias = "x-correcao")]
         correcao: String,
         /// Sequencial do evento (1 a 20).
-        #[arg(long = "seq-evento", alias = "n-seq-evento", alias = "seq", default_value_t = 1)]
+        #[arg(
+            long = "seq-evento",
+            alias = "n-seq-evento",
+            alias = "seq",
+            default_value_t = 1
+        )]
         seq_evento: u8,
         /// Data/hora do evento; padrão é o relógio fiscal.
         #[arg(long, alias = "dh-evento")]
@@ -1138,7 +1148,8 @@ fn executar_fiscal(
         } => {
             let ambiente = emissor.ambiente().tp_amb();
             let chave = ChaveAcesso::parse(&chave)?;
-            let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let uf =
+                Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
             let dh_evento = match dh_evento {
                 Some(valor) => valor,
                 None => bootstrap.agora_fiscal()?.to_string(),
@@ -1173,7 +1184,8 @@ fn executar_fiscal(
         } => {
             let ambiente = emissor.ambiente().tp_amb();
             let chave = ChaveAcesso::parse(&chave)?;
-            let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let uf =
+                Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
             let dh_evento = match dh_evento {
                 Some(valor) => valor,
                 None => bootstrap.agora_fiscal()?.to_string(),
@@ -1190,13 +1202,7 @@ fn executar_fiscal(
             let preparada = emissor.preparar_cce_nfe(&evento)?;
             let operacao = preparada.id();
             let resultado = emissor.confirmar_cce_nfe(operacao)?;
-            imprimir_resultado_nfe_evento(
-                cli.json,
-                "cce",
-                Some(chave.as_str()),
-                resultado,
-                None,
-            )
+            imprimir_resultado_nfe_evento(cli.json, "cce", Some(chave.as_str()), resultado, None)
         }
         #[cfg(feature = "nfe-sha1")]
         Comando::InutilizarNfe {
@@ -1224,13 +1230,7 @@ fn executar_fiscal(
             let preparada = emissor.preparar_inutilizacao_nfe(&inutilizacao)?;
             let operacao = preparada.id();
             let resultado = emissor.confirmar_inutilizacao_nfe(operacao)?;
-            imprimir_resultado_nfe_evento(
-                cli.json,
-                "inutilizacao",
-                None,
-                resultado,
-                None,
-            )
+            imprimir_resultado_nfe_evento(cli.json, "inutilizacao", None, resultado, None)
         }
         #[cfg(feature = "nfe-sha1")]
         Comando::ReconciliarNfe { operacao, saida } => {

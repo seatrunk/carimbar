@@ -1231,9 +1231,8 @@ impl ServidorCarimbar {
         Parameters(req): Parameters<ReconciliarNfeReq>,
     ) -> Result<Json<Value>, String> {
         let empresa = parse_empresa(&req.empresa)?;
-        let resultado = self.com_emissor(empresa, |emissor| {
-            emissor.reconciliar_nfe(req.operacao)
-        })?;
+        let resultado =
+            self.com_emissor(empresa, |emissor| emissor.reconciliar_nfe(req.operacao))?;
         Ok(Json(resultado_nfe(&resultado)))
     }
 }
@@ -1850,12 +1849,11 @@ mod tests_nfe {
             TpAmb::Homologacao,
             Arc::new(carimbar::KillSwitchFixo(true)),
         );
-        let chave = carimbar::types::ChaveAcesso::com_dv(
-            "3526110000000100013655001000000000112345678",
-        )
-        .expect("chave")
-        .as_str()
-        .to_owned();
+        let chave =
+            carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000000112345678")
+                .expect("chave")
+                .as_str()
+                .to_owned();
         let ret_evento = format!(
             r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>135</cStat><xMotivo>Evento registrado</xMotivo><chNFe>{chave}</chNFe><tpEvento>110111</tpEvento><nProt>135260000000001</nProt></infEvento></retEvento></retEnvEvento>"#
         );
@@ -1908,11 +1906,7 @@ mod tests_nfe {
         assert_eq!(depois.estado, carimbar::EstadoOperacao::Autorizada);
         assert_eq!(antes.xml_preparado, depois.xml_preparado);
         assert_eq!(antes.chave_operacao, depois.chave_operacao);
-        assert!(
-            depois
-                .xml_preparado
-                .contains("<nSeqEvento>2</nSeqEvento>")
-        );
+        assert!(depois.xml_preparado.contains("<nSeqEvento>2</nSeqEvento>"));
         assert!(
             depois
                 .xml_enviado
