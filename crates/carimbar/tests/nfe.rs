@@ -2,14 +2,17 @@
 
 #![cfg(feature = "nfe-sha1")]
 
+use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
-    Destinatario, Emitente, Endereco, IbsCbsItem, Item, NotaFiscal, Pagamento, TotalIbsCbs,
+    Destinatario, Emitente, Endereco, EventoCce, EventoCancelamento, IbsCbsItem, Inutilizacao, Item,
+    NotaFiscal, Pagamento, TotalIbsCbs,
 };
 use carimbar::nfse::Executor;
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
 use carimbar::types::{Cnpj, Dinheiro, TpAmb};
 use carimbar::vault::{ChaveMestra, Cofre};
+use carimbar::xml::Documento;
 use carimbar::{Emissor, EstadoOperacao, Journal, ResultadoNfe};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -18,6 +21,7 @@ use std::str::FromStr;
 use std::sync::Mutex;
 
 const CNPJ: &str = "00000001000136";
+const CHAVE_EVENTO: &str = "35261100000001000136550010000000001123456780";
 const RECIBO: &str = "351000000000001";
 const SENHA: &str = "senha-sintetica-123";
 const KEK: [u8; 32] = [5; 32];
@@ -855,4 +859,110 @@ fn emissor_recibo_104_autoriza() {
             .to_ascii_lowercase()
             .contains("retautorizacao")
     );
+}
+
+struct AssinanteFalso;
+
+impl Signer for AssinanteFalso {
+    fn certificado_der(&self) -> &[u8] {
+        &[0x30, 0x82, 0x01, 0x00]
+    }
+    fn assinar_rsa_sha256(&self, _dados: &[u8]) -> Result<Vec<u8>, ErroDsig> {
+        Ok(vec![0x30, 0x31, 0x32, 0x33])
+    }
+    fn assinar_rsa_sha1_nfe(&self, _dados: &[u8]) -> Result<Vec<u8>, ErroDsig> {
+        Ok(vec![0x30, 0x31, 0x32, 0x33])
+    }
+}
+
+fn id_do_elemento(xml: &str, local: &str) -> String {
+    let documento = Documento::parse(xml.as_bytes()).expect("XML assinado");
+    documento
+        .raiz()
+        .primeiro_filho(local)
+        .and_then(|elemento| elemento.atributo("Id"))
+        .expect("atributo Id")
+        .to_owned()
+}
+
+#[test]
+fn cancelamento_monta_id_oficial_de_54_caracteres() {
+    let evento = EventoCancelamento {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse(CNPJ).expect("CNPJ"),
+        chave: CHAVE_EVENTO.to_owned(),
+        protocolo: "135260000000001".to_owned(),
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        justificativa: "Cancelamento sintetico de teste".to_owned(),
+        n_seq_evento: 1,
+    };
+    let xml = evento.assinar(&AssinanteFalso).expect("assina");
+    let id = id_do_elemento(&xml, "infEvento");
+    assert_eq!(id.len(), 54, "Id infEvento: {id}");
+    assert_eq!(id, format!("ID110111{CHAVE_EVENTO}01"));
+    assert!(xml.contains("<tpEvento>110111</tpEvento>"));
+    assert!(xml.contains("<nSeqEvento>1</nSeqEvento>"));
+}
+
+#[test]
+fn carta_de_correcao_monta_id_oficial_de_54_caracteres() {
+    let evento = EventoCce {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse(CNPJ).expect("CNPJ"),
+        chave: CHAVE_EVENTO.to_owned(),
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        n_seq_evento: 3,
+    };
+    let xml = evento.env_evento(&AssinanteFalso).expect("assina");
+    let id = id_do_elemento(&xml, "infEvento");
+    assert_eq!(id.len(), 54, "Id infEvento: {id}");
+    assert_eq!(id, format!("ID110110{CHAVE_EVENTO}03"));
+}
+
+#[test]
+fn inutilizacao_monta_id_oficial_de_43_caracteres() {
+    let inutilizacao = Inutilizacao {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse(CNPJ).expect("CNPJ"),
+        ano: 26,
+        serie: 1,
+        numero_inicial: 1,
+        numero_final: 2,
+        justificativa: "Inutilizacao sintetica de teste".to_owned(),
+    };
+    let xml = inutilizacao.assinar(&AssinanteFalso).expect("assina");
+    let id = id_do_elemento(&xml, "infInut");
+    assert_eq!(id.len(), 43, "Id infInut: {id}");
+    assert_eq!(id, format!("ID3526{CNPJ}55001000000001000000002"));
+    assert_eq!(&id[0..2], "ID");
+    assert_eq!(&id[2..4], "35");
+    assert_eq!(&id[6..20], CNPJ);
+    assert_eq!(&id[20..22], "55");
+    assert_eq!(&id[22..25], "001");
+    assert_eq!(&id[34..43], "000000002");
+}
+
+#[test]
+fn inutilizacao_completa_ano_serie_e_numeros_com_zero_a_esquerda() {
+    let inutilizacao = Inutilizacao {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse(CNPJ).expect("CNPJ"),
+        ano: 5,
+        serie: 12,
+        numero_inicial: 7,
+        numero_final: 12345,
+        justificativa: "Inutilizacao sintetica de teste".to_owned(),
+    };
+    let xml = inutilizacao.assinar(&AssinanteFalso).expect("assina");
+    let id = id_do_elemento(&xml, "infInut");
+    assert_eq!(id.len(), 43, "Id infInut: {id}");
+    assert_eq!(&id[4..6], "05");
+    assert_eq!(&id[22..25], "012");
+    assert_eq!(&id[25..34], "000000007");
+    assert_eq!(&id[34..43], "000012345");
 }

@@ -2,6 +2,9 @@
 
 use crate::endpoints::{ConsultaNfe, ServicoNfe, Uf, resolver_nfe};
 use crate::nfe::erro::ErroNfe;
+use crate::nfe::evento::{
+    ResultadoEvento, ResultadoInutilizacao, interpretar_ret_evento, interpretar_ret_inut,
+};
 use crate::transport::{ErroEnvio, Requisicao, Resposta};
 use crate::types::TpAmb;
 use crate::xml::{Documento, Elemento, No, Nome};
@@ -88,17 +91,6 @@ pub struct ResultadoConsulta {
     pub motivo: String,
     /// Protocolo, quando houver.
     pub protocolo: Option<Protocolo>,
-}
-
-/// Resultado da inutilização.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResultadoInutilizacao {
-    /// Código.
-    pub codigo: String,
-    /// Motivo.
-    pub motivo: String,
-    /// Protocolo.
-    pub protocolo: Option<String>,
 }
 
 /// Cliente SOAP da NF-e.
@@ -202,29 +194,15 @@ impl<'a> ClienteNfe<'a> {
     }
 
     /// Envia um `envEvento` já montado e assinado.
-    pub fn enviar_evento(
-        &self,
-        env_evento: &str,
-    ) -> Result<crate::nfe::evento::ResultadoEvento, ErroNfe> {
+    pub fn enviar_evento(&self, env_evento: &str) -> Result<ResultadoEvento, ErroNfe> {
         let resposta = self.soap(ServicoNfe::RecepcaoEvento, env_evento)?;
-        crate::nfe::evento::interpretar_ret_evento(&resposta.corpo)
+        interpretar_ret_evento(&resposta.corpo)
     }
 
     /// Envia uma inutilização já assinada.
     pub fn enviar_inutilizacao(&self, inut: &str) -> Result<ResultadoInutilizacao, ErroNfe> {
         let resposta = self.soap(ServicoNfe::Inutilizacao, inut)?;
-        let documento = Documento::parse(&resposta.corpo)?;
-        let ret = procurar(&documento, "retInutNFe")
-            .ok_or_else(|| ErroNfe::Resposta("retInutNFe ausente".to_owned()))?;
-        let inf = ret.primeiro_filho("infInut").unwrap_or(ret);
-        let codigo = texto(inf, "cStat").unwrap_or_default();
-        let motivo = texto(inf, "xMotivo").unwrap_or_default();
-        let protocolo = texto(inf, "nProt");
-        Ok(ResultadoInutilizacao {
-            codigo,
-            motivo,
-            protocolo,
-        })
+        interpretar_ret_inut(&resposta.corpo)
     }
 
     fn soap(&self, servico: ServicoNfe, conteudo: &str) -> Result<Resposta, ErroNfe> {

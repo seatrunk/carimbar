@@ -3,7 +3,7 @@
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
     ClienteNfe, Contingencia, ErroNfe, EventoCancelamento, Executor, Inutilizacao,
-    ResultadoAutorizacao, ResultadoEvento,
+    ResultadoAutorizacao, ResultadoEvento, ResultadoInutilizacao,
 };
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
 use carimbar::types::{Cnpj, TpAmb};
@@ -269,16 +269,63 @@ fn consulta_com_protocolo_denegado_e_erro_de_resposta() {
     assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
 }
 
+fn ret_inut(cstat: &str) -> Vec<u8> {
+    envelope(&format!(
+        r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><nProt>135</nProt></infInut></retInutNFe>"#,
+        motivo = motivo_inutilizacao(cstat)
+    ))
+}
+
+fn motivo_inutilizacao(cstat: &str) -> &'static str {
+    match cstat {
+        "102" => "Inutilizacao de numero homologado",
+        "563" => "Rejeicao: Duplicidade de inutilizacao",
+        "256" => "Rejeicao: Numero da NF-e ja existe na base de dados",
+        _ => "Rejeicao da inutilizacao",
+    }
+}
+
+fn motivo_lote(cstat: &str) -> &'static str {
+    match cstat {
+        "128" => "Lote de evento processado",
+        _ => "Rejeicao do lote de evento",
+    }
+}
+
+fn motivo_evento(cstat: &str) -> &'static str {
+    match cstat {
+        "135" => "Evento registrado e vinculado a NF-e",
+        "136" => "Evento registrado, mas nao vinculado a NF-e",
+        "155" => "Cancelamento homologado fora de prazo",
+        "573" => "Rejeicao: Duplicidade de evento",
+        _ => "Rejeicao do evento",
+    }
+}
+
+fn ret_evento(cstat_lote: &str, cstat_evento: Option<&str>) -> Vec<u8> {
+    let evento = match cstat_evento {
+        Some(cstat) => format!(
+            r#"<retEvento versao="1.00"><infEvento><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><chNFe>{CHAVE}</chNFe><tpEvento>110111</tpEvento><nProt>135</nProt></infEvento></retEvento>"#,
+            motivo = motivo_evento(cstat)
+        ),
+        None => String::new(),
+    };
+    envelope(&format!(
+        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>{cstat_lote}</cStat><xMotivo>{motivo}</xMotivo>{evento}</retEnvEvento>"#,
+        motivo = motivo_lote(cstat_lote)
+    ))
+}
+
 #[test]
-fn inutilizacao_e_interpretada() {
-    let corpo = envelope(
-        r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135</nProt></infInut></retInutNFe>"#,
-    );
-    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+fn inutilizacao_102_homologa() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_inut("102"))]);
     let cliente = cliente_homologacao(&executor);
     let resultado = cliente.enviar_inutilizacao("<inutNFe/>").expect("inut");
-    assert_eq!(resultado.codigo, "102");
-    assert_eq!(resultado.protocolo.as_deref(), Some("135"));
+    let ResultadoInutilizacao::Homologada { codigo, protocolo, .. } = resultado else {
+        panic!("102 homologa: {resultado:?}");
+    };
+    assert_eq!(codigo, 102);
+    assert_eq!(protocolo.as_deref(), Some("135"));
     assert!(
         executor.pedidos()[0]
             .url
@@ -288,20 +335,68 @@ fn inutilizacao_e_interpretada() {
 }
 
 #[test]
-fn evento_aceito_e_interpretado() {
-    let corpo = envelope(
-        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>135</cStat><xMotivo>Evento registrado</xMotivo><chNFe>35261100000001000136550010000000001123456780</chNFe><tpEvento>110111</tpEvento><nProt>135</nProt></infEvento></retEvento></retEnvEvento>"#,
-    );
-    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+fn inutilizacao_563_e_256_devolvem_codigo_estruturado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_inut("563")), resposta(ret_inut("256"))]);
     let cliente = cliente_homologacao(&executor);
-    let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
-    assert!(matches!(resultado, ResultadoEvento::Registrado(_)));
+    for esperado in [563u16, 256] {
+        let resultado = cliente.enviar_inutilizacao("<inutNFe/>").expect("inut");
+        let ResultadoInutilizacao::Rejeitada { codigo, motivo, xml } = resultado else {
+            panic!("{esperado} rejeita: {resultado:?}");
+        };
+        assert_eq!(codigo, esperado);
+        assert_eq!(motivo, motivo_inutilizacao(&esperado.to_string()));
+        assert!(xml.contains("retInutNFe"));
+    }
+}
+
+#[test]
+fn evento_registrado_ignora_o_cstat_do_lote() {
+    let executor = ExecutorFalso::com(vec![
+        resposta(ret_evento("128", Some("135"))),
+        resposta(ret_evento("128", Some("136"))),
+        resposta(ret_evento("128", Some("155"))),
+    ]);
+    let cliente = cliente_homologacao(&executor);
+    for esperado in [135u16, 136, 155] {
+        let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
+        let ResultadoEvento::Registrado { codigo, xml } = resultado else {
+            panic!("{esperado} registra: {resultado:?}");
+        };
+        assert_eq!(codigo, esperado);
+        assert!(xml.contains("<cStat>128</cStat>"));
+        assert!(xml.contains("infEvento"));
+    }
     assert!(
         executor.pedidos()[0]
             .url
             .to_ascii_lowercase()
             .contains("recepcaoevento4")
     );
+}
+
+#[test]
+fn evento_573_rejeita_mesmo_com_lote_128() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("573")))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
+    let ResultadoEvento::Rejeitado { codigo, motivo, xml } = resultado else {
+        panic!("573 rejeita: {resultado:?}");
+    };
+    assert_eq!(codigo, 573);
+    assert_eq!(motivo, motivo_evento("573"));
+    assert!(xml.contains("retEnvEvento"));
+}
+
+#[test]
+fn lote_rejeitado_sem_ret_evento_devolve_codigo_do_lote() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("252", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
+    let ResultadoEvento::Rejeitado { codigo, motivo, .. } = resultado else {
+        panic!("lote 252 rejeita: {resultado:?}");
+    };
+    assert_eq!(codigo, 252);
+    assert_eq!(motivo, motivo_lote("252"));
 }
 
 #[test]

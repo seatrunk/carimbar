@@ -11,10 +11,13 @@ mod modelo;
 
 pub use cliente::{
     ClienteNfe, Contingencia, Denegacao, Executor, Protocolo, ResultadoAutorizacao,
-    ResultadoConsulta, ResultadoInutilizacao,
+    ResultadoConsulta,
 };
 pub use erro::ErroNfe;
-pub use evento::{EventoCancelamento, EventoCce, Inutilizacao, ResultadoEvento};
+pub use evento::{
+    EventoCancelamento, EventoCce, Inutilizacao, ResultadoEvento, ResultadoInutilizacao,
+    interpretar_ret_evento, interpretar_ret_inut,
+};
 pub use modelo::{
     Destinatario, Emitente, Endereco, IbsCbsItem, Item, NotaFiscal, Pagamento, TotalIbsCbs,
 };
