@@ -214,17 +214,20 @@ impl Config {
     }
 
     fn opcoes(&self) -> bootstrap::Opcoes {
-        let mut opcoes = bootstrap::Opcoes {
+        let opcoes = bootstrap::Opcoes {
             cofre: self.cofre.clone(),
             journal: self.journal.clone(),
             kek: None,
             raizes: self.raizes.clone(),
             certificado: self.certificado.clone(),
+            ..bootstrap::Opcoes::default()
         };
         #[cfg(debug_assertions)]
-        {
+        let opcoes = {
+            let mut opcoes = opcoes;
             opcoes.replay = self.replay.clone();
-        }
+            opcoes
+        };
         opcoes
     }
 }

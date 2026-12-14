@@ -23,11 +23,11 @@ use crate::cert::CertificadoA1;
 use crate::erro::ErroEmissor;
 use crate::journal::Journal;
 use crate::nfse::{DataHoraFiscal, ErroNfse, Executor};
-#[cfg(any(debug_assertions, feature = "replay"))]
-use crate::transport::{ErroEnvio, Requisicao, Resposta};
 use crate::transport::{
     ClienteMtls, ErroTransporte, Identidade, Opcoes as OpcoesTransporte, SondaMtls,
 };
+#[cfg(any(debug_assertions, feature = "replay"))]
+use crate::transport::{ErroEnvio, Requisicao, Resposta};
 use crate::types::Cnpj;
 use crate::vault::{
     ChaveMestra, Chaveiro, Cofre, ErroCofre, SERVICO_CHAVEIRO, SystemChaveiro, TAMANHO_CHAVE,
