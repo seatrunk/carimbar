@@ -368,7 +368,7 @@ fn migra_journal_na_versao_1_sem_colunas_de_pedido_preservando_registros() {
 
     {
         let journal = Journal::abrir(&caminho).expect("reabre journal migrado");
-        assert_eq!(journal.saltos_dps(1).expect("saltos").is_empty());
+        assert!(journal.saltos_dps(1).expect("saltos").is_empty());
         assert_eq!(
             journal
                 .total_operacoes(&empresa, TpAmb::Homologacao)

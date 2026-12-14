@@ -1075,7 +1075,12 @@ fn seis_e0014_seguidos_rejeitam_com_cinco_saltos_sem_consultar() {
         let resultado = emissor
             .emitir_pedido(&pedido_json("venda-seis").to_string())
             .expect("emissão");
-        let ResultadoNfse::Rejeitada { operacao, erros, detalhe } = resultado else {
+        let ResultadoNfse::Rejeitada {
+            operacao,
+            erros,
+            detalhe,
+        } = resultado
+        else {
             panic!("esperava rejeição em HTTP {status}: {resultado:?}");
         };
         assert!(detalhe.contains("E0014"), "{detalhe}");
@@ -1478,17 +1483,18 @@ fn criar_operacao_de_pedido(journal: &mut Journal, empresa: &Cnpj, json: &str) -
     let (pedido, canonico) = carimbar::nfse::ler_pedido(json).expect("lê pedido");
     let ambiente = TpAmb::Homologacao;
     let identidade = carimbar::nfse::identidade_pedido(&canonico, empresa, ambiente);
-    let (operacao, nova) = journal.criar_pedido(
-        empresa,
-        ambiente,
-        carimbar::TipoOperacao::EmitirNfse,
-        "DPS-sintetica",
-        &pedido.id_venda,
-        &identidade,
-        "hash-sintetico",
-        "<DPS/>",
-    )
-    .expect("cria operação de pedido");
+    let (operacao, nova) = journal
+        .criar_pedido(
+            empresa,
+            ambiente,
+            carimbar::TipoOperacao::EmitirNfse,
+            "DPS-sintetica",
+            &pedido.id_venda,
+            &identidade,
+            "hash-sintetico",
+            "<DPS/>",
+        )
+        .expect("cria operação de pedido");
     assert!(nova);
     operacao.id
 }
@@ -1543,7 +1549,11 @@ fn emitir_pedido_sobre_operacao_existente_nao_toca_a_rede_nem_o_perfil() {
         let mut emissor = emissor_com_journal_persistente(&caminho, empresa, &executor);
         let resultado = emissor.emitir_pedido(&json).expect("retry");
         if estado == EstadoOperacao::Cancelada {
-            let ResultadoNfse::Cancelada { operacao, xml_evento } = resultado else {
+            let ResultadoNfse::Cancelada {
+                operacao,
+                xml_evento,
+            } = resultado
+            else {
                 panic!("esperava cancelamento: {resultado:?}");
             };
             assert_eq!(operacao, id);
@@ -1575,7 +1585,12 @@ fn pedido_existente_e_devolvido_sem_consultar_o_perfil() {
     assert!(!preparada.nova);
     assert_eq!(preparada.id(), id);
     let resultado = emissor.emitir_pedido(&json).expect("retry");
-    let ResultadoNfse::Autorizada { operacao, chave: lida, .. } = resultado else {
+    let ResultadoNfse::Autorizada {
+        operacao,
+        chave: lida,
+        ..
+    } = resultado
+    else {
         panic!("esperava autorização: {resultado:?}");
     };
     assert_eq!(operacao, id);
