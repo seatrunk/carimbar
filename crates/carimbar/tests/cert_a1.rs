@@ -106,6 +106,64 @@ fn exportar(dir: &Path, chave: &Path, cert: &Path) -> Vec<u8> {
     std::fs::read(pfx).expect("lê o PKCS#12 gerado")
 }
 
+/// Exporta o par em PKCS#12 com as cifras pedidas ao OpenSSL.
+fn exportar_com_cifras(
+    dir: &Path,
+    chave: &Path,
+    cert: &Path,
+    nome: &str,
+    cifras: &[&str],
+) -> Vec<u8> {
+    let pfx = dir.join(format!("{nome}.p12"));
+    let mut args: Vec<String> = ["pkcs12", "-export"].map(String::from).to_vec();
+    args.extend(cifras.iter().map(|cifra| String::from(*cifra)));
+    args.extend(
+        [
+            "-in",
+            cert.to_str().expect("utf-8"),
+            "-inkey",
+            chave.to_str().expect("utf-8"),
+            "-out",
+            pfx.to_str().expect("utf-8"),
+            "-passout",
+            "env:CARIMBAR_SENHA_TESTE",
+            "-name",
+            "a1",
+        ]
+        .map(String::from),
+    );
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    openssl(&refs, &[("CARIMBAR_SENHA_TESTE", SENHA)]);
+    std::fs::read(pfx).expect("lê o PKCS#12 com as cifras pedidas")
+}
+
+fn oid_em_der(oid: &str) -> Vec<u8> {
+    let arcos: Vec<u64> = oid
+        .split('.')
+        .map(|arco| arco.parse().expect("arco do OID"))
+        .collect();
+    let mut corpo = vec![u8::try_from(arcos[0] * 40 + arcos[1]).expect("primeiro arco do OID")];
+    for arco in &arcos[2..] {
+        let mut grupo = vec![u8::try_from(arco & 0x7f).expect("arco do OID")];
+        let mut resto = arco >> 7;
+        while resto > 0 {
+            grupo.push(u8::try_from(resto & 0x7f).expect("arco do OID") | 0x80);
+            resto >>= 7;
+        }
+        grupo.reverse();
+        corpo.extend(grupo);
+    }
+    let mut der = vec![0x06, u8::try_from(corpo.len()).expect("tamanho do OID")];
+    der.extend(corpo);
+    der
+}
+
+fn usa_oid(pfx: &[u8], oid: &str) -> bool {
+    let der = oid_em_der(oid);
+    pfx.windows(der.len())
+        .any(|janela| janela == der.as_slice())
+}
+
 /// PKCS#12 A1 sintético com CNPJ no SAN (chave RSA 2048).
 fn a1(nome: &str, cnpj_no_san: Option<&str>, dias: u32) -> Vec<u8> {
     let dir = diretorio(nome);
@@ -486,4 +544,221 @@ fn chave_publica_do_certificado(der: &[u8]) -> Vec<u8> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Par sintético exportado com as cifras pedidas, pronto para a importação.
+fn a1_com_cifras(nome: &str, cifras: &[&str]) -> (Vec<u8>, PathBuf, PathBuf) {
+    let dir = diretorio(nome);
+    let (chave, cert) = gerar_par(
+        &dir,
+        &Opcoes {
+            nome,
+            cnpj_no_san: Some(CNPJ_TITULAR),
+            dias: 3650,
+            chave: Chave::Rsa,
+        },
+    );
+    let pfx = exportar_com_cifras(&dir, &chave, &cert, nome, cifras);
+    (pfx, dir, cert)
+}
+
+#[test]
+fn pfx_legado_com_rc2_40_importa_e_abre() {
+    let (pfx, dir, cert) = a1_com_cifras("rc2-40", &["-legacy"]);
+    assert!(
+        usa_oid(&pfx, "1.2.840.113549.1.12.1.6"),
+        "o PFX gerado não usa RC2-40"
+    );
+    let certificado = CertificadoA1::abrir(&pfx, SENHA, &cnpj(CNPJ_TITULAR)).expect("abre RC2-40");
+    assert_eq!(certificado.cnpj().as_str(), CNPJ_TITULAR);
+    assert_eq!(
+        certificado.certificado_der(),
+        der_do_pem(&dir, &cert).as_slice()
+    );
+}
+
+#[test]
+fn pfx_legado_com_rc2_40_e_senha_incorreta_e_recusado() {
+    let (pfx, _, _) = a1_com_cifras("rc2-40-senha", &["-legacy"]);
+    let erro = CertificadoA1::abrir(&pfx, "outra-senha", &cnpj(CNPJ_TITULAR)).expect_err("senha");
+    assert_eq!(erro, ErroCertificado::SenhaIncorreta);
+}
+
+#[test]
+fn pfx_com_3des_importa_e_abre() {
+    let (pfx, dir, cert) = a1_com_cifras(
+        "3des",
+        &["-certpbe", "PBE-SHA1-3DES", "-keypbe", "PBE-SHA1-3DES"],
+    );
+    assert!(
+        usa_oid(&pfx, "1.2.840.113549.1.12.1.3"),
+        "o PFX gerado não usa 3DES"
+    );
+    assert!(
+        !usa_oid(&pfx, "1.2.840.113549.1.12.1.6"),
+        "o PFX gerado não deveria usar RC2-40"
+    );
+    let certificado = CertificadoA1::abrir(&pfx, SENHA, &cnpj(CNPJ_TITULAR)).expect("abre 3DES");
+    assert_eq!(certificado.cnpj().as_str(), CNPJ_TITULAR);
+    assert_eq!(
+        certificado.certificado_der(),
+        der_do_pem(&dir, &cert).as_slice()
+    );
+}
+
+#[test]
+fn pfx_com_rc2_128_falha_com_o_comando_de_conversao() {
+    let (pfx, _, _) = a1_com_cifras(
+        "rc2-128",
+        &[
+            "-legacy",
+            "-certpbe",
+            "PBE-SHA1-RC2-128",
+            "-keypbe",
+            "PBE-SHA1-RC2-128",
+        ],
+    );
+    assert!(
+        usa_oid(&pfx, "1.2.840.113549.1.12.1.5"),
+        "o PFX gerado não usa RC2-128"
+    );
+    let erro = CertificadoA1::abrir(&pfx, SENHA, &cnpj(CNPJ_TITULAR)).expect_err("RC2-128");
+    assert_eq!(erro, ErroCertificado::AlgoritmoNaoSuportado);
+    assert!(erro.to_string().contains("openssl pkcs12"), "{erro}");
+}
+
+fn adulterar_mac(pfx: &[u8]) -> Vec<u8> {
+    let mut adulterado = pfx.to_vec();
+    let ultimo = adulterado.last_mut().expect("PKCS#12 não vazio");
+    *ultimo ^= 0x01;
+    adulterado
+}
+
+#[test]
+fn pfx_legado_com_rc2_40_e_mac_adulterado_e_recusado() {
+    let (pfx, _, _) = a1_com_cifras("rc2-40-mac-adulterado", &["-legacy"]);
+    let erro = CertificadoA1::abrir(&adulterar_mac(&pfx), SENHA, &cnpj(CNPJ_TITULAR))
+        .expect_err("MAC adulterado");
+    assert_eq!(erro, ErroCertificado::SenhaIncorreta);
+}
+
+#[test]
+fn pfx_legado_com_rc2_40_e_mac_sha256_importa_e_recusa_adulteracao() {
+    let (pfx, dir, cert) = a1_com_cifras(
+        "rc2-40-mac-sha256",
+        &[
+            "-legacy",
+            "-certpbe",
+            "PBE-SHA1-RC2-40",
+            "-keypbe",
+            "PBE-SHA1-3DES",
+            "-macalg",
+            "sha256",
+        ],
+    );
+    assert!(
+        usa_oid(&pfx, "1.2.840.113549.1.12.1.6"),
+        "o PFX gerado não usa RC2-40"
+    );
+    assert!(
+        usa_oid(&pfx, "2.16.840.1.101.3.4.2.1"),
+        "o PFX gerado não usa MAC SHA-256"
+    );
+    let certificado =
+        CertificadoA1::abrir(&pfx, SENHA, &cnpj(CNPJ_TITULAR)).expect("abre RC2-40 com SHA-256");
+    assert_eq!(
+        certificado.certificado_der(),
+        der_do_pem(&dir, &cert).as_slice()
+    );
+    let erro = CertificadoA1::abrir(&pfx, "outra-senha", &cnpj(CNPJ_TITULAR))
+        .expect_err("senha incorreta");
+    assert_eq!(erro, ErroCertificado::SenhaIncorreta);
+    let erro = CertificadoA1::abrir(&adulterar_mac(&pfx), SENHA, &cnpj(CNPJ_TITULAR))
+        .expect_err("MAC adulterado");
+    assert_eq!(erro, ErroCertificado::SenhaIncorreta);
+}
+
+#[test]
+fn pfx_com_chave_rc2_40_importa_e_recusa_senha_incorreta() {
+    let (pfx, dir, cert) = a1_com_cifras(
+        "keybag-rc2-40",
+        &[
+            "-legacy",
+            "-certpbe",
+            "PBE-SHA1-3DES",
+            "-keypbe",
+            "PBE-SHA1-RC2-40",
+        ],
+    );
+    assert!(
+        usa_oid(&pfx, "1.2.840.113549.1.12.1.6"),
+        "o PFX gerado não usa RC2-40"
+    );
+    let certificado =
+        CertificadoA1::abrir(&pfx, SENHA, &cnpj(CNPJ_TITULAR)).expect("abre chave RC2-40");
+    assert_eq!(
+        certificado.certificado_der(),
+        der_do_pem(&dir, &cert).as_slice()
+    );
+    let erro = CertificadoA1::abrir(&pfx, "outra-senha", &cnpj(CNPJ_TITULAR))
+        .expect_err("senha incorreta");
+    assert_eq!(erro, ErroCertificado::SenhaIncorreta);
+}
+
+#[cfg(feature = "vault")]
+#[test]
+fn cofre_importa_rc2_40_e_3des_e_recusa_rc2_128() {
+    use carimbar::vault::{ChaveMestra, Cofre, ErroCofre};
+    let (pfx_rc2_40, _, _) = a1_com_cifras("cofre-rc2-40", &["-legacy"]);
+    let (pfx_3des, _, _) = a1_com_cifras(
+        "cofre-3des",
+        &["-certpbe", "PBE-SHA1-3DES", "-keypbe", "PBE-SHA1-3DES"],
+    );
+    let (pfx_rc2_128, _, _) = a1_com_cifras(
+        "cofre-rc2-128",
+        &[
+            "-legacy",
+            "-certpbe",
+            "PBE-SHA1-RC2-128",
+            "-keypbe",
+            "PBE-SHA1-RC2-128",
+        ],
+    );
+    let dir = diretorio("cofre-certificados");
+    let caminho = dir.join("cofre.db");
+    let empresa = cnpj(CNPJ_TITULAR);
+    {
+        let mut cofre =
+            Cofre::criar(&caminho, Box::new(ChaveMestra::de_bytes([7_u8; 32]))).expect("cria");
+        cofre
+            .importar(&empresa, "rc2-40", &pfx_rc2_40, SENHA)
+            .expect("importa RC2-40");
+        cofre
+            .importar(&empresa, "3des", &pfx_3des, SENHA)
+            .expect("importa 3DES");
+        let erro = cofre
+            .importar(&empresa, "rc2-128", &pfx_rc2_128, SENHA)
+            .expect_err("recusa RC2-128");
+        assert!(
+            matches!(
+                &erro,
+                ErroCofre::Certificado(ErroCertificado::AlgoritmoNaoSuportado)
+            ),
+            "{erro}"
+        );
+        assert!(erro.to_string().contains("openssl pkcs12"), "{erro}");
+    }
+    let cofre =
+        Cofre::abrir(&caminho, Box::new(ChaveMestra::de_bytes([7_u8; 32]))).expect("reabre cofre");
+    assert_eq!(
+        cofre
+            .certificado(&empresa, "rc2-40")
+            .expect("lê RC2-40")
+            .cnpj(),
+        &empresa
+    );
+    assert_eq!(
+        cofre.certificado(&empresa, "3des").expect("lê 3DES").cnpj(),
+        &empresa
+    );
 }

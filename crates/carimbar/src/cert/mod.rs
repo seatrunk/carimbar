@@ -11,10 +11,16 @@
 //! abrir o arquivo, e essa cópia não é zerada. Só a cópia de [`CertificadoA1`]
 //! é zerada ao sair de escopo.
 //!
+//! PKCS#12 no padrão `openssl pkcs12 -legacy` (certificados em RC2-40 e chave em
+//! 3DES) é importado normalmente. Cifras que o crate não lê, como RC2-128 e RC4,
+//! terminam em [`ErroCertificado::AlgoritmoNaoSuportado`], cuja mensagem traz o
+//! comando `openssl pkcs12` que converte o arquivo para um PKCS#12 moderno.
+//!
 //! Status: implementação da Etapa 1 do plano (`docs/plano-mvp.md`, issue #8).
 
 mod certificado;
 mod erro;
+mod legado;
 
 pub use certificado::{CertificadoA1, IdentidadeTls, OID_CNPJ_ICP_BRASIL};
 pub use erro::ErroCertificado;
