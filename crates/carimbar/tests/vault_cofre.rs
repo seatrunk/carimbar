@@ -991,7 +991,6 @@ fn migracao_fixture_0_0_3_exige_kek_correta_e_preserva_dados() {
     cofre.verificar_auditoria().expect("auditoria final");
 }
 
-#[test]
 fn aplicar_user_version(caminho: &Path, versao: i64) {
     let conexao = Connection::open(caminho).expect("abre sqlite");
     conexao

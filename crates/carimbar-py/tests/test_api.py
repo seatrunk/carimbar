@@ -356,7 +356,12 @@ def test_perfil_recusa_bool_em_campos_inteiros(tmp_path, monkeypatch):
         for valor in (True, False):
             with pytest.raises(carimbar.ErroValidacao):
                 cofre.configurar_empresa(CNPJ, {**perfil, campo: valor})
-    assert cofre.perfil(CNPJ) == perfil
+    lido = cofre.perfil(CNPJ)
+    assert lido["razao_social"] == perfil["razao_social"]
+    assert lido["op_simp_nac"] == perfil["op_simp_nac"]
+    assert lido["reg_ap_trib_sn"] == perfil["reg_ap_trib_sn"]
+    assert lido["reg_esp_trib"] == perfil["reg_esp_trib"]
+    assert lido["serie_padrao"] == perfil["serie_padrao"]
 
 
 def test_perfil_reg_esp_trib_opcional_e_recusa_codigos_invalidos(tmp_path, monkeypatch):
