@@ -15,7 +15,7 @@
 //! aceitas: a importação termina em [`ErroCertificado::AlgoritmoNaoSuportado`].
 
 use crate::cert::erro::ErroCertificado;
-use ring::{constant_time, digest, hmac};
+use ring::{digest, hmac};
 use zeroize::{Zeroize, Zeroizing};
 
 const OID_PKCS7_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
@@ -490,17 +490,15 @@ fn verificar_mac(mac: &Elemento<'_>, auth_safe: &[u8], senha: &[u8]) -> Option<b
         dados.algoritmo.tamanho(),
         dados.algoritmo,
     );
-    let valido = match dados.algoritmo {
-        AlgoritmoResumo::Sha1 => {
-            let calculado = hmac_sha1(chave.as_slice(), auth_safe);
-            confere(&calculado, dados.comparado)
-        }
-        AlgoritmoResumo::Sha256 => {
-            let calculado = hmac_sha256(chave.as_slice(), auth_safe);
-            confere(&calculado, dados.comparado)
-        }
-    };
-    Some(valido)
+    let chave = chave_hmac(dados.algoritmo, chave.as_slice());
+    Some(hmac::verify(&chave, auth_safe, dados.comparado).is_ok())
+}
+
+fn chave_hmac(algoritmo: AlgoritmoResumo, chave: &[u8]) -> hmac::Key {
+    match algoritmo {
+        AlgoritmoResumo::Sha1 => hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, chave),
+        AlgoritmoResumo::Sha256 => hmac::Key::new(hmac::HMAC_SHA256, chave),
+    }
 }
 
 fn decifrar_rc2_40(
@@ -668,22 +666,6 @@ fn resumir(algoritmo: AlgoritmoResumo, dados: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(resumo.as_ref().to_vec())
 }
 
-fn hmac_sha1(chave: &[u8], mensagem: &[u8]) -> [u8; TAMANHO_SHA1] {
-    let chave = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, chave);
-    let assinatura = hmac::sign(&chave, mensagem);
-    let mut saida = [0_u8; TAMANHO_SHA1];
-    saida.copy_from_slice(assinatura.as_ref());
-    saida
-}
-
-fn hmac_sha256(chave: &[u8], mensagem: &[u8]) -> [u8; TAMANHO_SHA256] {
-    let chave = hmac::Key::new(hmac::HMAC_SHA256, chave);
-    let assinatura = hmac::sign(&chave, mensagem);
-    let mut saida = [0_u8; TAMANHO_SHA256];
-    saida.copy_from_slice(assinatura.as_ref());
-    saida
-}
-
 fn senha_bmp(senha: &str) -> Zeroizing<Vec<u8>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(2 * senha.len() + 2));
     for unidade in senha.encode_utf16() {
@@ -691,10 +673,6 @@ fn senha_bmp(senha: &str) -> Zeroizing<Vec<u8>> {
     }
     bytes.extend_from_slice(&[0, 0]);
     bytes
-}
-
-fn confere(calculado: &[u8], esperado: &[u8]) -> bool {
-    constant_time::verify_slices_are_equal(calculado, esperado).is_ok()
 }
 
 fn cofre_claro(conteudo: &[u8]) -> Zeroizing<Vec<u8>> {
@@ -850,10 +828,8 @@ mod testes {
             algoritmo.tamanho(),
             algoritmo,
         );
-        match algoritmo {
-            AlgoritmoResumo::Sha1 => hmac_sha1(chave.as_slice(), AUTH_SAFE).to_vec(),
-            AlgoritmoResumo::Sha256 => hmac_sha256(chave.as_slice(), AUTH_SAFE).to_vec(),
-        }
+        let chave = chave_hmac(algoritmo, chave.as_slice());
+        hmac::sign(&chave, AUTH_SAFE).as_ref().to_vec()
     }
 
     fn elemento_mac(mac: &[u8]) -> Elemento<'_> {
