@@ -3,6 +3,7 @@
 import base64
 import gzip
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -388,3 +389,204 @@ def test_perfil_reg_esp_trib_opcional_e_recusa_codigos_invalidos(tmp_path, monke
 
     with pytest.raises(carimbar.ErroValidacao):
         cofre.configurar_empresa(CNPJ, {**perfil, "reg_esp_trib": "9"})
+
+
+INSTANTE_FIXO = 1_794_142_800
+
+PERFIL_MEI = {
+    "razao_social": "Empresa Sintetica MEI",
+    "municipio": "3550308",
+    "op_simp_nac": 2,
+    "serie_padrao": 1,
+}
+
+PEDIDO_EQUIVALENCIA = {
+    "id_venda": "venda-equivalencia",
+    "servico": {"codigo": "010101", "descricao": "Servico sintetico de teste"},
+    "valor": "10.00",
+    "tomador": {"documento": "52998224725", "nome": "Tomador Sintetico"},
+}
+
+XML_PEDIDO_EQUIVALENCIA = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'
+    '<infDPS Id="DPS355030810000000100013600001000000000000001">'
+    "<tpAmb>2</tpAmb>"
+    "<dhEmi>2026-11-08T09:59:00-03:00</dhEmi>"
+    "<verAplic>carimbar-0.0.4</verAplic>"
+    "<serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet>"
+    "<tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi>"
+    "<prest><CNPJ>00000001000136</CNPJ>"
+    "<xNome>Empresa Sintetica MEI</xNome>"
+    "<regTrib><opSimpNac>2</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest>"
+    "<toma><CPF>52998224725</CPF><xNome>Tomador Sintetico</xNome></toma>"
+    "<serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest>"
+    "<cServ><cTribNac>010101</cTribNac>"
+    "<xDescServ>Servico sintetico de teste</xDescServ></cServ></serv>"
+    "<valores><vServPrest><vServ>10.00</vServ></vServPrest>"
+    "<trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun>"
+    "<totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores>"
+    "</infDPS></DPS>"
+)
+
+
+def configurar_perfil_mei(cofre: carimbar.Cofre) -> None:
+    cofre.configurar_empresa(CNPJ, PERFIL_MEI)
+
+
+def operacoes_no_journal(diretorio: Path) -> list[dict]:
+    conexao = sqlite3.connect(diretorio / "journal.db")
+    conexao.row_factory = sqlite3.Row
+    try:
+        return [dict(linha) for linha in conexao.execute("SELECT * FROM operacoes ORDER BY id")]
+    finally:
+        conexao.close()
+
+
+def replay_rejeicao_e_autorizacao(diretorio: Path) -> Path:
+    rejeicao = json.dumps(
+        {
+            "idDps": ID_DPS,
+            "erros": [{"codigo": "E0001", "descricao": "DPS invalida"}],
+        }
+    )
+    autorizada = json.dumps(
+        {
+            "idDps": ID_DPS,
+            "chaveAcesso": CHAVE_NFSE,
+            "nfseXmlGZipB64": gzip_b64(nfse_xml()),
+            "dataHoraProcessamento": "2026-11-09T10:00:00-03:00",
+            "alertas": [],
+        }
+    )
+    caminho = diretorio / "replay-pedido-rejeicao.json"
+    caminho.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {"url_contem": "/nfse", "status": 400, "corpo": rejeicao},
+                    {"url_contem": "/nfse", "status": 201, "corpo": autorizada},
+                ]
+            }
+        )
+    )
+    return caminho
+
+
+def test_pedido_preparar_emitir_campos_e_xml_equivalente(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_nfse(tmp_path)),
+        relogio=INSTANTE_FIXO,
+    )
+    preparada = emissor.preparar_pedido(PEDIDO_EQUIVALENCIA)
+    assert preparada == {
+        "operacao": 1,
+        "estado": "preparada",
+        "nova": True,
+        "chave": ID_DPS,
+        "numero_dps": 1,
+        "id_venda": "venda-equivalencia",
+    }
+    operacoes = operacoes_no_journal(tmp_path)
+    assert len(operacoes) == 1
+    assert operacoes[0]["xml_preparado"] == XML_PEDIDO_EQUIVALENCIA
+
+    emitida = emissor.emitir_pedido(PEDIDO_EQUIVALENCIA)
+    assert emitida["operacao"] == preparada["operacao"]
+    assert emitida["estado"] == "autorizada"
+    assert emitida["chave"] == CHAVE_NFSE
+    assert emitida["numero_dps"] == 1
+    assert emitida["id_venda"] == "venda-equivalencia"
+    assert emitida["xml_nfse"]
+    assert operacoes_no_journal(tmp_path)[0]["xml_preparado"] == XML_PEDIDO_EQUIVALENCIA
+
+
+def test_pedido_recusa_campo_desconhecido_float_e_bool(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_nfse(tmp_path)),
+        relogio=INSTANTE_FIXO,
+    )
+    with pytest.raises(carimbar.ErroValidacao):
+        emissor.preparar_pedido({**PEDIDO_EQUIVALENCIA, "campo_desconhecido": "x"})
+    with pytest.raises(carimbar.ErroValidacao):
+        emissor.preparar_pedido({**PEDIDO_EQUIVALENCIA, "valor": 10.0})
+    with pytest.raises(carimbar.ErroValidacao):
+        emissor.emitir_pedido({**PEDIDO_EQUIVALENCIA, "serie": True})
+    assert operacoes_no_journal(tmp_path) == []
+
+
+def test_pedido_idempotencia_e_conflito_sem_nova_operacao(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_nfse(tmp_path)),
+        relogio=INSTANTE_FIXO,
+    )
+    primeira = emissor.emitir_pedido(PEDIDO_EQUIVALENCIA)
+    segunda = emissor.emitir_pedido(PEDIDO_EQUIVALENCIA)
+    assert segunda["operacao"] == primeira["operacao"]
+    assert segunda["numero_dps"] == 1
+    assert segunda["id_venda"] == "venda-equivalencia"
+    assert segunda["estado"] == "autorizada"
+
+    with pytest.raises(carimbar.ErroConflito):
+        emissor.emitir_pedido({**PEDIDO_EQUIVALENCIA, "valor": "99.00"})
+
+    operacoes = operacoes_no_journal(tmp_path)
+    assert len(operacoes) == 1
+    assert operacoes[0]["estado"] == "autorizada"
+    assert operacoes[0]["id_venda"] == "venda-equivalencia"
+
+
+def test_pedido_apos_rejeicao_cria_nova_operacao_com_numero_novo(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_rejeicao_e_autorizacao(tmp_path)),
+        relogio=INSTANTE_FIXO,
+    )
+    with pytest.raises(carimbar.ErroFiscal):
+        emissor.emitir_pedido(PEDIDO_EQUIVALENCIA)
+    operacoes = operacoes_no_journal(tmp_path)
+    assert len(operacoes) == 1
+    assert operacoes[0]["estado"] == "rejeitada"
+    assert "<nDPS>1</nDPS>" in operacoes[0]["xml_preparado"]
+
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_nfse(tmp_path)),
+        relogio=INSTANTE_FIXO,
+    )
+    segunda = emissor.emitir_pedido(PEDIDO_EQUIVALENCIA)
+    assert segunda["estado"] == "autorizada"
+    assert segunda["operacao"] != operacoes[0]["id"]
+    assert segunda["numero_dps"] == 2
+    assert segunda["id_venda"] == "venda-equivalencia"
+
+    operacoes = operacoes_no_journal(tmp_path)
+    assert len(operacoes) == 2
+    assert [operacao["estado"] for operacao in operacoes] == ["rejeitada", "autorizada"]
+    assert "<nDPS>2</nDPS>" in operacoes[1]["xml_preparado"]
