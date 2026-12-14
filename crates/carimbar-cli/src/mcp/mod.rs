@@ -11,14 +11,14 @@
 use base64::Engine;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
+use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, Opcoes};
 use carimbar::nfse::{
-    Aliquota, ChaveNfse, ConsultaAliquotas, DataHoraFiscal, EventoCancelamento, Executor,
-    InscricaoFederal, MotivoCancelamento, ParametrosConvenio,
+    Aliquota, ChaveNfse, ConsultaAliquotas, EventoCancelamento, InscricaoFederal,
+    MotivoCancelamento, ParametrosConvenio,
 };
-use carimbar::transport::{ClienteMtls, ErroEnvio, ErroTransporte, Opcoes, Requisicao, Resposta};
 use carimbar::types::{ChaveAcesso, Cnpj, TpAmb};
-use carimbar::vault::{ChaveMestra, Cofre};
-use carimbar::{Emissor, ErroEmissor, Journal, KillSwitch, KillSwitchAmbiente, ResultadoNfse};
+use carimbar::vault::SystemChaveiro;
+use carimbar::{Emissor, ErroEmissor, KillSwitch, KillSwitchAmbiente, ResultadoNfse};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{ServerCapabilities, ServerConfig};
@@ -26,7 +26,7 @@ use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,8 @@ pub struct Config {
     pub cofre: PathBuf,
     /// Caminho do journal.
     pub journal: PathBuf,
-    /// KEK local.
-    pub kek: [u8; 32],
+    /// KEK explícita, quando injetada por testes.
+    pub kek: Option<[u8; 32]>,
     /// Diretório de raízes DER.
     pub raizes: Option<PathBuf>,
     /// Identificador do certificado que governa mTLS e assinatura
@@ -56,7 +56,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("cofre", &self.cofre)
             .field("journal", &self.journal)
-            .field("kek", &"<oculta>")
+            .field("kek", &self.kek.as_ref().map(|_| "<oculta>"))
             .field("raizes", &self.raizes)
             .field("certificado", &self.certificado)
             .field("replay", &self.replay)
@@ -68,16 +68,28 @@ impl std::fmt::Debug for Config {
 impl Config {
     /// Lê a configuração das variáveis de ambiente.
     pub fn de_ambiente() -> Result<Self, String> {
-        let cofre = std::env::var("CARIMBAR_COFRE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("carimbar-cofre.db"));
-        let journal = std::env::var("CARIMBAR_JOURNAL")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("carimbar-journal.db"));
-        let kek = ler_kek()?;
-        let raizes = std::env::var("CARIMBAR_RAIZES").ok().map(PathBuf::from);
+        let bootstrap = Bootstrap::novo(
+            Opcoes::default(),
+            AmbienteVars::do_processo(),
+            &SystemChaveiro,
+        );
+        let cofre = bootstrap
+            .resolver_cofre()
+            .map_err(|erro| erro.to_string())?;
+        let journal = bootstrap
+            .resolver_journal()
+            .map_err(|erro| erro.to_string())?;
+        let raizes = bootstrap
+            .resolver_raizes()
+            .map_err(|erro| erro.to_string())?;
         let certificado = std::env::var("CARIMBAR_CERTIFICADO").ok();
-        let replay = std::env::var("CARIMBAR_REPLAY").ok().map(PathBuf::from);
+        let replay = std::env::var("CARIMBAR_REPLAY")
+            .ok()
+            .filter(|caminho| !caminho.is_empty())
+            .map(PathBuf::from);
+        if replay.is_some() && !cfg!(debug_assertions) {
+            return Err("replay disponível apenas em build de depuração".to_owned());
+        }
         let ttl = std::env::var("CARIMBAR_MCP_TTL_SEGUNDOS")
             .ok()
             .and_then(|valor| valor.parse::<u64>().ok())
@@ -85,7 +97,7 @@ impl Config {
         Ok(Self {
             cofre,
             journal,
-            kek,
+            kek: None,
             raizes,
             certificado,
             replay,
@@ -93,23 +105,21 @@ impl Config {
             kill_switch: Arc::new(KillSwitchAmbiente),
         })
     }
-}
 
-fn ler_kek() -> Result<[u8; 32], String> {
-    let texto = std::env::var("CARIMBAR_KEK")
-        .map_err(|_| "defina CARIMBAR_KEK com 64 caracteres hexadecimais".to_owned())?;
-    let texto = texto.strip_prefix("0x").unwrap_or(&texto);
-    if texto.len() != 64 {
-        return Err("CARIMBAR_KEK deve ter 64 caracteres hexadecimais".to_owned());
+    fn opcoes(&self) -> Opcoes {
+        let mut opcoes = Opcoes {
+            cofre: Some(self.cofre.clone()),
+            journal: Some(self.journal.clone()),
+            raizes: self.raizes.clone(),
+            certificado: self.certificado.clone(),
+            replay: self.replay.clone(),
+            ..Opcoes::default()
+        };
+        if let Some(kek) = self.kek {
+            opcoes = opcoes.com_kek(kek);
+        }
+        opcoes
     }
-    let mut chave = [0_u8; 32];
-    for (indice, par) in texto.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let par =
-            std::str::from_utf8(par).map_err(|_| "CARIMBAR_KEK não é hexadecimal".to_owned())?;
-        chave[indice] =
-            u8::from_str_radix(par, 16).map_err(|_| "CARIMBAR_KEK não é hexadecimal".to_owned())?;
-    }
-    Ok(chave)
 }
 
 /// Payload exato vinculado a um token.
@@ -244,8 +254,13 @@ impl ServidorCarimbar {
         empresa: Cnpj,
         f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
     ) -> Result<T, String> {
-        let cofre = abrir_cofre(&self.config.cofre, self.config.kek)?;
-        let journal = Journal::abrir(&self.config.journal).map_err(|erro| erro.to_string())?;
+        let bootstrap = Bootstrap::novo(
+            self.config.opcoes(),
+            AmbienteVars::do_processo(),
+            &SystemChaveiro,
+        );
+        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
+        let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
         let certificado = Emissor::resolver_certificado(
             &cofre,
             &journal,
@@ -253,7 +268,9 @@ impl ServidorCarimbar {
             self.config.certificado.as_deref(),
         )
         .map_err(|erro| erro.to_string())?;
-        let executor = self.criar_executor(&cofre, &empresa, &certificado)?;
+        let executor = bootstrap
+            .criar_executor(&cofre, &empresa, &certificado)
+            .map_err(|erro| erro.to_string())?;
         let mut emissor = Emissor::com_kill_switch(
             cofre,
             journal,
@@ -265,55 +282,6 @@ impl ServidorCarimbar {
         emissor.selecionar_certificado(certificado);
         f(&mut emissor).map_err(|erro| erro.to_string())
     }
-
-    fn criar_executor(
-        &self,
-        cofre: &Cofre,
-        empresa: &Cnpj,
-        certificado_id: &str,
-    ) -> Result<Box<dyn Executor>, String> {
-        if let Some(caminho) = &self.config.replay {
-            let executor = ExecutorReplay::de_arquivo(caminho)?;
-            return Ok(Box::new(executor));
-        }
-        let certificado = cofre
-            .certificado(empresa, certificado_id)
-            .map_err(|erro| erro.to_string())?;
-        let raizes = ler_raizes(self.config.raizes.as_deref())?;
-        let cliente = ClienteMtls::com_a1(&certificado, &raizes, Opcoes::default())
-            .map_err(|erro| erro.to_string())?;
-        Ok(Box::new(cliente))
-    }
-}
-
-fn abrir_cofre(caminho: &Path, kek: [u8; 32]) -> Result<Cofre, String> {
-    if caminho.exists() {
-        Cofre::abrir(caminho, Box::new(ChaveMestra::de_bytes(kek))).map_err(|erro| erro.to_string())
-    } else {
-        Cofre::criar(caminho, Box::new(ChaveMestra::de_bytes(kek))).map_err(|erro| erro.to_string())
-    }
-}
-
-fn ler_raizes(diretorio: Option<&Path>) -> Result<Vec<Vec<u8>>, String> {
-    let diretorio = diretorio
-        .ok_or_else(|| "defina CARIMBAR_RAIZES com um diretório de raízes DER".to_owned())?;
-    let mut raizes = Vec::new();
-    for entrada in std::fs::read_dir(diretorio).map_err(|erro| erro.to_string())? {
-        let entrada = entrada.map_err(|erro| erro.to_string())?;
-        let caminho = entrada.path();
-        let extensao = caminho
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(extensao.as_str(), "der" | "cer" | "crt") {
-            raizes.push(std::fs::read(&caminho).map_err(|erro| erro.to_string())?);
-        }
-    }
-    if raizes.is_empty() {
-        return Err(format!("nenhuma raiz DER em {}", diretorio.display()));
-    }
-    Ok(raizes)
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -499,7 +467,8 @@ impl ServidorCarimbar {
                 chave: ChaveNfse::parse(&req.chave, ambiente).map_err(ErroEmissor::Nfse)?,
                 autor: InscricaoFederal::parse(empresa.as_str()).map_err(ErroEmissor::Nfse)?,
                 ver_aplic: versao_aplic(),
-                dh_evento: DataHoraFiscal::parse(&agora_fiscal()).map_err(ErroEmissor::Nfse)?,
+                dh_evento: bootstrap::agora_fiscal()
+                    .map_err(|erro| ErroEmissor::Journal(erro.to_string()))?,
                 motivo,
                 descricao,
             };
@@ -907,87 +876,14 @@ fn versao_aplic() -> String {
         .unwrap_or_else(|_| format!("carimbar-mcp-{}", env!("CARGO_PKG_VERSION")))
 }
 
-fn agora_fiscal() -> String {
-    let formato =
-        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]+00:00");
-    time::OffsetDateTime::now_utc()
-        .format(&formato)
-        .unwrap_or_else(|_| "2026-01-01T00:00:00+00:00".to_owned())
-}
-
-/// Executor de replay para testes de protocolo.
-#[derive(Debug)]
-struct ExecutorReplay {
-    respostas: Mutex<Vec<(Option<String>, u16, String)>>,
-}
-
-impl ExecutorReplay {
-    fn de_arquivo(caminho: &Path) -> Result<Self, String> {
-        if !cfg!(debug_assertions) {
-            return Err("replay disponível apenas em build de depuração".to_owned());
-        }
-        let texto = std::fs::read_to_string(caminho).map_err(|erro| erro.to_string())?;
-        let valor: Value = serde_json::from_str(&texto).map_err(|erro| erro.to_string())?;
-        let lista = valor
-            .get("respostas")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "replay: respostas ausente".to_owned())?;
-        let mut respostas = Vec::new();
-        for item in lista {
-            let objeto = item
-                .as_object()
-                .ok_or_else(|| "replay: resposta inválida".to_owned())?;
-            let status = objeto
-                .get("status")
-                .and_then(Value::as_u64)
-                .and_then(|valor| u16::try_from(valor).ok())
-                .ok_or_else(|| "replay: status inválido".to_owned())?;
-            let corpo = objeto
-                .get("corpo")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "replay: corpo ausente".to_owned())?;
-            respostas.push((
-                objeto
-                    .get("url_contem")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                status,
-                corpo.to_owned(),
-            ));
-        }
-        Ok(Self {
-            respostas: Mutex::new(respostas),
-        })
-    }
-}
-
-impl Executor for ExecutorReplay {
-    fn executar(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
-        let mut respostas = self.respostas.lock().expect("replay");
-        let indice = respostas.iter().position(|(filtro, _, _)| {
-            filtro
-                .as_deref()
-                .is_none_or(|trecho| requisicao.url.contains(trecho))
-        });
-        let Some(indice) = indice else {
-            return Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Configuracao(
-                format!("replay sem resposta para {}", requisicao.url),
-            )));
-        };
-        let (_, status, corpo) = respostas.remove(indice);
-        Ok(Resposta {
-            status,
-            cabecalhos: vec![("content-type".to_owned(), "application/json".to_owned())],
-            corpo: corpo.into_bytes(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carimbar::Journal;
     use carimbar::KillSwitchFixo;
     use carimbar::nfse::comprimir_b64;
+    use carimbar::vault::{ChaveMestra, Cofre};
+    use std::path::Path;
     use std::process::{Command, Stdio};
 
     pub(super) const CNPJ: &str = "00000001000136";
@@ -1119,7 +1015,7 @@ mod tests {
         let config = Config {
             cofre: cofre_path,
             journal: journal_path,
-            kek: KEK,
+            kek: Some(KEK),
             raizes: None,
             certificado: None,
             replay: Some(replay_path),

@@ -5,19 +5,18 @@
 
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
+use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
 use carimbar::nfe::ErroNfe as ErroNfeModelo;
 use carimbar::nfse::{ChaveNfse, ErroNfse, EventoCancelamento, Executor, MotivoCancelamento};
-use carimbar::transport::{ClienteMtls, ErroEnvio, ErroTransporte, Opcoes, Requisicao, Resposta};
+use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{ChaveAcesso, Cnpj, Dinheiro, TpAmb};
-use carimbar::vault::{ChaveMestra, Cofre};
+use carimbar::vault::{ChaveMestra, Cofre, SystemChaveiro};
 use carimbar::{Emissor, ErroEmissor, Journal, ResultadoNfse};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
-use serde_json::Value;
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 create_exception!(_carimbar, ErroCarimbar, PyException);
@@ -74,32 +73,35 @@ fn erro_nfe_py(erro: &ErroNfeModelo) -> PyErr {
 }
 
 fn kek(texto: &str) -> PyResult<[u8; 32]> {
-    let texto = texto.strip_prefix("0x").unwrap_or(texto);
-    if texto.len() != 64 {
-        return Err(ErroValidacao::new_err(
-            "KEK deve ter 64 caracteres hexadecimais",
-        ));
-    }
-    let mut chave = [0_u8; 32];
-    for (indice, par) in texto.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let par = std::str::from_utf8(par)
-            .map_err(|_| ErroValidacao::new_err("KEK não é hexadecimal"))?;
-        chave[indice] = u8::from_str_radix(par, 16)
-            .map_err(|_| ErroValidacao::new_err("KEK não é hexadecimal"))?;
-    }
-    Ok(chave)
+    bootstrap::kek_de_hex(texto)
+        .map(|chave| *chave)
+        .map_err(|erro| ErroValidacao::new_err(erro.to_string()))
 }
 
 fn cnpj(texto: &str) -> PyResult<Cnpj> {
     Cnpj::parse(texto).map_err(|erro| ErroValidacao::new_err(erro.to_string()))
 }
 
-fn abrir_cofre(caminho: &Path, chave: [u8; 32]) -> Result<Cofre, carimbar::vault::ErroCofre> {
-    if caminho.exists() {
-        Cofre::abrir(caminho, Box::new(ChaveMestra::de_bytes(chave)))
-    } else {
-        Cofre::criar(caminho, Box::new(ChaveMestra::de_bytes(chave)))
+fn erro_bootstrap_cofre(erro: ErroBootstrap) -> PyErr {
+    ErroCofre::new_err(erro.to_string())
+}
+
+fn erro_bootstrap_emissor(erro: ErroBootstrap) -> ErroEmissor {
+    match erro {
+        ErroBootstrap::Cofre(erro) => ErroEmissor::Cofre(erro),
+        outro => ErroEmissor::Journal(outro.to_string()),
     }
+}
+
+fn opcoes_cofre(caminho: &str, chave: Option<[u8; 32]>) -> Opcoes {
+    let mut opcoes = Opcoes {
+        cofre: Some(PathBuf::from(caminho)),
+        ..Opcoes::default()
+    };
+    if let Some(chave) = chave {
+        opcoes = opcoes.com_kek(chave);
+    }
+    opcoes
 }
 
 fn meta_dict(py: Python<'_>, meta: &carimbar::vault::MetadadosCertificado) -> PyResult<Py<PyDict>> {
@@ -121,9 +123,12 @@ struct CofrePy {
 #[pymethods]
 impl CofrePy {
     #[new]
-    fn new(caminho: &str, kek_hex: &str) -> PyResult<Self> {
-        let cofre = abrir_cofre(Path::new(caminho), kek(kek_hex)?)
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+    #[pyo3(signature = (caminho, kek_hex=None))]
+    fn new(caminho: &str, kek_hex: Option<&str>) -> PyResult<Self> {
+        let chave = kek_hex.map(kek).transpose()?;
+        let opcoes = opcoes_cofre(caminho, chave);
+        let bootstrap = Bootstrap::novo(opcoes, AmbienteVars::do_processo(), &SystemChaveiro);
+        let cofre = bootstrap.abrir_cofre().map_err(erro_bootstrap_cofre)?;
         Ok(Self {
             cofre: Mutex::new(cofre),
         })
@@ -198,76 +203,73 @@ struct ConfigPy {
     cofre: PathBuf,
     journal: PathBuf,
     empresa: Cnpj,
-    kek: [u8; 32],
+    kek: Option<[u8; 32]>,
     certificado: Option<String>,
     raizes: Option<PathBuf>,
     replay: Option<PathBuf>,
 }
 
-fn criar_executor(
-    config: &ConfigPy,
-    cofre: &Cofre,
-    certificado_id: &str,
-) -> Result<Box<dyn Executor>, ErroEmissor> {
-    if let Some(caminho) = &config.replay {
-        let executor = ReplayExecutor::de_arquivo(caminho).map_err(ErroEmissor::Journal)?;
-        return Ok(Box::new(executor));
+impl ConfigPy {
+    fn opcoes(&self) -> Opcoes {
+        let mut opcoes = Opcoes {
+            cofre: Some(self.cofre.clone()),
+            journal: Some(self.journal.clone()),
+            raizes: self.raizes.clone(),
+            certificado: self.certificado.clone(),
+            replay: self.replay.clone(),
+            ..Opcoes::default()
+        };
+        if let Some(kek) = self.kek {
+            opcoes = opcoes.com_kek(kek);
+        }
+        opcoes
     }
-    let certificado = cofre
-        .certificado(&config.empresa, certificado_id)
-        .map_err(ErroEmissor::Cofre)?;
-    let raizes = ler_raizes(config.raizes.as_deref())?;
-    let cliente = ClienteMtls::com_a1(&certificado, &raizes, Opcoes::default())
-        .map_err(|erro| ErroEmissor::Nfse(ErroNfse::AntesDoEnvio(erro)))?;
-    Ok(Box::new(cliente))
 }
 
-fn ler_raizes(diretorio: Option<&Path>) -> Result<Vec<Vec<u8>>, ErroEmissor> {
-    let diretorio = diretorio.ok_or_else(|| {
-        ErroEmissor::Journal("defina raizes com um diretório de raízes DER".to_owned())
-    })?;
-    let mut raizes = Vec::new();
-    for entrada in
-        std::fs::read_dir(diretorio).map_err(|erro| ErroEmissor::Journal(erro.to_string()))?
-    {
-        let entrada = entrada.map_err(|erro| ErroEmissor::Journal(erro.to_string()))?;
-        let caminho = entrada.path();
-        let extensao = caminho
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(extensao.as_str(), "der" | "cer" | "crt") {
-            raizes.push(
-                std::fs::read(&caminho).map_err(|erro| ErroEmissor::Journal(erro.to_string()))?,
-            );
-        }
-    }
-    if raizes.is_empty() {
-        return Err(ErroEmissor::Journal(format!(
-            "nenhuma raiz DER em {}",
-            diretorio.display()
-        )));
-    }
-    Ok(raizes)
+fn abrir_cofre_config(config: &ConfigPy) -> Result<Cofre, ErroEmissor> {
+    let bootstrap = Bootstrap::novo(
+        config.opcoes(),
+        AmbienteVars::do_processo(),
+        &SystemChaveiro,
+    );
+    bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)
 }
 
 fn executar_com_config<T>(
     config: &ConfigPy,
     f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
 ) -> Result<T, ErroEmissor> {
-    let cofre = abrir_cofre(&config.cofre, config.kek).map_err(ErroEmissor::Cofre)?;
-    let journal = Journal::abrir(&config.journal)?;
+    let bootstrap = Bootstrap::novo(
+        config.opcoes(),
+        AmbienteVars::do_processo(),
+        &SystemChaveiro,
+    );
+    let cofre = bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)?;
+    let journal = bootstrap.abrir_journal().map_err(erro_bootstrap_emissor)?;
     let certificado = Emissor::resolver_certificado(
         &cofre,
         &journal,
         &config.empresa,
         config.certificado.as_deref(),
     )?;
-    let executor = criar_executor(config, &cofre, &certificado)?;
+    let executor = bootstrap
+        .criar_executor(&cofre, &config.empresa, &certificado)
+        .map_err(erro_bootstrap_emissor)?;
     let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
     f(&mut emissor)
+}
+
+fn validar_config(config: &ConfigPy) -> PyResult<()> {
+    let bootstrap = Bootstrap::novo(
+        config.opcoes(),
+        AmbienteVars::do_processo(),
+        &SystemChaveiro,
+    );
+    bootstrap
+        .abrir_cofre()
+        .map(|_| ())
+        .map_err(erro_bootstrap_cofre)
 }
 
 /// Emissor síncrono.
@@ -279,26 +281,26 @@ struct EmissorPy {
 #[pymethods]
 impl EmissorPy {
     #[new]
-    #[pyo3(signature = (cofre, journal, empresa, kek_hex, certificado=None, raizes=None))]
+    #[pyo3(signature = (cofre, journal, empresa, kek_hex=None, certificado=None, raizes=None))]
     fn new(
         cofre: &str,
         journal: &str,
         empresa: &str,
-        kek_hex: &str,
+        kek_hex: Option<&str>,
         certificado: Option<String>,
         raizes: Option<String>,
     ) -> PyResult<Self> {
-        Ok(Self {
-            config: ConfigPy {
-                cofre: PathBuf::from(cofre),
-                journal: PathBuf::from(journal),
-                empresa: cnpj(empresa)?,
-                kek: kek(kek_hex)?,
-                certificado,
-                raizes: raizes.map(PathBuf::from),
-                replay: None,
-            },
-        })
+        let config = ConfigPy {
+            cofre: PathBuf::from(cofre),
+            journal: PathBuf::from(journal),
+            empresa: cnpj(empresa)?,
+            kek: kek_hex.map(kek).transpose()?,
+            certificado,
+            raizes: raizes.map(PathBuf::from),
+            replay: None,
+        };
+        validar_config(&config)?;
+        Ok(Self { config })
     }
 
     /// Cria o emissor com um arquivo de respostas simuladas (somente testes).
@@ -308,20 +310,20 @@ impl EmissorPy {
         cofre: &str,
         journal: &str,
         empresa: &str,
-        kek_hex: &str,
+        kek_hex: Option<&str>,
         replay: &str,
     ) -> PyResult<Self> {
-        Ok(Self {
-            config: ConfigPy {
-                cofre: PathBuf::from(cofre),
-                journal: PathBuf::from(journal),
-                empresa: cnpj(empresa)?,
-                kek: kek(kek_hex)?,
-                certificado: None,
-                raizes: None,
-                replay: Some(PathBuf::from(replay)),
-            },
-        })
+        let config = ConfigPy {
+            cofre: PathBuf::from(cofre),
+            journal: PathBuf::from(journal),
+            empresa: cnpj(empresa)?,
+            kek: kek_hex.map(kek).transpose()?,
+            certificado: None,
+            raizes: None,
+            replay: Some(PathBuf::from(replay)),
+        };
+        validar_config(&config)?;
+        Ok(Self { config })
     }
 
     fn ambiente(&self, py: Python<'_>) -> PyResult<String> {
@@ -345,7 +347,7 @@ impl EmissorPy {
         let certificado = certificado.to_owned();
         let confirmar = cnpj(confirmar)?;
         py.detach(move || {
-            let cofre = abrir_cofre(&config.cofre, config.kek).map_err(ErroEmissor::Cofre)?;
+            let cofre = abrir_cofre_config(&config)?;
             let journal = Journal::abrir(&config.journal)?;
             let executor = NoopExecutor;
             let mut emissor = Emissor::novo(cofre, journal, config.empresa, &executor)?;
@@ -360,7 +362,7 @@ impl EmissorPy {
     fn rebaixar_homologacao(&self, py: Python<'_>) -> PyResult<()> {
         let config = self.config.clone();
         py.detach(move || {
-            let cofre = abrir_cofre(&config.cofre, config.kek).map_err(ErroEmissor::Cofre)?;
+            let cofre = abrir_cofre_config(&config)?;
             let journal = Journal::abrir(&config.journal)?;
             let executor = NoopExecutor;
             let mut emissor = Emissor::novo(cofre, journal, config.empresa, &executor)?;
@@ -469,8 +471,7 @@ impl EmissorPy {
                         autor: carimbar::nfse::InscricaoFederal::parse(config.empresa.as_str())
                             .map_err(ErroEmissor::Nfse)?,
                         ver_aplic: format!("carimbar-py-{}", env!("CARGO_PKG_VERSION")),
-                        dh_evento: carimbar::nfse::DataHoraFiscal::parse(&agora())
-                            .map_err(ErroEmissor::Nfse)?,
+                        dh_evento: bootstrap::agora_fiscal().map_err(erro_bootstrap_emissor)?,
                         motivo,
                         descricao,
                     };
@@ -747,14 +748,6 @@ fn motivo_cancelamento(codigo: u8) -> PyResult<MotivoCancelamento> {
     }
 }
 
-fn agora() -> String {
-    let formato =
-        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]+00:00");
-    time::OffsetDateTime::now_utc()
-        .format(&formato)
-        .unwrap_or_else(|_| "2026-01-01T00:00:00+00:00".to_owned())
-}
-
 /// Dinheiro em texto, sem `float`.
 #[pyclass(name = "Dinheiro")]
 struct DinheiroPy {
@@ -798,69 +791,6 @@ impl Executor for NoopExecutor {
     }
 }
 
-struct ReplayExecutor {
-    respostas: Mutex<VecDeque<(Option<String>, u16, String)>>,
-}
-
-impl ReplayExecutor {
-    fn de_arquivo(caminho: &Path) -> Result<Self, String> {
-        let texto = std::fs::read_to_string(caminho).map_err(|erro| erro.to_string())?;
-        let valor: Value = serde_json::from_str(&texto).map_err(|erro| erro.to_string())?;
-        let lista = valor
-            .get("respostas")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "replay: respostas ausente".to_owned())?;
-        let mut respostas = VecDeque::new();
-        for item in lista {
-            let objeto = item
-                .as_object()
-                .ok_or_else(|| "replay: resposta inválida".to_owned())?;
-            let status = objeto
-                .get("status")
-                .and_then(Value::as_u64)
-                .and_then(|valor| u16::try_from(valor).ok())
-                .ok_or_else(|| "replay: status inválido".to_owned())?;
-            let corpo = objeto
-                .get("corpo")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "replay: corpo ausente".to_owned())?;
-            respostas.push_back((
-                objeto
-                    .get("url_contem")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                status,
-                corpo.to_owned(),
-            ));
-        }
-        Ok(Self {
-            respostas: Mutex::new(respostas),
-        })
-    }
-}
-
-impl Executor for ReplayExecutor {
-    fn executar(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
-        let mut respostas = self.respostas.lock().expect("replay");
-        let indice = respostas.iter().position(|(filtro, _, _)| {
-            filtro
-                .as_deref()
-                .is_none_or(|trecho| requisicao.url.contains(trecho))
-        });
-        let Some(indice) = indice else {
-            return Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Configuracao(
-                format!("replay sem resposta para {}", requisicao.url),
-            )));
-        };
-        let (_, status, corpo) = respostas.remove(indice).expect("resposta");
-        Ok(Resposta {
-            status,
-            cabecalhos: vec![("content-type".to_owned(), "application/json".to_owned())],
-            corpo: corpo.into_bytes(),
-        })
-    }
-}
-
 /// Retorna `True` se o CNPJ tem DV válido.
 #[pyfunction]
 fn validar_cnpj(cnpj: &str) -> bool {
@@ -873,11 +803,28 @@ fn validar_chave_acesso(chave: &str) -> bool {
     ChaveAcesso::parse(chave).is_ok()
 }
 
+/// Inicializa diretório de dados, cofre e journal de forma idempotente.
+#[pyfunction]
+#[pyo3(signature = (cofre=None, journal=None))]
+fn inicializar(cofre: Option<&str>, journal: Option<&str>) -> PyResult<()> {
+    let opcoes = Opcoes {
+        cofre: cofre.map(PathBuf::from),
+        journal: journal.map(PathBuf::from),
+        ..Opcoes::default()
+    };
+    let bootstrap = Bootstrap::novo(opcoes, AmbienteVars::do_processo(), &SystemChaveiro);
+    bootstrap
+        .inicializar()
+        .map(|_| ())
+        .map_err(erro_bootstrap_cofre)
+}
+
 #[pymodule]
 fn _carimbar(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(validar_cnpj, m)?)?;
     m.add_function(wrap_pyfunction!(validar_chave_acesso, m)?)?;
+    m.add_function(wrap_pyfunction!(inicializar, m)?)?;
     m.add_class::<CofrePy>()?;
     m.add_class::<EmissorPy>()?;
     m.add_class::<DinheiroPy>()?;

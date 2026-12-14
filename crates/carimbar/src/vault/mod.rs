@@ -40,14 +40,16 @@
 //! - A cadeia de auditoria detecta alteração e remoção intermediária, mas não
 //!   prova nada contra quem reescreve o arquivo inteiro; ancore o último hash
 //!   fora do cofre para garantia mais forte.
-//! - Não há integração com keyring do sistema nem provedores de KMS prontos; a
-//!   interface [`ProvedorKek`] está definida para incremento posterior.
+//! - O chaveiro do sistema fica atrás da trait [`Chaveiro`], com implementação
+//!   via `keyring` e uma versão em memória para testes; provedores de KMS ainda
+//!   dependem de implementar [`ProvedorKek`].
 //! - O SQLite é local e serializa escritas; o cofre não substitui backup nem
 //!   replicação.
 
 #![deny(missing_docs)]
 
 mod auditoria;
+mod chaveiro;
 mod cofre;
 mod crypto;
 mod erro;
@@ -55,6 +57,7 @@ mod kdf;
 mod modelo;
 
 pub use auditoria::{EventoAuditoria, RegistroAuditoria};
+pub use chaveiro::{Chaveiro, ChaveiroMemoria, SERVICO_CHAVEIRO, SystemChaveiro};
 pub use cofre::{Cofre, FORMATO};
 pub use crypto::{ChaveMestra, ProvedorKek, TAMANHO_CHAVE};
 pub use erro::ErroCofre;

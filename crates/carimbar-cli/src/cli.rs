@@ -1,24 +1,23 @@
 //! Implementação dos comandos da CLI.
 
-use crate::replay::ReplayExecutor;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
+use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap};
 use carimbar::nfse::{
-    ChaveNfse, DataHoraFiscal, ErroNfse, EventoCancelamento, Executor, InscricaoFederal,
-    MotivoCancelamento,
+    ChaveNfse, ErroNfse, EventoCancelamento, Executor, InscricaoFederal, MotivoCancelamento,
 };
-use carimbar::transport::{ClienteMtls, ErroEnvio, ErroTransporte, Opcoes, Requisicao, Resposta};
+use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 #[cfg(feature = "nfe-sha1")]
 use carimbar::types::ChaveAcesso;
 use carimbar::types::{Cnpj, ConfirmacaoProducao};
-use carimbar::vault::{ChaveMestra, Cofre};
-use carimbar::{Emissor, ErroEmissor, Journal, ResultadoNfse};
+use carimbar::vault::{Chaveiro, Cofre, SystemChaveiro};
+use carimbar::{Emissor, ErroEmissor, ResultadoNfse};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::PathBuf;
 
 const CODIGO_OPERACIONAL: u8 = 1;
 const CODIGO_USO: u8 = 2;
@@ -119,6 +118,12 @@ impl From<carimbar::vault::ErroCofre> for ErroCli {
     }
 }
 
+impl From<ErroBootstrap> for ErroCli {
+    fn from(erro: ErroBootstrap) -> Self {
+        Self::operacional(erro.to_string())
+    }
+}
+
 impl From<carimbar::transport::ErroTransporte> for ErroCli {
     fn from(erro: carimbar::transport::ErroTransporte) -> Self {
         Self::operacional(erro.to_string())
@@ -133,21 +138,11 @@ impl From<carimbar::transport::ErroTransporte> for ErroCli {
 )]
 struct Cli {
     /// Caminho do cofre SQLite.
-    #[arg(
-        long,
-        global = true,
-        env = "CARIMBAR_COFRE",
-        default_value = "carimbar-cofre.db"
-    )]
-    cofre: PathBuf,
+    #[arg(long, global = true)]
+    cofre: Option<PathBuf>,
     /// Caminho do journal SQLite.
-    #[arg(
-        long,
-        global = true,
-        env = "CARIMBAR_JOURNAL",
-        default_value = "carimbar-journal.db"
-    )]
-    journal: PathBuf,
+    #[arg(long, global = true)]
+    journal: Option<PathBuf>,
     /// CNPJ da empresa.
     #[arg(long, global = true)]
     empresa: Option<Cnpj>,
@@ -155,7 +150,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     /// Diretório com raízes de confiança em DER.
-    #[arg(long, global = true, env = "CARIMBAR_RAIZES")]
+    #[arg(long, global = true)]
     raizes: Option<PathBuf>,
     /// Identificador do certificado no cofre.
     #[arg(long, global = true, env = "CARIMBAR_CERTIFICADO")]
@@ -169,8 +164,8 @@ struct Cli {
 
 #[derive(Debug, Clone)]
 struct Config {
-    cofre: PathBuf,
-    journal: PathBuf,
+    cofre: Option<PathBuf>,
+    journal: Option<PathBuf>,
     json: bool,
     raizes: Option<PathBuf>,
     certificado: Option<String>,
@@ -188,10 +183,23 @@ impl Config {
             replay: cli.replay.clone(),
         }
     }
+
+    fn opcoes(&self) -> bootstrap::Opcoes {
+        bootstrap::Opcoes {
+            cofre: self.cofre.clone(),
+            journal: self.journal.clone(),
+            kek: None,
+            raizes: self.raizes.clone(),
+            certificado: self.certificado.clone(),
+            replay: self.replay.clone(),
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
 enum Comando {
+    /// Inicializa o diretório de dados, o cofre e o journal.
+    Init,
     /// Administração de empresas e certificados.
     Empresa {
         #[command(subcommand)]
@@ -372,19 +380,64 @@ impl Executor for ExecutorIndisponivel {
 /// Executa a CLI.
 pub fn executar() -> Result<(), ErroCli> {
     let cli = Cli::parse();
+    executar_cli(cli, AmbienteVars::do_processo(), &SystemChaveiro)
+}
+
+/// Executa a CLI com ambiente e chaveiro injetados, para testes determinísticos.
+pub fn executar_com_ambiente<I, T>(
+    args: I,
+    ambiente: AmbienteVars,
+    chaveiro: &dyn Chaveiro,
+) -> Result<(), ErroCli>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = Cli::try_parse_from(args).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+    executar_cli(cli, ambiente, chaveiro)
+}
+
+fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Result<(), ErroCli> {
     let config = Config::de_cli(&cli);
-    let empresa = cli
-        .empresa
-        .ok_or_else(|| ErroCli::uso("--empresa é obrigatório"))?;
-    let cofre = abrir_cofre(&config.cofre)?;
+    let bootstrap = Bootstrap::novo(config.opcoes(), ambiente, chaveiro);
+    let json = cli.json;
+    if matches!(&cli.comando, Comando::Init) {
+        let inicializacao = bootstrap.inicializar()?;
+        imprimir(
+            json,
+            &json!({
+                "cofre": inicializacao.cofre.display().to_string(),
+                "journal": inicializacao.journal.display().to_string(),
+                "criado": inicializacao.criado,
+            }),
+            &format!(
+                "carimbar inicializado: cofre {} e journal {}",
+                inicializacao.cofre.display(),
+                inicializacao.journal.display()
+            ),
+        );
+        return Ok(());
+    }
+    let empresa = cli.empresa.ok_or_else(|| {
+        ErroCli::uso(
+            "--empresa é obrigatório; se o ambiente ainda não foi inicializado, rode carimbar init",
+        )
+    })?;
+    if config.replay.is_some() && !cfg!(debug_assertions) {
+        return Err(ErroCli::operacional(
+            "replay disponível apenas em build de depuração",
+        ));
+    }
+    let cofre = bootstrap.abrir_cofre()?;
 
     match cli.comando {
-        Comando::Empresa { acao } => executar_empresa(&config, cofre, empresa, acao),
-        comando => executar_fiscal(&config, cofre, empresa, comando),
+        Comando::Empresa { acao } => executar_empresa(&bootstrap, &config, cofre, empresa, acao),
+        comando => executar_fiscal(&bootstrap, &config, cofre, empresa, comando),
     }
 }
 
 fn executar_empresa(
+    bootstrap: &Bootstrap<'_>,
     cli: &Config,
     mut cofre: Cofre,
     empresa: Cnpj,
@@ -437,7 +490,7 @@ fn executar_empresa(
             Ok(())
         }
         EmpresaAcao::Promover { id, confirmar } => {
-            let journal = Journal::abrir(&cli.journal)?;
+            let journal = bootstrap.abrir_journal()?;
             let executor = ExecutorIndisponivel;
             let mut emissor = Emissor::novo(cofre, journal, empresa, &executor)?;
             emissor.promover_producao(ConfirmacaoProducao::new(confirmar), &id)?;
@@ -449,7 +502,7 @@ fn executar_empresa(
             Ok(())
         }
         EmpresaAcao::Rebaixar => {
-            let journal = Journal::abrir(&cli.journal)?;
+            let journal = bootstrap.abrir_journal()?;
             let executor = ExecutorIndisponivel;
             let mut emissor = Emissor::novo(cofre, journal, empresa, &executor)?;
             emissor.rebaixar_homologacao()?;
@@ -464,16 +517,17 @@ fn executar_empresa(
 }
 
 fn executar_fiscal(
+    bootstrap: &Bootstrap<'_>,
     cli: &Config,
     cofre: Cofre,
     empresa: Cnpj,
     comando: Comando,
 ) -> Result<(), ErroCli> {
-    let journal = Journal::abrir(&cli.journal)?;
+    let journal = bootstrap.abrir_journal()?;
     let certificado =
         Emissor::resolver_certificado(&cofre, &journal, &empresa, cli.certificado.as_deref())
             .map_err(|erro| erro_do_certificado(erro, &empresa))?;
-    let executor = criar_executor(cli, &cofre, &empresa, &certificado)?;
+    let executor = bootstrap.criar_executor(&cofre, &empresa, &certificado)?;
     let mut emissor = Emissor::novo(cofre, journal, empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
     match comando {
@@ -656,8 +710,7 @@ fn executar_fiscal(
                 autor: InscricaoFederal::parse(empresa.as_str())
                     .map_err(|erro| ErroCli::operacional(erro.to_string()))?,
                 ver_aplic: versao_aplic(),
-                dh_evento: DataHoraFiscal::parse(&agora_fiscal()?)
-                    .map_err(|erro| ErroCli::operacional(erro.to_string()))?,
+                dh_evento: bootstrap.agora_fiscal()?,
                 motivo: motivo_cancelamento(motivo)?,
                 descricao,
             };
@@ -800,7 +853,9 @@ fn executar_fiscal(
                 Ok(())
             }
         },
-        Comando::Empresa { .. } => Err(ErroCli::operacional("comando administrativo inesperado")),
+        Comando::Empresa { .. } | Comando::Init => {
+            Err(ErroCli::operacional("comando administrativo inesperado"))
+        }
     }
 }
 
@@ -815,87 +870,6 @@ fn erro_do_certificado(erro: ErroEmissor, empresa: &Cnpj) -> ErroCli {
         }
         outro => ErroCli::from(outro),
     }
-}
-
-fn criar_executor(
-    cli: &Config,
-    cofre: &Cofre,
-    empresa: &Cnpj,
-    certificado_id: &str,
-) -> Result<Box<dyn Executor>, ErroCli> {
-    if let Some(caminho) = &cli.replay {
-        let executor = ReplayExecutor::de_arquivo(caminho).map_err(ErroCli::operacional)?;
-        return Ok(Box::new(executor));
-    }
-    let certificado = cofre.certificado(empresa, certificado_id)?;
-    let raizes = ler_raizes(cli.raizes.as_deref())?;
-    let cliente = ClienteMtls::com_a1(&certificado, &raizes, Opcoes::default())?;
-    Ok(Box::new(cliente))
-}
-
-fn abrir_cofre(caminho: &Path) -> Result<Cofre, ErroCli> {
-    let kek = ler_kek()?;
-    if caminho.exists() {
-        Ok(Cofre::abrir(caminho, Box::new(ChaveMestra::de_bytes(kek)))?)
-    } else {
-        Ok(Cofre::criar(caminho, Box::new(ChaveMestra::de_bytes(kek)))?)
-    }
-}
-
-fn ler_kek() -> Result<[u8; 32], ErroCli> {
-    let texto = std::env::var("CARIMBAR_KEK")
-        .map_err(|_| ErroCli::uso("defina CARIMBAR_KEK com 64 caracteres hexadecimais"))?;
-    let texto = texto.strip_prefix("0x").unwrap_or(&texto);
-    if texto.len() != 64 {
-        return Err(ErroCli::uso(
-            "CARIMBAR_KEK deve ter 64 caracteres hexadecimais",
-        ));
-    }
-    let mut chave = [0_u8; 32];
-    for (indice, par) in texto.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let par =
-            std::str::from_utf8(par).map_err(|_| ErroCli::uso("CARIMBAR_KEK não é hexadecimal"))?;
-        chave[indice] = u8::from_str_radix(par, 16)
-            .map_err(|_| ErroCli::uso("CARIMBAR_KEK não é hexadecimal"))?;
-    }
-    Ok(chave)
-}
-
-fn ler_raizes(diretorio: Option<&Path>) -> Result<Vec<Vec<u8>>, ErroCli> {
-    let diretorio = diretorio.ok_or_else(|| {
-        ErroCli::uso("defina CARIMBAR_RAIZES ou --raizes com um diretório de raízes DER")
-    })?;
-    let mut raizes = Vec::new();
-    let entradas = fs::read_dir(diretorio).map_err(|erro| {
-        ErroCli::uso(format!(
-            "não foi possível ler {}: {erro}",
-            diretorio.display()
-        ))
-    })?;
-    for entrada in entradas {
-        let entrada = entrada.map_err(|erro| ErroCli::operacional(erro.to_string()))?;
-        let caminho = entrada.path();
-        let extensao = caminho
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(extensao.as_str(), "der" | "cer" | "crt") {
-            raizes.push(fs::read(&caminho).map_err(|erro| {
-                ErroCli::operacional(format!(
-                    "não foi possível ler {}: {erro}",
-                    caminho.display()
-                ))
-            })?);
-        }
-    }
-    if raizes.is_empty() {
-        return Err(ErroCli::uso(format!(
-            "nenhuma raiz DER em {}",
-            diretorio.display()
-        )));
-    }
-    Ok(raizes)
 }
 
 fn motivo_cancelamento(codigo: u8) -> Result<MotivoCancelamento, ErroCli> {
@@ -914,18 +888,8 @@ fn versao_aplic() -> String {
         .unwrap_or_else(|_| format!("carimbar-cli-{}", env!("CARGO_PKG_VERSION")))
 }
 
-fn agora_fiscal() -> Result<String, ErroCli> {
-    let formato =
-        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]+00:00");
-    time::OffsetDateTime::now_utc()
-        .format(&formato)
-        .map_err(|erro| ErroCli::operacional(format!("data/hora: {erro}")))
-}
-
-fn formatar_tempo(tempo: SystemTime) -> String {
-    let data = time::OffsetDateTime::from(tempo);
-    data.format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default()
+fn formatar_tempo(tempo: std::time::SystemTime) -> String {
+    bootstrap::formatar_tempo(tempo)
 }
 
 fn imprimir(json_modo: bool, valor: &Value, texto: &str) {

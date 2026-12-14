@@ -41,8 +41,17 @@ def pfx(diretorio: Path, nome: str = "a1") -> Path:
     return arquivo
 
 
-def criar_cofre(diretorio: Path) -> carimbar.Cofre:
-    cofre = carimbar.Cofre(str(diretorio / "cofre.db"), KEK)
+def inicializar_cofre(diretorio: Path, monkeypatch) -> carimbar.Cofre:
+    monkeypatch.setenv("CARIMBAR_KEK", KEK)
+    carimbar.inicializar(
+        cofre=str(diretorio / "cofre.db"),
+        journal=str(diretorio / "journal.db"),
+    )
+    return carimbar.Cofre(str(diretorio / "cofre.db"), KEK)
+
+
+def criar_cofre(diretorio: Path, monkeypatch) -> carimbar.Cofre:
+    cofre = inicializar_cofre(diretorio, monkeypatch)
     cofre.importar(CNPJ, "a1", pfx(diretorio).read_bytes(), SENHA)
     return cofre
 
@@ -145,8 +154,8 @@ def test_dinheiro_preserva_precisao():
         carimbar.Dinheiro(0.1)
 
 
-def test_cofre_lista_metadados_sem_segredo(tmp_path):
-    cofre = criar_cofre(tmp_path)
+def test_cofre_lista_metadados_sem_segredo(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
     lista = cofre.listar(CNPJ)
     assert len(lista) == 1
     assert lista[0]["id"] == "a1"
@@ -154,8 +163,8 @@ def test_cofre_lista_metadados_sem_segredo(tmp_path):
     cofre.verificar_auditoria()
 
 
-def test_nfse_com_replay_gera_pdf(tmp_path):
-    criar_cofre(tmp_path)
+def test_nfse_com_replay_gera_pdf(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
     emissor = carimbar.Emissor.com_replay(
         str(tmp_path / "cofre.db"),
         str(tmp_path / "journal.db"),
@@ -170,8 +179,8 @@ def test_nfse_com_replay_gera_pdf(tmp_path):
     assert pdf.startswith(b"%PDF")
 
 
-def test_dps_invalida_falha(tmp_path):
-    criar_cofre(tmp_path)
+def test_dps_invalida_falha(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
     emissor = carimbar.Emissor.com_replay(
         str(tmp_path / "cofre.db"),
         str(tmp_path / "journal.db"),
@@ -186,8 +195,8 @@ def test_dps_invalida_falha(tmp_path):
     assert preparada["operacao"] == 1
 
 
-def test_nfe_com_replay_gera_danfe(tmp_path):
-    criar_cofre(tmp_path)
+def test_nfe_com_replay_gera_danfe(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
     emissor = carimbar.Emissor.com_replay(
         str(tmp_path / "cofre.db"),
         str(tmp_path / "journal.db"),
@@ -202,10 +211,10 @@ def test_nfe_com_replay_gera_danfe(tmp_path):
     assert pdf.startswith(b"%PDF")
 
 
-def test_certificado_ambiguo_falha(tmp_path):
+def test_certificado_ambiguo_falha(tmp_path, monkeypatch):
     """Dois certificados e nenhuma escolha: falha antes de assinar ou de ir à rede."""
 
-    cofre = carimbar.Cofre(str(tmp_path / "cofre.db"), KEK)
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
     for identificador in ("a1", "b1"):
         cofre.importar(
             CNPJ, identificador, pfx(tmp_path, identificador).read_bytes(), SENHA
@@ -224,7 +233,54 @@ def test_certificado_ambiguo_falha(tmp_path):
     assert "a1" in mensagem
     assert "b1" in mensagem
 
-    # Com um único certificado a mesma chamada passa: a falha era a ambiguidade.
     cofre.remover(CNPJ, "a1")
+    preparada = emissor.preparar_emissao(dps_xml())
+    assert preparada["estado"] == "preparada"
+
+
+def test_cofre_inexistente_falha_sem_criar_arquivo(tmp_path, monkeypatch):
+    monkeypatch.delenv("CARIMBAR_KEK", raising=False)
+    monkeypatch.delenv("CARIMBAR_COFRE", raising=False)
+    monkeypatch.delenv("CARIMBAR_JOURNAL", raising=False)
+    caminho = tmp_path / "ausente.db"
+    with pytest.raises(carimbar.ErroCofre) as recusado:
+        carimbar.Cofre(str(caminho))
+    assert "rode carimbar init" in str(recusado.value)
+    assert not caminho.exists()
+
+    with pytest.raises(carimbar.ErroCofre) as recusado_emissor:
+        carimbar.Emissor(
+            str(caminho), str(tmp_path / "journal.db"), CNPJ, kek_hex=None
+        )
+    assert "rode carimbar init" in str(recusado_emissor.value)
+    assert not caminho.exists()
+
+
+def test_inicializar_cria_diretorio_padrao_e_abre_com_kek_none(tmp_path, monkeypatch):
+    monkeypatch.delenv("CARIMBAR_COFRE", raising=False)
+    monkeypatch.delenv("CARIMBAR_JOURNAL", raising=False)
+    monkeypatch.setenv("CARIMBAR_KEK", KEK)
+    dados = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_DATA_HOME", str(dados))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    carimbar.inicializar()
+    cofre_path = dados / "carimbar" / "cofre.db"
+    journal_path = dados / "carimbar" / "journal.db"
+    assert cofre_path.is_file()
+    assert journal_path.is_file()
+    carimbar.inicializar()
+    cofre = carimbar.Cofre(str(cofre_path), kek_hex=None)
+    cofre.importar(CNPJ, "a1", pfx(tmp_path).read_bytes(), SENHA)
+    assert len(cofre.listar(CNPJ)) == 1
+
+
+def test_emissor_aceita_kek_none(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        kek_hex=None,
+    )
     preparada = emissor.preparar_emissao(dps_xml())
     assert preparada["estado"] == "preparada"

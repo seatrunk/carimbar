@@ -25,7 +25,7 @@ endpoints = []
 xml = ["dep:quick-xml"]
 dsig = ["cert", "xml", "dep:base64", "dep:sha2"]
 transport = ["cert", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
-vault = ["cert", "dep:aes-gcm", "dep:argon2", "dep:getrandom", "dep:rusqlite", "dep:sha2"]
+vault = ["cert", "dep:aes-gcm", "dep:argon2", "dep:getrandom", "dep:keyring", "dep:rusqlite", "dep:sha2"]
 danfe = ["xml", "dep:barcoders", "dep:printpdf", "dep:qrcode"]
 nfse = ["dsig", "endpoints", "transport", "xml", "dep:flate2", "dep:serde_json"]
 nfe = ["nfse", "dsig", "endpoints", "transport", "xml"]
@@ -54,6 +54,7 @@ webpki-roots = { version = "1.0", optional = true }
 aes-gcm = { version = "0.11", optional = true }
 argon2 = { version = "0.6", optional = true }
 getrandom = { version = "0.4", optional = true }
+keyring = { version = "4", default-features = false, features = ["v1"], optional = true }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 barcoders = { version = "2", default-features = false, features = ["std"], optional = true }
 printpdf = { version = "0.12", default-features = false, optional = true }

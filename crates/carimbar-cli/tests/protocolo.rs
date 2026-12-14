@@ -249,6 +249,44 @@ fn initialize_e_tools_list_respondem_em_stdout_limpo() {
         let valor: Value = serde_json::from_str(&linha).expect("stdout deve continuar JSON");
         assert!(valor.get("jsonrpc").is_some(), "{valor}");
     }
+    assert!(!dir.join("cofre.db").exists());
+}
+
+#[test]
+fn mcp_sem_init_falha_com_rode_carimbar_init_sem_criar_cofre() {
+    let dir = diretorio();
+    let cofre = dir.join("cofre.db");
+    let journal = dir.join("journal.db");
+    let (mut filho, recebido, mut entrada) = iniciar(&cofre, &journal);
+    abrir_sessao(&mut entrada, &recebido);
+
+    let chamada = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "preparar_emissao",
+            "arguments": {"empresa": CNPJ, "dps_xml": dps_xml()}
+        }
+    });
+    writeln!(entrada, "{chamada}").expect("tools/call");
+    entrada.flush().expect("flush");
+    let resposta = ler_resposta(&recebido, 4);
+    assert_eq!(
+        resposta["result"]["isError"], true,
+        "sem cofre a chamada precisa falhar: {resposta}"
+    );
+    let texto = resposta.to_string();
+    assert!(texto.contains("rode carimbar init"), "{texto}");
+    assert!(!cofre.exists(), "o MCP não pode criar cofre vazio");
+
+    drop(entrada);
+    let _ = filho.kill();
+    let _ = filho.wait();
+    while let Ok(linha) = recebido.try_recv() {
+        let valor: Value = serde_json::from_str(&linha).expect("stdout deve continuar JSON");
+        assert!(valor.get("jsonrpc").is_some(), "{valor}");
+    }
 }
 
 #[test]

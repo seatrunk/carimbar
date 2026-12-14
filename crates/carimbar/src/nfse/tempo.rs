@@ -7,6 +7,12 @@
 
 use crate::nfse::erro::ErroNfse;
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Atraso de segurança aplicado ao relógio fiscal, em segundos.
+pub const ATRASO_RELOGIO_FISCAL_SEGUNDOS: u64 = 60;
+/// Deslocamento fixo de Brasília em relação ao UTC, em segundos.
+pub const DESLOCAMENTO_BRASILIA_SEGUNDOS: i64 = -3 * 60 * 60;
 
 /// Data no formato `AAAA-MM-DD` usada em `dCompet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -177,6 +183,55 @@ impl DataHoraFiscal {
     pub fn data(&self) -> DataFiscal {
         self.data
     }
+
+    /// Relógio fiscal seguro: instante atual menos 60 segundos em `-03:00`.
+    pub fn agora() -> Result<Self, ErroNfse> {
+        Self::fiscal_em(SystemTime::now())
+    }
+
+    /// Relógio fiscal seguro para um instante injetado: menos 60 segundos em
+    /// `-03:00`, com viradas de dia, mês, ano e bissexto calculadas em
+    /// aritmética sobre `SystemTime`.
+    pub fn fiscal_em(instante: SystemTime) -> Result<Self, ErroNfse> {
+        let segundos = segundos_desde_epoca(instante)?;
+        let atrasado = segundos
+            .checked_sub(ATRASO_RELOGIO_FISCAL_SEGUNDOS)
+            .ok_or_else(|| ErroNfse::campo("relogio", "instante anterior ao atraso fiscal"))?;
+        let local = i64::try_from(atrasado)
+            .ok()
+            .and_then(|valor| valor.checked_add(DESLOCAMENTO_BRASILIA_SEGUNDOS))
+            .and_then(|valor| u64::try_from(valor).ok())
+            .ok_or_else(|| ErroNfse::campo("relogio", "instante fora do intervalo fiscal"))?;
+        Self::de_segundos(local, '-', 3)
+    }
+
+    /// Converte um instante do sistema para o fuso de Brasília sem atraso.
+    pub fn de_instante(instante: SystemTime) -> Result<Self, ErroNfse> {
+        let segundos = segundos_desde_epoca(instante)?;
+        let local = i64::try_from(segundos)
+            .ok()
+            .and_then(|valor| valor.checked_add(DESLOCAMENTO_BRASILIA_SEGUNDOS))
+            .and_then(|valor| u64::try_from(valor).ok())
+            .ok_or_else(|| ErroNfse::campo("relogio", "instante fora do intervalo fiscal"))?;
+        Self::de_segundos(local, '-', 3)
+    }
+
+    /// Formata um instante em UTC no padrão `AAAA-MM-DDThh:mm:ss+00:00`.
+    pub fn formatar_utc(instante: SystemTime) -> Result<String, ErroNfse> {
+        let segundos = segundos_desde_epoca(instante)?;
+        let (ano, mes, dia, hora, minuto, segundo) = componentes_de_segundos(segundos)?;
+        Ok(format!(
+            "{ano:04}-{mes:02}-{dia:02}T{hora:02}:{minuto:02}:{segundo:02}+00:00"
+        ))
+    }
+
+    fn de_segundos(segundos: u64, sinal: char, deslocamento: u8) -> Result<Self, ErroNfse> {
+        let (ano, mes, dia, hora, minuto, segundo) = componentes_de_segundos(segundos)?;
+        let ano = u16::try_from(ano)
+            .map_err(|_| ErroNfse::campo("relogio", "ano fora do intervalo fiscal"))?;
+        let data = DataFiscal::new(ano, mes, dia)?;
+        Self::new(data, hora, minuto, segundo, sinal, deslocamento)
+    }
 }
 
 impl fmt::Display for DataHoraFiscal {
@@ -187,6 +242,45 @@ impl fmt::Display for DataHoraFiscal {
             self.data, self.hora, self.minuto, self.segundo, self.sinal, self.deslocamento
         )
     }
+}
+
+fn segundos_desde_epoca(instante: SystemTime) -> Result<u64, ErroNfse> {
+    instante
+        .duration_since(UNIX_EPOCH)
+        .map(|duracao| duracao.as_secs())
+        .map_err(|_| ErroNfse::campo("relogio", "instante anterior a 1970-01-01"))
+}
+
+fn componentes_de_segundos(segundos: u64) -> Result<(i64, u8, u8, u8, u8, u8), ErroNfse> {
+    let dias = i64::try_from(segundos / 86_400)
+        .map_err(|_| ErroNfse::campo("relogio", "data fora do intervalo"))?;
+    let resto = segundos % 86_400;
+    let (ano, mes, dia) = data_de_dias(dias);
+    let hora =
+        u8::try_from(resto / 3_600).map_err(|_| ErroNfse::campo("relogio", "hora inválida"))?;
+    let minuto = u8::try_from((resto % 3_600) / 60)
+        .map_err(|_| ErroNfse::campo("relogio", "minuto inválido"))?;
+    let segundo =
+        u8::try_from(resto % 60).map_err(|_| ErroNfse::campo("relogio", "segundo inválido"))?;
+    Ok((ano, mes, dia, hora, minuto, segundo))
+}
+
+fn data_de_dias(dias: i64) -> (i64, u8, u8) {
+    let z = dias + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let ano = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dia = doy - (153 * mp + 2) / 5 + 1;
+    let mes = if mp < 10 { mp + 3 } else { mp - 9 };
+    let ano = if mes <= 2 { ano + 1 } else { ano };
+    (
+        ano,
+        u8::try_from(mes).unwrap_or_default(),
+        u8::try_from(dia).unwrap_or_default(),
+    )
 }
 
 fn decimal(entrada: &str) -> Result<u32, ErroNfse> {
@@ -244,5 +338,33 @@ mod tests {
         assert!(DataHoraFiscal::parse("2026-11-08T10:00:00-03:30").is_err());
         assert!(DataHoraFiscal::parse("2026-11-08T24:00:00-03:00").is_err());
         assert!(DataHoraFiscal::parse("2026-11-08 10:00:00-03:00").is_err());
+    }
+
+    #[test]
+    fn relogio_fiscal_aplica_atraso_e_fuso() {
+        let instante = UNIX_EPOCH + std::time::Duration::from_secs(1_794_142_800);
+        let fiscal = DataHoraFiscal::fiscal_em(instante).expect("dhEmi");
+        assert_eq!(fiscal.to_string(), "2026-11-08T09:59:00-03:00");
+    }
+
+    #[test]
+    fn relogio_fiscal_vira_dia_mes_ano_e_bissexto() {
+        let bissexto = UNIX_EPOCH + std::time::Duration::from_secs(1_709_261_970);
+        assert_eq!(
+            DataHoraFiscal::fiscal_em(bissexto)
+                .expect("bissexto")
+                .to_string(),
+            "2024-02-29T23:58:30-03:00"
+        );
+        let ano = UNIX_EPOCH + std::time::Duration::from_secs(1_735_698_600);
+        assert_eq!(
+            DataHoraFiscal::fiscal_em(ano).expect("ano").to_string(),
+            "2024-12-31T23:29:00-03:00"
+        );
+        let mes = UNIX_EPOCH + std::time::Duration::from_secs(1_772_332_200);
+        assert_eq!(
+            DataHoraFiscal::fiscal_em(mes).expect("mes").to_string(),
+            "2026-02-28T23:29:00-03:00"
+        );
     }
 }

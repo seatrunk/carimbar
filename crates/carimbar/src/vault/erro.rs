@@ -42,6 +42,9 @@ pub enum ErroCofre {
     /// O gerador de números aleatórios do sistema falhou.
     #[error("gerador aleatório indisponível: {0}")]
     Aleatorio(String),
+    /// Falha ao acessar o chaveiro do sistema.
+    #[error("chaveiro do sistema: {0}")]
+    Chaveiro(String),
     /// Parâmetro de configuração inválido.
     #[error("parâmetro inválido: {0}")]
     Parametro(String),

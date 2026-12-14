@@ -1,0 +1,577 @@
+//! Bootstrap único de ambiente para CLI, MCP e Python.
+//!
+//! Resolve diretório de dados, cofre, journal, KEK, raízes de confiança,
+//! executor e o relógio fiscal seguro. A precedência é sempre: argumento
+//! explícito, variável de ambiente, configuração criada por `init` (diretório
+//! padrão e chaveiro do sistema), erro.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+use serde_json::Value;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::erro::ErroEmissor;
+use crate::journal::Journal;
+use crate::nfse::{DataHoraFiscal, ErroNfse, Executor};
+use crate::transport::{
+    ClienteMtls, ErroEnvio, ErroTransporte, Identidade, Opcoes as OpcoesTransporte, Requisicao,
+    Resposta,
+};
+use crate::types::Cnpj;
+use crate::vault::{
+    ChaveMestra, Chaveiro, Cofre, ErroCofre, SERVICO_CHAVEIRO, SystemChaveiro, TAMANHO_CHAVE,
+};
+
+/// Falha ao resolver ou inicializar o ambiente local.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ErroBootstrap {
+    /// O cofre ainda não foi inicializado no caminho resolvido.
+    #[error("cofre ausente em {0}: rode carimbar init")]
+    CofreAusente(PathBuf),
+    /// Não foi possível determinar o diretório de dados do sistema.
+    #[error("não foi possível resolver o diretório de dados: {0}")]
+    DiretorioDados(String),
+    /// Falha ao resolver ou criar um caminho.
+    #[error("caminho inválido: {0}")]
+    Caminho(String),
+    /// A KEK informada é inválida.
+    #[error("{0}")]
+    Kek(String),
+    /// A KEK não está disponível no ambiente.
+    #[error(
+        "KEK ausente: rode carimbar init ou defina CARIMBAR_KEK com 64 caracteres hexadecimais"
+    )]
+    KekAusente,
+    /// O chaveiro do sistema não pôde ser acessado.
+    #[error(
+        "chaveiro do sistema indisponível: {0}; defina CARIMBAR_KEK com 64 caracteres hexadecimais"
+    )]
+    Chaveiro(String),
+    /// O chaveiro não tem entrada para o cofre resolvido.
+    #[error(
+        "KEK de {0} não encontrada no chaveiro: rode carimbar init ou defina CARIMBAR_KEK com 64 caracteres hexadecimais"
+    )]
+    ChaveSemEntrada(PathBuf),
+    /// Falha ao gerar entropia para a KEK.
+    #[error("gerador aleatório indisponível: {0}")]
+    Aleatorio(String),
+    /// Respostas simuladas inválidas.
+    #[error("{0}")]
+    Replay(String),
+    /// Falha no cofre.
+    #[error(transparent)]
+    Cofre(#[from] ErroCofre),
+    /// Falha no journal ou na fachada.
+    #[error(transparent)]
+    Journal(#[from] ErroEmissor),
+    /// Falha no transporte.
+    #[error(transparent)]
+    Transporte(#[from] ErroTransporte),
+    /// Falha na camada NFS-e.
+    #[error(transparent)]
+    Nfse(#[from] ErroNfse),
+}
+
+/// Variáveis de ambiente relevantes ao bootstrap, capturadas em um snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct AmbienteVars {
+    /// `CARIMBAR_COFRE`.
+    pub carimbar_cofre: Option<PathBuf>,
+    /// `CARIMBAR_JOURNAL`.
+    pub carimbar_journal: Option<PathBuf>,
+    /// `CARIMBAR_KEK`.
+    pub carimbar_kek: Option<String>,
+    /// `CARIMBAR_RAIZES`.
+    pub carimbar_raizes: Option<PathBuf>,
+    /// `XDG_DATA_HOME`.
+    pub xdg_data_home: Option<PathBuf>,
+    /// `HOME`.
+    pub home: Option<PathBuf>,
+    /// `APPDATA`.
+    pub appdata: Option<PathBuf>,
+}
+
+impl AmbienteVars {
+    /// Lê o snapshot do processo atual.
+    pub fn do_processo() -> Self {
+        Self {
+            carimbar_cofre: std::env::var_os("CARIMBAR_COFRE")
+                .map(PathBuf::from)
+                .filter(|caminho| !caminho.as_os_str().is_empty()),
+            carimbar_journal: std::env::var_os("CARIMBAR_JOURNAL")
+                .map(PathBuf::from)
+                .filter(|caminho| !caminho.as_os_str().is_empty()),
+            carimbar_kek: std::env::var("CARIMBAR_KEK").ok(),
+            carimbar_raizes: std::env::var_os("CARIMBAR_RAIZES")
+                .map(PathBuf::from)
+                .filter(|caminho| !caminho.as_os_str().is_empty()),
+            xdg_data_home: std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|caminho| !caminho.as_os_str().is_empty()),
+            home: std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|caminho| !caminho.as_os_str().is_empty()),
+            appdata: std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|caminho| !caminho.as_os_str().is_empty()),
+        }
+    }
+}
+
+/// Opções explícitas recebidas de CLI, MCP ou Python.
+#[derive(Default)]
+pub struct Opcoes {
+    /// Caminho explícito do cofre.
+    pub cofre: Option<PathBuf>,
+    /// Caminho explícito do journal.
+    pub journal: Option<PathBuf>,
+    /// KEK explícita já decodificada.
+    pub kek: Option<Zeroizing<[u8; TAMANHO_CHAVE]>>,
+    /// Diretório explícito de raízes DER.
+    pub raizes: Option<PathBuf>,
+    /// Identificador explícito do certificado.
+    pub certificado: Option<String>,
+    /// Arquivo de respostas simuladas.
+    pub replay: Option<PathBuf>,
+}
+
+impl Opcoes {
+    /// Define a KEK explícita já decodificada.
+    pub fn com_kek(mut self, chave: [u8; TAMANHO_CHAVE]) -> Self {
+        self.kek = Some(Zeroizing::new(chave));
+        self
+    }
+}
+
+impl fmt::Debug for Opcoes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Opcoes")
+            .field("cofre", &self.cofre)
+            .field("journal", &self.journal)
+            .field("kek", &self.kek.as_ref().map(|_| "<oculta>"))
+            .field("raizes", &self.raizes)
+            .field("certificado", &self.certificado)
+            .field("replay", &self.replay)
+            .finish()
+    }
+}
+
+/// Resultado da inicialização do ambiente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inicializacao {
+    /// Caminho do cofre criado ou reaberto.
+    pub cofre: PathBuf,
+    /// Caminho do journal criado ou reaberto.
+    pub journal: PathBuf,
+    /// `true` quando o cofre foi criado nesta chamada.
+    pub criado: bool,
+}
+
+static CHAVEIRO_SISTEMA: SystemChaveiro = SystemChaveiro;
+
+/// Contexto único de bootstrap.
+pub struct Bootstrap<'a> {
+    opcoes: Opcoes,
+    ambiente: AmbienteVars,
+    chaveiro: &'a dyn Chaveiro,
+    relogio: Option<SystemTime>,
+}
+
+impl Bootstrap<'static> {
+    /// Cria o contexto com o ambiente e o chaveiro do sistema.
+    pub fn sistema(opcoes: Opcoes) -> Self {
+        Self::novo(opcoes, AmbienteVars::do_processo(), &CHAVEIRO_SISTEMA)
+    }
+}
+
+impl<'a> Bootstrap<'a> {
+    /// Cria o contexto com opções, variáveis e chaveiro injetados.
+    pub fn novo(opcoes: Opcoes, ambiente: AmbienteVars, chaveiro: &'a dyn Chaveiro) -> Self {
+        Self {
+            opcoes,
+            ambiente,
+            chaveiro,
+            relogio: None,
+        }
+    }
+
+    /// Fixa o relógio usado nas operações fiscais.
+    pub fn com_relogio(mut self, instante: SystemTime) -> Self {
+        self.relogio = Some(instante);
+        self
+    }
+
+    /// Caminho resolvido do cofre.
+    pub fn resolver_cofre(&self) -> Result<PathBuf, ErroBootstrap> {
+        if let Some(caminho) = self
+            .opcoes
+            .cofre
+            .as_ref()
+            .filter(|caminho| !caminho.as_os_str().is_empty())
+        {
+            return Ok(caminho.clone());
+        }
+        if let Some(caminho) = &self.ambiente.carimbar_cofre {
+            return Ok(caminho.clone());
+        }
+        Ok(diretorio_dados(&self.ambiente)?.join("cofre.db"))
+    }
+
+    /// Caminho resolvido do journal.
+    pub fn resolver_journal(&self) -> Result<PathBuf, ErroBootstrap> {
+        if let Some(caminho) = self
+            .opcoes
+            .journal
+            .as_ref()
+            .filter(|caminho| !caminho.as_os_str().is_empty())
+        {
+            return Ok(caminho.clone());
+        }
+        if let Some(caminho) = &self.ambiente.carimbar_journal {
+            return Ok(caminho.clone());
+        }
+        Ok(diretorio_dados(&self.ambiente)?.join("journal.db"))
+    }
+
+    /// Diretório explícito de raízes, quando houver; `None` usa as raízes
+    /// padrão embutidas.
+    pub fn resolver_raizes(&self) -> Result<Option<PathBuf>, ErroBootstrap> {
+        if let Some(caminho) = self
+            .opcoes
+            .raizes
+            .as_ref()
+            .filter(|caminho| !caminho.as_os_str().is_empty())
+        {
+            return Ok(Some(caminho.clone()));
+        }
+        if let Some(caminho) = &self.ambiente.carimbar_raizes {
+            return Ok(Some(caminho.clone()));
+        }
+        Ok(None)
+    }
+
+    /// KEK resolvida: explícita, `CARIMBAR_KEK` ou chaveiro do sistema.
+    pub fn resolver_kek(
+        &self,
+        cofre: &Path,
+    ) -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, ErroBootstrap> {
+        if let Some(kek) = &self.opcoes.kek {
+            return Ok(kek.clone());
+        }
+        if let Some(texto) = &self.ambiente.carimbar_kek {
+            return parse_kek(texto)
+                .map_err(|erro| ErroBootstrap::Kek(format!("CARIMBAR_KEK: {erro}")));
+        }
+        let conta = conta_chaveiro(cofre)?;
+        match self.chaveiro.obter(SERVICO_CHAVEIRO, &conta) {
+            Ok(Some(kek)) => Ok(kek),
+            Ok(None) => Err(ErroBootstrap::ChaveSemEntrada(cofre.to_path_buf())),
+            Err(erro) => Err(ErroBootstrap::Chaveiro(erro.to_string())),
+        }
+    }
+
+    /// Abre o cofre existente sem nunca criar arquivo vazio.
+    pub fn abrir_cofre(&self) -> Result<Cofre, ErroBootstrap> {
+        let caminho = self.resolver_cofre()?;
+        if !caminho.is_file() {
+            return Err(ErroBootstrap::CofreAusente(caminho));
+        }
+        let kek = self.resolver_kek(&caminho)?;
+        Ok(Cofre::abrir(
+            &caminho,
+            Box::new(ChaveMestra::de_bytes(*kek)),
+        )?)
+    }
+
+    /// Abre ou cria o journal resolvido.
+    pub fn abrir_journal(&self) -> Result<Journal, ErroBootstrap> {
+        let caminho = self.resolver_journal()?;
+        criar_diretorio_pai(&caminho)?;
+        Ok(Journal::abrir(&caminho)?)
+    }
+
+    /// Inicializa diretório de dados, cofre e journal de forma idempotente.
+    pub fn inicializar(&self) -> Result<Inicializacao, ErroBootstrap> {
+        let cofre = self.resolver_cofre()?;
+        let journal = self.resolver_journal()?;
+        if cofre.exists() {
+            let kek = self.resolver_kek(&cofre)?;
+            let _cofre = Cofre::abrir(&cofre, Box::new(ChaveMestra::de_bytes(*kek)))?;
+            criar_diretorio_pai(&journal)?;
+            let _journal = Journal::abrir(&journal)?;
+            return Ok(Inicializacao {
+                cofre,
+                journal,
+                criado: false,
+            });
+        }
+
+        let (kek, gravada_no_chaveiro, conta) = if let Some(kek) = &self.opcoes.kek {
+            (kek.clone(), false, None)
+        } else if let Some(texto) = &self.ambiente.carimbar_kek {
+            (
+                parse_kek(texto)
+                    .map_err(|erro| ErroBootstrap::Kek(format!("CARIMBAR_KEK: {erro}")))?,
+                false,
+                None,
+            )
+        } else {
+            let kek = gerar_kek()?;
+            let conta = conta_chaveiro(&cofre)?;
+            self.chaveiro
+                .gravar(SERVICO_CHAVEIRO, &conta, &kek)
+                .map_err(|erro| ErroBootstrap::Chaveiro(erro.to_string()))?;
+            (kek, true, Some(conta))
+        };
+
+        let criacao = (|| -> Result<(), ErroBootstrap> {
+            criar_diretorio_pai(&cofre)?;
+            criar_diretorio_pai(&journal)?;
+            let _cofre = Cofre::criar(&cofre, Box::new(ChaveMestra::de_bytes(*kek)))?;
+            let _journal = Journal::abrir(&journal)?;
+            Ok(())
+        })();
+        if let Err(erro) = criacao {
+            if gravada_no_chaveiro && let Some(conta) = &conta {
+                let _ = self.chaveiro.remover(SERVICO_CHAVEIRO, conta);
+            }
+            let _ = fs::remove_file(&cofre);
+            let _ = fs::remove_file(format!("{}-wal", cofre.display()));
+            let _ = fs::remove_file(format!("{}-shm", cofre.display()));
+            return Err(erro);
+        }
+
+        Ok(Inicializacao {
+            cofre,
+            journal,
+            criado: true,
+        })
+    }
+
+    /// Cria o executor de transporte ou de replay configurado.
+    pub fn criar_executor(
+        &self,
+        cofre: &Cofre,
+        empresa: &Cnpj,
+        certificado_id: &str,
+    ) -> Result<Box<dyn Executor>, ErroBootstrap> {
+        if let Some(caminho) = &self.opcoes.replay {
+            return Ok(Box::new(ExecutorReplay::de_arquivo(caminho)?));
+        }
+        let certificado = cofre.certificado(empresa, certificado_id)?;
+        let identidade = Identidade::do_a1(&certificado)?;
+        let opcoes = OpcoesTransporte::default();
+        let cliente = match self.resolver_raizes()? {
+            Some(diretorio) => ClienteMtls::com_diretorio_raizes(identidade, &diretorio, opcoes)?,
+            None => ClienteMtls::com_raizes_padrao(identidade, opcoes)?,
+        };
+        Ok(Box::new(cliente))
+    }
+
+    /// Relógio fiscal seguro, respeitando o relógio injetado.
+    pub fn agora_fiscal(&self) -> Result<DataHoraFiscal, ErroBootstrap> {
+        match self.relogio {
+            Some(instante) => agora_fiscal_em(instante),
+            None => agora_fiscal(),
+        }
+    }
+
+    /// Identificador explícito do certificado, quando configurado.
+    pub fn certificado(&self) -> Option<&str> {
+        self.opcoes.certificado.as_deref()
+    }
+
+    /// Caminho de replay configurado, quando houver.
+    pub fn replay(&self) -> Option<&Path> {
+        self.opcoes.replay.as_deref()
+    }
+}
+
+/// Resolve o diretório de dados padrão da plataforma.
+pub fn diretorio_dados(ambiente: &AmbienteVars) -> Result<PathBuf, ErroBootstrap> {
+    diretorio_dados_plataforma(ambiente)
+}
+
+#[cfg(target_os = "windows")]
+fn diretorio_dados_plataforma(ambiente: &AmbienteVars) -> Result<PathBuf, ErroBootstrap> {
+    ambiente
+        .appdata
+        .as_ref()
+        .map(|caminho| caminho.join("carimbar"))
+        .ok_or_else(|| ErroBootstrap::DiretorioDados("defina APPDATA".to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+fn diretorio_dados_plataforma(ambiente: &AmbienteVars) -> Result<PathBuf, ErroBootstrap> {
+    ambiente
+        .home
+        .as_ref()
+        .map(|caminho| caminho.join("Library/Application Support/carimbar"))
+        .ok_or_else(|| ErroBootstrap::DiretorioDados("defina HOME".to_owned()))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn diretorio_dados_plataforma(ambiente: &AmbienteVars) -> Result<PathBuf, ErroBootstrap> {
+    if let Some(xdg) = &ambiente.xdg_data_home
+        && !xdg.as_os_str().is_empty()
+    {
+        return Ok(xdg.join("carimbar"));
+    }
+    ambiente
+        .home
+        .as_ref()
+        .map(|caminho| caminho.join(".local/share/carimbar"))
+        .ok_or_else(|| ErroBootstrap::DiretorioDados("defina XDG_DATA_HOME ou HOME".to_owned()))
+}
+
+/// Caminho absoluto do cofre usado como conta no chaveiro.
+pub fn conta_chaveiro(cofre: &Path) -> Result<String, ErroBootstrap> {
+    let absoluto = std::path::absolute(cofre).map_err(|erro| {
+        ErroBootstrap::Caminho(format!(
+            "não foi possível absolutizar {}: {erro}",
+            cofre.display()
+        ))
+    })?;
+    absoluto.into_os_string().into_string().map_err(|_| {
+        ErroBootstrap::Caminho(format!("caminho do cofre não é UTF-8: {}", cofre.display()))
+    })
+}
+
+/// Decodifica uma KEK hexadecimal de 32 bytes, aceitando prefixo `0x`.
+pub fn kek_de_hex(texto: &str) -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, ErroBootstrap> {
+    parse_kek(texto).map_err(ErroBootstrap::Kek)
+}
+
+/// Relógio fiscal seguro atual: 60 segundos atrás, em `-03:00`.
+pub fn agora_fiscal() -> Result<DataHoraFiscal, ErroBootstrap> {
+    DataHoraFiscal::agora().map_err(ErroBootstrap::Nfse)
+}
+
+/// Relógio fiscal seguro para um instante injetado.
+pub fn agora_fiscal_em(instante: SystemTime) -> Result<DataHoraFiscal, ErroBootstrap> {
+    DataHoraFiscal::fiscal_em(instante).map_err(ErroBootstrap::Nfse)
+}
+
+/// Gera `dhEmi` seguro para um instante injetado.
+pub fn dh_emi_em(instante: SystemTime) -> Result<DataHoraFiscal, ErroBootstrap> {
+    agora_fiscal_em(instante)
+}
+
+/// Formata um instante em UTC no padrão aceito pela CLI.
+pub fn formatar_tempo(instante: SystemTime) -> String {
+    DataHoraFiscal::formatar_utc(instante).unwrap_or_default()
+}
+
+fn parse_kek(texto: &str) -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, String> {
+    let texto = texto.strip_prefix("0x").unwrap_or(texto);
+    if texto.len() != TAMANHO_CHAVE * 2 {
+        return Err("KEK deve ter 64 caracteres hexadecimais".to_owned());
+    }
+    let mut chave = Zeroizing::new([0_u8; TAMANHO_CHAVE]);
+    for (indice, par) in texto.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let par = std::str::from_utf8(par).map_err(|_| "KEK não é hexadecimal".to_owned())?;
+        chave[indice] =
+            u8::from_str_radix(par, 16).map_err(|_| "KEK não é hexadecimal".to_owned())?;
+    }
+    Ok(chave)
+}
+
+fn gerar_kek() -> Result<Zeroizing<[u8; TAMANHO_CHAVE]>, ErroBootstrap> {
+    let mut chave = Zeroizing::new([0_u8; TAMANHO_CHAVE]);
+    getrandom::fill(&mut chave[..]).map_err(|erro| ErroBootstrap::Aleatorio(erro.to_string()))?;
+    Ok(chave)
+}
+
+fn criar_diretorio_pai(caminho: &Path) -> Result<(), ErroBootstrap> {
+    if let Some(pai) = caminho.parent().filter(|pai| !pai.as_os_str().is_empty()) {
+        fs::create_dir_all(pai).map_err(|erro| {
+            ErroBootstrap::Caminho(format!("não foi possível criar {}: {erro}", pai.display()))
+        })?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct RespostaReplay {
+    url_contem: Option<String>,
+    status: u16,
+    corpo: String,
+}
+
+/// Executor de respostas simuladas para testes de protocolo.
+#[derive(Debug)]
+pub struct ExecutorReplay {
+    respostas: Mutex<VecDeque<RespostaReplay>>,
+}
+
+impl ExecutorReplay {
+    /// Lê o arquivo `{"respostas":[{"url_contem":"/nfse","status":201,"corpo":"..."}]}`.
+    pub fn de_arquivo(caminho: impl AsRef<Path>) -> Result<Self, ErroBootstrap> {
+        let texto = fs::read_to_string(caminho.as_ref()).map_err(|erro| {
+            ErroBootstrap::Replay(format!("replay: não foi possível ler: {erro}"))
+        })?;
+        let valor: Value = serde_json::from_str(&texto)
+            .map_err(|erro| ErroBootstrap::Replay(format!("replay: JSON: {erro}")))?;
+        let lista = valor
+            .get("respostas")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ErroBootstrap::Replay("replay: campo respostas ausente".to_owned()))?;
+        let mut respostas = VecDeque::new();
+        for item in lista {
+            let objeto = item
+                .as_object()
+                .ok_or_else(|| ErroBootstrap::Replay("replay: resposta não é objeto".to_owned()))?;
+            let status = objeto
+                .get("status")
+                .and_then(Value::as_u64)
+                .and_then(|valor| u16::try_from(valor).ok())
+                .ok_or_else(|| ErroBootstrap::Replay("replay: status inválido".to_owned()))?;
+            let corpo = objeto
+                .get("corpo")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ErroBootstrap::Replay("replay: corpo ausente".to_owned()))?
+                .to_owned();
+            respostas.push_back(RespostaReplay {
+                url_contem: objeto
+                    .get("url_contem")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                status,
+                corpo,
+            });
+        }
+        Ok(Self {
+            respostas: Mutex::new(respostas),
+        })
+    }
+}
+
+impl Executor for ExecutorReplay {
+    fn executar(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
+        let mut respostas = self.respostas.lock().expect("replay");
+        let indice = respostas.iter().position(|resposta| {
+            resposta
+                .url_contem
+                .as_deref()
+                .is_none_or(|trecho| requisicao.url.contains(trecho))
+        });
+        let Some(indice) = indice else {
+            return Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Configuracao(
+                format!("replay sem resposta para {}", requisicao.url),
+            )));
+        };
+        let resposta = respostas.remove(indice).expect("resposta encontrada");
+        Ok(Resposta {
+            status: resposta.status,
+            cabecalhos: vec![("content-type".to_owned(), "application/json".to_owned())],
+            corpo: resposta.corpo.into_bytes(),
+        })
+    }
+}
