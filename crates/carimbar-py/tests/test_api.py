@@ -572,6 +572,14 @@ def test_pedido_apos_rejeicao_cria_nova_operacao_com_numero_novo(tmp_path, monke
     assert operacoes[0]["estado"] == "rejeitada"
     assert "<nDPS>1</nDPS>" in operacoes[0]["xml_preparado"]
 
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_nfse(tmp_path)),
+        relogio=INSTANTE_FIXO,
+    )
     segunda = emissor.emitir_pedido(PEDIDO_EQUIVALENCIA)
     assert segunda["estado"] == "autorizada"
     assert segunda["operacao"] != operacoes[0]["id"]

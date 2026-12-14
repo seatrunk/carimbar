@@ -598,7 +598,9 @@ fn mcp_preparar_emissao_com_pedido_exige_exclusividade() {
     );
     assert_eq!(ambos["result"]["isError"], true, "{ambos}");
     assert!(
-        ambos.to_string().contains("exatamente um de dps_xml ou pedido"),
+        ambos
+            .to_string()
+            .contains("exatamente um de dps_xml ou pedido"),
         "{ambos}"
     );
 
@@ -611,7 +613,9 @@ fn mcp_preparar_emissao_com_pedido_exige_exclusividade() {
     );
     assert_eq!(nenhum["result"]["isError"], true, "{nenhum}");
     assert!(
-        nenhum.to_string().contains("exatamente um de dps_xml ou pedido"),
+        nenhum
+            .to_string()
+            .contains("exatamente um de dps_xml ou pedido"),
         "{nenhum}"
     );
     assert!(!cofre.exists(), "o MCP não pode criar cofre vazio");

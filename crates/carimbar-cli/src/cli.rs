@@ -736,16 +736,12 @@ fn executar_fiscal(
                     ResultadoNfse::Rejeitada { detalhe, .. } => {
                         Err(ErroCli::fiscal(format!("NFS-e rejeitada: {detalhe}")))
                     }
-                    ResultadoNfse::Desconhecido { detalhe, .. } => {
-                        Err(ErroCli::transporte(format!(
-                            "resultado desconhecido na operação {operacao}: {detalhe}"
-                        )))
-                    }
-                    ResultadoNfse::NaoEncontrada { detalhe, .. } => {
-                        Err(ErroCli::transporte(format!(
-                            "operação {operacao} não encontrada na reconciliação: {detalhe}"
-                        )))
-                    }
+                    ResultadoNfse::Desconhecido { detalhe, .. } => Err(ErroCli::transporte(
+                        format!("resultado desconhecido na operação {operacao}: {detalhe}"),
+                    )),
+                    ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(
+                        format!("operação {operacao} não encontrada na reconciliação: {detalhe}"),
+                    )),
                     ResultadoNfse::Cancelada { .. } => Err(ErroCli::operacional(
                         "operação de emissão retornou cancelamento",
                     )),
@@ -798,16 +794,12 @@ fn executar_fiscal(
                     ResultadoNfse::Rejeitada { detalhe, .. } => {
                         Err(ErroCli::fiscal(format!("NFS-e rejeitada: {detalhe}")))
                     }
-                    ResultadoNfse::Desconhecido { detalhe, .. } => {
-                        Err(ErroCli::transporte(format!(
-                            "resultado desconhecido na operação {operacao}: {detalhe}"
-                        )))
-                    }
-                    ResultadoNfse::NaoEncontrada { detalhe, .. } => {
-                        Err(ErroCli::transporte(format!(
-                            "operação {operacao} não encontrada na reconciliação: {detalhe}"
-                        )))
-                    }
+                    ResultadoNfse::Desconhecido { detalhe, .. } => Err(ErroCli::transporte(
+                        format!("resultado desconhecido na operação {operacao}: {detalhe}"),
+                    )),
+                    ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(
+                        format!("operação {operacao} não encontrada na reconciliação: {detalhe}"),
+                    )),
                     ResultadoNfse::Cancelada { .. } => Err(ErroCli::operacional(
                         "operação de emissão retornou cancelamento",
                     )),

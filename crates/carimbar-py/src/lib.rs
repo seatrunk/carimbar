@@ -636,11 +636,7 @@ impl EmissorPy {
         Ok(dict.unbind())
     }
 
-    fn preparar_pedido(
-        &self,
-        py: Python<'_>,
-        pedido: &Bound<'_, PyAny>,
-    ) -> PyResult<Py<PyDict>> {
+    fn preparar_pedido(&self, py: Python<'_>, pedido: &Bound<'_, PyAny>) -> PyResult<Py<PyDict>> {
         let pedido_json = pedido_json_de_py(pedido)?;
         let config = self.config.clone();
         let (operacao, estado, nova, chave, numero_dps, id_venda) = py
@@ -690,9 +686,10 @@ impl EmissorPy {
                     let resultado = emissor.emitir_pedido(&pedido_json)?;
                     let operacao_id = operacao_do_resultado(&resultado);
                     let operacao = emissor.journal().operacao(operacao_id)?;
-                    let numero_dps = numero_dps_do_xml(&operacao.xml_preparado).ok_or_else(
-                        || ErroEmissor::Journal("operação sem número de DPS".to_owned()),
-                    )?;
+                    let numero_dps =
+                        numero_dps_do_xml(&operacao.xml_preparado).ok_or_else(|| {
+                            ErroEmissor::Journal("operação sem número de DPS".to_owned())
+                        })?;
                     Ok((resultado, operacao.id_venda, numero_dps))
                 })
             })

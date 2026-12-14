@@ -452,8 +452,8 @@ impl ServidorCarimbar {
             }
             (None, Some(pedido)) => {
                 let pedido = pedido.to_string();
-                let (operacao, estado, nova, chave, numero_dps, id_venda, ambiente) =
-                    self.com_emissor(empresa, |emissor| {
+                let (operacao, estado, nova, chave, numero_dps, id_venda, ambiente) = self
+                    .com_emissor(empresa, |emissor| {
                         let preparada = emissor.preparar_pedido(&pedido)?;
                         let numero_dps = numero_dps_do_xml(&preparada.operacao.xml_preparado)
                             .ok_or_else(|| {
@@ -469,9 +469,9 @@ impl ServidorCarimbar {
                             emissor.ambiente().tp_amb(),
                         ))
                     })?;
-                let token = self
-                    .preparacoes
-                    .inserir(empresa, ambiente, Payload::EmissaoPedido(operacao));
+                let token =
+                    self.preparacoes
+                        .inserir(empresa, ambiente, Payload::EmissaoPedido(operacao));
                 Ok(Json(json!({
                     "token": token,
                     "operacao": operacao,
@@ -554,9 +554,10 @@ impl ServidorCarimbar {
                             }
                         };
                         let atual = emissor.journal().operacao(operacao_id)?;
-                        let numero_dps = numero_dps_do_xml(&atual.xml_preparado).ok_or_else(
-                            || ErroEmissor::Journal("operação sem número de DPS".to_owned()),
-                        )?;
+                        let numero_dps =
+                            numero_dps_do_xml(&atual.xml_preparado).ok_or_else(|| {
+                                ErroEmissor::Journal("operação sem número de DPS".to_owned())
+                            })?;
                         Ok((resultado, atual.id_venda, numero_dps))
                     })?;
                 let mut valor = resultado_nfse(&resultado);

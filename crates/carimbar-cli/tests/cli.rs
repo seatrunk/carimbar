@@ -1104,11 +1104,7 @@ fn emitir_pedido_arquivo_devolve_campos_e_xml_esperado() {
     let dir = diretorio("emitir-pedido-arquivo");
     preparar_empresa(&dir);
     configurar_perfil_mei(&dir);
-    std::fs::write(
-        dir.join("pedido.json"),
-        pedido_equivalencia().to_string(),
-    )
-    .expect("pedido");
+    std::fs::write(dir.join("pedido.json"), pedido_equivalencia().to_string()).expect("pedido");
     replay_autorizado(&dir);
     let saida = rodar(&mut comando(
         &dir,
@@ -1144,9 +1140,11 @@ fn emitir_pedido_arquivo_devolve_campos_e_xml_esperado() {
     assert_eq!(json["xml_saida"], "autorizada.xml");
     assert_eq!(json["pdf_saida"], "danfse.pdf");
     assert!(dir.join("autorizada.xml").is_file());
-    assert!(std::fs::read(dir.join("danfse.pdf"))
-        .expect("pdf")
-        .starts_with(b"%PDF"));
+    assert!(
+        std::fs::read(dir.join("danfse.pdf"))
+            .expect("pdf")
+            .starts_with(b"%PDF")
+    );
     let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
     let persistida = journal.operacao(operacao).expect("operação");
     assert_eq!(persistida.id_venda.as_deref(), Some("venda-equivalencia"));
@@ -1197,11 +1195,7 @@ fn emitir_pedido_exige_exatamente_um_de_dps_e_pedido() {
     preparar_empresa(&dir);
     configurar_perfil_mei(&dir);
     std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
-    std::fs::write(
-        dir.join("pedido.json"),
-        pedido_equivalencia().to_string(),
-    )
-    .expect("pedido");
+    std::fs::write(dir.join("pedido.json"), pedido_equivalencia().to_string()).expect("pedido");
     replay_vazio(&dir);
 
     let ambos = rodar(&mut comando(
@@ -1245,11 +1239,7 @@ fn emitir_pedido_idempotente_nao_toca_rede_e_conflito_nao_reserva_numero() {
     let dir = diretorio("emitir-pedido-idem");
     preparar_empresa(&dir);
     configurar_perfil_mei(&dir);
-    std::fs::write(
-        dir.join("pedido.json"),
-        pedido_equivalencia().to_string(),
-    )
-    .expect("pedido");
+    std::fs::write(dir.join("pedido.json"), pedido_equivalencia().to_string()).expect("pedido");
     replay_autorizado(&dir);
     let args = [
         "--empresa",
@@ -1325,11 +1315,7 @@ fn emitir_pedido_apos_rejeicao_cria_nova_operacao_com_numero_novo() {
     let dir = diretorio("emitir-pedido-rejeicao");
     preparar_empresa(&dir);
     configurar_perfil_mei(&dir);
-    std::fs::write(
-        dir.join("pedido.json"),
-        pedido_equivalencia().to_string(),
-    )
-    .expect("pedido");
+    std::fs::write(dir.join("pedido.json"), pedido_equivalencia().to_string()).expect("pedido");
     replay_rejeitado(&dir);
     let args = [
         "--empresa",
