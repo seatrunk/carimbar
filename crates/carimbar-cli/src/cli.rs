@@ -10,7 +10,10 @@ use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 #[cfg(feature = "nfe-sha1")]
 use carimbar::types::ChaveAcesso;
 use carimbar::types::{Cnpj, ConfirmacaoProducao};
-use carimbar::vault::{Chaveiro, Cofre, SystemChaveiro};
+use carimbar::vault::{
+    Chaveiro, Cofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
+    RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
+};
 use carimbar::{Emissor, ErroEmissor, ResultadoNfse};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -313,6 +316,44 @@ enum EmpresaAcao {
     },
     /// Devolve a empresa para homologação.
     Rebaixar,
+    /// Configura o perfil fiscal da empresa no cofre.
+    Configurar {
+        /// Razão social ou nome.
+        #[arg(long)]
+        razao_social: String,
+        /// Inscrição municipal opcional.
+        #[arg(long)]
+        inscricao_municipal: Option<String>,
+        /// E-mail opcional.
+        #[arg(long)]
+        email: Option<String>,
+        /// Código IBGE do município com 7 dígitos.
+        #[arg(long)]
+        municipio: String,
+        /// Situação no Simples Nacional: 2 (MEI) ou 3 (ME/EPP).
+        #[arg(long)]
+        op_simp_nac: u8,
+        /// Regime de apuração: 1, 2 ou 3 (obrigatório para ME/EPP).
+        #[arg(long)]
+        reg_ap_trib_sn: Option<u8>,
+        /// Regime especial de tributação (0 a 6).
+        #[arg(long, default_value_t = 0)]
+        reg_esp_trib: u8,
+        /// Percentual de tributos do Simples (0.00 a 99.99).
+        #[arg(long)]
+        p_tot_trib_sn: Option<String>,
+        /// Série padrão da DPS (1 a 49999).
+        #[arg(long)]
+        serie: u32,
+        /// Código de tributação nacional com 6 dígitos.
+        #[arg(long)]
+        servico_codigo: Option<String>,
+        /// Descrição do serviço padrão.
+        #[arg(long)]
+        servico_descricao: Option<String>,
+    },
+    /// Exibe o perfil fiscal configurado da empresa.
+    Perfil,
 }
 
 #[derive(Subcommand, Debug)]
@@ -511,7 +552,89 @@ fn executar_empresa(
             );
             Ok(())
         }
+        EmpresaAcao::Configurar {
+            razao_social,
+            inscricao_municipal,
+            email,
+            municipio,
+            op_simp_nac,
+            reg_ap_trib_sn,
+            reg_esp_trib,
+            p_tot_trib_sn,
+            serie,
+            servico_codigo,
+            servico_descricao,
+        } => {
+            let servico_padrao = match (servico_codigo, servico_descricao) {
+                (Some(codigo), Some(descricao)) => Some(ServicoPadrao { codigo, descricao }),
+                (None, None) => None,
+                _ => {
+                    return Err(ErroCli::uso(
+                        "--servico-codigo e --servico-descricao devem ser informados juntos",
+                    ));
+                }
+            };
+            let perfil = PerfilEmpresa {
+                razao_social,
+                inscricao_municipal,
+                email,
+                municipio,
+                op_simp_nac: OpSimplesNacional::de_codigo(op_simp_nac)?,
+                reg_ap_trib_sn: reg_ap_trib_sn
+                    .map(RegimeApuracaoSimples::de_codigo)
+                    .transpose()?,
+                reg_esp_trib: RegimeEspecialTributacao::de_codigo(reg_esp_trib)?,
+                p_tot_trib_sn: p_tot_trib_sn
+                    .as_deref()
+                    .map(percentual_de_texto)
+                    .transpose()?,
+                serie_padrao: serie,
+                servico_padrao,
+            };
+            cofre.configurar_empresa(&empresa, &perfil)?;
+            imprimir(
+                cli.json,
+                &perfil_json(&empresa, &perfil),
+                &format!("perfil fiscal de {empresa} configurado: {}", perfil.razao_social),
+            );
+            Ok(())
+        }
+        EmpresaAcao::Perfil => {
+            let perfil = cofre.perfil(&empresa)?.ok_or_else(|| {
+                ErroCli::operacional(format!("perfil fiscal não configurado para {empresa}"))
+            })?;
+            imprimir(
+                cli.json,
+                &perfil_json(&empresa, &perfil),
+                &format!(
+                    "perfil fiscal de {empresa}: {} (município {}, série {})",
+                    perfil.razao_social, perfil.municipio, perfil.serie_padrao
+                ),
+            );
+            Ok(())
+        }
     }
+}
+
+fn perfil_json(empresa: &Cnpj, perfil: &PerfilEmpresa) -> Value {
+    json!({
+        "empresa": empresa.as_str(),
+        "razao_social": perfil.razao_social.as_str(),
+        "inscricao_municipal": perfil.inscricao_municipal.as_deref(),
+        "email": perfil.email.as_deref(),
+        "municipio": perfil.municipio.as_str(),
+        "op_simp_nac": perfil.op_simp_nac.codigo(),
+        "reg_ap_trib_sn": perfil.reg_ap_trib_sn.map(RegimeApuracaoSimples::codigo),
+        "reg_esp_trib": perfil.reg_esp_trib.codigo(),
+        "p_tot_trib_sn": perfil.p_tot_trib_sn_texto(),
+        "serie_padrao": perfil.serie_padrao,
+        "servico_padrao": perfil.servico_padrao.as_ref().map(|servico| {
+            json!({
+                "codigo": servico.codigo.as_str(),
+                "descricao": servico.descricao.as_str(),
+            })
+        }),
+    })
 }
 
 fn executar_fiscal(

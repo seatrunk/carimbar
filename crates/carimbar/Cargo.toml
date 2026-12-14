@@ -25,7 +25,7 @@ endpoints = []
 xml = ["dep:quick-xml"]
 dsig = ["cert", "xml", "dep:base64", "dep:sha2"]
 transport = ["cert", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
-vault = ["cert", "dep:aes-gcm", "dep:argon2", "dep:getrandom", "dep:keyring", "dep:rusqlite", "dep:sha2"]
+vault = ["cert", "dep:aes-gcm", "dep:argon2", "dep:getrandom", "dep:keyring", "dep:rusqlite", "dep:serde", "dep:serde_json", "dep:sha2"]
 danfe = ["xml", "dep:barcoders", "dep:printpdf", "dep:qrcode"]
 nfse = ["dsig", "endpoints", "transport", "xml", "dep:flate2", "dep:serde_json"]
 nfe = ["nfse", "dsig", "endpoints", "transport", "xml"]
@@ -60,6 +60,7 @@ barcoders = { version = "2", default-features = false, features = ["std"], optio
 printpdf = { version = "0.12", default-features = false, optional = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
 [dev-dependencies]

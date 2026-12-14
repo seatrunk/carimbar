@@ -356,6 +356,12 @@ struct EstadoOperacaoReq {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PerfilEmpresaReq {
+    #[schemars(description = "CNPJ da empresa")]
+    empresa: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PrepararEmissaoNfeReq {
     empresa: String,
     nfe_xml: String,
@@ -588,6 +594,45 @@ impl ServidorCarimbar {
         })))
     }
 
+    /// Consulta o perfil fiscal da empresa.
+    #[tool(
+        description = "Consulta somente leitura do perfil fiscal configurado da empresa no cofre."
+    )]
+    fn perfil_empresa(
+        &self,
+        Parameters(req): Parameters<PerfilEmpresaReq>,
+    ) -> Result<Json<Value>, String> {
+        let empresa = parse_empresa(&req.empresa)?;
+        let bootstrap = Bootstrap::novo(
+            self.config.opcoes(),
+            AmbienteVars::do_processo(),
+            &SystemChaveiro,
+        );
+        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
+        let perfil = cofre
+            .perfil(&empresa)
+            .map_err(|erro| erro.to_string())?
+            .ok_or_else(|| format!("perfil fiscal não configurado para {empresa}"))?;
+        Ok(Json(json!({
+            "empresa": empresa.as_str(),
+            "razao_social": perfil.razao_social.as_str(),
+            "inscricao_municipal": perfil.inscricao_municipal.as_deref(),
+            "email": perfil.email.as_deref(),
+            "municipio": perfil.municipio.as_str(),
+            "op_simp_nac": perfil.op_simp_nac.codigo(),
+            "reg_ap_trib_sn": perfil.reg_ap_trib_sn.map(carimbar::vault::RegimeApuracaoSimples::codigo),
+            "reg_esp_trib": perfil.reg_esp_trib.codigo(),
+            "p_tot_trib_sn": perfil.p_tot_trib_sn_texto(),
+            "serie_padrao": perfil.serie_padrao,
+            "servico_padrao": perfil.servico_padrao.as_ref().map(|servico| {
+                json!({
+                    "codigo": servico.codigo.as_str(),
+                    "descricao": servico.descricao.as_str(),
+                })
+            }),
+        })))
+    }
+
     /// Prepara uma NF-e sem enviar.
     #[tool(
         description = "Prepara uma NF-e modelo 55 e devolve um token de uso único. Não envia à Sefaz."
@@ -699,7 +744,7 @@ impl ServidorCarimbar {
 impl ServerHandler for ServidorCarimbar {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Ferramentas fiscais do carimbar. Operações com efeito fiscal usam preparar_*/confirmar_*; confirmações são de uso único, expiram e não sobrevivem ao reinício. Produção exige confirmar_producao=true.",
+            "Ferramentas fiscais do carimbar. Operações com efeito fiscal usam preparar_*/confirmar_*; confirmações são de uso único, expiram e não sobrevivem ao reinício. Produção exige confirmar_producao=true. O perfil fiscal da empresa é somente leitura no MCP.",
         )
     }
 }
@@ -1066,6 +1111,7 @@ mod tests {
             "consultar_convenio",
             "consultar_aliquota",
             "estado_operacao",
+            "perfil_empresa",
         ] {
             assert!(
                 nomes.iter().any(|nome| nome == esperado),
@@ -1074,6 +1120,8 @@ mod tests {
         }
         assert!(!nomes.iter().any(|nome| nome.contains("importar")));
         assert!(!nomes.iter().any(|nome| nome.contains("promover")));
+        assert!(!nomes.iter().any(|nome| nome.contains("configurar")));
+        assert!(!nomes.iter().any(|nome| nome.contains("perfil_empresa_configurar")));
     }
 
     #[test]

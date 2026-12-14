@@ -16,10 +16,15 @@ use crate::vault::crypto::{
 };
 use crate::vault::erro::ErroCofre;
 use crate::vault::kdf::{CustoKdf, Sal, TAMANHO_SAL};
-use crate::vault::modelo::MetadadosCertificado;
+use crate::vault::modelo::{
+    MetadadosCertificado, PerfilEmpresa, perfil_de_json, perfil_para_json,
+};
 
 /// Versão do formato gravada no arquivo.
 pub const FORMATO: &str = "carimbar-vault/1";
+
+/// Versão atual do schema SQLite do cofre.
+pub const VERSAO_SCHEMA: i32 = 1;
 
 const TAMANHO_MAXIMO_ID: usize = 64;
 
@@ -43,6 +48,11 @@ const SCHEMA: &str = concat!(
     "  PRIMARY KEY (empresa, id),",
     "  FOREIGN KEY (empresa) REFERENCES empresas(cnpj) ON DELETE CASCADE",
     ") STRICT;",
+    "CREATE TABLE perfis (",
+    "  empresa TEXT PRIMARY KEY REFERENCES empresas(cnpj) ON DELETE CASCADE,",
+    "  perfil_selado BLOB NOT NULL,",
+    "  atualizado_em INTEGER NOT NULL",
+    ") STRICT;",
     "CREATE TABLE auditoria (",
     "  seq INTEGER PRIMARY KEY AUTOINCREMENT,",
     "  em INTEGER NOT NULL,",
@@ -55,6 +65,14 @@ const SCHEMA: &str = concat!(
     "CREATE TABLE meta (",
     "  chave TEXT PRIMARY KEY,",
     "  valor BLOB NOT NULL",
+    ") STRICT;",
+);
+
+const SCHEMA_PERFIS: &str = concat!(
+    "CREATE TABLE IF NOT EXISTS perfis (",
+    "  empresa TEXT PRIMARY KEY REFERENCES empresas(cnpj) ON DELETE CASCADE,",
+    "  perfil_selado BLOB NOT NULL,",
+    "  atualizado_em INTEGER NOT NULL",
     ") STRICT;",
 );
 
@@ -148,7 +166,7 @@ impl Cofre {
     /// [`ErroCofre::Formato`] se o cofre usar um provedor externo de KEK.
     pub fn abrir_com_senha(caminho: impl AsRef<Path>, senha: &str) -> Result<Self, ErroCofre> {
         let conn = Connection::open_with_flags(caminho, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        preparar_conexao(&conn)?;
+        verificar_versao(&conn)?;
 
         let kdf = meta_texto(&conn, "kdf")?
             .ok_or_else(|| ErroCofre::Formato("parâmetro kdf ausente".to_owned()))?;
@@ -255,6 +273,92 @@ impl Cofre {
         )?;
         tx.commit()?;
         Ok(metadados)
+    }
+
+    /// Configura ou atualiza o perfil fiscal da empresa no cofre.
+    ///
+    /// O perfil é validado antes de qualquer gravação e cifrado com AES-256-GCM
+    /// sob a DEK da empresa. A auditoria registra apenas metadados não sensíveis.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`ErroCofre::Parametro`] para perfil inválido e erro de banco ou
+    /// criptografia quando a transação não puder ser concluída.
+    pub fn configurar_empresa(
+        &mut self,
+        empresa: &Cnpj,
+        perfil: &PerfilEmpresa,
+    ) -> Result<(), ErroCofre> {
+        perfil.validar()?;
+        let json = Zeroizing::new(perfil_para_json(perfil)?);
+        let cnpj = empresa.as_str();
+        let agora = agora();
+        let provedor = self.provedor.as_ref();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (dek, versao) = dek_para_escrita(&tx, provedor, cnpj, agora)?;
+        let perfil_selado = selar_com_chave(&dek, &json, &aad_perfil(cnpj, versao))?;
+        tx.execute(
+            concat!(
+                "INSERT INTO perfis (empresa, perfil_selado, atualizado_em) ",
+                "VALUES (?1, ?2, ?3) ",
+                "ON CONFLICT(empresa) DO UPDATE SET ",
+                "perfil_selado = excluded.perfil_selado, atualizado_em = excluded.atualizado_em"
+            ),
+            params![cnpj, perfil_selado, agora],
+        )?;
+        auditar(
+            &tx,
+            EventoAuditoria::PerfilConfigurado,
+            Some(cnpj),
+            &format!(
+                "op_simp_nac={},serie_padrao={}",
+                perfil.op_simp_nac.codigo(),
+                perfil.serie_padrao
+            ),
+            agora,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lê e decifra o perfil fiscal da empresa, se configurado.
+    ///
+    /// Empresa inexistente ou sem perfil retorna `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`ErroCofre::RegistroAdulterado`] quando o registro não autentica
+    /// e [`ErroCofre::Formato`] quando o conteúdo decifrado é inválido.
+    pub fn perfil(&self, empresa: &Cnpj) -> Result<Option<PerfilEmpresa>, ErroCofre> {
+        let cnpj = empresa.as_str();
+        let linha = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT p.perfil_selado, e.dek_selada, e.dek_versao ",
+                    "FROM perfis p JOIN empresas e ON e.cnpj = p.empresa ",
+                    "WHERE p.empresa = ?1"
+                ),
+                [cnpj],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((perfil_selado, dek_selada, versao)) = linha else {
+            return Ok(None);
+        };
+        let versao = u32::try_from(versao).map_err(|_| ErroCofre::RegistroAdulterado)?;
+        let dek = abrir_dek(self.provedor.as_ref(), cnpj, versao, &dek_selada)?;
+        let claro = abrir_com_chave(&dek, &perfil_selado, &aad_perfil(cnpj, versao))
+            .map_err(|_| ErroCofre::RegistroAdulterado)?;
+        Ok(Some(perfil_de_json(&claro)?))
     }
 
     /// Lista os metadados dos certificados da empresa, ordenados por `id`.
@@ -436,6 +540,24 @@ impl Cofre {
             )?;
         }
 
+        let perfil_selado = tx
+            .query_row(
+                "SELECT perfil_selado FROM perfis WHERE empresa = ?1",
+                [cnpj],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        if let Some(selado) = perfil_selado {
+            let claro = abrir_com_chave(&dek_antiga, &selado, &aad_perfil(cnpj, versao))
+                .map_err(|_| ErroCofre::RegistroAdulterado)?;
+            let novo =
+                selar_com_chave(&nova_dek, &claro, &aad_perfil(cnpj, nova_versao))?;
+            tx.execute(
+                "UPDATE perfis SET perfil_selado = ?2, atualizado_em = ?3 WHERE empresa = ?1",
+                params![cnpj, novo, agora],
+            )?;
+        }
+
         let dek_nova_selada = provedor.selar(&nova_dek[..], &aad_dek(cnpj, nova_versao))?;
         tx.execute(
             "UPDATE empresas SET dek_selada = ?2, dek_versao = ?3 WHERE cnpj = ?1",
@@ -609,14 +731,18 @@ impl Cofre {
                 &format!("formato={FORMATO}"),
                 agora,
             )?;
+            tx.pragma_update(None, "user_version", i64::from(VERSAO_SCHEMA))?;
             tx.commit()?;
         }
 
         Ok(Self { conn, provedor })
     }
 
-    fn abrir_com(conn: Connection, provedor: Box<dyn ProvedorKek>) -> Result<Self, ErroCofre> {
-        preparar_conexao(&conn)?;
+    fn abrir_com(
+        mut conn: Connection,
+        provedor: Box<dyn ProvedorKek>,
+    ) -> Result<Self, ErroCofre> {
+        let versao = verificar_versao(&conn)?;
         let formato = meta_texto(&conn, "formato")?
             .ok_or_else(|| ErroCofre::Formato("meta do cofre ausente".to_owned()))?;
         if formato != FORMATO {
@@ -631,6 +757,16 @@ impl Cofre {
             .map_err(|_| ErroCofre::ChaveIncorreta)?;
         if claro.as_slice() != SENTINELA {
             return Err(ErroCofre::ChaveIncorreta);
+        }
+        preparar_conexao(&conn)?;
+        if versao < i64::from(VERSAO_SCHEMA) {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let versao_atual = verificar_versao(&tx)?;
+            if versao_atual < i64::from(VERSAO_SCHEMA) {
+                tx.execute_batch(SCHEMA_PERFIS)?;
+                tx.pragma_update(None, "user_version", i64::from(VERSAO_SCHEMA))?;
+            }
+            tx.commit()?;
         }
         Ok(Self { conn, provedor })
     }
@@ -665,6 +801,16 @@ fn linhas_auditoria(conn: &Connection) -> Result<Vec<LinhaAuditoria>, ErroCofre>
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(linhas)
+}
+
+fn verificar_versao(conn: &Connection) -> Result<i64, ErroCofre> {
+    let versao: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if !(0..=i64::from(VERSAO_SCHEMA)).contains(&versao) {
+        return Err(ErroCofre::Formato(format!(
+            "versão de schema do cofre não suportada: {versao}; suportada: {VERSAO_SCHEMA}"
+        )));
+    }
+    Ok(versao)
 }
 
 fn preparar_conexao(conn: &Connection) -> Result<(), ErroCofre> {
@@ -750,6 +896,10 @@ fn aad_dek(cnpj: &str, versao: u32) -> Vec<u8> {
 
 fn aad_segredo(campo: &str, cnpj: &str, id: &str, versao: u32) -> Vec<u8> {
     format!("carimbar-vault/v1/{campo}/{cnpj}/{id}/{versao}").into_bytes()
+}
+
+fn aad_perfil(cnpj: &str, versao: u32) -> Vec<u8> {
+    format!("carimbar-vault/v1/perfil/{cnpj}/{versao}").into_bytes()
 }
 
 fn abrir_dek(

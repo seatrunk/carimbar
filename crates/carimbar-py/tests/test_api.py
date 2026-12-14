@@ -284,3 +284,57 @@ def test_emissor_aceita_kek_none(tmp_path, monkeypatch):
     )
     preparada = emissor.preparar_emissao(dps_xml())
     assert preparada["estado"] == "preparada"
+
+
+def test_cofre_configurar_e_ler_perfil_fiscal(tmp_path, monkeypatch):
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    assert cofre.perfil(CNPJ) is None
+    perfil = {
+        "razao_social": "Empresa Sintetica Python",
+        "inscricao_municipal": "12345",
+        "email": "fiscal@exemplo.com.br",
+        "municipio": "3550308",
+        "op_simp_nac": 3,
+        "reg_ap_trib_sn": 1,
+        "reg_esp_trib": 0,
+        "p_tot_trib_sn": "12.50",
+        "serie_padrao": 1,
+        "servico_padrao": {
+            "codigo": "010101",
+            "descricao": "Servico sintetico de teste",
+        },
+    }
+    cofre.configurar_empresa(CNPJ, perfil)
+    lido = cofre.perfil(CNPJ)
+    assert lido == perfil
+    assert isinstance(lido["p_tot_trib_sn"], str)
+    assert not isinstance(lido["p_tot_trib_sn"], float)
+    cofre.verificar_auditoria()
+
+    reaberto = carimbar.Cofre(str(tmp_path / "cofre.db"), KEK)
+    assert reaberto.perfil(CNPJ) == perfil
+
+    for invalido in [
+        {**perfil, "campo_desconhecido": "x"},
+        {**perfil, "op_simp_nac": 1},
+        {**perfil, "p_tot_trib_sn": 12.5},
+        {**perfil, "municipio": "355030"},
+        {**perfil, "serie_padrao": 50000},
+    ]:
+        with pytest.raises((carimbar.ErroValidacao, carimbar.ErroCofre)):
+            cofre.configurar_empresa(CNPJ, invalido)
+
+    perfil_mei = {
+        "razao_social": "Empresa Sintetica MEI",
+        "municipio": "3550308",
+        "op_simp_nac": 2,
+        "reg_esp_trib": 0,
+        "serie_padrao": 7,
+    }
+    cofre.configurar_empresa(CNPJ, perfil_mei)
+    lido_mei = cofre.perfil(CNPJ)
+    assert lido_mei["razao_social"] == "Empresa Sintetica MEI"
+    assert lido_mei["op_simp_nac"] == 2
+    assert lido_mei["reg_ap_trib_sn"] is None
+    assert lido_mei["p_tot_trib_sn"] is None
+    assert lido_mei["serie_padrao"] == 7

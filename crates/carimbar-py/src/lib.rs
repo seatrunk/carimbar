@@ -10,12 +10,15 @@ use carimbar::nfe::ErroNfe as ErroNfeModelo;
 use carimbar::nfse::{ChaveNfse, ErroNfse, EventoCancelamento, Executor, MotivoCancelamento};
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{ChaveAcesso, Cnpj, Dinheiro, TpAmb};
-use carimbar::vault::{ChaveMestra, Cofre, SystemChaveiro};
+use carimbar::vault::{
+    ChaveMestra, Cofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
+    RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
+};
 use carimbar::{Emissor, ErroEmissor, Journal, ResultadoNfse};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBool, PyBytes, PyDict};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -104,6 +107,164 @@ fn opcoes_cofre(caminho: &str, chave: Option<[u8; 32]>) -> Opcoes {
     opcoes
 }
 
+const CAMPOS_PERFIL: [&str; 10] = [
+    "razao_social",
+    "inscricao_municipal",
+    "email",
+    "municipio",
+    "op_simp_nac",
+    "reg_ap_trib_sn",
+    "reg_esp_trib",
+    "p_tot_trib_sn",
+    "serie_padrao",
+    "servico_padrao",
+];
+
+fn erro_validacao(mensagem: impl Into<String>) -> PyErr {
+    ErroValidacao::new_err(mensagem.into())
+}
+
+fn validar_chaves_dict(dict: &Bound<'_, PyDict>, permitidas: &[&str]) -> PyResult<()> {
+    for (chave, _) in dict.iter() {
+        let nome: String = chave
+            .extract()
+            .map_err(|_| erro_validacao("chave do perfil deve ser texto"))?;
+        if !permitidas.contains(&nome.as_str()) {
+            return Err(erro_validacao(format!(
+                "campo desconhecido no perfil: {nome}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn campo_texto(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<Option<String>> {
+    let Some(valor) = dict.get_item(chave)? else {
+        return Ok(None);
+    };
+    if valor.is_none() {
+        return Ok(None);
+    }
+    valor.extract::<String>().map(Some).map_err(|_| {
+        erro_validacao(format!("campo {chave} deve ser texto"))
+    })
+}
+
+fn campo_texto_obrigatorio(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<String> {
+    campo_texto(dict, chave)?
+        .ok_or_else(|| erro_validacao(format!("campo {chave} é obrigatório")))
+}
+
+fn campo_inteiro(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<Option<u8>> {
+    let Some(valor) = dict.get_item(chave)? else {
+        return Ok(None);
+    };
+    if valor.is_none() {
+        return Ok(None);
+    }
+    if valor.is_instance_of::<PyBool>() {
+        return Err(erro_validacao(format!(
+            "campo {chave} deve ser inteiro"
+        )));
+    }
+    valor.extract::<u8>().map(Some).map_err(|_| {
+        erro_validacao(format!("campo {chave} deve ser inteiro entre 0 e 255"))
+    })
+}
+
+fn campo_inteiro_obrigatorio(dict: &Bound<'_, PyDict>, chave: &str) -> PyResult<u8> {
+    campo_inteiro(dict, chave)?
+        .ok_or_else(|| erro_validacao(format!("campo {chave} é obrigatório")))
+}
+
+fn campo_serie(dict: &Bound<'_, PyDict>) -> PyResult<u32> {
+    let valor = dict
+        .get_item("serie_padrao")?
+        .ok_or_else(|| erro_validacao("campo serie_padrao é obrigatório"))?;
+    if valor.is_none() || valor.is_instance_of::<PyBool>() {
+        return Err(erro_validacao("campo serie_padrao deve ser inteiro"));
+    }
+    valor
+        .extract::<u32>()
+        .map_err(|_| erro_validacao("campo serie_padrao deve ser inteiro positivo"))
+}
+
+fn perfil_de_dict(dict: &Bound<'_, PyDict>) -> PyResult<PerfilEmpresa> {
+    validar_chaves_dict(dict, &CAMPOS_PERFIL)?;
+    let servico_padrao = match dict.get_item("servico_padrao")? {
+        Some(valor) if !valor.is_none() => {
+            let campos = valor
+                .cast::<PyDict>()
+                .map_err(|_| erro_validacao("servico_padrao deve ser um dict"))?;
+            validar_chaves_dict(campos, &["codigo", "descricao"])?;
+            Some(ServicoPadrao {
+                codigo: campo_texto_obrigatorio(campos, "codigo")?,
+                descricao: campo_texto_obrigatorio(campos, "descricao")?,
+            })
+        }
+        _ => None,
+    };
+    let p_tot_trib_sn = campo_texto(dict, "p_tot_trib_sn")?
+        .map(|texto| {
+            percentual_de_texto(&texto)
+                .map_err(|erro| ErroCofre::new_err(erro.to_string()))
+        })
+        .transpose()?;
+    let op_simp_nac = OpSimplesNacional::de_codigo(campo_inteiro_obrigatorio(
+        dict,
+        "op_simp_nac",
+    )?)
+    .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+    let reg_ap_trib_sn = campo_inteiro(dict, "reg_ap_trib_sn")?
+        .map(RegimeApuracaoSimples::de_codigo)
+        .transpose()
+        .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+    let reg_esp_trib = RegimeEspecialTributacao::de_codigo(campo_inteiro_obrigatorio(
+        dict,
+        "reg_esp_trib",
+    )?)
+    .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+    Ok(PerfilEmpresa {
+        razao_social: campo_texto_obrigatorio(dict, "razao_social")?,
+        inscricao_municipal: campo_texto(dict, "inscricao_municipal")?,
+        email: campo_texto(dict, "email")?,
+        municipio: campo_texto_obrigatorio(dict, "municipio")?,
+        op_simp_nac,
+        reg_ap_trib_sn,
+        reg_esp_trib,
+        p_tot_trib_sn,
+        serie_padrao: campo_serie(dict)?,
+        servico_padrao,
+    })
+}
+
+fn perfil_dict(py: Python<'_>, perfil: &PerfilEmpresa) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("razao_social", perfil.razao_social.as_str())?;
+    dict.set_item("inscricao_municipal", perfil.inscricao_municipal.as_deref())?;
+    dict.set_item("email", perfil.email.as_deref())?;
+    dict.set_item("municipio", perfil.municipio.as_str())?;
+    dict.set_item("op_simp_nac", perfil.op_simp_nac.codigo())?;
+    dict.set_item(
+        "reg_ap_trib_sn",
+        perfil.reg_ap_trib_sn.map(RegimeApuracaoSimples::codigo),
+    )?;
+    dict.set_item("reg_esp_trib", perfil.reg_esp_trib.codigo())?;
+    dict.set_item("p_tot_trib_sn", perfil.p_tot_trib_sn_texto())?;
+    dict.set_item("serie_padrao", perfil.serie_padrao)?;
+    let servico = match &perfil.servico_padrao {
+        Some(servico) => {
+            let item = PyDict::new(py);
+            item.set_item("codigo", servico.codigo.as_str())?;
+            item.set_item("descricao", servico.descricao.as_str())?;
+            Some(item.unbind())
+        }
+        None => None,
+    };
+    dict.set_item("servico_padrao", servico)?;
+    Ok(dict.unbind())
+}
+
 fn meta_dict(py: Python<'_>, meta: &carimbar::vault::MetadadosCertificado) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("empresa", meta.empresa.as_str())?;
@@ -161,6 +322,34 @@ impl CofrePy {
             .listar(&empresa)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
         metas.iter().map(|meta| meta_dict(py, meta)).collect()
+    }
+
+    fn configurar_empresa(
+        &mut self,
+        empresa: &str,
+        perfil: &Bound<'_, PyDict>,
+    ) -> PyResult<()> {
+        let empresa = cnpj(empresa)?;
+        let perfil = perfil_de_dict(perfil)?;
+        self.cofre
+            .lock()
+            .expect("cofre")
+            .configurar_empresa(&empresa, &perfil)
+            .map_err(|erro| ErroCofre::new_err(erro.to_string()))
+    }
+
+    fn perfil(&self, py: Python<'_>, empresa: &str) -> PyResult<Option<Py<PyDict>>> {
+        let empresa = cnpj(empresa)?;
+        let perfil = self
+            .cofre
+            .lock()
+            .expect("cofre")
+            .perfil(&empresa)
+            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+        perfil
+            .as_ref()
+            .map(|perfil| perfil_dict(py, perfil))
+            .transpose()
     }
 
     fn remover(&mut self, empresa: &str, id: &str) -> PyResult<()> {

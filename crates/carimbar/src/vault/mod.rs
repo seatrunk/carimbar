@@ -59,8 +59,11 @@ mod modelo;
 pub use auditoria::{EventoAuditoria, RegistroAuditoria};
 pub(crate) use chaveiro::decodificar_kek_hex;
 pub use chaveiro::{Chaveiro, ChaveiroMemoria, SERVICO_CHAVEIRO, SystemChaveiro};
-pub use cofre::{Cofre, FORMATO};
+pub use cofre::{Cofre, FORMATO, VERSAO_SCHEMA};
 pub use crypto::{ChaveMestra, ProvedorKek, TAMANHO_CHAVE};
 pub use erro::ErroCofre;
 pub use kdf::{CustoKdf, Sal, TAMANHO_SAL};
-pub use modelo::MetadadosCertificado;
+pub use modelo::{
+    MetadadosCertificado, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
+    RegimeEspecialTributacao, ServicoPadrao, percentual_de_texto,
+};
