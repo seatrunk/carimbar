@@ -30,6 +30,8 @@ pub enum EventoAuditoria {
     DekRotacionada,
     /// KEK trocada e todas as DEKs reembrulhadas.
     KekRotacionada,
+    /// Perfil fiscal da empresa configurado ou atualizado.
+    PerfilConfigurado,
 }
 
 impl EventoAuditoria {
@@ -43,6 +45,7 @@ impl EventoAuditoria {
             Self::CertificadoRemovido => "certificado_removido",
             Self::DekRotacionada => "dek_rotacionada",
             Self::KekRotacionada => "kek_rotacionada",
+            Self::PerfilConfigurado => "perfil_configurado",
         }
     }
 
@@ -54,6 +57,7 @@ impl EventoAuditoria {
             "certificado_removido" => Ok(Self::CertificadoRemovido),
             "dek_rotacionada" => Ok(Self::DekRotacionada),
             "kek_rotacionada" => Ok(Self::KekRotacionada),
+            "perfil_configurado" => Ok(Self::PerfilConfigurado),
             outro => Err(ErroCofre::Formato(format!(
                 "evento de auditoria desconhecido: {outro}"
             ))),
@@ -152,6 +156,7 @@ mod tests {
             EventoAuditoria::CertificadoRemovido,
             EventoAuditoria::DekRotacionada,
             EventoAuditoria::KekRotacionada,
+            EventoAuditoria::PerfilConfigurado,
         ] {
             assert_eq!(
                 EventoAuditoria::de_str(evento.as_str()).expect("evento"),

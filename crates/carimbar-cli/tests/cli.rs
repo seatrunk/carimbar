@@ -690,3 +690,301 @@ fn processo_init_com_env_kek_cria_no_diretorio_padrao_e_e_idempotente() {
     Cofre::abrir(&cofre, Box::new(ChaveMestra::de_bytes([7; 32])))
         .expect("KEK preservada após segundo init");
 }
+
+#[test]
+fn empresa_configurar_e_perfil_me_epp_em_json() {
+    let dir = diretorio("perfil-me-epp");
+    inicializar(&dir);
+    let configurar = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica ME EPP",
+            "--inscricao-municipal",
+            "12345",
+            "--email",
+            "fiscal@exemplo.com.br",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "3",
+            "--reg-ap-trib-sn",
+            "1",
+            "--reg-esp-trib",
+            "0",
+            "--p-tot-trib-sn",
+            "12.50",
+            "--serie",
+            "1",
+            "--servico-codigo",
+            "010101",
+            "--servico-descricao",
+            "Servico sintetico de teste",
+        ],
+    ));
+    assert!(
+        configurar.status.success(),
+        "configurar: {}",
+        String::from_utf8_lossy(&configurar.stderr)
+    );
+
+    let perfil = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "--json", "empresa", "perfil"],
+    ));
+    assert!(
+        perfil.status.success(),
+        "perfil: {}",
+        String::from_utf8_lossy(&perfil.stderr)
+    );
+    let valor: serde_json::Value = serde_json::from_slice(&perfil.stdout).expect("JSON do perfil");
+    assert_eq!(valor["razao_social"], "Empresa Sintetica ME EPP");
+    assert_eq!(valor["inscricao_municipal"], "12345");
+    assert_eq!(valor["email"], "fiscal@exemplo.com.br");
+    assert_eq!(valor["municipio"], "3550308");
+    assert_eq!(valor["op_simp_nac"], 3);
+    assert_eq!(valor["reg_ap_trib_sn"], 1);
+    assert_eq!(valor["reg_esp_trib"], 0);
+    assert_eq!(valor["p_tot_trib_sn"], "12.50");
+    assert_eq!(valor["serie_padrao"], 1);
+    assert_eq!(valor["servico_padrao"]["codigo"], "010101");
+    assert_eq!(
+        valor["servico_padrao"]["descricao"],
+        "Servico sintetico de teste"
+    );
+}
+
+#[test]
+fn empresa_configurar_e_perfil_mei_em_json() {
+    let dir = diretorio("perfil-mei");
+    inicializar(&dir);
+    let configurar = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica MEI",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "2",
+            "--serie",
+            "7",
+        ],
+    ));
+    assert!(
+        configurar.status.success(),
+        "configurar: {}",
+        String::from_utf8_lossy(&configurar.stderr)
+    );
+
+    let perfil = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "--json", "empresa", "perfil"],
+    ));
+    assert!(
+        perfil.status.success(),
+        "perfil: {}",
+        String::from_utf8_lossy(&perfil.stderr)
+    );
+    let valor: serde_json::Value = serde_json::from_slice(&perfil.stdout).expect("JSON do perfil");
+    assert_eq!(valor["razao_social"], "Empresa Sintetica MEI");
+    assert_eq!(valor["op_simp_nac"], 2);
+    assert!(valor["reg_ap_trib_sn"].is_null());
+    assert!(valor["p_tot_trib_sn"].is_null());
+    assert_eq!(valor["serie_padrao"], 7);
+}
+
+#[test]
+fn empresa_perfil_sem_configuracao_falha() {
+    let dir = diretorio("perfil-ausente");
+    inicializar(&dir);
+    let perfil = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "empresa", "perfil"],
+    ));
+    let stderr = String::from_utf8_lossy(&perfil.stderr);
+    assert_eq!(perfil.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("perfil fiscal não configurado"), "{stderr}");
+}
+
+#[test]
+fn empresa_configurar_aceita_regime_especial_outros() {
+    let dir = diretorio("perfil-regime-outros");
+    inicializar(&dir);
+    let configurar = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica Regime Outros",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "2",
+            "--reg-esp-trib",
+            "9",
+            "--serie",
+            "1",
+        ],
+    ));
+    assert!(
+        configurar.status.success(),
+        "configurar: {}",
+        String::from_utf8_lossy(&configurar.stderr)
+    );
+
+    let perfil = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "--json", "empresa", "perfil"],
+    ));
+    assert!(
+        perfil.status.success(),
+        "perfil: {}",
+        String::from_utf8_lossy(&perfil.stderr)
+    );
+    let valor: serde_json::Value = serde_json::from_slice(&perfil.stdout).expect("JSON do perfil");
+    assert_eq!(valor["reg_esp_trib"], 9);
+}
+
+#[test]
+fn empresa_configurar_recusa_argumentos_invalidos() {
+    let dir = diretorio("perfil-invalido");
+    inicializar(&dir);
+
+    let percentual = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica Percentual",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "3",
+            "--reg-ap-trib-sn",
+            "1",
+            "--p-tot-trib-sn",
+            "12.345",
+            "--serie",
+            "1",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&percentual.stderr);
+    assert_eq!(percentual.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("p_tot_trib_sn"), "{stderr}");
+
+    let op_simp_nac = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica Opcao",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "1",
+            "--serie",
+            "1",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&op_simp_nac.stderr);
+    assert_eq!(op_simp_nac.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("op_simp_nac"), "{stderr}");
+
+    let mei_com_percentual = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica Mei Percentual",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "2",
+            "--p-tot-trib-sn",
+            "1.00",
+            "--serie",
+            "1",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&mei_com_percentual.stderr);
+    assert_eq!(mei_com_percentual.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("p_tot_trib_sn não é permitido"), "{stderr}");
+
+    let servico_incompleto = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica Servico",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "2",
+            "--serie",
+            "1",
+            "--servico-codigo",
+            "010101",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&servico_incompleto.stderr);
+    assert_eq!(servico_incompleto.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("--servico-codigo e --servico-descricao"),
+        "{stderr}"
+    );
+
+    let regime_recusado = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica Regime Recusado",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "2",
+            "--reg-esp-trib",
+            "8",
+            "--serie",
+            "1",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&regime_recusado.stderr);
+    assert_eq!(regime_recusado.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("reg_esp_trib"), "{stderr}");
+
+    let perfil = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "empresa", "perfil"],
+    ));
+    let stderr = String::from_utf8_lossy(&perfil.stderr);
+    assert_eq!(perfil.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("perfil fiscal não configurado"), "{stderr}");
+}

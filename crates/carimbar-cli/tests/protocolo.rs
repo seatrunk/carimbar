@@ -1,7 +1,10 @@
 //! Teste de protocolo MCP sobre stdio: initialize, tools/list e disciplina de stdout.
 
-use carimbar::types::Cnpj;
-use carimbar::vault::{ChaveMestra, Cofre};
+use carimbar::types::{Cnpj, Decimal};
+use carimbar::vault::{
+    ChaveMestra, Cofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
+    RegimeEspecialTributacao, ServicoPadrao,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -233,11 +236,13 @@ fn initialize_e_tools_list_respondem_em_stdout_limpo() {
         "consultar_convenio",
         "consultar_aliquota",
         "estado_operacao",
+        "perfil_empresa",
     ] {
         assert!(nomes.contains(&esperado), "{esperado}: {nomes:?}");
     }
     assert!(!nomes.iter().any(|nome| nome.contains("importar")));
     assert!(!nomes.iter().any(|nome| nome.contains("promover")));
+    assert!(!nomes.iter().any(|nome| nome.contains("configurar")));
     for ferramenta in ferramentas {
         assert!(ferramenta["inputSchema"].is_object(), "{ferramenta}");
     }
@@ -317,6 +322,92 @@ fn mcp_dois_certificados_sem_escolha_falha() {
     assert!(texto.contains("certificado ambíguo"), "{texto}");
     assert!(texto.contains("a1"), "{texto}");
     assert!(texto.contains("b1"), "{texto}");
+
+    drop(entrada);
+    let _ = filho.kill();
+    let _ = filho.wait();
+    while let Ok(linha) = recebido.try_recv() {
+        let valor: Value = serde_json::from_str(&linha).expect("stdout deve continuar JSON");
+        assert!(valor.get("jsonrpc").is_some(), "{valor}");
+    }
+}
+
+#[test]
+fn mcp_perfil_empresa_e_somente_leitura_e_retorna_perfil_configurado() {
+    let dir = diretorio();
+    let cofre_path = dir.join("cofre.db");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let perfil = PerfilEmpresa {
+        razao_social: "Empresa Sintetica MCP".to_owned(),
+        inscricao_municipal: Some("12345".to_owned()),
+        email: Some("fiscal@exemplo.com.br".to_owned()),
+        municipio: "3550308".to_owned(),
+        op_simp_nac: OpSimplesNacional::MeEpp,
+        reg_ap_trib_sn: Some(RegimeApuracaoSimples::SimplesNacional),
+        reg_esp_trib: RegimeEspecialTributacao::Nenhum,
+        p_tot_trib_sn: Some("12.50".parse::<Decimal>().expect("decimal")),
+        serie_padrao: 1,
+        servico_padrao: Some(ServicoPadrao {
+            codigo: "010101".to_owned(),
+            descricao: "Servico sintetico de teste".to_owned(),
+        }),
+    };
+    {
+        let mut cofre =
+            Cofre::criar(&cofre_path, Box::new(ChaveMestra::de_bytes([9; 32]))).expect("cofre");
+        cofre
+            .configurar_empresa(&empresa, &perfil)
+            .expect("configura perfil");
+    }
+    let (mut filho, recebido, mut entrada) = iniciar(&cofre_path, &dir.join("journal.db"));
+    abrir_sessao(&mut entrada, &recebido);
+
+    let listar = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+    writeln!(entrada, "{listar}").expect("tools/list");
+    entrada.flush().expect("flush");
+    let resposta_lista = ler_resposta(&recebido, 2);
+    let nomes = resposta_lista["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|ferramenta| ferramenta["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(nomes.contains(&"perfil_empresa"), "{nomes:?}");
+    assert!(!nomes.iter().any(|nome| nome.contains("configurar")));
+    assert!(
+        !nomes
+            .iter()
+            .any(|nome| nome.starts_with("configurar_") || nome.contains("perfil_configurar"))
+    );
+
+    let chamada = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "perfil_empresa",
+            "arguments": {"empresa": CNPJ}
+        }
+    });
+    writeln!(entrada, "{chamada}").expect("tools/call");
+    entrada.flush().expect("flush");
+    let resposta = ler_resposta(&recebido, 3);
+    assert_ne!(
+        resposta["result"]["isError"],
+        json!(true),
+        "leitura do perfil não deveria falhar: {resposta}"
+    );
+    let texto = resposta["result"]["content"][0]["text"]
+        .as_str()
+        .expect("texto da resposta");
+    let valor: Value = serde_json::from_str(texto).expect("JSON do perfil");
+    assert_eq!(valor["empresa"], CNPJ);
+    assert_eq!(valor["razao_social"], "Empresa Sintetica MCP");
+    assert_eq!(valor["email"], "fiscal@exemplo.com.br");
+    assert_eq!(valor["op_simp_nac"], 3);
+    assert_eq!(valor["reg_ap_trib_sn"], 1);
+    assert_eq!(valor["p_tot_trib_sn"], "12.50");
+    assert_eq!(valor["servico_padrao"]["codigo"], "010101");
 
     drop(entrada);
     let _ = filho.kill();
