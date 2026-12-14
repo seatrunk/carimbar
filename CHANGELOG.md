@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.4
+
+Correções de comportamento fiscal e de resolução de certificado desde a 0.0.3.
+
+- **NF-e:** o `cStat` do `protNFe` decide autorização, recibo e reconciliação. 100 e 150 autorizam com `nfeProc`; 110, 301 e 302 marcam denegada, com chave e protocolo preservados, em estado terminal no journal; os demais são rejeição. `consultar_recibo` só autoriza com a NF-e assinada e a reconciliação separa cancelada (101, 135, 155), não encontrada (217, que libera reenvio) e desconhecida. Nova variante `ResultadoNfe::Denegada` na API, na CLI, no MCP e no binding Python (#51).
+- **NFS-e, emissão:** 4xx só vira rejeição fiscal quando o corpo traz ao menos um erro com código preenchido. Falha operacional (401, 403, 408, 429) vira erro de transporte com status e trecho do corpo, e a operação fica desconhecida e reconciliável em vez de terminal (#49).
+- **NFS-e, entrada:** o XML da DPS é validado antes de registrar a operação, assinar ou enviar, com as mesmas regras de campo da construção da struct; CLI, MCP e Python recebem os mesmos erros (#53).
+- **NFS-e, leitura da DPS:** passam a ser aceitas as alternativas do XSD — `NIF` e `cNaoNIF` em `toma`, `interm` e `dest`, `vTotTrib` e `pTotTrib` em `totTrib`, e o grupo `trib/gIBSCBS` do leiaute de produção. O leitor recusa IBS/CBS com `indDest = 1` sem `dest` e `dest` sem identificação, como `Dps::validar` (#53).
+- **Certificados:** um único certificado governa o mTLS e a assinatura da mesma operação. A resolução é única, na ordem: escolha explícita, certificado vinculado na promoção de produção, único certificado da empresa. Com dois certificados da mesma empresa e sem escolha, o erro lista os IDs disponíveis antes de assinar ou de abrir conexão (#54).
+- **Dependências:** `serde` 1.0.230, `serde_json` 1.0.157 e `pin-project-lite` 0.2.19. O lockfile fica sem versões yanked e sem advisories (#50).
+
 ## 0.0.3
 
 - Primeira versão no PyPI (pacote `carimbar`: wheels abi3 para Python ≥ 3.9 e sdist).

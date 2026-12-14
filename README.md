@@ -239,7 +239,7 @@ Importação de certificado, promoção de produção e segredos ficam exclusiva
 |-------|----------|
 | MVP implementado | Concluído, com testes locais |
 | Homologação real | Pendente (manual e protegida) |
-| Publicação no crates.io | `carimbar` e `carimbar-cli` publicados (0.0.2; 0.0.3 pelo release da tag v0.0.3) |
+| Publicação no crates.io | `carimbar` e `carimbar-cli` publicados a partir da 0.0.2; cada versão sai do release da tag correspondente |
 | Publicação no PyPI | primeira versão é a 0.0.3; a 0.0.2 não foi publicada |
 | Uso em produção | Não recomendado |
 
