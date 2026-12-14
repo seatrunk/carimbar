@@ -122,6 +122,6 @@ pub use parametros::{
 };
 pub use pedido::{
     EnderecoPedido, IntermediarioPedido, Pedido, PerfilFiscalPedido, ServicoPadraoPedido,
-    ServicoPedido, TomadorPedido, VERSAO_APLIC, identidade_pedido, json_canonico, ler_pedido,
+    ServicoPedido, TomadorPedido, VERSAO_APLIC, identidade_pedido, ler_pedido,
 };
 pub use tempo::{DataFiscal, DataHoraFiscal};

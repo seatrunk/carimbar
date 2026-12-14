@@ -463,7 +463,7 @@ pub fn ler_pedido(texto: &str) -> Result<(Pedido, String), ErroNfse> {
 
 /// Serializa um JSON de pedido com chaves ordenadas recursivamente e sem
 /// espaços.
-pub fn json_canonico(texto: &str) -> Result<String, ErroNfse> {
+pub(crate) fn json_canonico(texto: &str) -> Result<String, ErroNfse> {
     let valor: Value = serde_json::from_str(texto)
         .map_err(|erro| ErroNfse::campo("pedido", format!("JSON inválido: {erro}")))?;
     serde_json::to_string(&valor)
@@ -593,4 +593,41 @@ fn decimal_percentual(campo: &'static str, texto: &str) -> Result<Decimal, ErroN
         ));
     }
     Ok(valor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ORDEM_A: &str = concat!(
+        r#"{"id_venda":"venda-1","valor":"10.00","#,
+        r#""servico":{"codigo":"010101","descricao":"Consultoria"},"#,
+        r#""tomador":{"documento":"52998224725","nome":"Tomador","#,
+        r#""endereco":{"cep":"01001000","municipio":"3550308","#,
+        r#""logradouro":"Rua A","numero":"1","bairro":"Centro"}}}"#
+    );
+
+    const ORDEM_B: &str = concat!(
+        r#"{"tomador":{"endereco":{"bairro":"Centro","numero":"1","#,
+        r#""logradouro":"Rua A","municipio":"3550308","cep":"01001000"},"#,
+        r#""nome":"Tomador","documento":"52998224725"},"#,
+        r#""servico":{"descricao":"Consultoria","codigo":"010101"},"#,
+        r#""valor":"10.00","id_venda":"venda-1"}"#
+    );
+
+    #[test]
+    fn json_canonico_ordena_chaves_na_raiz_e_em_objetos_aninhados() {
+        let canonico_a = json_canonico(ORDEM_A).expect("canônico da ordem A");
+        let canonico_b = json_canonico(ORDEM_B).expect("canônico da ordem B");
+        assert_eq!(canonico_a, canonico_b);
+        let servico = r#""servico":{"codigo":"010101","descricao":"Consultoria"}"#;
+        assert!(canonico_a.contains(servico));
+        let endereco = r#""endereco":{"bairro":"Centro","cep":"01001000""#;
+        assert!(canonico_a.contains(endereco));
+        let empresa = Cnpj::parse("00000001000136").expect("CNPJ sintético");
+        assert_eq!(
+            identidade_pedido(&canonico_a, &empresa, TpAmb::Homologacao),
+            identidade_pedido(&canonico_b, &empresa, TpAmb::Homologacao)
+        );
+    }
 }

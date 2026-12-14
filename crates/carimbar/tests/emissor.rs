@@ -1063,42 +1063,117 @@ fn dps_id_do_xml(xml: &str) -> String {
 }
 
 #[test]
-fn seis_e0014_seguidos_rejeitam_com_cinco_saltos() {
-    let mut respostas = Vec::new();
-    for _ in 0..6 {
+fn seis_e0014_seguidos_rejeitam_com_cinco_saltos_sem_consultar() {
+    for status in [400_u16, 409_u16] {
+        let mut respostas = Vec::new();
+        for _ in 0..6 {
+            respostas.push(Ok(resposta(status, corpo_e0014("DPS-velho"))));
+        }
+        let executor = ExecutorFalso::com(respostas);
+        let nome = format!("e0014-seis-{status}");
+        let (mut emissor, empresa) = emissor_pedido(&nome, &executor);
+        let resultado = emissor
+            .emitir_pedido(&pedido_json("venda-seis").to_string())
+            .expect("emissão");
+        let ResultadoNfse::Rejeitada { operacao, erros, detalhe } = resultado else {
+            panic!("esperava rejeição em HTTP {status}: {resultado:?}");
+        };
+        assert!(detalhe.contains("E0014"), "{detalhe}");
+        assert!(erros.iter().any(|erro| erro.codigo == "E0014"));
+        let atual = emissor.journal().operacao(operacao).expect("operação");
+        assert_eq!(atual.estado, EstadoOperacao::Rejeitada);
+        assert_eq!(numero_da_dps(&atual.xml_preparado), 6);
+        assert!(atual.chave_operacao.ends_with("000000000000006"));
+        let saltos = emissor.journal().saltos_dps(operacao).expect("saltos");
+        assert_eq!(saltos.len(), 5);
+        let numeros: Vec<(u64, u64)> = saltos
+            .iter()
+            .map(|salto| (salto.numero_anterior, salto.numero_novo))
+            .collect();
+        assert_eq!(numeros, vec![(1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]);
+        for (indice, salto) in saltos.iter().enumerate() {
+            assert_eq!(
+                salto.tentativa,
+                u32::try_from(indice + 1).expect("tentativa")
+            );
+            assert!(salto.motivo.contains("E0014"));
+        }
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 6);
+        for pedido in &pedidos {
+            assert!(pedido.url.ends_with("/nfse"), "{}", pedido.url);
+            assert!(!pedido.url.contains("/dps/"), "{}", pedido.url);
+        }
+        assert_eq!(
+            emissor
+                .journal()
+                .total_operacoes(&empresa, TpAmb::Homologacao)
+                .expect("total"),
+            1
+        );
+    }
+}
+
+#[test]
+fn reentrada_apos_falha_antes_do_envio_soma_saltos_e_rejeita_no_teto() {
+    let mut respostas = vec![
+        Ok(resposta(400, corpo_e0014("DPS-velho"))),
+        Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Url(
+            "https://exemplo.invalid".to_owned(),
+        ))),
+    ];
+    for _ in 0..5 {
         respostas.push(Ok(resposta(400, corpo_e0014("DPS-velho"))));
     }
     let executor = ExecutorFalso::com(respostas);
-    let (mut emissor, empresa) = emissor_pedido("e0014-seis", &executor);
-    let resultado = emissor
-        .emitir_pedido(&pedido_json("venda-seis").to_string())
-        .expect("emissão");
-    let ResultadoNfse::Rejeitada {
-        operacao, detalhe, ..
-    } = resultado
-    else {
+    let (mut emissor, empresa) = emissor_pedido("e0014-reentrada", &executor);
+    let json = pedido_json("venda-reentrada").to_string();
+    let erro = emissor
+        .emitir_pedido(&json)
+        .expect_err("falha antes do envio");
+    assert!(matches!(erro, ErroEmissor::Nfse(ErroNfse::AntesDoEnvio(_))));
+    let preparada = emissor.preparar_pedido(&json).expect("reentrada");
+    assert!(!preparada.nova);
+    let operacao = preparada.id();
+    assert_eq!(preparada.estado(), EstadoOperacao::FalhaAntesDoEnvio);
+    assert_eq!(
+        emissor
+            .journal()
+            .saltos_dps(operacao)
+            .expect("saltos")
+            .len(),
+        1
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        1
+    );
+
+    let resultado = emissor.emitir_pedido(&json).expect("segunda emissão");
+    let ResultadoNfse::Rejeitada { detalhe, .. } = resultado else {
         panic!("esperava rejeição: {resultado:?}");
     };
     assert!(detalhe.contains("E0014"), "{detalhe}");
     let atual = emissor.journal().operacao(operacao).expect("operação");
     assert_eq!(atual.estado, EstadoOperacao::Rejeitada);
     assert_eq!(numero_da_dps(&atual.xml_preparado), 6);
-    assert!(atual.chave_operacao.ends_with("000000000000006"));
     let saltos = emissor.journal().saltos_dps(operacao).expect("saltos");
     assert_eq!(saltos.len(), 5);
+    let tentativas: Vec<u32> = saltos.iter().map(|salto| salto.tentativa).collect();
+    assert_eq!(tentativas, vec![1, 2, 3, 4, 5]);
     let numeros: Vec<(u64, u64)> = saltos
         .iter()
         .map(|salto| (salto.numero_anterior, salto.numero_novo))
         .collect();
     assert_eq!(numeros, vec![(1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]);
-    for (indice, salto) in saltos.iter().enumerate() {
-        assert_eq!(
-            salto.tentativa,
-            u32::try_from(indice + 1).expect("tentativa")
-        );
-        assert!(salto.motivo.contains("E0014"));
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 7);
+    for pedido in &pedidos {
+        assert!(pedido.url.ends_with("/nfse"), "{}", pedido.url);
     }
-    assert_eq!(executor.pedidos().len(), 6);
     assert_eq!(
         emissor
             .journal()
@@ -1225,9 +1300,8 @@ fn id_venda_com_mesmo_conteudo_devolve_operacao_existente_sem_rede_com_relogio_a
         panic!("esperava autorização: {primeiro:?}");
     };
     assert_eq!(executor.pedidos().len(), 1);
-    emissor.definir_relogio(Some(
-        relogio_pedido() + std::time::Duration::from_secs(86_400),
-    ));
+    let mut emissor =
+        emissor.com_relogio(relogio_pedido() + std::time::Duration::from_secs(86_400));
     let repetido = emissor.emitir_pedido(&json).expect("repetição");
     let ResultadoNfse::Autorizada {
         operacao: mesma, ..
@@ -1398,4 +1472,151 @@ fn preparar_pedido_e_confirmar_nfse_confirma_sem_gerar_novo_numero() {
             .expect("total"),
         2
     );
+}
+
+fn criar_operacao_de_pedido(journal: &mut Journal, empresa: &Cnpj, json: &str) -> i64 {
+    let (pedido, canonico) = carimbar::nfse::ler_pedido(json).expect("lê pedido");
+    let ambiente = TpAmb::Homologacao;
+    let identidade = carimbar::nfse::identidade_pedido(&canonico, empresa, ambiente);
+    let (operacao, nova) = journal.criar_pedido(
+        empresa,
+        ambiente,
+        carimbar::TipoOperacao::EmitirNfse,
+        "DPS-sintetica",
+        &pedido.id_venda,
+        &identidade,
+        "hash-sintetico",
+        "<DPS/>",
+    )
+    .expect("cria operação de pedido");
+    assert!(nova);
+    operacao.id
+}
+
+fn preparar_operacao_existente(
+    caminho: &Path,
+    empresa: &Cnpj,
+    json: &str,
+    estado: EstadoOperacao,
+    chave: &str,
+) -> i64 {
+    let mut journal = Journal::abrir(caminho).expect("journal");
+    journal.garantir_empresa(empresa).expect("empresa");
+    let id = criar_operacao_de_pedido(&mut journal, empresa, json);
+    assert!(journal.reivindicar_envio(id, "<DPS/>").expect("envio"));
+    let transicao = match estado {
+        EstadoOperacao::Cancelada => journal.marcar_cancelada(id, "<evento/>"),
+        EstadoOperacao::Desconhecida => journal.marcar_desconhecida(id, "resultado desconhecido"),
+        EstadoOperacao::Autorizada => journal.marcar_autorizada(id, chave, "<NFSe/>", None),
+        EstadoOperacao::Enviada => Ok(()),
+        outro => panic!("estado não preparado: {outro:?}"),
+    };
+    transicao.expect("estado da operação");
+    id
+}
+
+fn emissor_com_journal_persistente<'a>(
+    caminho: &Path,
+    empresa: Cnpj,
+    executor: &'a ExecutorFalso,
+) -> Emissor<'a> {
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let journal = Journal::abrir(caminho).expect("reabre journal");
+    Emissor::novo(cofre, journal, empresa, executor).expect("emissor")
+}
+
+#[test]
+fn emitir_pedido_sobre_operacao_existente_nao_toca_a_rede_nem_o_perfil() {
+    let casos = [
+        ("retry-cancelada", EstadoOperacao::Cancelada),
+        ("retry-enviada", EstadoOperacao::Enviada),
+        ("retry-desconhecida", EstadoOperacao::Desconhecida),
+    ];
+    for (nome, estado) in casos {
+        let caminho = diretorio(nome).join("journal.db");
+        let _ = std::fs::remove_file(&caminho);
+        let empresa = empresa();
+        let id_venda = format!("venda-{nome}");
+        let json = pedido_json(&id_venda).to_string();
+        let id = preparar_operacao_existente(&caminho, &empresa, &json, estado, "");
+        let executor = ExecutorFalso::default();
+        let mut emissor = emissor_com_journal_persistente(&caminho, empresa, &executor);
+        let resultado = emissor.emitir_pedido(&json).expect("retry");
+        if estado == EstadoOperacao::Cancelada {
+            let ResultadoNfse::Cancelada { operacao, xml_evento } = resultado else {
+                panic!("esperava cancelamento: {resultado:?}");
+            };
+            assert_eq!(operacao, id);
+            assert_eq!(xml_evento, "<evento/>");
+        } else {
+            let ResultadoNfse::Desconhecido { operacao, .. } = resultado else {
+                panic!("esperava resultado desconhecido: {resultado:?}");
+            };
+            assert_eq!(operacao, id);
+        }
+        let persistida = emissor.journal().operacao(id).expect("operação");
+        assert_eq!(persistida.estado, estado);
+        assert!(executor.pedidos().is_empty());
+    }
+}
+
+#[test]
+fn pedido_existente_e_devolvido_sem_consultar_o_perfil() {
+    let caminho = diretorio("pedido-sem-perfil").join("journal.db");
+    let _ = std::fs::remove_file(&caminho);
+    let empresa = empresa();
+    let json = pedido_json("venda-sem-perfil").to_string();
+    let chave = chave_sintetica(TpAmb::Homologacao);
+    let estado = EstadoOperacao::Autorizada;
+    let id = preparar_operacao_existente(&caminho, &empresa, &json, estado, chave.as_str());
+    let executor = ExecutorFalso::default();
+    let mut emissor = emissor_com_journal_persistente(&caminho, empresa, &executor);
+    let preparada = emissor.preparar_pedido(&json).expect("preparação");
+    assert!(!preparada.nova);
+    assert_eq!(preparada.id(), id);
+    let resultado = emissor.emitir_pedido(&json).expect("retry");
+    let ResultadoNfse::Autorizada { operacao, chave: lida, .. } = resultado else {
+        panic!("esperava autorização: {resultado:?}");
+    };
+    assert_eq!(operacao, id);
+    assert_eq!(lida, chave);
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn falha_ao_renumerar_dps_apos_e0014_marca_operacao_rejeitada() {
+    let caminho = diretorio("salto-falho").join("journal.db");
+    let _ = std::fs::remove_file(&caminho);
+    let empresa = empresa();
+    drop(Journal::abrir(&caminho).expect("journal"));
+    let sql = "INSERT INTO numeracao (empresa, ambiente, modelo, serie, ultimo)
+               VALUES ('00000001000136', 'homologacao', 'DPS', 1, 999999999999998)";
+    let conn = rusqlite::Connection::open(&caminho).expect("abre sqlite");
+    let inseridos = conn.execute(sql, []).expect("numeração no limite");
+    assert_eq!(inseridos, 1);
+    drop(conn);
+    let pki = pki("salto-falho");
+    let cofre = cofre_com_perfil(&empresa, &pki);
+    let executor = ExecutorFalso::com(vec![Ok(resposta(400, corpo_e0014("DPS-velho")))]);
+    let journal = Journal::abrir(&caminho).expect("reabre journal");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_relogio(relogio_pedido());
+    let json = pedido_json("venda-salto-falho").to_string();
+    let preparada = emissor.preparar_pedido(&json).expect("prepara");
+    let id = preparada.id();
+    let antes = emissor.journal().operacao(id).expect("operação");
+    assert_eq!(numero_da_dps(&antes.xml_preparado), 999_999_999_999_999);
+    let falha = emissor.emitir_pedido(&json).expect_err("falha no salto");
+    assert!(matches!(&falha, ErroEmissor::Journal(_)), "{falha:?}");
+    let depois = emissor.journal().operacao(id).expect("operação");
+    assert_eq!(depois.estado, EstadoOperacao::Rejeitada);
+    assert_eq!(depois.chave_operacao, antes.chave_operacao);
+    let persistido = depois.erro.as_deref().expect("erro persistido");
+    assert!(persistido.contains("E0014"), "{persistido}");
+    let renumeracao = "falha ao renumerar DPS";
+    assert!(persistido.contains(renumeracao), "{persistido}");
+    let saltos = emissor.journal().saltos_dps(id).expect("saltos");
+    assert!(saltos.is_empty());
+    assert_eq!(executor.pedidos().len(), 1);
 }

@@ -141,19 +141,6 @@ pub enum ResultadoNfse {
     },
 }
 
-impl ResultadoNfse {
-    /// Identificador local da operação associada ao resultado.
-    pub fn operacao(&self) -> i64 {
-        match self {
-            Self::Autorizada { operacao, .. }
-            | Self::Rejeitada { operacao, .. }
-            | Self::Desconhecido { operacao, .. }
-            | Self::NaoEncontrada { operacao, .. }
-            | Self::Cancelada { operacao, .. } => *operacao,
-        }
-    }
-}
-
 /// Resultado de uma rodada de sincronização do ADN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultadoSincronizacao {
@@ -299,19 +286,9 @@ impl<'a> Emissor<'a> {
         self
     }
 
-    /// Define ou libera o relógio injetado; `None` usa o relógio do sistema.
-    pub fn definir_relogio(&mut self, instante: Option<SystemTime>) {
-        self.relogio = instante;
-    }
-
     /// Identificador da venda persistido para a operação, se houver.
     pub fn id_venda_da_operacao(&self, operacao: i64) -> Result<Option<String>, ErroEmissor> {
         Ok(self.journal.operacao(operacao)?.id_venda)
-    }
-
-    /// Atalho para consultar o `id_venda` de uma operação persistida.
-    pub fn id_venda(&self, operacao: i64) -> Result<Option<String>, ErroEmissor> {
-        self.id_venda_da_operacao(operacao)
     }
 
     /// Empresa emitente.
@@ -518,7 +495,6 @@ impl<'a> Emissor<'a> {
         let ambiente = self.ambiente().tp_amb();
         let (pedido, canonico) = ler_pedido(pedido_json)?;
         let identidade = identidade_pedido(&canonico, &self.empresa, ambiente);
-        let perfil = self.perfil_fiscal()?;
         if let Some(existente) =
             self.journal
                 .buscar_por_id_venda(&self.empresa, ambiente, &pedido.id_venda)?
@@ -533,6 +509,7 @@ impl<'a> Emissor<'a> {
                 nova: false,
             });
         }
+        let perfil = self.perfil_fiscal()?;
         let relogio = self.relogio();
         let numero_validacao = NumeroDps::new(1)?;
         pedido.montar_dps(&self.empresa, &perfil, ambiente, numero_validacao, relogio)?;
@@ -584,13 +561,15 @@ impl<'a> Emissor<'a> {
                         .unwrap_or_else(|| "operação já enviada".to_owned()),
                 })
             }
-            EstadoOperacao::Cancelada | EstadoOperacao::Denegada => {
-                Err(ErroEmissor::EstadoInvalido {
-                    id: operacao.id,
-                    estado: operacao.estado.as_str(),
-                    acao: "confirmar emissão",
-                })
-            }
+            EstadoOperacao::Cancelada => Ok(ResultadoNfse::Cancelada {
+                operacao: operacao.id,
+                xml_evento: operacao.xml_retorno.clone().unwrap_or_default(),
+            }),
+            EstadoOperacao::Denegada => Err(ErroEmissor::EstadoInvalido {
+                id: operacao.id,
+                estado: operacao.estado.as_str(),
+                acao: "confirmar emissão",
+            }),
         }
     }
 
@@ -652,7 +631,11 @@ impl<'a> Emissor<'a> {
         let ambiente = operacao.ambiente;
         let eh_pedido = operacao.id_venda.is_some();
         const MAX_SALTOS_DPS: u32 = 5;
+        let anteriores = self.journal.saltos_dps(id)?;
         let mut saltos = 0_u32;
+        for anterior in anteriores {
+            saltos = anterior.tentativa.max(saltos);
+        }
         let mut xml = xml;
         loop {
             let resposta = {
@@ -677,7 +660,7 @@ impl<'a> Emissor<'a> {
                     if eh_pedido && rejeicao.contem_codigo("E0014") && saltos < MAX_SALTOS_DPS {
                         saltos += 1;
                         let motivo = formatar_rejeicao(&rejeicao);
-                        xml = self.saltar_numero_dps(id, saltos, &motivo, &certificado)?;
+                        xml = self.saltar_ou_rejeitar(id, saltos, &motivo, &certificado)?;
                         continue;
                     }
                     let detalhe = formatar_rejeicao(&rejeicao);
@@ -689,11 +672,20 @@ impl<'a> Emissor<'a> {
                     });
                 }
                 Ok(ResultadoEmissao::Duplicidade(rejeicao)) => {
-                    if eh_pedido && rejeicao.contem_codigo("E0014") && saltos < MAX_SALTOS_DPS {
-                        saltos += 1;
-                        let motivo = formatar_rejeicao(&rejeicao);
-                        xml = self.saltar_numero_dps(id, saltos, &motivo, &certificado)?;
-                        continue;
+                    if eh_pedido && rejeicao.contem_codigo("E0014") {
+                        if saltos < MAX_SALTOS_DPS {
+                            saltos += 1;
+                            let motivo = formatar_rejeicao(&rejeicao);
+                            xml = self.saltar_ou_rejeitar(id, saltos, &motivo, &certificado)?;
+                            continue;
+                        }
+                        let detalhe = formatar_rejeicao(&rejeicao);
+                        self.journal.marcar_rejeitada(id, &detalhe)?;
+                        return Ok(ResultadoNfse::Rejeitada {
+                            operacao: id,
+                            erros: rejeicao.erros,
+                            detalhe,
+                        });
                     }
                     self.journal.marcar_desconhecida(
                         id,
@@ -1489,6 +1481,23 @@ impl<'a> Emissor<'a> {
             &novo_xml_enviado,
         )?;
         Ok(novo_xml_enviado)
+    }
+
+    fn saltar_ou_rejeitar(
+        &mut self,
+        id: i64,
+        tentativa: u32,
+        motivo: &str,
+        certificado: &CertificadoA1,
+    ) -> Result<String, ErroEmissor> {
+        match self.saltar_numero_dps(id, tentativa, motivo, certificado) {
+            Ok(xml) => Ok(xml),
+            Err(erro) => {
+                let detalhe = format!("{motivo} (falha ao renumerar DPS: {erro})");
+                let _ = self.journal.marcar_rejeitada(id, &detalhe);
+                Err(erro)
+            }
+        }
     }
 
     fn exigir_producao_permitida(&self) -> Result<(), ErroEmissor> {

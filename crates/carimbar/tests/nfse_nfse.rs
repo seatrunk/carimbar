@@ -964,7 +964,7 @@ fn pedido_me_epp_monta_dps_com_p_tot_trib_sn_e_campos_derivados() {
         TipoRetencaoIssqn::NaoRetido
     );
     let xml = dps.para_xml().expect("XML");
-    assert!(xml.contains("<verAplic>carimbar-0.0.4</verAplic>"));
+    assert!(xml.contains(&format!("<verAplic>{VERSAO_APLIC}</verAplic>")));
     assert!(xml.contains("<opSimpNac>3</opSimpNac><regApTribSN>1</regApTribSN>"));
     assert!(xml.contains("<pTotTribSN>12.50</pTotTribSN>"));
     assert!(!xml.contains("<indTotTrib>"));

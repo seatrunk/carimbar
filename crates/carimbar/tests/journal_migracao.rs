@@ -253,6 +253,168 @@ fn versao_futura_falha_sem_tocar_no_arquivo() {
     assert_eq!(user_version(&caminho), 99);
 }
 
+fn escrever_journal_1_sem_schema_de_pedido(caminho: &Path) {
+    let conn = Connection::open(caminho).expect("cria sqlite");
+    conn.execute_batch(
+        "CREATE TABLE empresas (
+             cnpj TEXT PRIMARY KEY,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('homologacao','producao')),
+             certificado_id TEXT,
+             criado_em INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL
+         );
+         CREATE TABLE operacoes (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('producao','homologacao')),
+             tipo TEXT NOT NULL,
+             chave_operacao TEXT NOT NULL,
+             hash_conteudo TEXT NOT NULL,
+             estado TEXT NOT NULL,
+             xml_preparado TEXT NOT NULL,
+             xml_enviado TEXT,
+             xml_retorno TEXT,
+             chave_nfse TEXT,
+             protocolo TEXT,
+             erro TEXT,
+             criado_em INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL,
+             UNIQUE (empresa, ambiente, tipo, chave_operacao)
+         );
+         CREATE INDEX operacoes_empresa_estado
+             ON operacoes (empresa, ambiente, estado);
+         CREATE TABLE adn_cursor (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             ultimo_nsu INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente)
+         );
+         CREATE TABLE numeracao (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             modelo TEXT NOT NULL,
+             serie INTEGER NOT NULL,
+             ultimo INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente, modelo, serie)
+         );
+         CREATE TABLE adn_documentos (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             nsu INTEGER NOT NULL,
+             chave_acesso TEXT,
+             tipo_documento TEXT NOT NULL,
+             tipo_evento TEXT,
+             xml TEXT NOT NULL,
+             data_hora_geracao TEXT,
+             criado_em INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente, nsu)
+         );
+         INSERT INTO empresas (cnpj, ambiente, certificado_id, criado_em, atualizado_em)
+             VALUES ('00000001000136', 'homologacao', 'cert-1', 1700000000, 1700000000);
+         INSERT INTO operacoes
+             (empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+              xml_preparado, xml_retorno, chave_nfse, criado_em, atualizado_em)
+             VALUES ('00000001000136', 'homologacao', 'nfse:emitir', 'DPS-antiga', 'hash-1',
+                     'autorizada', '<DPS/>', '<NFSe/>', 'chave-1', 1700000100, 1700000200);
+         PRAGMA user_version = 1;",
+    )
+    .expect("escreve esquema anterior ao suporte a pedidos");
+}
+
+#[test]
+fn migra_journal_na_versao_1_sem_colunas_de_pedido_preservando_registros() {
+    let caminho = copia_temporaria("migracao-v1");
+    escrever_journal_1_sem_schema_de_pedido(&caminho);
+    assert_eq!(user_version(&caminho), 1);
+    let antes = fotografar(&caminho);
+    let colunas_antes: Vec<String> = {
+        let conn = Connection::open(&caminho).expect("abre sqlite");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(operacoes)")
+            .expect("pragma");
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .expect("colunas")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("lê colunas")
+    };
+    assert!(!colunas_antes.iter().any(|nome| nome == "id_venda"));
+    assert!(!colunas_antes.iter().any(|nome| nome == "identidade_pedido"));
+
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    {
+        let journal = Journal::abrir(&caminho).expect("migra journal na versão 1");
+        assert_eq!(user_version(&caminho), 1);
+        assert!(journal.saltos_dps(1).expect("saltos").is_empty());
+        let operacao = journal.operacao(1).expect("operação preservada");
+        assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
+        assert_eq!(operacao.chave_nfse.as_deref(), Some("chave-1"));
+        assert_eq!(operacao.xml_retorno.as_deref(), Some("<NFSe/>"));
+        assert_eq!(operacao.criado_em, 1700000100);
+        assert_eq!(operacao.id_venda, None);
+        assert_eq!(operacao.identidade_pedido, None);
+        assert_eq!(
+            journal
+                .total_operacoes(&empresa, TpAmb::Homologacao)
+                .expect("total"),
+            1
+        );
+        assert_eq!(
+            journal.ambiente_empresa(&empresa).expect("ambiente"),
+            TpAmb::Homologacao
+        );
+    }
+    assert_eq!(fotografar(&caminho), antes);
+
+    {
+        let journal = Journal::abrir(&caminho).expect("reabre journal migrado");
+        assert_eq!(journal.saltos_dps(1).expect("saltos").is_empty());
+        assert_eq!(
+            journal
+                .total_operacoes(&empresa, TpAmb::Homologacao)
+                .expect("total"),
+            1
+        );
+    }
+    assert_eq!(fotografar(&caminho), antes);
+
+    let conn = Connection::open(&caminho).expect("abre migrado");
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(operacoes)")
+        .expect("pragma");
+    let colunas = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("colunas")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("lê colunas");
+    assert!(colunas.iter().any(|nome| nome == "id_venda"), "{colunas:?}");
+    assert!(
+        colunas.iter().any(|nome| nome == "identidade_pedido"),
+        "{colunas:?}"
+    );
+    let tabela_saltos: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'saltos_dps'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("tabela saltos");
+    assert_eq!(tabela_saltos, 1);
+    let indice: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'operacoes_id_venda_ativa'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("índice id_venda");
+    assert_eq!(indice, 1);
+    let saltos: i64 = conn
+        .query_row("SELECT COUNT(*) FROM saltos_dps", [], |row| row.get(0))
+        .expect("conta saltos");
+    assert_eq!(saltos, 0);
+}
+
 #[test]
 fn estados_terminais_nao_rebaixam_para_desconhecida() {
     let mut journal = Journal::em_memoria().expect("journal");
