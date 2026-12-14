@@ -11,7 +11,7 @@ use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::nfse::{
     ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EnderecoNacional,
     EventoCancelamento, InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps,
-    OpSimplesNacional, Pedido, PerfilFiscalPedido, Pessoa, RegimeApuracaoSimples,
+    OpSimplesNacional, Pedido, PerfilFiscalPedido, Pessoa, Prestador, RegimeApuracaoSimples,
     RegimeEspecialTributacao, RegimeTributario, SerieDps, Servico, ServicoPadraoPedido,
     TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
 };
@@ -215,7 +215,6 @@ fn cliente_valida_o_xml_antes_de_enviar() {
         .expect_err("finNFSe não existe no XSD de produção");
     assert!(matches!(erro, carimbar::nfse::ErroNfse::Xsd(_)));
 }
-
 
 const INSTANTE_PEDIDO: u64 = 1_794_142_800;
 

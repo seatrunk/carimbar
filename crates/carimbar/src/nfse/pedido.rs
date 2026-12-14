@@ -167,18 +167,14 @@ impl From<&crate::vault::PerfilEmpresa> for PerfilFiscalPedido {
         };
         let reg_ap_trib_sn = perfil.reg_ap_trib_sn.map(|regime| match regime {
             ApuracaoVault::SimplesNacional => RegimeApuracaoSimples::SimplesNacional,
-            ApuracaoVault::FederalSimplesIssFora => {
-                RegimeApuracaoSimples::FederalSimplesIssFora
-            }
+            ApuracaoVault::FederalSimplesIssFora => RegimeApuracaoSimples::FederalSimplesIssFora,
             ApuracaoVault::ForaSimplesNacional => RegimeApuracaoSimples::ForaSimplesNacional,
         });
         let reg_esp_trib = match perfil.reg_esp_trib {
             EspecialVault::Nenhum => RegimeEspecialTributacao::Nenhum,
             EspecialVault::AtoCooperado => RegimeEspecialTributacao::AtoCooperado,
             EspecialVault::Estimativa => RegimeEspecialTributacao::Estimativa,
-            EspecialVault::MicroempresaMunicipal => {
-                RegimeEspecialTributacao::MicroempresaMunicipal
-            }
+            EspecialVault::MicroempresaMunicipal => RegimeEspecialTributacao::MicroempresaMunicipal,
             EspecialVault::Notario => RegimeEspecialTributacao::Notario,
             EspecialVault::ProfissionalAutonomo => RegimeEspecialTributacao::ProfissionalAutonomo,
             EspecialVault::SociedadeProfissionais => {
@@ -196,12 +192,13 @@ impl From<&crate::vault::PerfilEmpresa> for PerfilFiscalPedido {
             reg_esp_trib,
             p_tot_trib_sn: perfil.p_tot_trib_sn,
             serie_padrao: perfil.serie_padrao,
-            servico_padrao: perfil.servico_padrao.as_ref().map(|servico| {
-                ServicoPadraoPedido {
+            servico_padrao: perfil
+                .servico_padrao
+                .as_ref()
+                .map(|servico| ServicoPadraoPedido {
                     codigo: servico.codigo.clone(),
                     descricao: servico.descricao.clone(),
-                }
-            }),
+                }),
         }
     }
 }
@@ -297,8 +294,8 @@ impl Pedido {
             },
         };
         let valor = decimal_valor(&self.valor)?;
-        let valor_servico = Dinheiro::new(valor)
-            .map_err(|erro| ErroNfse::campo("valor", erro.to_string()))?;
+        let valor_servico =
+            Dinheiro::new(valor).map_err(|erro| ErroNfse::campo("valor", erro.to_string()))?;
         let regime = regime_prestador(perfil)?;
         let total_tributos = match (perfil.op_simp_nac, &self.percentual_tributos_sn) {
             (OpSimplesNacional::Mei, Some(_)) => {
@@ -309,21 +306,18 @@ impl Pedido {
                 ));
             }
             (OpSimplesNacional::Mei, None) => TotalTributos::IndicadorZero,
-            (OpSimplesNacional::MeEpp, Some(texto)) => {
-                TotalTributos::PercentualSimplesNacional(decimal_percentual(
-                    "percentual_tributos_sn",
-                    texto,
-                )?)
-            }
-            (OpSimplesNacional::MeEpp, None) => TotalTributos::PercentualSimplesNacional(
-                perfil.p_tot_trib_sn.ok_or_else(|| {
+            (OpSimplesNacional::MeEpp, Some(texto)) => TotalTributos::PercentualSimplesNacional(
+                decimal_percentual("percentual_tributos_sn", texto)?,
+            ),
+            (OpSimplesNacional::MeEpp, None) => {
+                TotalTributos::PercentualSimplesNacional(perfil.p_tot_trib_sn.ok_or_else(|| {
                     ErroNfse::regra(
                         "E0712",
                         "valores/trib/totTrib/pTotTribSN",
                         "pTotTribSN obrigatório para opSimpNac = 3 (ME/EPP)",
                     )
-                })?,
-            ),
+                })?)
+            }
             (OpSimplesNacional::NaoOptante, _) => {
                 return Err(ErroNfse::regra(
                     "E0713",
@@ -524,8 +518,7 @@ fn validar_documento(campo: &'static str, documento: &str) -> Result<(), ErroNfs
             "esperado CPF (11 dígitos) ou CNPJ (14 dígitos) sem máscara",
         ));
     }
-    InscricaoFederal::parse(documento)
-        .map_err(|erro| ErroNfse::campo(campo, erro.to_string()))?;
+    InscricaoFederal::parse(documento).map_err(|erro| ErroNfse::campo(campo, erro.to_string()))?;
     Ok(())
 }
 
@@ -582,10 +575,7 @@ fn decimal_estrito(campo: &'static str, texto: &str) -> Result<Decimal, ErroNfse
     let valor = Decimal::from_str_exact(texto)
         .map_err(|_| ErroNfse::campo(campo, format!("decimal inválido: {texto:?}")))?;
     if valor.scale() > 2 {
-        return Err(ErroNfse::campo(
-            campo,
-            "decimal aceita no máximo 2 casas",
-        ));
+        return Err(ErroNfse::campo(campo, "decimal aceita no máximo 2 casas"));
     }
     Ok(valor)
 }

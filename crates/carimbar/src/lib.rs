@@ -86,6 +86,4 @@ pub use emissor::{
 #[cfg(feature = "fachada")]
 pub use erro::ErroEmissor;
 #[cfg(feature = "fachada")]
-pub use journal::{
-    EstadoOperacao, Journal, Operacao, SaltoDps, TipoOperacao, hash_conteudo,
-};
+pub use journal::{EstadoOperacao, Journal, Operacao, SaltoDps, TipoOperacao, hash_conteudo};

@@ -535,13 +535,7 @@ impl<'a> Emissor<'a> {
         }
         let relogio = self.relogio();
         let numero_validacao = NumeroDps::new(1)?;
-        pedido.montar_dps(
-            &self.empresa,
-            &perfil,
-            ambiente,
-            numero_validacao,
-            relogio,
-        )?;
+        pedido.montar_dps(&self.empresa, &perfil, ambiente, numero_validacao, relogio)?;
         let serie = pedido.serie.unwrap_or(perfil.serie_padrao);
         let numero = self
             .journal
@@ -680,10 +674,7 @@ impl<'a> Emissor<'a> {
                     });
                 }
                 Ok(ResultadoEmissao::Rejeitada(rejeicao)) => {
-                    if eh_pedido
-                        && rejeicao.contem_codigo("E0014")
-                        && saltos < MAX_SALTOS_DPS
-                    {
+                    if eh_pedido && rejeicao.contem_codigo("E0014") && saltos < MAX_SALTOS_DPS {
                         saltos += 1;
                         let motivo = formatar_rejeicao(&rejeicao);
                         xml = self.saltar_numero_dps(id, saltos, &motivo, &certificado)?;
@@ -698,10 +689,7 @@ impl<'a> Emissor<'a> {
                     });
                 }
                 Ok(ResultadoEmissao::Duplicidade(rejeicao)) => {
-                    if eh_pedido
-                        && rejeicao.contem_codigo("E0014")
-                        && saltos < MAX_SALTOS_DPS
-                    {
+                    if eh_pedido && rejeicao.contem_codigo("E0014") && saltos < MAX_SALTOS_DPS {
                         saltos += 1;
                         let motivo = formatar_rejeicao(&rejeicao);
                         xml = self.saltar_numero_dps(id, saltos, &motivo, &certificado)?;
@@ -723,9 +711,7 @@ impl<'a> Emissor<'a> {
                 Err(crate::nfse::ErroNfse::AntesDoEnvio(erro)) => {
                     let detalhe = erro.to_string();
                     self.journal.marcar_falha_antes_envio(id, &detalhe)?;
-                    return Err(ErroEmissor::Nfse(crate::nfse::ErroNfse::AntesDoEnvio(
-                        erro,
-                    )));
+                    return Err(ErroEmissor::Nfse(crate::nfse::ErroNfse::AntesDoEnvio(erro)));
                 }
                 Err(erro) => {
                     self.journal.marcar_desconhecida(id, &erro.to_string())?;
@@ -1491,8 +1477,7 @@ impl<'a> Emissor<'a> {
         let novo_xml_preparado = dps.para_xml()?;
         let novo_id = dps.id()?;
         let documento_novo = Documento::parse(novo_xml_preparado.as_bytes())?;
-        let novo_xml_enviado =
-            assinar(&documento_novo, novo_id.as_str(), certificado)?.to_xml()?;
+        let novo_xml_enviado = assinar(&documento_novo, novo_id.as_str(), certificado)?.to_xml()?;
         self.journal.registrar_salto_dps(
             id,
             tentativa,

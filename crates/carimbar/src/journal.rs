@@ -792,9 +792,8 @@ impl Journal {
                         numero_anterior: u64::try_from(numero_anterior).map_err(|_| {
                             ErroEmissor::Journal("número anterior inválido".to_owned())
                         })?,
-                        numero_novo: u64::try_from(numero_novo).map_err(|_| {
-                            ErroEmissor::Journal("número novo inválido".to_owned())
-                        })?,
+                        numero_novo: u64::try_from(numero_novo)
+                            .map_err(|_| ErroEmissor::Journal("número novo inválido".to_owned()))?,
                         motivo,
                         em,
                     })

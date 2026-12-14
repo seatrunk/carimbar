@@ -10,8 +10,7 @@ use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, ConfirmacaoProducao, Dinheiro, TpAmb};
 use carimbar::vault::{
     ChaveMestra, Cofre, OpSimplesNacional as OpSimplesVault, PerfilEmpresa,
-    RegimeApuracaoSimples as RegimeApuracaoVault,
-    RegimeEspecialTributacao as RegimeEspecialVault,
+    RegimeApuracaoSimples as RegimeApuracaoVault, RegimeEspecialTributacao as RegimeEspecialVault,
 };
 use carimbar::{
     Emissor, ErroEmissor, EstadoOperacao, Journal, KillSwitch, KillSwitchAmbiente, KillSwitchFixo,
@@ -907,7 +906,6 @@ fn gera_danfse_apenas_de_operacao_autorizada() {
     assert!(pdf.starts_with(b"%PDF"));
 }
 
-
 const INSTANTE_PEDIDO: u64 = 1_794_142_800;
 
 fn relogio_pedido() -> std::time::SystemTime {
@@ -923,7 +921,11 @@ fn perfil_pedido_epp() -> PerfilEmpresa {
         op_simp_nac: OpSimplesVault::MeEpp,
         reg_ap_trib_sn: Some(RegimeApuracaoVault::SimplesNacional),
         reg_esp_trib: RegimeEspecialVault::Nenhum,
-        p_tot_trib_sn: Some("12.50".parse::<carimbar::types::Decimal>().expect("decimal")),
+        p_tot_trib_sn: Some(
+            "12.50"
+                .parse::<carimbar::types::Decimal>()
+                .expect("decimal"),
+        ),
         serie_padrao: 1,
         servico_padrao: None,
     }
@@ -1033,10 +1035,7 @@ fn e0014_em_400_e_409_salta_numero_registra_salto_e_autoriza() {
         assert!(enviado.contains("<ds:Signature"));
         assert!(atual.chave_operacao.ends_with("000000000000002"));
         assert_eq!(atual.chave_operacao, dps_id_do_xml(&atual.xml_preparado));
-        let saltos = emissor
-            .journal()
-            .saltos_dps(operacao)
-            .expect("saltos");
+        let saltos = emissor.journal().saltos_dps(operacao).expect("saltos");
         assert_eq!(saltos.len(), 1);
         assert_eq!(saltos[0].operacao, operacao);
         assert_eq!(saltos[0].tentativa, 1);
@@ -1085,10 +1084,7 @@ fn seis_e0014_seguidos_rejeitam_com_cinco_saltos() {
     assert_eq!(atual.estado, EstadoOperacao::Rejeitada);
     assert_eq!(numero_da_dps(&atual.xml_preparado), 6);
     assert!(atual.chave_operacao.ends_with("000000000000006"));
-    let saltos = emissor
-        .journal()
-        .saltos_dps(operacao)
-        .expect("saltos");
+    let saltos = emissor.journal().saltos_dps(operacao).expect("saltos");
     assert_eq!(saltos.len(), 5);
     let numeros: Vec<(u64, u64)> = saltos
         .iter()
@@ -1096,7 +1092,10 @@ fn seis_e0014_seguidos_rejeitam_com_cinco_saltos() {
         .collect();
     assert_eq!(numeros, vec![(1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]);
     for (indice, salto) in saltos.iter().enumerate() {
-        assert_eq!(salto.tentativa, u32::try_from(indice + 1).expect("tentativa"));
+        assert_eq!(
+            salto.tentativa,
+            u32::try_from(indice + 1).expect("tentativa")
+        );
         assert!(salto.motivo.contains("E0014"));
     }
     assert_eq!(executor.pedidos().len(), 6);
@@ -1134,7 +1133,13 @@ fn xml_cru_com_409_e0014_reconcilia_sem_renumerar() {
     assert_eq!(atual.chave_operacao, id_original);
     assert_eq!(numero_da_dps(&atual.xml_preparado), 1);
     assert!(atual.id_venda.is_none());
-    assert!(emissor.journal().saltos_dps(operacao).expect("saltos").is_empty());
+    assert!(
+        emissor
+            .journal()
+            .saltos_dps(operacao)
+            .expect("saltos")
+            .is_empty()
+    );
     let pedidos = executor.pedidos();
     assert_eq!(pedidos.len(), 3);
     assert!(pedidos[0].url.ends_with("/nfse"));
@@ -1172,14 +1177,28 @@ fn queda_de_rede_apos_salto_reconcilia_com_id_novo_sem_saltar_de_novo() {
         apos_salto.xml_enviado.as_deref(),
         Some(enviado_esperado.as_str())
     );
-    assert_eq!(emissor.journal().saltos_dps(operacao).expect("saltos").len(), 1);
+    assert_eq!(
+        emissor
+            .journal()
+            .saltos_dps(operacao)
+            .expect("saltos")
+            .len(),
+        1
+    );
 
     let reconciliado = emissor.reconciliar_nfse(operacao).expect("reconcilia");
     assert!(matches!(reconciliado, ResultadoNfse::Autorizada { .. }));
     let final_ = emissor.journal().operacao(operacao).expect("operação");
     assert_eq!(final_.estado, EstadoOperacao::Autorizada);
     assert_eq!(final_.chave_operacao, id_novo);
-    assert_eq!(emissor.journal().saltos_dps(operacao).expect("saltos").len(), 1);
+    assert_eq!(
+        emissor
+            .journal()
+            .saltos_dps(operacao)
+            .expect("saltos")
+            .len(),
+        1
+    );
     let pedidos = executor.pedidos();
     assert_eq!(pedidos.len(), 4);
     assert!(pedidos[2].url.ends_with(&format!("/dps/{id_novo}")));
@@ -1247,9 +1266,7 @@ fn id_venda_com_conteudo_diferente_conflita_sem_alterar_nem_reservar_numero() {
     let executor = ExecutorFalso::default();
     let (mut emissor, empresa) = emissor_pedido("idem-conflito", &executor);
     let json = pedido_json("venda-conflito");
-    let preparada = emissor
-        .preparar_pedido(&json.to_string())
-        .expect("prepara");
+    let preparada = emissor.preparar_pedido(&json.to_string()).expect("prepara");
     let antes = emissor
         .journal()
         .operacao(preparada.id())
@@ -1305,10 +1322,7 @@ fn apos_rejeicao_mesmo_id_venda_cria_nova_operacao_com_numero_novo() {
     assert_eq!(numero_da_dps(&rejeitada.xml_preparado), 1);
 
     let segundo = emissor.emitir_pedido(&json).expect("segunda emissão");
-    let ResultadoNfse::Autorizada {
-        operacao: nova, ..
-    } = segundo
-    else {
+    let ResultadoNfse::Autorizada { operacao: nova, .. } = segundo else {
         panic!("esperava autorização: {segundo:?}");
     };
     assert_ne!(nova, operacao);
@@ -1368,7 +1382,13 @@ fn preparar_pedido_e_confirmar_nfse_confirma_sem_gerar_novo_numero() {
     assert_eq!(final_.estado, EstadoOperacao::Autorizada);
     assert_eq!(final_.chave_operacao, chave_preparada);
     assert_eq!(numero_da_dps(&final_.xml_preparado), 1);
-    assert!(emissor.journal().saltos_dps(confirmada).expect("saltos").is_empty());
+    assert!(
+        emissor
+            .journal()
+            .saltos_dps(confirmada)
+            .expect("saltos")
+            .is_empty()
+    );
     assert_eq!(executor.pedidos().len(), 1);
     assert_eq!(numero_da_dps(&xml_enviado(&executor.pedidos()[0])), 1);
     assert_eq!(

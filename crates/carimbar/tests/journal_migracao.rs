@@ -127,7 +127,9 @@ fn migra_journal_0_0_3_preservando_registros() {
     assert_eq!(depois, antes);
 
     let conn = Connection::open(&caminho).expect("abre migrado");
-    let mut stmt = conn.prepare("PRAGMA table_info(operacoes)").expect("pragma");
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(operacoes)")
+        .expect("pragma");
     let colunas = stmt
         .query_map([], |row| row.get::<_, String>(1))
         .expect("colunas")

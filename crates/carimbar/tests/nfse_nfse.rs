@@ -9,7 +9,7 @@ use carimbar::nfse::{
     Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao, RegimeTributario, ResultadoEmissao,
     ResultadoEvento, SerieDps, Servico, ServicoPadraoPedido, TipoEmitente, TipoRetencaoIssqn,
     TotalTributos, TotalTributosPercentual, TotalTributosValor, TribIssqn, TributoMunicipal,
-    Valores, VERSAO_APLIC, comprimir_b64, descomprimir_b64,
+    VERSAO_APLIC, Valores, comprimir_b64, descomprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, Decimal, Dinheiro, TpAmb};
@@ -824,7 +824,6 @@ fn cliente_recusa_dps_de_outro_ambiente() {
     ));
 }
 
-
 const INSTANTE_FIXO: u64 = 1_794_142_800;
 
 fn instante_fixo() -> std::time::SystemTime {
@@ -1025,10 +1024,7 @@ fn pedido_mei_omite_reg_ap_trib_e_p_tot_trib_sn_e_usa_servico_padrao() {
         dps.servico.local_prestacao,
         LocalPrestacao::Municipio(municipio())
     );
-    assert_eq!(
-        dps.valores.total_tributos,
-        TotalTributos::IndicadorZero
-    );
+    assert_eq!(dps.valores.total_tributos, TotalTributos::IndicadorZero);
     assert_eq!(dps.tomador, None);
     assert!(dps.prestador.regime.regime_apuracao.is_none());
     let xml = dps.para_xml().expect("XML");
@@ -1117,9 +1113,7 @@ fn pedido_invalido_e_mei_com_percentual_falham_antes_do_journal_e_da_rede() {
         r#"{"id_venda":"venda-1","valor":"10.00","percentual_tributos_sn":"2.00"}"#.to_owned(),
     ];
     for (indice, texto) in invalidos.iter().enumerate() {
-        let erro = emissor
-            .emitir_pedido(texto)
-            .expect_err("pedido invalido");
+        let erro = emissor.emitir_pedido(texto).expect_err("pedido invalido");
         if indice == invalidos.len() - 1 {
             assert!(erro.to_string().contains("E0710"), "{erro}");
         }
