@@ -1627,11 +1627,12 @@ fn diagnostico_json_aprova_ambiente_completo() {
                 CNPJ,
                 "--raizes",
                 caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
                 "diagnostico",
                 "--json",
             ],
         )
-        .env("CARIMBAR_REPLAY", dir.join("replay.json"))
         .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
         .env(
             "CARIMBAR_SONDA_ADN",
@@ -1709,11 +1710,12 @@ fn diagnostico_reprova_certificado_vencido_e_segue_verificando() {
                 caminho(&servidor.raizes),
                 "--relogio",
                 "9000000000",
+                "--replay",
+                "replay.json",
                 "diagnostico",
                 "--json",
             ],
         )
-        .env("CARIMBAR_REPLAY", dir.join("replay.json"))
         .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
         .env(
             "CARIMBAR_SONDA_ADN",
@@ -1755,11 +1757,12 @@ fn diagnostico_reprova_municipio_sem_convenio() {
                 CNPJ,
                 "--raizes",
                 caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
                 "diagnostico",
                 "--json",
             ],
         )
-        .env("CARIMBAR_REPLAY", dir.join("replay.json"))
         .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
         .env(
             "CARIMBAR_SONDA_ADN",
@@ -1792,11 +1795,12 @@ fn diagnostico_reprova_falha_de_tls() {
                 CNPJ,
                 "--raizes",
                 caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
                 "diagnostico",
                 "--json",
             ],
         )
-        .env("CARIMBAR_REPLAY", dir.join("replay.json"))
         .env(
             "CARIMBAR_SONDA_SEFIN",
             format!("https://127.0.0.1:{}/nfse", cru.porta),
@@ -1840,11 +1844,12 @@ fn diagnostico_reprova_certificado_recusado() {
                 CNPJ,
                 "--raizes",
                 caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
                 "diagnostico",
                 "--json",
             ],
         )
-        .env("CARIMBAR_REPLAY", dir.join("replay.json"))
         .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
         .env(
             "CARIMBAR_SONDA_ADN",

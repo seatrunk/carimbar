@@ -25,6 +25,12 @@ const MUNICIPIO: &str = "3550308";
 const SENHA: &str = "senha-sintetica-123";
 const KEK: [u8; 32] = [7; 32];
 
+fn proximo_numero() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CONTADOR: AtomicU64 = AtomicU64::new(0);
+    CONTADOR.fetch_add(1, Ordering::Relaxed)
+}
+
 fn diretorio(nome: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("nfse-{nome}"));
     std::fs::create_dir_all(&dir).expect("cria diretório temporário");
@@ -48,7 +54,8 @@ fn openssl(args: &[&str]) {
 }
 
 fn pfx_sintetico(nome: &str) -> Vec<u8> {
-    let dir = diretorio(nome);
+    let unico = format!("{nome}-{}", proximo_numero());
+    let dir = diretorio(&unico);
     let chave = dir.join("chave.pem");
     let cert = dir.join("cert.pem");
     let pfx = dir.join("a1.p12");
