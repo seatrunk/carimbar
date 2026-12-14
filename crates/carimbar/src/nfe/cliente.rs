@@ -2,6 +2,9 @@
 
 use crate::endpoints::{ConsultaNfe, ServicoNfe, Uf, resolver_nfe};
 use crate::nfe::erro::ErroNfe;
+use crate::nfe::evento::{
+    ResultadoEvento, ResultadoInutilizacao, interpretar_ret_evento, interpretar_ret_inut,
+};
 use crate::transport::{ErroEnvio, Requisicao, Resposta};
 use crate::types::TpAmb;
 use crate::xml::{Documento, Elemento, No, Nome};
@@ -90,17 +93,6 @@ pub struct ResultadoConsulta {
     pub protocolo: Option<Protocolo>,
 }
 
-/// Resultado da inutilização.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResultadoInutilizacao {
-    /// Código.
-    pub codigo: String,
-    /// Motivo.
-    pub motivo: String,
-    /// Protocolo.
-    pub protocolo: Option<String>,
-}
-
 /// Cliente SOAP da NF-e.
 pub struct ClienteNfe<'a> {
     ambiente: TpAmb,
@@ -127,10 +119,11 @@ impl<'a> ClienteNfe<'a> {
 
     /// Envia uma NF-e assinada com `indSinc=1`.
     pub fn autorizar_xml(&self, xml_assinado: &str) -> Result<ResultadoAutorizacao, ErroNfe> {
+        let xml_assinado = sem_declaracao_xml(xml_assinado);
         let envelope = format!(
             "<enviNFe xmlns=\"{}\" versao=\"4.00\"><idLote>1</idLote><indSinc>1</indSinc>{}</enviNFe>",
             crate::nfe::modelo::NS_NFE,
-            xml_assinado.trim()
+            xml_assinado
         );
         let resposta = self.soap(ServicoNfe::Autorizacao, &envelope)?;
         let documento = Documento::parse(&resposta.corpo)?;
@@ -202,29 +195,15 @@ impl<'a> ClienteNfe<'a> {
     }
 
     /// Envia um `envEvento` já montado e assinado.
-    pub fn enviar_evento(
-        &self,
-        env_evento: &str,
-    ) -> Result<crate::nfe::evento::ResultadoEvento, ErroNfe> {
+    pub fn enviar_evento(&self, env_evento: &str) -> Result<ResultadoEvento, ErroNfe> {
         let resposta = self.soap(ServicoNfe::RecepcaoEvento, env_evento)?;
-        crate::nfe::evento::interpretar_ret_evento(&resposta.corpo)
+        interpretar_ret_evento(&resposta.corpo)
     }
 
     /// Envia uma inutilização já assinada.
     pub fn enviar_inutilizacao(&self, inut: &str) -> Result<ResultadoInutilizacao, ErroNfe> {
         let resposta = self.soap(ServicoNfe::Inutilizacao, inut)?;
-        let documento = Documento::parse(&resposta.corpo)?;
-        let ret = procurar(&documento, "retInutNFe")
-            .ok_or_else(|| ErroNfe::Resposta("retInutNFe ausente".to_owned()))?;
-        let inf = ret.primeiro_filho("infInut").unwrap_or(ret);
-        let codigo = texto(inf, "cStat").unwrap_or_default();
-        let motivo = texto(inf, "xMotivo").unwrap_or_default();
-        let protocolo = texto(inf, "nProt");
-        Ok(ResultadoInutilizacao {
-            codigo,
-            motivo,
-            protocolo,
-        })
+        interpretar_ret_inut(&resposta.corpo)
     }
 
     fn soap(&self, servico: ServicoNfe, conteudo: &str) -> Result<Resposta, ErroNfe> {
@@ -234,6 +213,7 @@ impl<'a> ClienteNfe<'a> {
             consulta = consulta.em_contingencia(contingencia);
         }
         let url = resolver_nfe(&consulta)?.url;
+        let conteudo = sem_declaracao_xml(conteudo);
         let corpo = format!("<nfeDadosMsg xmlns=\"{namespace}\">{conteudo}</nfeDadosMsg>");
         let requisicao = Requisicao::post_soap12(url, acao, &corpo)?;
         let resposta = match self.executor.executar(&requisicao) {
@@ -262,6 +242,24 @@ impl<'a> ClienteNfe<'a> {
             Contingencia::SvcRs => Some(crate::endpoints::Contingencia::SvcRs),
         }
     }
+}
+
+fn sem_bom_e_espacos_iniciais(xml: &str) -> &str {
+    xml.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn sem_declaracao_xml(xml: &str) -> &str {
+    let xml = sem_bom_e_espacos_iniciais(xml).trim_end();
+    let Some(resto) = xml.strip_prefix("<?xml") else {
+        return xml;
+    };
+    if !resto.starts_with(char::is_whitespace) {
+        return xml;
+    }
+    let Some(fim) = resto.find("?>") else {
+        return xml;
+    };
+    sem_bom_e_espacos_iniciais(&resto[fim + 2..])
 }
 
 fn acao(servico: ServicoNfe) -> (&'static str, &'static str) {

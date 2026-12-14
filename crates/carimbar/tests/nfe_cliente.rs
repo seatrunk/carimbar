@@ -3,10 +3,11 @@
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
     ClienteNfe, Contingencia, ErroNfe, EventoCancelamento, Executor, Inutilizacao,
-    ResultadoAutorizacao, ResultadoEvento,
+    ResultadoAutorizacao, ResultadoEvento, ResultadoInutilizacao,
 };
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
 use carimbar::types::{Cnpj, TpAmb};
+use carimbar::xml::Documento;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -269,16 +270,66 @@ fn consulta_com_protocolo_denegado_e_erro_de_resposta() {
     assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
 }
 
+fn ret_inut(cstat: &str) -> Vec<u8> {
+    envelope(&format!(
+        r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><nProt>135</nProt></infInut></retInutNFe>"#,
+        motivo = motivo_inutilizacao(cstat)
+    ))
+}
+
+fn motivo_inutilizacao(cstat: &str) -> &'static str {
+    match cstat {
+        "102" => "Inutilizacao de numero homologado",
+        "563" => "Rejeicao: Duplicidade de inutilizacao",
+        "256" => "Rejeicao: Numero da NF-e ja existe na base de dados",
+        _ => "Rejeicao da inutilizacao",
+    }
+}
+
+fn motivo_lote(cstat: &str) -> &'static str {
+    match cstat {
+        "128" => "Lote de evento processado",
+        _ => "Rejeicao do lote de evento",
+    }
+}
+
+fn motivo_evento(cstat: &str) -> &'static str {
+    match cstat {
+        "135" => "Evento registrado e vinculado a NF-e",
+        "136" => "Evento registrado, mas nao vinculado a NF-e",
+        "155" => "Cancelamento homologado fora de prazo",
+        "573" => "Rejeicao: Duplicidade de evento",
+        _ => "Rejeicao do evento",
+    }
+}
+
+fn ret_evento(cstat_lote: &str, cstat_evento: Option<&str>) -> Vec<u8> {
+    let evento = match cstat_evento {
+        Some(cstat) => format!(
+            r#"<retEvento versao="1.00"><infEvento><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><chNFe>{CHAVE}</chNFe><tpEvento>110111</tpEvento><nProt>135</nProt></infEvento></retEvento>"#,
+            motivo = motivo_evento(cstat)
+        ),
+        None => String::new(),
+    };
+    envelope(&format!(
+        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>{cstat_lote}</cStat><xMotivo>{motivo}</xMotivo>{evento}</retEnvEvento>"#,
+        motivo = motivo_lote(cstat_lote)
+    ))
+}
+
 #[test]
-fn inutilizacao_e_interpretada() {
-    let corpo = envelope(
-        r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135</nProt></infInut></retInutNFe>"#,
-    );
-    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+fn inutilizacao_102_homologa() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_inut("102"))]);
     let cliente = cliente_homologacao(&executor);
     let resultado = cliente.enviar_inutilizacao("<inutNFe/>").expect("inut");
-    assert_eq!(resultado.codigo, "102");
-    assert_eq!(resultado.protocolo.as_deref(), Some("135"));
+    let ResultadoInutilizacao::Homologada {
+        codigo, protocolo, ..
+    } = resultado
+    else {
+        panic!("102 homologa: {resultado:?}");
+    };
+    assert_eq!(codigo, 102);
+    assert_eq!(protocolo.as_deref(), Some("135"));
     assert!(
         executor.pedidos()[0]
             .url
@@ -288,20 +339,78 @@ fn inutilizacao_e_interpretada() {
 }
 
 #[test]
-fn evento_aceito_e_interpretado() {
-    let corpo = envelope(
-        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><tpAmb>2</tpAmb><verAplic>teste</verAplic><cOrgao>35</cOrgao><cStat>135</cStat><xMotivo>Evento registrado</xMotivo><chNFe>35261100000001000136550010000000001123456780</chNFe><tpEvento>110111</tpEvento><nProt>135</nProt></infEvento></retEvento></retEnvEvento>"#,
-    );
-    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+fn inutilizacao_563_e_256_devolvem_codigo_estruturado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_inut("563")), resposta(ret_inut("256"))]);
     let cliente = cliente_homologacao(&executor);
-    let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
-    assert!(matches!(resultado, ResultadoEvento::Registrado(_)));
+    for esperado in [563u16, 256] {
+        let resultado = cliente.enviar_inutilizacao("<inutNFe/>").expect("inut");
+        let ResultadoInutilizacao::Rejeitada {
+            codigo,
+            motivo,
+            xml,
+        } = resultado
+        else {
+            panic!("{esperado} rejeita: {resultado:?}");
+        };
+        assert_eq!(codigo, esperado);
+        assert_eq!(motivo, motivo_inutilizacao(&esperado.to_string()));
+        assert!(xml.contains("retInutNFe"));
+    }
+}
+
+#[test]
+fn evento_registrado_ignora_o_cstat_do_lote() {
+    let executor = ExecutorFalso::com(vec![
+        resposta(ret_evento("128", Some("135"))),
+        resposta(ret_evento("128", Some("136"))),
+        resposta(ret_evento("128", Some("155"))),
+    ]);
+    let cliente = cliente_homologacao(&executor);
+    for esperado in [135u16, 136, 155] {
+        let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
+        let ResultadoEvento::Registrado { codigo, xml } = resultado else {
+            panic!("{esperado} registra: {resultado:?}");
+        };
+        assert_eq!(codigo, esperado);
+        assert!(xml.contains("<cStat>128</cStat>"));
+        assert!(xml.contains("infEvento"));
+    }
     assert!(
         executor.pedidos()[0]
             .url
             .to_ascii_lowercase()
             .contains("recepcaoevento4")
     );
+}
+
+#[test]
+fn evento_573_rejeita_mesmo_com_lote_128() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("573")))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
+    let ResultadoEvento::Rejeitado {
+        codigo,
+        motivo,
+        xml,
+    } = resultado
+    else {
+        panic!("573 rejeita: {resultado:?}");
+    };
+    assert_eq!(codigo, 573);
+    assert_eq!(motivo, motivo_evento("573"));
+    assert!(xml.contains("retEnvEvento"));
+}
+
+#[test]
+fn lote_rejeitado_sem_ret_evento_devolve_codigo_do_lote() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("252", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.enviar_evento("<envEvento/>").expect("evento");
+    let ResultadoEvento::Rejeitado { codigo, motivo, .. } = resultado else {
+        panic!("lote 252 rejeita: {resultado:?}");
+    };
+    assert_eq!(codigo, 252);
+    assert_eq!(motivo, motivo_lote("252"));
 }
 
 #[test]
@@ -340,4 +449,197 @@ fn eventos_e_inutilizacao_modelam_campos() {
         numero_final: 2,
         justificativa: "Inutilizacao sintetica de teste".to_owned(),
     };
+}
+
+fn validar_envelope_soap(corpo: &[u8]) {
+    let texto = std::str::from_utf8(corpo).expect("UTF-8");
+    assert_eq!(
+        texto.matches("<?xml").count(),
+        1,
+        "declaração XML duplicada no envelope: {texto}"
+    );
+    assert_eq!(texto.find("<?xml"), Some(0));
+    Documento::parse(corpo).expect("envelope SOAP bem-formado");
+}
+
+fn validar_envelope_soap_sem_bom(corpo: &[u8]) {
+    validar_envelope_soap(corpo);
+    let texto = std::str::from_utf8(corpo).expect("UTF-8");
+    assert!(!texto.contains('\u{feff}'), "BOM no envelope SOAP: {texto}");
+}
+
+const DECLARACAO_SEM_BOM: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+const DECLARACAO_COM_BOM: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+
+#[test]
+fn autorizar_xml_com_declaracao_xml_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let assinado = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{NFE}");
+    cliente.autorizar_xml(&assinado).expect("autorização");
+    validar_envelope_soap(&executor.pedidos()[0].corpo);
+}
+
+#[test]
+fn autorizar_xml_com_bom_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("103", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let assinado = format!("{DECLARACAO_COM_BOM}\n{NFE}");
+    cliente.autorizar_xml(&assinado).expect("autorização");
+    validar_envelope_soap_sem_bom(&executor.pedidos()[0].corpo);
+}
+
+#[test]
+fn enviar_evento_com_bom_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("135")))]);
+    let cliente = cliente_homologacao(&executor);
+    let env_evento = format!("{DECLARACAO_COM_BOM}<envEvento/>");
+    cliente.enviar_evento(&env_evento).expect("evento");
+    validar_envelope_soap_sem_bom(&executor.pedidos()[0].corpo);
+}
+
+#[test]
+fn enviar_evento_com_bom_apos_a_declaracao_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("135")))]);
+    let cliente = cliente_homologacao(&executor);
+    let env_evento = format!("{DECLARACAO_SEM_BOM}\u{feff}<envEvento/>");
+    cliente.enviar_evento(&env_evento).expect("evento");
+    validar_envelope_soap_sem_bom(&executor.pedidos()[0].corpo);
+}
+
+#[test]
+fn enviar_inutilizacao_com_bom_produz_soap_bem_formado() {
+    let executor = ExecutorFalso::com(vec![resposta(ret_inut("102"))]);
+    let cliente = cliente_homologacao(&executor);
+    let inutilizacao = format!("{DECLARACAO_COM_BOM}<inutNFe/>");
+    cliente
+        .enviar_inutilizacao(&inutilizacao)
+        .expect("inutilização");
+    validar_envelope_soap_sem_bom(&executor.pedidos()[0].corpo);
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn certificado_sintetico() -> carimbar::cert::CertificadoA1 {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nfe-cliente-a1");
+    std::fs::create_dir_all(&dir).expect("diretório");
+    let chave = dir.join("chave.pem");
+    let cert = dir.join("cert.pem");
+    let pfx = dir.join("a1.p12");
+    let senha = "senha-sintetica-123";
+    let saida = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-nodes",
+            "-sha256",
+            "-days",
+            "3650",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            chave.to_str().expect("utf-8"),
+            "-out",
+            cert.to_str().expect("utf-8"),
+            "-subj",
+            "/CN=EMPRESA SINTETICA NFE CLIENTE",
+            "-addext",
+            "subjectAltName=otherName:2.16.76.1.3.3;UTF8:00000001000136",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("openssl");
+    assert!(
+        saida.status.success(),
+        "openssl req: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let saida = Command::new("openssl")
+        .args([
+            "pkcs12",
+            "-export",
+            "-in",
+            cert.to_str().expect("utf-8"),
+            "-inkey",
+            chave.to_str().expect("utf-8"),
+            "-out",
+            pfx.to_str().expect("utf-8"),
+            "-passout",
+            "env:CARIMBAR_SENHA_TESTE",
+        ])
+        .env("CARIMBAR_SENHA_TESTE", senha)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("openssl");
+    assert!(
+        saida.status.success(),
+        "openssl pkcs12: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let bytes = std::fs::read(pfx).expect("pfx");
+    let cnpj = Cnpj::parse("00000001000136").expect("CNPJ");
+    carimbar::cert::CertificadoA1::abrir(&bytes, senha, &cnpj).expect("A1")
+}
+
+#[test]
+#[cfg(feature = "nfe-sha1")]
+fn eventos_e_inutilizacao_reais_produzem_soap_bem_formado() {
+    let cert = certificado_sintetico();
+    let evento = EventoCancelamento {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse("00000001000136").expect("CNPJ"),
+        chave: CHAVE.to_owned(),
+        protocolo: "135".to_owned(),
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        justificativa: "Cancelamento sintetico de teste".to_owned(),
+        n_seq_evento: 1,
+    };
+    let cancelamento = evento.env_evento(&cert).expect("envEvento cancelamento");
+    assert!(cancelamento.starts_with("<?xml"));
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("135")))]);
+    let cliente = cliente_homologacao(&executor);
+    cliente.enviar_evento(&cancelamento).expect("evento");
+    validar_envelope_soap(&executor.pedidos()[0].corpo);
+
+    let evento_cce = carimbar::nfe::EventoCce {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse("00000001000136").expect("CNPJ"),
+        chave: CHAVE.to_owned(),
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        n_seq_evento: 1,
+    };
+    let cce = evento_cce.env_evento(&cert).expect("envEvento CC-e");
+    assert!(cce.starts_with("<?xml"));
+    let executor = ExecutorFalso::com(vec![resposta(ret_evento("128", Some("135")))]);
+    let cliente = cliente_homologacao(&executor);
+    cliente.enviar_evento(&cce).expect("evento");
+    validar_envelope_soap(&executor.pedidos()[0].corpo);
+
+    let dados_inutilizacao = Inutilizacao {
+        ambiente: TpAmb::Homologacao,
+        uf: Uf::SaoPaulo,
+        cnpj: Cnpj::parse("00000001000136").expect("CNPJ"),
+        ano: 26,
+        serie: 1,
+        numero_inicial: 1,
+        numero_final: 2,
+        justificativa: "Inutilizacao sintetica de teste".to_owned(),
+    };
+    let inutilizacao = dados_inutilizacao.assinar(&cert).expect("inutNFe");
+    assert!(inutilizacao.starts_with("<?xml"));
+    let executor = ExecutorFalso::com(vec![resposta(ret_inut("102"))]);
+    let cliente = cliente_homologacao(&executor);
+    cliente
+        .enviar_inutilizacao(&inutilizacao)
+        .expect("inutilização");
+    validar_envelope_soap(&executor.pedidos()[0].corpo);
 }
