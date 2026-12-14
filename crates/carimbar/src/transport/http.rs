@@ -165,14 +165,7 @@ impl ClienteMtls {
             ));
         }
 
-        let mut store = RootCertStore::empty();
-        for der in raizes {
-            store
-                .add(CertificateDer::from(der.clone()))
-                .map_err(|e| ErroTransporte::Configuracao(format!("raiz inválida: {e}")))?;
-        }
-
-        Self::com_store(identidade, store, opcoes)
+        Self::com_store(identidade, store_explicito(raizes)?, opcoes)
     }
 
     /// Cria o cliente com o conjunto padrão embutido de raízes.
@@ -365,6 +358,20 @@ impl ClienteMtls {
             .map_err(|e| ErroTransporte::Tls(e.to_string()))?;
         Ok(StreamOwned::new(conn, tcp))
     }
+}
+
+/// Monta o [`RootCertStore`] apenas com as raízes informadas.
+///
+/// O conjunto padrão embutido nunca é consultado: nada de Mozilla nem de
+/// ICP-Brasil entra por aqui.
+fn store_explicito(raizes: &[Vec<u8>]) -> Result<RootCertStore, ErroTransporte> {
+    let mut store = RootCertStore::empty();
+    for der in raizes {
+        store
+            .add(CertificateDer::from(der.clone()))
+            .map_err(|e| ErroTransporte::Configuracao(format!("raiz inválida: {e}")))?;
+    }
+    Ok(store)
 }
 
 enum Falha {
@@ -805,6 +812,17 @@ mod tests {
             ),
             Err(ErroTransporte::Configuracao(_))
         ));
+    }
+
+    #[test]
+    fn store_explicito_nao_soma_o_conjunto_padrao() {
+        const RAIZ_ICP_BRASIL: &[u8] = include_bytes!("../../raizes/icp-brasil-v12.der");
+        let store = store_explicito(&[RAIZ_ICP_BRASIL.to_vec()]).expect("raiz DER válida");
+        assert_eq!(store.roots.len(), 1, "só a raiz informada entra");
+        assert!(
+            raizes_padrao().total() > store.roots.len(),
+            "conjunto padrão não pode ser misturado"
+        );
     }
 
     #[test]

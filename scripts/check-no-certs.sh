@@ -3,9 +3,11 @@
 #
 # Detecta:
 #  1. por nome: .pfx .p12 .pem .key .crt .cer .der .jks .keystore e .env*;
-#     exceção: .der público sob crates/carimbar/raizes/ (raízes X.509
-#     vendorizadas; PKCS#12 e PEM continuam bloqueados pela checagem de
-#     conteúdo e por extensão em qualquer lugar);
+#     exceção: .der diretamente sob crates/carimbar/raizes/, e só quando
+#     `openssl x509 -inform DER` confirma certificado X.509 público (raízes
+#     vendorizadas); chave privada em qualquer formato DER, PKCS#12 e PEM
+#     continuam bloqueados pela checagem de conteúdo e pela validação
+#     `openssl x509`, que falha fechado;
 #  2. por conteúdo PEM: marcador BEGIN ... PRIVATE KEY / CERTIFICATE em arquivo de texto;
 #  3. por conteúdo PKCS#12 (qualquer extensão): DER que começa com SEQUENCE (0x30),
 #     seguido de `version INTEGER 3` (02 01 03) e do OID pkcs7-data
@@ -15,9 +17,19 @@
 set -euo pipefail
 cd "${1:-$(git rev-parse --show-toplevel)}"
 
+excecao_der='^crates/carimbar/raizes/[^/]+\.der$'
 por_nome=$(git ls-files -z | tr '\0' '\n' \
   | grep -iE '\.(pfx|p12|pem|key|crt|cer|der|jks|keystore)$|(^|/)\.env(\..*)?$' \
-  | grep -ivE '^crates/carimbar/raizes/[^/]+\.der$' || true)
+  | grep -ivE "$excecao_der" || true)
+
+# A exceção só vale para certificado X.509 público em DER: chave privada
+# (PKCS#8 cru ou cifrado, PKCS#1, SEC1) e qualquer outro conteúdo em .der
+# falham no `openssl x509` e continuam bloqueados. Sem openssl, falha fechado.
+der_sem_x509=()
+while IFS= read -r f; do
+  [[ -n $f ]] || continue
+  openssl x509 -inform DER -noout -in "$f" >/dev/null 2>&1 || der_sem_x509+=("$f")
+done < <(git ls-files -z | tr '\0' '\n' | grep -iE "$excecao_der" || true)
 
 # PEM. Este script fica fora da busca porque contém o próprio marcador.
 marcador='-----BEGIN [A-Z ]*(PRIVATE KEY|CERTIFICATE)-----'
@@ -51,9 +63,10 @@ while IFS= read -r -d '' f; do
   if eh_pkcs12 "$f"; then por_p12+=("$f"); fi
 done < <(git ls-files -z)
 
-if [[ -n "$por_nome$por_pem${por_p12[*]:-}" ]]; then
+if [[ -n "$por_nome$por_pem${por_p12[*]:-}${der_sem_x509[*]:-}" ]]; then
   echo "ERRO: arquivos de certificado/chave/segredo rastreados:" >&2
-  printf '%s\n' $por_nome $por_pem "${por_p12[@]}" | sed '/^$/d' | sort -u >&2
+  printf '%s\n' $por_nome $por_pem "${por_p12[@]}" "${der_sem_x509[@]}" \
+    | sed '/^$/d' | sort -u >&2
   exit 1
 fi
 echo "ok: nenhum certificado, chave, PKCS#12 ou .env rastreado"

@@ -57,6 +57,19 @@ caso "DER fora de carimbar/raizes"    1 "$tmp/cert.der" raiz-publica.der
 caso "PEM em carimbar/raizes"         1 "$tmp/c.pem"    crates/carimbar/raizes/raiz.pem
 caso "p12 em carimbar/raizes"         1 "$tmp/sintetico.p12" crates/carimbar/raizes/raiz.p12
 caso "chave em carimbar/raizes"       1 "$tmp/k.pem"    crates/carimbar/raizes/raiz.key
+# Chave privada e material não-X.509 em .der: a exceção não pode aceitar nenhum.
+openssl pkcs8 -topk8 -nocrypt -in "$tmp/k.pem" -outform DER -out "$tmp/chave-pkcs8.der" 2>/dev/null
+openssl pkcs8 -topk8 -in "$tmp/k.pem" -passout pass:teste -outform DER \
+  -out "$tmp/chave-pkcs8-enc.der" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$tmp/ec.pem" 2>/dev/null
+openssl ec -in "$tmp/ec.pem" -outform DER -out "$tmp/chave-sec1.der" 2>/dev/null
+
+caso "chave PKCS#8 em .der"           1 "$tmp/chave-pkcs8.der" crates/carimbar/raizes/chave-pkcs8.der
+caso "chave PKCS#8 cifrada em .der"   1 "$tmp/chave-pkcs8-enc.der" crates/carimbar/raizes/chave-pkcs8-enc.der
+caso "chave EC SEC1 em .der"          1 "$tmp/chave-sec1.der"  crates/carimbar/raizes/chave-sec1.der
+caso "p12 renomeado .der"             1 "$tmp/sintetico.p12" crates/carimbar/raizes/p12-disfarcado.der
+caso "PEM renomeado .der"             1 "$tmp/c.pem"        crates/carimbar/raizes/pem-disfarcado.der
+caso ".der em subpasta de raizes"     1 "$tmp/cert.der"     crates/carimbar/raizes/sub/raiz.der
 
 echo "falhas: $falhas"
 ((falhas == 0))

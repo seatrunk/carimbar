@@ -16,12 +16,13 @@ use std::time::Duration;
 
 use carimbar::transport::{
     ClienteMtls, ErroEnvio, ErroTransporte, Identidade, Metodo, Opcoes, Requisicao, Resposta,
-    envelope_soap12, raizes_padrao,
+    carregar_diretorio, envelope_soap12, raizes_padrao,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 const ACAO_STATUS: &str =
     "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4/nfeStatusServicoNF";
@@ -844,6 +845,13 @@ fn diretorio_explicito_substitui_o_conjunto_embutido() {
     std::fs::write(dir.join("ca-sintetica.der"), &pki().ca_confiavel).expect("grava raiz");
     std::fs::write(dir.join("ignorado.txt"), b"nao e raiz").expect("grava texto");
 
+    let raizes = carregar_diretorio(&dir).expect("diretório de raízes legível");
+    assert_eq!(
+        raizes.len(),
+        1,
+        "diretório explícito entrega só o .der, sem somar o conjunto padrão"
+    );
+
     let servidor = Servidor::iniciar(true, vec![]);
     let requisicao = Requisicao::get(servidor.url("/consulta"));
 
@@ -890,6 +898,11 @@ fn raizes_der_vendorizadas_batem_com_sha256sums() {
         assert!(nome.ends_with(".der"), "{nome} não é DER");
         let dados = std::fs::read(dir.join(nome)).expect("arquivo listado existe");
         assert_eq!(hex(&Sha256::digest(&dados)), esperado, "{nome} mudou");
+        let (resto, cert) = X509Certificate::from_der(&dados)
+            .unwrap_or_else(|e| panic!("{nome} não é DER: {e}"));
+        assert!(resto.is_empty(), "{nome} tem bytes sobrando no DER");
+        assert_eq!(cert.subject(), cert.issuer(), "{nome} não é autoassinado");
+        assert!(cert.is_ca(), "{nome} não é certificado de CA");
         listados.insert(nome.to_owned());
     }
 
