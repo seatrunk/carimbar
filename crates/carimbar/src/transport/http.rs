@@ -360,6 +360,289 @@ impl ClienteMtls {
     }
 }
 
+/// Aviso obrigatório nas falhas de TLS posteriores ao handshake.
+const AVISO_RENEGOCIACAO_TLS12: &str =
+    "em TLS 1.2 com rustls isso pode ser renegociação recusada pelo servidor";
+
+/// Categoria canônica de uma sonda mTLS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClassificacaoSonda {
+    /// Handshake concluído e resposta HTTP recebida fora de 401 e 403.
+    Ok,
+    /// Alerta TLS de certificado do cliente ou resposta HTTP 401/403.
+    CertificadoRecusado,
+    /// O peer pediu renegociação TLS mais vezes que o limite do rustls.
+    Renegociacao,
+    /// Outro alerta TLS, encerramento ou reset depois do handshake.
+    FalhaTls,
+    /// DNS, conexão TCP recusada/interrompida antes do TLS ou tempo esgotado.
+    FalhaDeRede,
+}
+
+impl ClassificacaoSonda {
+    /// Texto canônico em `snake_case`, usado em relatórios e no JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::CertificadoRecusado => "certificado_recusado",
+            Self::Renegociacao => "renegociacao",
+            Self::FalhaTls => "falha_tls",
+            Self::FalhaDeRede => "falha_de_rede",
+        }
+    }
+}
+
+impl std::fmt::Display for ClassificacaoSonda {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Resultado de uma sonda mTLS, sempre em uma das cinco categorias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultadoSonda {
+    /// Categoria obtida.
+    pub classificacao: ClassificacaoSonda,
+    /// Status HTTP recebido, quando houve resposta legível.
+    pub status_http: Option<u16>,
+    /// Mensagem legível, sem segredo, certificado ou conteúdo de resposta.
+    pub detalhe: String,
+}
+
+impl ResultadoSonda {
+    /// Handshake concluído e resposta HTTP fora de 401/403.
+    pub fn ok(status_http: Option<u16>) -> Self {
+        let detalhe = match status_http {
+            Some(status) => format!("handshake mTLS concluído e resposta HTTP {status} recebida"),
+            None => "handshake mTLS concluído".to_owned(),
+        };
+        Self {
+            classificacao: ClassificacaoSonda::Ok,
+            status_http,
+            detalhe,
+        }
+    }
+
+    /// Certificado de cliente recusado pelo peer ou resposta HTTP 401/403.
+    pub fn certificado_recusado(status_http: Option<u16>, detalhe: impl Into<String>) -> Self {
+        Self {
+            classificacao: ClassificacaoSonda::CertificadoRecusado,
+            status_http,
+            detalhe: detalhe.into(),
+        }
+    }
+
+    /// O peer pediu renegociação TLS além do limite aceito.
+    pub fn renegociacao(detalhe: impl Into<String>) -> Self {
+        Self {
+            classificacao: ClassificacaoSonda::Renegociacao,
+            status_http: None,
+            detalhe: detalhe.into(),
+        }
+    }
+
+    /// Outro alerta TLS, encerramento ou reset; o aviso de renegociação entra sempre.
+    pub fn falha_tls(detalhe: impl Into<String>) -> Self {
+        Self {
+            classificacao: ClassificacaoSonda::FalhaTls,
+            status_http: None,
+            detalhe: format!("{}; {AVISO_RENEGOCIACAO_TLS12}", detalhe.into()),
+        }
+    }
+
+    /// DNS, conexão TCP recusada/interrompida ou tempo esgotado.
+    pub fn falha_de_rede(detalhe: impl Into<String>) -> Self {
+        Self {
+            classificacao: ClassificacaoSonda::FalhaDeRede,
+            status_http: None,
+            detalhe: detalhe.into(),
+        }
+    }
+
+    /// `true` quando a sonda terminou em [`ClassificacaoSonda::Ok`].
+    pub fn sucesso(&self) -> bool {
+        self.classificacao == ClassificacaoSonda::Ok
+    }
+}
+
+/// Sonda mTLS injetável.
+///
+/// Permite que a fachada use o transporte real, um duplo de teste ou um
+/// cliente apontado para um servidor local, sem rede externa.
+pub trait SondaMtls: Send + Sync {
+    /// Sonda a URL com uma requisição de leitura sem efeito fiscal.
+    fn sondar(&self, url: &str) -> ResultadoSonda;
+}
+
+impl SondaMtls for ClienteMtls {
+    fn sondar(&self, url: &str) -> ResultadoSonda {
+        ClienteMtls::sondar(self, url)
+    }
+}
+
+impl ClienteMtls {
+    /// Sonda a URL e classifica o resultado em uma das cinco categorias.
+    ///
+    /// Completa o handshake mTLS com a identidade e as raízes configuradas e
+    /// envia um único `GET` com `Connection: close`. Nada é escrito no serviço
+    /// além do cabeçalho da requisição: a sonda é de leitura e sem efeito
+    /// fiscal. Nenhuma exceção escapa; toda falha vira uma categoria.
+    pub fn sondar(&self, url: &str) -> ResultadoSonda {
+        let texto = url.to_owned();
+        let url = match Url::parse(&texto) {
+            Ok(url) => url,
+            Err(erro) => {
+                return ResultadoSonda::falha_de_rede(format!("URL da sonda inválida: {erro}"));
+            }
+        };
+        let mut fluxo = match self.conectar(&url) {
+            Ok(fluxo) => fluxo,
+            Err(erro) => return classificar_conexao(&erro),
+        };
+
+        while fluxo.conn.is_handshaking() {
+            if let Err(erro) = fluxo.conn.complete_io(&mut fluxo.sock) {
+                return classificar_falha_io(&erro, false);
+            }
+        }
+
+        let requisicao = Requisicao::get(texto);
+        let bytes = match montar_requisicao(&requisicao, &url) {
+            Ok(bytes) => bytes,
+            Err(_) => return ResultadoSonda::falha_tls("requisição da sonda inválida"),
+        };
+        if let Err(erro) = fluxo.write_all(&bytes) {
+            return classificar_falha_io(&erro, true);
+        }
+        if let Err(erro) = fluxo.flush() {
+            return classificar_falha_io(&erro, true);
+        }
+
+        let mut dados = Vec::new();
+        let mut temp = [0_u8; 4096];
+        loop {
+            match fluxo.read(&mut temp) {
+                Ok(0) => break,
+                Ok(lidos) => {
+                    dados.extend_from_slice(&temp[..lidos]);
+                    let fim = dados.windows(4).any(|janela| janela == b"\r\n\r\n");
+                    if fim || dados.len() >= 65_536 {
+                        break;
+                    }
+                }
+                Err(erro) => return classificar_falha_io(&erro, true),
+            }
+        }
+
+        match status_http(&dados) {
+            Some(status) if status == 401 || status == 403 => ResultadoSonda::certificado_recusado(
+                Some(status),
+                format!("o serviço respondeu HTTP {status} ao certificado apresentado"),
+            ),
+            Some(status) => ResultadoSonda::ok(Some(status)),
+            None => ResultadoSonda::falha_tls("resposta HTTP ilegível depois do handshake"),
+        }
+    }
+}
+
+fn classificar_conexao(erro: &ErroTransporte) -> ResultadoSonda {
+    match erro {
+        ErroTransporte::Dns { host } => {
+            ResultadoSonda::falha_de_rede(format!("falha ao resolver o host {host}"))
+        }
+        ErroTransporte::Conexao { host, porta } => {
+            ResultadoSonda::falha_de_rede(format!("conexão TCP recusada em {host}:{porta}"))
+        }
+        ErroTransporte::Timeout(fase) => {
+            ResultadoSonda::falha_de_rede(format!("tempo esgotado em {fase}"))
+        }
+        outro => ResultadoSonda::falha_tls(format!("TLS não iniciado: {outro}")),
+    }
+}
+
+fn classificar_falha_io(erro: &std::io::Error, depois_do_handshake: bool) -> ResultadoSonda {
+    let fase = if depois_do_handshake {
+        "depois do handshake"
+    } else {
+        "durante o handshake"
+    };
+    if matches!(
+        erro.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ) {
+        return ResultadoSonda::falha_de_rede(format!("tempo esgotado {fase}"));
+    }
+    if let Some(rustls) = erro_rustls(erro) {
+        if matches!(
+            rustls,
+            rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::TooManyRenegotiationRequests)
+        ) {
+            return ResultadoSonda::renegociacao(format!(
+                "o peer enviou pedidos de renegociação TLS além do limite aceito {fase}"
+            ));
+        }
+        if let rustls::Error::AlertReceived(alerta) = rustls
+            && alerta_de_certificado(*alerta)
+        {
+            return ResultadoSonda::certificado_recusado(
+                None,
+                format!("alerta TLS {alerta:?} recusou o certificado do cliente {fase}"),
+            );
+        }
+        return ResultadoSonda::falha_tls(format!("falha de TLS {fase}: {rustls}"));
+    }
+    ResultadoSonda::falha_tls(format!("conexão encerrada {fase}: {erro}"))
+}
+
+fn alerta_de_certificado(alerta: rustls::AlertDescription) -> bool {
+    matches!(
+        alerta,
+        rustls::AlertDescription::BadCertificate
+            | rustls::AlertDescription::CertificateRequired
+            | rustls::AlertDescription::CertificateRevoked
+            | rustls::AlertDescription::CertificateExpired
+            | rustls::AlertDescription::CertificateUnknown
+            | rustls::AlertDescription::UnknownCA
+            | rustls::AlertDescription::UnsupportedCertificate
+            | rustls::AlertDescription::AccessDenied
+    )
+}
+
+/// Procura um [`rustls::Error`] na cadeia de causas de um erro de I/O.
+///
+/// O `rustls` embrulha o próprio erro em [`std::io::Error`], e `source()` de um
+/// erro de I/O personalizado começa na causa interna: o erro embrulhado precisa
+/// ser consultado antes da cadeia.
+fn erro_rustls(erro: &std::io::Error) -> Option<&rustls::Error> {
+    let interno = erro.get_ref()?;
+    if let Some(rustls) = interno.downcast_ref::<rustls::Error>() {
+        return Some(rustls);
+    }
+    let mut atual = interno.source();
+    while let Some(fonte) = atual {
+        if let Some(rustls) = fonte.downcast_ref::<rustls::Error>() {
+            return Some(rustls);
+        }
+        atual = fonte.source();
+    }
+    None
+}
+
+/// Lê o status da primeira linha de uma resposta HTTP.
+fn status_http(dados: &[u8]) -> Option<u16> {
+    let fim = dados
+        .windows(2)
+        .position(|janela| janela == b"\r\n")
+        .unwrap_or(dados.len());
+    let linha = std::str::from_utf8(&dados[..fim]).ok()?;
+    let mut partes = linha.split_whitespace();
+    let versao = partes.next()?;
+    if !versao.starts_with("HTTP/1.") {
+        return None;
+    }
+    partes.next()?.parse().ok()
+}
+
 /// Monta o [`RootCertStore`] apenas com as raízes informadas.
 ///
 /// O conjunto padrão embutido nunca é consultado: nada de Mozilla nem de
@@ -823,6 +1106,101 @@ mod tests {
             raizes_padrao().total() > store.roots.len(),
             "conjunto padrão não pode ser misturado"
         );
+    }
+
+    fn erro_io_rustls(erro: rustls::Error) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, erro)
+    }
+
+    #[test]
+    fn renegociacao_vem_do_tipo_do_rustls_e_nao_do_texto() {
+        let erro = erro_io_rustls(rustls::Error::PeerMisbehaved(
+            rustls::PeerMisbehaved::TooManyRenegotiationRequests,
+        ));
+        let resultado = classificar_falha_io(&erro, true);
+        assert_eq!(resultado.classificacao, ClassificacaoSonda::Renegociacao);
+        assert!(resultado.status_http.is_none());
+        assert!(!resultado.sucesso());
+    }
+
+    #[test]
+    fn alerta_de_certificado_vira_certificado_recusado() {
+        for alerta in [
+            rustls::AlertDescription::BadCertificate,
+            rustls::AlertDescription::CertificateRequired,
+            rustls::AlertDescription::CertificateRevoked,
+            rustls::AlertDescription::CertificateExpired,
+            rustls::AlertDescription::CertificateUnknown,
+            rustls::AlertDescription::UnknownCA,
+        ] {
+            let erro = erro_io_rustls(rustls::Error::AlertReceived(alerta));
+            assert_eq!(
+                classificar_falha_io(&erro, false).classificacao,
+                ClassificacaoSonda::CertificadoRecusado,
+                "{alerta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn outro_alerta_tls_vira_falha_tls_com_aviso_de_renegociacao() {
+        let erro = erro_io_rustls(rustls::Error::AlertReceived(
+            rustls::AlertDescription::HandshakeFailure,
+        ));
+        let resultado = classificar_falha_io(&erro, true);
+        assert_eq!(resultado.classificacao, ClassificacaoSonda::FalhaTls);
+        assert!(
+            resultado.detalhe.contains("renegociação recusada"),
+            "{}",
+            resultado.detalhe
+        );
+    }
+
+    #[test]
+    fn tempo_esgotado_e_encerramento_caem_em_categorias_distintas() {
+        let timeout = std::io::Error::new(std::io::ErrorKind::WouldBlock, "sem resposta");
+        assert_eq!(
+            classificar_falha_io(&timeout, true).classificacao,
+            ClassificacaoSonda::FalhaDeRede
+        );
+
+        let encerrado = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "fim");
+        let resultado = classificar_falha_io(&encerrado, true);
+        assert_eq!(resultado.classificacao, ClassificacaoSonda::FalhaTls);
+        assert!(resultado.detalhe.contains("renegociação recusada"));
+    }
+
+    #[test]
+    fn erro_de_conexao_vira_falha_de_rede() {
+        for erro in [
+            ErroTransporte::Dns {
+                host: "exemplo.invalid".to_owned(),
+            },
+            ErroTransporte::Conexao {
+                host: "127.0.0.1".to_owned(),
+                porta: 9,
+            },
+            ErroTransporte::Timeout("conexão"),
+        ] {
+            assert_eq!(
+                classificar_conexao(&erro).classificacao,
+                ClassificacaoSonda::FalhaDeRede,
+                "{erro:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn categorias_serializam_em_snake_case() {
+        assert_eq!(ClassificacaoSonda::Ok.as_str(), "ok");
+        assert_eq!(
+            ClassificacaoSonda::CertificadoRecusado.as_str(),
+            "certificado_recusado"
+        );
+        assert_eq!(ClassificacaoSonda::Renegociacao.as_str(), "renegociacao");
+        assert_eq!(ClassificacaoSonda::FalhaTls.as_str(), "falha_tls");
+        assert_eq!(ClassificacaoSonda::FalhaDeRede.as_str(), "falha_de_rede");
+        assert_eq!(ResultadoSonda::ok(Some(404)).classificacao.as_str(), "ok");
     }
 
     #[test]

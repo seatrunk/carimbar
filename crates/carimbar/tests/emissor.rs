@@ -1,12 +1,19 @@
 //! Testes de integração da fachada com PKI sintética e transporte simulado.
 //! Nada acessa SEFAZ, Sefin ou ADN.
 
+use carimbar::cert::CertificadoA1;
+use carimbar::diagnostico::{
+    CHAVE_ADN, CHAVE_AMBIENTE, CHAVE_CERTIFICADO, CHAVE_COFRE, CHAVE_CONVENIO, CHAVE_PERFIL,
+    CHAVE_SEFIN, StatusVerificacao, avaliar_certificado,
+};
 use carimbar::nfse::{
     ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroNfse, Executor, IbsCbs,
     InscricaoFederal, LocalPrestacao, NumeroDps, Prestador, RegimeTributario, SerieDps, Servico,
     TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
 };
-use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
+use carimbar::transport::{
+    ErroEnvio, ErroTransporte, Requisicao, Resposta, ResultadoSonda, SondaMtls,
+};
 use carimbar::types::{Cnpj, ConfirmacaoProducao, Dinheiro, TpAmb};
 use carimbar::vault::{
     ChaveMestra, Cofre, OpSimplesNacional as OpSimplesVault, PerfilEmpresa,
@@ -21,9 +28,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 const SENHA: &str = "senha-sintetica-123";
 const CNPJ: &str = "00000001000136";
+const CNPJ_OUTRO: &str = "00000002000180";
 const MUNICIPIO: &str = "3550308";
 const KEK: [u8; 32] = [7; 32];
 
@@ -54,6 +63,10 @@ fn openssl(args: &[&str]) {
 }
 
 fn pki(nome: &str) -> Pki {
+    pki_de(nome, CNPJ)
+}
+
+fn pki_de(nome: &str, cnpj: &str) -> Pki {
     let dir = diretorio(nome);
     let chave = dir.join("chave.pem");
     let cert = dir.join("cert.pem");
@@ -74,7 +87,7 @@ fn pki(nome: &str) -> Pki {
         "-subj",
         &format!("/CN=EMPRESA SINTETICA {nome}"),
         "-addext",
-        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{cnpj}"),
     ]);
     openssl(&[
         "pkcs12",
@@ -91,6 +104,119 @@ fn pki(nome: &str) -> Pki {
     Pki {
         pfx: std::fs::read(pfx).expect("lê pfx"),
     }
+}
+
+fn pfx_expirado(nome: &str) -> Vec<u8> {
+    let dir = diretorio(nome);
+    let chave = dir.join("chave-exp.key");
+    let csr = dir.join("cert-exp.csr");
+    let cert = dir.join("cert-exp.pem");
+    let pfx = dir.join("a1-exp.p12");
+    let ca_chave = dir.join("ca-exp.key");
+    let ca_cert = dir.join("ca-exp.pem");
+    let config = dir.join("ca-exp.cnf");
+    let index = dir.join("index-exp.txt");
+    let serial = dir.join("serial-exp");
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        chave.to_str().expect("utf-8"),
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-key",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        csr.to_str().expect("utf-8"),
+        "-subj",
+        &format!("/CN=EMPRESA SINTETICA {nome}"),
+        "-addext",
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+    ]);
+    openssl(&[
+        "req",
+        "-x509",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "3650",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        ca_chave.to_str().expect("utf-8"),
+        "-out",
+        ca_cert.to_str().expect("utf-8"),
+        "-subj",
+        "/CN=CA SINTETICA EXPIRADA",
+    ]);
+    std::fs::write(&index, "").expect("index da CA");
+    std::fs::write(&serial, "01\n").expect("serial da CA");
+    std::fs::write(
+        &config,
+        format!(
+            concat!(
+                "[ca]\n",
+                "default_ca = CA\n",
+                "[CA]\n",
+                "database = {}\n",
+                "new_certs_dir = {}\n",
+                "serial = {}\n",
+                "private_key = {}\n",
+                "certificate = {}\n",
+                "default_md = sha256\n",
+                "policy = policy_any\n",
+                "x509_extensions = ext\n",
+                "[policy_any]\n",
+                "commonName = supplied\n",
+                "[ext]\n",
+                "basicConstraints = CA:FALSE\n",
+                "keyUsage = critical,digitalSignature,keyEncipherment\n",
+                "subjectAltName = otherName:2.16.76.1.3.3;UTF8:{}\n"
+            ),
+            index.to_str().expect("utf-8"),
+            dir.to_str().expect("utf-8"),
+            serial.to_str().expect("utf-8"),
+            ca_chave.to_str().expect("utf-8"),
+            ca_cert.to_str().expect("utf-8"),
+            CNPJ
+        ),
+    )
+    .expect("config da CA");
+    openssl(&[
+        "ca",
+        "-batch",
+        "-notext",
+        "-config",
+        config.to_str().expect("utf-8"),
+        "-in",
+        csr.to_str().expect("utf-8"),
+        "-out",
+        cert.to_str().expect("utf-8"),
+        "-startdate",
+        "20200101000000Z",
+        "-enddate",
+        "20200201000000Z",
+        "-md",
+        "sha256",
+    ]);
+    openssl(&[
+        "pkcs12",
+        "-export",
+        "-in",
+        cert.to_str().expect("utf-8"),
+        "-inkey",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        pfx.to_str().expect("utf-8"),
+        "-passout",
+        "env:CARIMBAR_SENHA_TESTE",
+    ]);
+    std::fs::read(pfx).expect("lê pfx expirado")
 }
 
 fn empresa() -> Cnpj {
@@ -1634,4 +1760,424 @@ fn falha_ao_renumerar_dps_apos_e0014_marca_operacao_rejeitada() {
     let saltos = emissor.journal().saltos_dps(id).expect("saltos");
     assert!(saltos.is_empty());
     assert_eq!(executor.pedidos().len(), 1);
+}
+
+struct SondaFalsa {
+    resultados: Mutex<VecDeque<ResultadoSonda>>,
+    urls: Mutex<Vec<String>>,
+}
+
+impl SondaFalsa {
+    fn com(resultados: Vec<ResultadoSonda>) -> Self {
+        Self {
+            resultados: Mutex::new(resultados.into()),
+            urls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn responde_ok() -> Self {
+        Self::com(vec![
+            ResultadoSonda::ok(Some(200)),
+            ResultadoSonda::ok(Some(404)),
+        ])
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.urls.lock().expect("urls").clone()
+    }
+}
+
+impl SondaMtls for SondaFalsa {
+    fn sondar(&self, url: &str) -> ResultadoSonda {
+        self.urls.lock().expect("urls").push(url.to_owned());
+        self.resultados
+            .lock()
+            .expect("resultados")
+            .pop_front()
+            .unwrap_or_else(|| ResultadoSonda::falha_de_rede("sonda sem resposta simulada"))
+    }
+}
+
+fn convenio_json() -> Vec<u8> {
+    serde_json::json!({
+        "parametrosConvenio": {
+            "tipoConvenioDeserializationSetter": 1,
+            "aderenteAmbienteNacional": "1",
+            "aderenteEmissorNacional": "1",
+            "situacaoEmissaoPadraoContribuintesRFB": "1",
+            "aderenteMAN": "1",
+            "permiteAproveitametoDeCreditos": true
+        }
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn perfil_mei() -> PerfilEmpresa {
+    PerfilEmpresa {
+        razao_social: "Empresa Sintetica".to_owned(),
+        inscricao_municipal: None,
+        email: None,
+        municipio: MUNICIPIO.to_owned(),
+        op_simp_nac: OpSimplesVault::Mei,
+        reg_ap_trib_sn: None,
+        reg_esp_trib: RegimeEspecialVault::de_codigo(0).expect("regime especial"),
+        p_tot_trib_sn: None,
+        serie_padrao: 1,
+        servico_padrao: None,
+    }
+}
+
+fn cofre_para_diagnostico(nome: &str, com_perfil: bool) -> Cofre {
+    let empresa = empresa();
+    let pki = pki(nome);
+    let mut cofre = cofre_com_certificado(&empresa, &pki);
+    if com_perfil {
+        cofre
+            .configurar_empresa(&empresa, &perfil_mei())
+            .expect("configura perfil");
+    }
+    cofre
+}
+
+#[test]
+fn diagnostico_aprova_ambiente_completo() {
+    let empresa = empresa();
+    let cofre = cofre_para_diagnostico("diag-ok", true);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let sonda = SondaFalsa::responde_ok();
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_sonda(&sonda);
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(relatorio.ok, "{relatorio:?}");
+    assert_eq!(relatorio.empresa, CNPJ);
+    assert_eq!(relatorio.ambiente, "homologacao");
+    assert_eq!(relatorio.verificacoes.len(), 7);
+    for chave in [
+        CHAVE_COFRE,
+        CHAVE_PERFIL,
+        CHAVE_CERTIFICADO,
+        CHAVE_AMBIENTE,
+        CHAVE_CONVENIO,
+        CHAVE_SEFIN,
+        CHAVE_ADN,
+    ] {
+        assert!(relatorio.passou(chave), "{chave}: {relatorio:?}");
+    }
+    let url_convenio = executor.pedidos()[0].url.clone();
+    assert!(url_convenio.contains("/convenio"), "{url_convenio}");
+    let urls = sonda.urls();
+    assert_eq!(urls.len(), 2);
+    assert!(
+        urls[0].starts_with("https://sefin.producaorestrita.nfse.gov.br/"),
+        "{}",
+        urls[0]
+    );
+    assert!(
+        urls[1].starts_with("https://adn.producaorestrita.nfse.gov.br/"),
+        "{}",
+        urls[1]
+    );
+    assert!(urls[1].ends_with("/contribuintes/DFe/0"), "{}", urls[1]);
+    assert_eq!(
+        relatorio
+            .verificacao(CHAVE_SEFIN)
+            .expect("sonda")
+            .classificacao,
+        Some("ok")
+    );
+}
+
+#[test]
+fn diagnostico_reporta_certificado_vencido_e_segue_verificando() {
+    let empresa = empresa();
+    let cofre = cofre_para_diagnostico("diag-vencido", true);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let sonda = SondaFalsa::responde_ok();
+    let futuro = SystemTime::now() + Duration::from_secs(60 * 60 * 24 * 365 * 40);
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_sonda(&sonda)
+        .com_relogio(futuro);
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(!relatorio.ok);
+    assert!(relatorio.falhou(CHAVE_CERTIFICADO));
+    let certificado = relatorio
+        .verificacao(CHAVE_CERTIFICADO)
+        .expect("certificado");
+    assert!(
+        certificado.detalhe.contains("vencido"),
+        "{}",
+        certificado.detalhe
+    );
+    assert!(relatorio.passou(CHAVE_COFRE));
+    assert!(relatorio.passou(CHAVE_PERFIL));
+    assert!(relatorio.passou(CHAVE_AMBIENTE));
+    assert!(relatorio.passou(CHAVE_CONVENIO));
+    assert!(relatorio.passou(CHAVE_SEFIN));
+    assert!(relatorio.passou(CHAVE_ADN));
+    assert_eq!(sonda.urls().len(), 2);
+}
+
+#[test]
+fn diagnostico_reporta_certificado_vencido_real_e_segue_verificando() {
+    let empresa = empresa();
+    let pfx = pfx_expirado("diag-vencido-real");
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar_para_diagnostico(&empresa, "a1", &pfx, SENHA)
+        .expect("importa PFX vencido para diagnóstico");
+    cofre
+        .configurar_empresa(&empresa, &perfil_mei())
+        .expect("configura perfil");
+    assert!(
+        cofre.certificado(&empresa, "a1").is_err(),
+        "emissão continua estrita"
+    );
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let sonda = SondaFalsa::responde_ok();
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_sonda(&sonda);
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(!relatorio.ok);
+    assert!(relatorio.falhou(CHAVE_CERTIFICADO));
+    let certificado = relatorio
+        .verificacao(CHAVE_CERTIFICADO)
+        .expect("certificado");
+    assert!(
+        certificado.detalhe.contains("vencido"),
+        "{}",
+        certificado.detalhe
+    );
+    assert!(relatorio.passou(CHAVE_COFRE));
+    assert!(relatorio.passou(CHAVE_PERFIL));
+    assert!(relatorio.passou(CHAVE_AMBIENTE));
+    assert!(relatorio.passou(CHAVE_CONVENIO));
+    assert!(relatorio.passou(CHAVE_SEFIN));
+    assert!(relatorio.passou(CHAVE_ADN));
+    assert_eq!(sonda.urls().len(), 2);
+}
+
+#[test]
+fn diagnostico_reporta_titular_divergente_no_cofre_e_segue_verificando() {
+    let empresa = empresa();
+    let pfx = pki_de("diag-titular-divergente-real", CNPJ_OUTRO).pfx;
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar_para_diagnostico(&empresa, "a1", &pfx, SENHA)
+        .expect("importa PFX divergente para diagnóstico");
+    cofre
+        .configurar_empresa(&empresa, &perfil_mei())
+        .expect("configura perfil");
+    assert!(
+        cofre.certificado(&empresa, "a1").is_err(),
+        "emissão continua estrita"
+    );
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let sonda = SondaFalsa::responde_ok();
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_sonda(&sonda);
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(!relatorio.ok);
+    assert!(relatorio.falhou(CHAVE_CERTIFICADO));
+    let certificado = relatorio
+        .verificacao(CHAVE_CERTIFICADO)
+        .expect("certificado");
+    assert!(
+        certificado.detalhe.contains("titular"),
+        "{}",
+        certificado.detalhe
+    );
+    assert!(
+        certificado.detalhe.contains(CNPJ_OUTRO),
+        "{}",
+        certificado.detalhe
+    );
+    assert!(relatorio.passou(CHAVE_COFRE));
+    assert!(relatorio.passou(CHAVE_PERFIL));
+    assert!(relatorio.passou(CHAVE_AMBIENTE));
+    assert!(relatorio.passou(CHAVE_CONVENIO));
+    assert!(relatorio.passou(CHAVE_SEFIN));
+    assert!(relatorio.passou(CHAVE_ADN));
+    assert_eq!(sonda.urls().len(), 2);
+}
+
+#[test]
+fn diagnostico_reporta_perfil_ausente_e_segue_verificando() {
+    let empresa = empresa();
+    let cofre = cofre_para_diagnostico("diag-sem-perfil", false);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::default();
+    let sonda = SondaFalsa::responde_ok();
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_sonda(&sonda);
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(!relatorio.ok);
+    assert!(relatorio.passou(CHAVE_COFRE));
+    assert!(relatorio.falhou(CHAVE_PERFIL));
+    assert!(relatorio.falhou(CHAVE_CONVENIO));
+    assert!(relatorio.passou(CHAVE_CERTIFICADO));
+    assert!(relatorio.passou(CHAVE_AMBIENTE));
+    assert!(relatorio.passou(CHAVE_SEFIN));
+    assert!(relatorio.passou(CHAVE_ADN));
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn diagnostico_recusa_certificado_de_outro_cnpj() {
+    let outro = Cnpj::parse(CNPJ_OUTRO).expect("CNPJ sintético");
+    let pki = pki_de("diag-outro-titular", CNPJ_OUTRO);
+    let certificado = CertificadoA1::abrir(&pki.pfx, SENHA, &outro).expect("A1 do outro CNPJ");
+
+    let verificacao = avaliar_certificado(&certificado, "a1", &empresa(), SystemTime::now());
+
+    assert_eq!(verificacao.status, StatusVerificacao::Falha);
+    assert!(
+        verificacao.detalhe.contains("titular"),
+        "{}",
+        verificacao.detalhe
+    );
+    assert!(
+        verificacao.detalhe.contains(CNPJ_OUTRO),
+        "{}",
+        verificacao.detalhe
+    );
+    assert!(!verificacao.sucesso());
+}
+
+#[test]
+fn diagnostico_reporta_classificacao_das_sondas() {
+    let casos = [
+        (
+            ResultadoSonda::renegociacao("pedido repetido"),
+            "renegociacao",
+        ),
+        (
+            ResultadoSonda::certificado_recusado(Some(403), "certificado recusado"),
+            "certificado_recusado",
+        ),
+        (
+            ResultadoSonda::falha_de_rede("host inexistente"),
+            "falha_de_rede",
+        ),
+    ];
+    for (resultado, esperado) in casos {
+        let empresa = empresa();
+        let cofre = cofre_para_diagnostico("diag-sonda", true);
+        let journal = Journal::em_memoria().expect("journal");
+        let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+        let sonda = SondaFalsa::com(vec![resultado.clone(), resultado]);
+        let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+            .expect("emissor")
+            .com_sonda(&sonda);
+
+        let relatorio = emissor.diagnosticar();
+
+        assert!(!relatorio.ok);
+        for chave in [CHAVE_SEFIN, CHAVE_ADN] {
+            let verificacao = relatorio.verificacao(chave).expect("sonda");
+            assert_eq!(verificacao.status, StatusVerificacao::Falha, "{chave}");
+            assert_eq!(verificacao.classificacao, Some(esperado), "{chave}");
+        }
+        assert!(relatorio.passou(CHAVE_COFRE));
+        assert!(relatorio.passou(CHAVE_CERTIFICADO));
+        assert!(relatorio.passou(CHAVE_CONVENIO));
+    }
+}
+
+#[test]
+fn diagnostico_avisa_renegociacao_em_falha_de_tls() {
+    let empresa = empresa();
+    let cofre = cofre_para_diagnostico("diag-falha-tls", true);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let sonda = SondaFalsa::com(vec![
+        ResultadoSonda::falha_tls("conexão encerrada"),
+        ResultadoSonda::falha_tls("conexão encerrada"),
+    ]);
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_sonda(&sonda);
+
+    let relatorio = emissor.diagnosticar();
+
+    let adn = relatorio.verificacao(CHAVE_ADN).expect("sonda do ADN");
+    assert_eq!(adn.classificacao, Some("falha_tls"));
+    assert!(
+        adn.detalhe.contains("renegociação recusada"),
+        "{}",
+        adn.detalhe
+    );
+}
+
+#[test]
+fn diagnostico_reprova_producao_com_kill_switch_bloqueado() {
+    let empresa = empresa();
+    let cofre = cofre_para_diagnostico("diag-producao", true);
+    let journal = Journal::em_memoria().expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    journal
+        .promover_empresa(&empresa, "a1")
+        .expect("promoção para produção");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let sonda = SondaFalsa::responde_ok();
+    let emissor = Emissor::com_kill_switch(
+        cofre,
+        journal,
+        empresa,
+        &executor,
+        Box::new(KillSwitchFixo(false)),
+    )
+    .expect("emissor")
+    .com_sonda(&sonda);
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(!relatorio.ok);
+    assert_eq!(relatorio.ambiente, "producao");
+    assert!(relatorio.falhou(CHAVE_AMBIENTE));
+    let ambiente = relatorio.verificacao(CHAVE_AMBIENTE).expect("ambiente");
+    assert!(
+        ambiente.detalhe.contains("kill switch bloqueado"),
+        "{}",
+        ambiente.detalhe
+    );
+    assert!(relatorio.passou(CHAVE_CERTIFICADO));
+    assert!(relatorio.passou(CHAVE_CONVENIO));
+    assert!(relatorio.passou(CHAVE_SEFIN));
+}
+
+#[test]
+fn diagnostico_sem_sonda_reporta_motivo_sem_esconder_as_outras() {
+    let empresa = empresa();
+    let cofre = cofre_para_diagnostico("diag-sem-sonda", true);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, convenio_json()))]);
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+
+    let relatorio = emissor.diagnosticar();
+
+    assert!(!relatorio.ok);
+    assert!(relatorio.falhou(CHAVE_SEFIN));
+    assert!(relatorio.falhou(CHAVE_ADN));
+    assert!(relatorio.passou(CHAVE_AMBIENTE));
+    assert!(relatorio.passou(CHAVE_CONVENIO));
 }

@@ -9,10 +9,17 @@ use carimbar::vault::{ChaveMestra, Chaveiro, ChaveiroMemoria, Cofre, SERVICO_CHA
 use carimbar::xml::Documento;
 use carimbar_cli::cli;
 use serde_json::json;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const CNPJ: &str = "00000001000136";
+const CNPJ_OUTRO: &str = "00000002000180";
 const SENHA: &str = "senha-sintetica-123";
 const KEK: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 const ID_DPS: &str = "DPS355030810000000100013600001000000000000001";
@@ -58,6 +65,10 @@ fn openssl(args: &[&str]) {
 }
 
 fn pfx(dir: &Path, nome: &str) -> PathBuf {
+    pfx_de(dir, nome, CNPJ)
+}
+
+fn pfx_de(dir: &Path, nome: &str, cnpj: &str) -> PathBuf {
     let chave = dir.join(format!("{nome}-chave.pem"));
     let cert = dir.join(format!("{nome}-cert.pem"));
     let pfx = dir.join(format!("{nome}.p12"));
@@ -77,7 +88,119 @@ fn pfx(dir: &Path, nome: &str) -> PathBuf {
         "-subj",
         "/CN=EMPRESA SINTETICA CLI",
         "-addext",
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{cnpj}"),
+    ]);
+    openssl(&[
+        "pkcs12",
+        "-export",
+        "-in",
+        cert.to_str().expect("utf-8"),
+        "-inkey",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        pfx.to_str().expect("utf-8"),
+        "-passout",
+        "env:CARIMBAR_SENHA_TESTE",
+    ]);
+    pfx
+}
+
+fn pfx_expirado(dir: &Path, nome: &str) -> PathBuf {
+    let chave = dir.join(format!("{nome}-exp.key"));
+    let csr = dir.join(format!("{nome}-exp.csr"));
+    let cert = dir.join(format!("{nome}-exp.pem"));
+    let pfx = dir.join(format!("{nome}-exp.p12"));
+    let ca_chave = dir.join(format!("{nome}-exp-ca.key"));
+    let ca_cert = dir.join(format!("{nome}-exp-ca.pem"));
+    let config = dir.join(format!("{nome}-exp-ca.cnf"));
+    let index = dir.join(format!("{nome}-exp-index.txt"));
+    let serial = dir.join(format!("{nome}-exp-serial"));
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        chave.to_str().expect("utf-8"),
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-key",
+        chave.to_str().expect("utf-8"),
+        "-out",
+        csr.to_str().expect("utf-8"),
+        "-subj",
+        "/CN=EMPRESA SINTETICA EXPIRADA",
+        "-addext",
         &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+    ]);
+    openssl(&[
+        "req",
+        "-x509",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "3650",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        ca_chave.to_str().expect("utf-8"),
+        "-out",
+        ca_cert.to_str().expect("utf-8"),
+        "-subj",
+        "/CN=CA SINTETICA EXPIRADA",
+    ]);
+    std::fs::write(&index, "").expect("index da CA");
+    std::fs::write(&serial, "01\n").expect("serial da CA");
+    std::fs::write(
+        &config,
+        format!(
+            concat!(
+                "[ca]\n",
+                "default_ca = CA\n",
+                "[CA]\n",
+                "database = {}\n",
+                "new_certs_dir = {}\n",
+                "serial = {}\n",
+                "private_key = {}\n",
+                "certificate = {}\n",
+                "default_md = sha256\n",
+                "policy = policy_any\n",
+                "x509_extensions = ext\n",
+                "[policy_any]\n",
+                "commonName = supplied\n",
+                "[ext]\n",
+                "basicConstraints = CA:FALSE\n",
+                "keyUsage = critical,digitalSignature,keyEncipherment\n",
+                "subjectAltName = otherName:2.16.76.1.3.3;UTF8:{}\n"
+            ),
+            index.to_str().expect("utf-8"),
+            dir.to_str().expect("utf-8"),
+            serial.to_str().expect("utf-8"),
+            ca_chave.to_str().expect("utf-8"),
+            ca_cert.to_str().expect("utf-8"),
+            CNPJ
+        ),
+    )
+    .expect("config da CA");
+    openssl(&[
+        "ca",
+        "-batch",
+        "-notext",
+        "-config",
+        config.to_str().expect("utf-8"),
+        "-in",
+        csr.to_str().expect("utf-8"),
+        "-out",
+        cert.to_str().expect("utf-8"),
+        "-startdate",
+        "20200101000000Z",
+        "-enddate",
+        "20200201000000Z",
+        "-md",
+        "sha256",
     ]);
     openssl(&[
         "pkcs12",
@@ -104,6 +227,11 @@ fn comando(dir: &Path, args: &[&str]) -> Command {
         .env("CARIMBAR_SENHA_PFX", SENHA)
         .env_remove("CARIMBAR_PRODUCAO")
         .env_remove("CARIMBAR_CERTIFICADO")
+        .env_remove("CARIMBAR_RAIZES")
+        .env_remove("CARIMBAR_REPLAY")
+        .env_remove("CARIMBAR_RELOGIO")
+        .env_remove("CARIMBAR_SONDA_SEFIN")
+        .env_remove("CARIMBAR_SONDA_ADN")
         .args(args);
     comando
 }
@@ -1061,7 +1189,6 @@ fn configurar_perfil_mei(dir: &Path) {
 }
 
 fn rodar_com_stdin(comando: &mut Command, entrada: &str) -> Output {
-    use std::io::Write as _;
     let mut filho = comando
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1360,4 +1487,903 @@ fn emitir_pedido_apos_rejeicao_cria_nova_operacao_com_numero_novo() {
     let nova = journal.operacao(2).expect("nova");
     assert_eq!(nova.estado, carimbar::EstadoOperacao::Autorizada);
     assert!(nova.xml_preparado.contains("<nDPS>2</nDPS>"));
+}
+
+fn caminho(caminho: &Path) -> &str {
+    caminho.to_str().expect("caminho UTF-8")
+}
+
+fn porta_livre() -> u16 {
+    let ouvinte = TcpListener::bind(("127.0.0.1", 0)).expect("porta livre");
+    ouvinte.local_addr().expect("endereço").port()
+}
+
+fn esperar_porta(porta: u16) {
+    for _ in 0..200 {
+        if TcpStream::connect(("127.0.0.1", porta)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("porta {porta} não abriu");
+}
+
+struct ServidorTls {
+    filho: Child,
+    url: String,
+    raizes: PathBuf,
+}
+
+impl Drop for ServidorTls {
+    fn drop(&mut self) {
+        let _ = self.filho.kill();
+        let _ = self.filho.wait();
+    }
+}
+
+struct MaterialTls {
+    ca_cert: PathBuf,
+    servidor_cert: PathBuf,
+    servidor_chave: PathBuf,
+    raizes: PathBuf,
+}
+
+fn material_tls(dir: &Path, nome: &str) -> MaterialTls {
+    let ca_chave = dir.join(format!("{nome}-ca.key"));
+    let ca_cert = dir.join(format!("{nome}-ca.pem"));
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        caminho(&ca_chave),
+    ]);
+    openssl(&[
+        "req",
+        "-x509",
+        "-new",
+        "-key",
+        caminho(&ca_chave),
+        "-out",
+        caminho(&ca_cert),
+        "-days",
+        "2",
+        "-sha256",
+        "-subj",
+        "/CN=CA SINTETICA DIAGNOSTICO",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+
+    let servidor_chave = dir.join(format!("{nome}-srv.key"));
+    let servidor_pedido = dir.join(format!("{nome}-srv.csr"));
+    let servidor_cert = dir.join(format!("{nome}-srv.pem"));
+    let extensoes = dir.join(format!("{nome}-srv.ext"));
+    std::fs::write(
+        &extensoes,
+        concat!(
+            "basicConstraints=critical,CA:FALSE\n",
+            "keyUsage=critical,digitalSignature,keyEncipherment\n",
+            "extendedKeyUsage=serverAuth\n",
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        ),
+    )
+    .expect("extensões do servidor");
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        caminho(&servidor_chave),
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-key",
+        caminho(&servidor_chave),
+        "-out",
+        caminho(&servidor_pedido),
+        "-subj",
+        "/CN=localhost",
+    ]);
+    openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        caminho(&servidor_pedido),
+        "-CA",
+        caminho(&ca_cert),
+        "-CAkey",
+        caminho(&ca_chave),
+        "-CAcreateserial",
+        "-days",
+        "2",
+        "-sha256",
+        "-extfile",
+        caminho(&extensoes),
+        "-out",
+        caminho(&servidor_cert),
+    ]);
+
+    let raizes = dir.join(format!("{nome}-raizes"));
+    std::fs::create_dir_all(&raizes).expect("diretório de raízes");
+    openssl(&[
+        "x509",
+        "-in",
+        caminho(&ca_cert),
+        "-outform",
+        "der",
+        "-out",
+        caminho(&raizes.join("ca.der")),
+    ]);
+    MaterialTls {
+        ca_cert,
+        servidor_cert,
+        servidor_chave,
+        raizes,
+    }
+}
+
+fn servidor_tls(dir: &Path, nome: &str, exigir_cliente: bool) -> ServidorTls {
+    let material = material_tls(dir, nome);
+    let porta = porta_livre();
+    let mut comando = Command::new("openssl");
+    comando
+        .arg("s_server")
+        .arg("-accept")
+        .arg(porta.to_string())
+        .arg("-cert")
+        .arg(&material.servidor_cert)
+        .arg("-key")
+        .arg(&material.servidor_chave)
+        .arg("-www")
+        .arg("-quiet")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if exigir_cliente {
+        comando
+            .arg("-tls1_2")
+            .arg("-Verify")
+            .arg("1")
+            .arg("-verify_return_error")
+            .arg("-CAfile")
+            .arg(&material.ca_cert);
+    }
+    let filho = comando.spawn().expect("inicia openssl s_server");
+    esperar_porta(porta);
+    ServidorTls {
+        filho,
+        url: format!("https://127.0.0.1:{porta}"),
+        raizes: material.raizes,
+    }
+}
+
+struct ServidorRenegociacaoTls12 {
+    filho: Child,
+    entrada: Option<ChildStdin>,
+    linhas: mpsc::Receiver<String>,
+    url: String,
+    raizes: PathBuf,
+    parar: Arc<AtomicBool>,
+    atraso_cliente: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ServidorRenegociacaoTls12 {
+    fn iniciar(dir: &Path, nome: &str) -> Self {
+        let material = material_tls(dir, nome);
+        let porta_interna = porta_livre();
+        let mut filho = Command::new("stdbuf")
+            .arg("-oL")
+            .arg("openssl")
+            .arg("s_server")
+            .arg("-accept")
+            .arg(porta_interna.to_string())
+            .arg("-cert")
+            .arg(&material.servidor_cert)
+            .arg("-key")
+            .arg(&material.servidor_chave)
+            .arg("-tls1_2")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("inicia openssl s_server");
+        let stdout = filho.stdout.take().expect("stdout do s_server");
+        let (remetente, linhas) = mpsc::channel();
+        std::thread::spawn(move || {
+            let leitor = BufReader::new(stdout);
+            for linha in leitor.lines() {
+                let Ok(linha) = linha else { break };
+                if remetente.send(linha).is_err() {
+                    break;
+                }
+            }
+        });
+        let ouvinte = TcpListener::bind(("127.0.0.1", 0)).expect("porta livre");
+        ouvinte.set_nonblocking(true).expect("modo não bloqueante");
+        let porta = ouvinte.local_addr().expect("endereço local").port();
+        let parar = Arc::new(AtomicBool::new(false));
+        let atraso_cliente = Arc::new(AtomicBool::new(false));
+        let parar_thread = Arc::clone(&parar);
+        let atraso_thread = Arc::clone(&atraso_cliente);
+        let thread = std::thread::spawn(move || {
+            while !parar_thread.load(Ordering::Relaxed) {
+                match ouvinte.accept() {
+                    Ok((cliente, _)) => {
+                        let Ok(servidor) = TcpStream::connect(("127.0.0.1", porta_interna)) else {
+                            let _ = cliente.shutdown(std::net::Shutdown::Both);
+                            continue;
+                        };
+                        let _ = cliente.set_nodelay(true);
+                        let _ = servidor.set_nodelay(true);
+                        let (Ok(mut cliente_leitura), Ok(mut servidor_leitura)) =
+                            (cliente.try_clone(), servidor.try_clone())
+                        else {
+                            continue;
+                        };
+                        let mut servidor_escrita = servidor;
+                        let atraso = Arc::clone(&atraso_thread);
+                        std::thread::spawn(move || {
+                            let mut buffer = [0_u8; 16_384];
+                            loop {
+                                match cliente_leitura.read(&mut buffer) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(lidos) => {
+                                        if atraso.load(Ordering::Relaxed) {
+                                            std::thread::sleep(Duration::from_millis(250));
+                                        }
+                                        if servidor_escrita.write_all(&buffer[..lidos]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = servidor_escrita.shutdown(std::net::Shutdown::Both);
+                        });
+                        let mut cliente_escrita = cliente;
+                        std::thread::spawn(move || {
+                            let mut buffer = [0_u8; 16_384];
+                            loop {
+                                match servidor_leitura.read(&mut buffer) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(lidos) => {
+                                        if cliente_escrita.write_all(&buffer[..lidos]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = cliente_escrita.shutdown(std::net::Shutdown::Both);
+                        });
+                    }
+                    Err(erro) if erro.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        esperar_porta(porta_interna);
+        let entrada = filho.stdin.take();
+        Self {
+            filho,
+            entrada,
+            linhas,
+            url: format!("https://127.0.0.1:{porta}"),
+            raizes: material.raizes,
+            parar,
+            atraso_cliente,
+            thread: Some(thread),
+        }
+    }
+
+    fn enviar(&mut self, texto: &str) {
+        let entrada = self.entrada.as_mut().expect("stdin do s_server");
+        entrada.write_all(texto.as_bytes()).expect("envia comando");
+        entrada.flush().expect("flush do comando");
+    }
+
+    fn esperar_linha(&mut self, predicado: impl Fn(&str) -> bool) {
+        let limite = Instant::now() + Duration::from_secs(15);
+        loop {
+            let restante = limite.saturating_duration_since(Instant::now());
+            assert!(
+                !restante.is_zero(),
+                "tempo esgotado aguardando linha do s_server"
+            );
+            let linha = self
+                .linhas
+                .recv_timeout(restante)
+                .expect("linha do s_server");
+            if predicado(&linha) {
+                return;
+            }
+        }
+    }
+
+    fn disparar_duas_renegociacoes(&mut self) {
+        self.esperar_linha(|linha| linha.contains("Secure Renegotiation IS supported"));
+        self.atraso_cliente.store(true, Ordering::SeqCst);
+        self.enviar("R\n");
+        self.esperar_linha(|linha| linha.trim_start().starts_with("SSL_do_handshake"));
+        self.enviar("R\n");
+        self.esperar_linha(|linha| linha.trim_start().starts_with("SSL_do_handshake"));
+    }
+}
+
+impl Drop for ServidorRenegociacaoTls12 {
+    fn drop(&mut self) {
+        self.parar.store(true, Ordering::Relaxed);
+        let _ = self.filho.kill();
+        let _ = self.filho.wait();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct ServidorCru {
+    porta: u16,
+    parar: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ServidorCru {
+    fn iniciar() -> Self {
+        let ouvinte = TcpListener::bind(("127.0.0.1", 0)).expect("porta livre");
+        ouvinte.set_nonblocking(true).expect("modo não bloqueante");
+        let porta = ouvinte.local_addr().expect("endereço").port();
+        let parar = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let parar = Arc::clone(&parar);
+            std::thread::spawn(move || {
+                while !parar.load(Ordering::Relaxed) {
+                    match ouvinte.accept() {
+                        Ok((fluxo, _)) => drop(fluxo),
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+        Self {
+            porta,
+            parar,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ServidorCru {
+    fn drop(&mut self) {
+        self.parar.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn replay_convenio(dir: &Path, status: u16, corpo: &str) {
+    let replay = json!({
+        "respostas": [
+            {"url_contem": "convenio", "status": status, "corpo": corpo}
+        ]
+    });
+    std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+}
+
+fn corpo_convenio() -> String {
+    json!({
+        "parametrosConvenio": {
+            "tipoConvenioDeserializationSetter": 1,
+            "aderenteAmbienteNacional": "1",
+            "aderenteEmissorNacional": "1",
+            "situacaoEmissaoPadraoContribuintesRFB": "1",
+            "aderenteMAN": "1"
+        }
+    })
+    .to_string()
+}
+
+fn relatorio_de(saida: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&saida.stdout);
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    serde_json::from_str(&stdout).unwrap_or_else(|erro| {
+        panic!("JSON do diagnóstico: {erro}; stdout={stdout} stderr={stderr}")
+    })
+}
+
+fn verificacao<'a>(relatorio: &'a serde_json::Value, chave: &str) -> &'a serde_json::Value {
+    relatorio["verificacoes"]
+        .as_array()
+        .expect("lista de verificações")
+        .iter()
+        .find(|item| item["chave"] == chave)
+        .unwrap_or_else(|| panic!("verificação {chave} ausente: {relatorio}"))
+}
+
+#[test]
+fn diagnostico_json_aprova_ambiente_completo() {
+    let dir = diretorio("diagnostico-ok");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    let servidor = servidor_tls(&dir, "ok", false);
+    replay_convenio(&dir, 200, &corpo_convenio());
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--raizes",
+                caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
+                "diagnostico",
+                "--json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
+    );
+
+    let relatorio = relatorio_de(&saida);
+    assert!(
+        saida.status.success(),
+        "diagnóstico reprovado: {relatorio} stderr={}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    assert_eq!(relatorio["ok"], true, "{relatorio}");
+    assert_eq!(relatorio["ambiente"], "homologacao");
+    for chave in [
+        "cofre",
+        "perfil",
+        "certificado",
+        "ambiente",
+        "convenio",
+        "sefin",
+        "adn",
+    ] {
+        assert_eq!(verificacao(&relatorio, chave)["status"], "ok", "{chave}");
+    }
+    assert_eq!(verificacao(&relatorio, "sefin")["classificacao"], "ok");
+    assert_eq!(verificacao(&relatorio, "adn")["classificacao"], "ok");
+}
+
+#[test]
+fn diagnostico_reprova_ambiente_sem_cofre_e_ainda_verifica_o_ambiente() {
+    let dir = diretorio("diagnostico-sem-cofre");
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "diagnostico", "--json"],
+    ));
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(relatorio["ok"], false);
+    assert_eq!(verificacao(&relatorio, "cofre")["status"], "falha");
+    assert!(
+        verificacao(&relatorio, "cofre")["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cofre"),
+        "{relatorio}"
+    );
+    assert_eq!(verificacao(&relatorio, "perfil")["status"], "falha");
+    assert_eq!(verificacao(&relatorio, "certificado")["status"], "falha");
+    assert_eq!(verificacao(&relatorio, "ambiente")["status"], "ok");
+    assert_eq!(
+        relatorio["verificacoes"].as_array().expect("lista").len(),
+        7
+    );
+    assert!(!dir.join("journal.db").exists());
+}
+
+#[test]
+fn diagnostico_reprova_certificado_vencido_e_segue_verificando() {
+    let dir = diretorio("diagnostico-vencido");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    let servidor = servidor_tls(&dir, "vencido", false);
+    replay_convenio(&dir, 200, &corpo_convenio());
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--raizes",
+                caminho(&servidor.raizes),
+                "--relogio",
+                "9000000000",
+                "--replay",
+                "replay.json",
+                "diagnostico",
+                "--json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
+    );
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(verificacao(&relatorio, "certificado")["status"], "falha");
+    assert!(
+        verificacao(&relatorio, "certificado")["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("vencido"),
+        "{relatorio}"
+    );
+    assert_eq!(verificacao(&relatorio, "cofre")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "perfil")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "ambiente")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "convenio")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "sefin")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "adn")["status"], "ok");
+}
+
+#[test]
+fn diagnostico_reprova_municipio_sem_convenio() {
+    let dir = diretorio("diagnostico-sem-convenio");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    let servidor = servidor_tls(&dir, "sem-convenio", false);
+    replay_convenio(&dir, 404, "{\"mensagem\":\"municipio sem parametros\"}");
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--raizes",
+                caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
+                "diagnostico",
+                "--json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
+    );
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(verificacao(&relatorio, "convenio")["status"], "falha");
+    assert_eq!(verificacao(&relatorio, "perfil")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "sefin")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "adn")["status"], "ok");
+}
+
+#[test]
+fn diagnostico_reprova_falha_de_tls() {
+    let dir = diretorio("diagnostico-falha-tls");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    let servidor = servidor_tls(&dir, "cru", false);
+    let cru = ServidorCru::iniciar();
+    replay_convenio(&dir, 200, &corpo_convenio());
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--raizes",
+                caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
+                "diagnostico",
+                "--json",
+            ],
+        )
+        .env(
+            "CARIMBAR_SONDA_SEFIN",
+            format!("https://127.0.0.1:{}/nfse", cru.porta),
+        )
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
+    );
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(
+        verificacao(&relatorio, "sefin")["classificacao"],
+        "falha_tls"
+    );
+    assert!(
+        verificacao(&relatorio, "sefin")["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("renegociação recusada"),
+        "{relatorio}"
+    );
+    assert_eq!(verificacao(&relatorio, "adn")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "convenio")["status"], "ok");
+}
+
+#[test]
+fn diagnostico_reprova_certificado_recusado() {
+    let dir = diretorio("diagnostico-certificado-recusado");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    let servidor = servidor_tls(&dir, "exige-cliente", true);
+    replay_convenio(&dir, 200, &corpo_convenio());
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--raizes",
+                caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
+                "diagnostico",
+                "--json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
+    );
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(
+        verificacao(&relatorio, "sefin")["classificacao"],
+        "certificado_recusado"
+    );
+    assert_eq!(verificacao(&relatorio, "convenio")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "certificado")["status"], "ok");
+}
+
+fn importar_certificado_para_diagnostico_cli(dir: &Path, id: &str, pfx: &Path) {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ sintético");
+    let bytes = std::fs::read(pfx).expect("lê PFX");
+    let mut cofre = Cofre::abrir(
+        dir.join("cofre.db"),
+        Box::new(ChaveMestra::de_bytes([7; 32])),
+    )
+    .expect("abre cofre");
+    cofre
+        .importar_para_diagnostico(&empresa, id, &bytes, SENHA)
+        .expect("importa PFX para diagnóstico");
+}
+
+#[test]
+fn diagnostico_reprova_renegociacao_real_e_segue_verificando() {
+    let dir = diretorio("diagnostico-renegociacao-real");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    let mut servidor = ServidorRenegociacaoTls12::iniciar(&dir, "reneg");
+    replay_convenio(&dir, 200, &corpo_convenio());
+    let porta_adn = porta_livre();
+    let url_sefin = format!("{}/nfse", servidor.url);
+    let mut cmd = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--raizes",
+            caminho(&servidor.raizes),
+            "--replay",
+            "replay.json",
+            "diagnostico",
+            "--json",
+        ],
+    );
+    cmd.env("CARIMBAR_SONDA_SEFIN", url_sefin)
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("https://127.0.0.1:{porta_adn}/contribuintes/DFe/0"),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let filho = cmd.spawn().expect("executa carimbar");
+    servidor.disparar_duas_renegociacoes();
+    let saida = filho.wait_with_output().expect("saída do carimbar");
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(verificacao(&relatorio, "sefin")["status"], "falha");
+    assert_eq!(
+        verificacao(&relatorio, "sefin")["classificacao"],
+        "renegociacao"
+    );
+    assert_eq!(verificacao(&relatorio, "adn")["status"], "falha");
+    assert_eq!(
+        verificacao(&relatorio, "adn")["classificacao"],
+        "falha_de_rede"
+    );
+    assert_eq!(verificacao(&relatorio, "cofre")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "perfil")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "certificado")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "ambiente")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "convenio")["status"], "ok");
+    assert_eq!(
+        relatorio["verificacoes"].as_array().expect("lista").len(),
+        7
+    );
+}
+
+#[test]
+fn diagnostico_reprova_certificado_vencido_real_e_segue_verificando() {
+    let dir = diretorio("diagnostico-vencido-real");
+    inicializar(&dir);
+    let pfx = pfx_expirado(&dir, "vencido-real");
+    importar_certificado_para_diagnostico_cli(&dir, "a1", &pfx);
+    configurar_perfil_mei(&dir);
+    let servidor = servidor_tls(&dir, "vencido-real", false);
+    replay_convenio(&dir, 200, &corpo_convenio());
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--raizes",
+                caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
+                "diagnostico",
+                "--json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
+    );
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(verificacao(&relatorio, "certificado")["status"], "falha");
+    assert!(
+        verificacao(&relatorio, "certificado")["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("vencido"),
+        "{relatorio}"
+    );
+    assert_eq!(verificacao(&relatorio, "cofre")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "perfil")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "ambiente")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "convenio")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "sefin")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "adn")["status"], "ok");
+}
+
+#[test]
+fn diagnostico_reprova_titular_divergente_no_cofre_e_segue_verificando() {
+    let dir = diretorio("diagnostico-titular-divergente");
+    inicializar(&dir);
+    let pfx = pfx_de(&dir, "outro-cnpj", CNPJ_OUTRO);
+    importar_certificado_para_diagnostico_cli(&dir, "a1", &pfx);
+    configurar_perfil_mei(&dir);
+    let servidor = servidor_tls(&dir, "titular-divergente", false);
+    replay_convenio(&dir, 200, &corpo_convenio());
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--raizes",
+                caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
+                "diagnostico",
+                "--json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
+    );
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    let certificado = verificacao(&relatorio, "certificado");
+    assert_eq!(certificado["status"], "falha");
+    let detalhe = certificado["detalhe"].as_str().unwrap_or_default();
+    assert!(detalhe.contains("titular"), "{relatorio}");
+    assert!(detalhe.contains(CNPJ_OUTRO), "{relatorio}");
+    assert_eq!(verificacao(&relatorio, "cofre")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "perfil")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "ambiente")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "convenio")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "sefin")["status"], "ok");
+    assert_eq!(verificacao(&relatorio, "adn")["status"], "ok");
+}
+
+#[test]
+fn diagnostico_texto_inclui_classificacao_e_causa_do_journal() {
+    let dir = diretorio("diagnostico-texto");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    let servidor = servidor_tls(&dir, "texto", false);
+    replay_convenio(&dir, 200, &corpo_convenio());
+    std::fs::remove_file(dir.join("journal.db")).expect("remove journal");
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--raizes",
+                caminho(&servidor.raizes),
+                "--replay",
+                "replay.json",
+                "diagnostico",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url))
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            format!("{}/contribuintes/DFe/0", servidor.url),
+        ),
+    );
+
+    let texto = String::from_utf8_lossy(&saida.stdout);
+    assert!(saida.status.success(), "stdout={texto}");
+    assert!(texto.contains("sefin: ok (ok)"), "stdout={texto}");
+    assert!(texto.contains("adn: ok (ok)"), "stdout={texto}");
+    assert!(texto.contains("journal indisponível"), "stdout={texto}");
+    assert!(!dir.join("journal.db").exists());
+}
+
+#[test]
+fn diagnostico_sem_empresa_tem_codigo_de_uso() {
+    let dir = diretorio("diagnostico-sem-empresa");
+    inicializar(&dir);
+
+    let saida = rodar(&mut comando(&dir, &["diagnostico", "--json"]));
+
+    assert_eq!(
+        saida.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&saida.stderr).contains("--empresa é obrigatório"),
+        "{}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
 }

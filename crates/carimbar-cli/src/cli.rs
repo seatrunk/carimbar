@@ -3,19 +3,22 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap};
+use carimbar::diagnostico::{
+    Diagnostico, UrlsSonda, ambiente_de_texto, resolver_certificado_diagnostico,
+};
 use carimbar::nfse::{
     ChaveNfse, ErroNfse, EventoCancelamento, Executor, InscricaoFederal, MotivoCancelamento,
 };
-use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
+use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta, SondaMtls};
 #[cfg(feature = "nfe-sha1")]
 use carimbar::types::ChaveAcesso;
-use carimbar::types::{Cnpj, ConfirmacaoProducao};
+use carimbar::types::{Cnpj, ConfirmacaoProducao, TpAmb};
 use carimbar::vault::{
     Chaveiro, Cofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
     RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
 };
 use carimbar::xml::Documento;
-use carimbar::{Emissor, ErroEmissor, ResultadoNfse};
+use carimbar::{Emissor, ErroEmissor, KillSwitchAmbiente, ResultadoNfse};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -23,7 +26,7 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CODIGO_OPERACIONAL: u8 = 1;
 const CODIGO_USO: u8 = 2;
@@ -301,6 +304,13 @@ enum Comando {
         #[command(subcommand)]
         acao: ParametrosAcao,
     },
+    /// Diagnostica cofre, perfil, certificado, ambiente, convênio, Sefin e ADN.
+    Diagnostico {
+        /// Ambiente a sondar: `homologacao` ou `producao`. O padrão vem do
+        /// journal da empresa.
+        #[arg(long)]
+        ambiente: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -470,6 +480,9 @@ fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Re
         );
         return Ok(());
     }
+    if let Comando::Diagnostico { ambiente } = &cli.comando {
+        return executar_diagnostico(&bootstrap, &config, cli.empresa, ambiente.as_deref());
+    }
     if let Comando::Emitir {
         dps: None,
         pedido: None,
@@ -497,6 +510,146 @@ fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Re
         Comando::Empresa { acao } => executar_empresa(&bootstrap, &config, cofre, empresa, acao),
         comando => executar_fiscal(&bootstrap, &config, cofre, empresa, comando),
     }
+}
+
+/// Executa o diagnóstico ponta a ponta de uma empresa.
+///
+/// O cofre é opcional: quando ele ou a KEK falham, o relatório continua e as
+/// verificações que não dependem do cofre (ambiente e kill switch) ainda rodam.
+/// Sai com zero quando todas passam e com o código operacional quando alguma
+/// falha, sempre com o relatório já impresso.
+fn executar_diagnostico(
+    bootstrap: &Bootstrap<'_>,
+    cli: &Config,
+    empresa: Option<Cnpj>,
+    ambiente: Option<&str>,
+) -> Result<(), ErroCli> {
+    if cli.replay.is_some() && !cfg!(debug_assertions) {
+        return Err(ErroCli::operacional(
+            "replay disponível apenas em build de depuração",
+        ));
+    }
+    if cli.relogio.is_some() && !cfg!(debug_assertions) {
+        return Err(ErroCli::operacional(
+            "relógio fixo disponível apenas em build de depuração",
+        ));
+    }
+    let urls = UrlsSonda::do_ambiente();
+    if urls.configurada() && !cfg!(debug_assertions) {
+        return Err(ErroCli::operacional(
+            "URL de sonda de diagnóstico disponível apenas em build de depuração",
+        ));
+    }
+    let empresa = empresa.ok_or_else(|| ErroCli::uso("--empresa é obrigatório"))?;
+    let forcado = match ambiente {
+        Some(texto) => Some(ambiente_de_texto(texto).map_err(ErroCli::uso)?),
+        None => None,
+    };
+    let relogio = match cli.relogio {
+        Some(segundos) => UNIX_EPOCH
+            .checked_add(Duration::from_secs(segundos))
+            .ok_or_else(|| ErroCli::uso("relógio inválido"))?,
+        None => SystemTime::now(),
+    };
+
+    let (cofre, falha_cofre) = match bootstrap.abrir_cofre() {
+        Ok(cofre) => (Some(cofre), None),
+        Err(erro) => (None, Some(erro.to_string())),
+    };
+    let (journal, falha_journal) = match bootstrap.abrir_journal_leitura() {
+        Ok(journal) => (Some(journal), None),
+        Err(erro) => (None, Some(erro.to_string())),
+    };
+    let ambiente_journal = journal
+        .as_ref()
+        .and_then(|journal| journal.ambiente_empresa(&empresa).ok())
+        .unwrap_or(TpAmb::Homologacao);
+    let resolucao = resolver_certificado_diagnostico(
+        cofre.as_ref(),
+        journal.as_ref(),
+        &empresa,
+        cli.certificado.as_deref(),
+    );
+    let certificado = match &resolucao {
+        Ok(id) => Some(id.clone()),
+        Err(_) => None,
+    };
+    let mut falha_sonda = match &resolucao {
+        Err(erro) => Some(erro.clone()),
+        Ok(_) => None,
+    };
+    let mut falha_executor = None;
+    let mut executor: Option<Box<dyn Executor>> = None;
+    match bootstrap.criar_executor_diagnostico(cofre.as_ref(), &empresa, certificado.as_deref()) {
+        Ok(criado) => executor = Some(criado),
+        Err(erro) => falha_executor = Some(erro.to_string()),
+    }
+    let mut sonda: Option<Box<dyn SondaMtls>> = None;
+    if let Some(id) = certificado.as_deref() {
+        match bootstrap.criar_sonda_diagnostico(cofre.as_ref(), &empresa, Some(id)) {
+            Ok(criada) => sonda = Some(criada),
+            Err(erro) => falha_sonda = Some(erro.to_string()),
+        }
+    }
+    if sonda.is_none() && falha_sonda.is_none() {
+        falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
+    }
+
+    let kill_switch = KillSwitchAmbiente;
+    let mut diagnostico = Diagnostico::novo(
+        empresa,
+        forcado.unwrap_or(ambiente_journal),
+        &kill_switch,
+        relogio,
+    );
+    diagnostico.ambiente_forcado = forcado.is_some();
+    diagnostico.certificado = certificado.as_deref();
+    diagnostico.cofre = cofre.as_ref();
+    diagnostico.falha_cofre = falha_cofre;
+    diagnostico.falha_journal = falha_journal;
+    diagnostico.executor = executor.as_deref();
+    diagnostico.falha_executor = falha_executor;
+    diagnostico.sonda = sonda.as_deref();
+    diagnostico.falha_sonda = falha_sonda;
+    diagnostico.urls = urls;
+
+    let relatorio = diagnostico.executar();
+    let valor = serde_json::to_value(&relatorio)
+        .map_err(|erro| ErroCli::operacional(format!("relatório de diagnóstico: {erro}")))?;
+    let texto = relatorio
+        .verificacoes
+        .iter()
+        .map(|verificacao| match verificacao.classificacao {
+            Some(classificacao) => format!(
+                "{}: {} ({}) - {}",
+                verificacao.chave,
+                verificacao.status.as_str(),
+                classificacao,
+                verificacao.detalhe
+            ),
+            None => format!(
+                "{}: {} - {}",
+                verificacao.chave,
+                verificacao.status.as_str(),
+                verificacao.detalhe
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    imprimir(cli.json, &valor, &texto);
+    if relatorio.ok {
+        return Ok(());
+    }
+    let falhas = relatorio
+        .verificacoes
+        .iter()
+        .filter(|verificacao| !verificacao.sucesso())
+        .map(|verificacao| verificacao.chave)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ErroCli::operacional(format!(
+        "diagnóstico reprovado para {empresa}: {falhas}"
+    )))
 }
 
 fn executar_empresa(
@@ -1071,7 +1224,7 @@ fn executar_fiscal(
                 Ok(())
             }
         },
-        Comando::Empresa { .. } | Comando::Init => {
+        Comando::Empresa { .. } | Comando::Init | Comando::Diagnostico { .. } => {
             Err(ErroCli::operacional("comando administrativo inesperado"))
         }
     }

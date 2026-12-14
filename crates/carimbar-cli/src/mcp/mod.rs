@@ -12,6 +12,7 @@ use base64::Engine;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, Opcoes};
+use carimbar::diagnostico::{Diagnostico, UrlsSonda, resolver_certificado_diagnostico};
 use carimbar::nfse::{
     Aliquota, ChaveNfse, ConsultaAliquotas, EventoCancelamento, InscricaoFederal,
     MotivoCancelamento, ParametrosConvenio,
@@ -54,6 +55,8 @@ pub struct Config {
     pub kill_switch: Arc<dyn KillSwitch>,
     /// Relógio fixo usado em testes determinísticos.
     pub relogio: Option<SystemTime>,
+    /// URLs de teste das sondas do diagnóstico.
+    pub urls_sonda: UrlsSonda,
 }
 
 impl std::fmt::Debug for Config {
@@ -66,6 +69,7 @@ impl std::fmt::Debug for Config {
             .field("certificado", &self.certificado)
             .field("replay", &self.replay)
             .field("ttl_preparacao", &self.ttl_preparacao)
+            .field("urls_sonda", &self.urls_sonda)
             .finish_non_exhaustive()
     }
 }
@@ -100,6 +104,11 @@ impl Config {
             .and_then(|valor| valor.parse::<u64>().ok())
             .unwrap_or(300);
         let relogio = relogio_de_ambiente()?;
+        let urls_sonda = UrlsSonda::do_ambiente();
+        if urls_sonda.configurada() && !cfg!(debug_assertions) {
+            let motivo = "URL de sonda de diagnóstico disponível apenas em build de depuração";
+            return Err(motivo.to_owned());
+        }
         Ok(Self {
             cofre,
             journal,
@@ -110,6 +119,7 @@ impl Config {
             ttl_preparacao: Duration::from_secs(ttl),
             kill_switch: Arc::new(KillSwitchAmbiente),
             relogio,
+            urls_sonda,
         })
     }
 
@@ -379,6 +389,12 @@ struct ConsultarAliquotaReq {
     servico: String,
     competencia: String,
     forcar: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DiagnosticarReq {
+    #[schemars(description = "CNPJ da empresa")]
+    empresa: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -724,6 +740,89 @@ impl ServidorCarimbar {
             "tipo": operacao.tipo.as_str(),
             "erro": operacao.erro,
         })))
+    }
+
+    /// Diagnostica o ambiente de emissão da empresa.
+    #[tool(
+        description = "Diagnóstico somente leitura do ambiente: cofre e KEK, perfil fiscal, certificado, kill switch e ambiente, convênio municipal no ADN e conexão mTLS com Sefin e ADN. Cada verificação é independente e o relatório traz todas."
+    )]
+    fn diagnosticar(
+        &self,
+        Parameters(req): Parameters<DiagnosticarReq>,
+    ) -> Result<Json<Value>, String> {
+        let empresa = parse_empresa(&req.empresa)?;
+        let urls = self.config.urls_sonda.clone();
+        let bootstrap = Bootstrap::novo(
+            self.config.opcoes(),
+            AmbienteVars::do_processo(),
+            &SystemChaveiro,
+        );
+        let (cofre, falha_cofre) = match bootstrap.abrir_cofre() {
+            Ok(cofre) => (Some(cofre), None),
+            Err(erro) => (None, Some(erro.to_string())),
+        };
+        let (journal, falha_journal) = match bootstrap.abrir_journal_leitura() {
+            Ok(journal) => (Some(journal), None),
+            Err(erro) => (None, Some(erro.to_string())),
+        };
+        let ambiente = journal
+            .as_ref()
+            .and_then(|journal| journal.ambiente_empresa(&empresa).ok())
+            .unwrap_or(TpAmb::Homologacao);
+        let resolucao = resolver_certificado_diagnostico(
+            cofre.as_ref(),
+            journal.as_ref(),
+            &empresa,
+            self.config.certificado.as_deref(),
+        );
+        let certificado = match &resolucao {
+            Ok(id) => Some(id.clone()),
+            Err(_) => None,
+        };
+        let mut falha_sonda = match &resolucao {
+            Err(erro) => Some(erro.clone()),
+            Ok(_) => None,
+        };
+        let (executor, falha_executor) = match bootstrap.criar_executor_diagnostico(
+            cofre.as_ref(),
+            &empresa,
+            certificado.as_deref(),
+        ) {
+            Ok(executor) => (Some(executor), None),
+            Err(erro) => (None, Some(erro.to_string())),
+        };
+        let sonda = match bootstrap.criar_sonda_diagnostico(
+            cofre.as_ref(),
+            &empresa,
+            certificado.as_deref(),
+        ) {
+            Ok(sonda) => Some(sonda),
+            Err(erro) => {
+                if certificado.is_some() || falha_sonda.is_none() {
+                    falha_sonda = Some(erro.to_string());
+                }
+                None
+            }
+        };
+        if sonda.is_none() && falha_sonda.is_none() {
+            falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
+        }
+        let kill_switch = self.config.kill_switch.as_ref();
+        let relogio = self.config.relogio.unwrap_or_else(SystemTime::now);
+        let mut diagnostico = Diagnostico::novo(empresa, ambiente, kill_switch, relogio);
+        diagnostico.certificado = certificado.as_deref();
+        diagnostico.cofre = cofre.as_ref();
+        diagnostico.falha_cofre = falha_cofre;
+        diagnostico.falha_journal = falha_journal;
+        diagnostico.executor = executor.as_deref();
+        diagnostico.falha_executor = falha_executor;
+        diagnostico.sonda = sonda.as_deref();
+        diagnostico.falha_sonda = falha_sonda;
+        diagnostico.urls = urls;
+        let relatorio = diagnostico.executar();
+        serde_json::to_value(&relatorio)
+            .map(Json)
+            .map_err(|erro| format!("relatório de diagnóstico: {erro}"))
     }
 
     /// Consulta o perfil fiscal da empresa.
@@ -1224,6 +1323,7 @@ mod tests {
             ttl_preparacao: Duration::from_secs(300),
             kill_switch,
             relogio: None,
+            urls_sonda: UrlsSonda::default(),
         };
         (config, dir)
     }

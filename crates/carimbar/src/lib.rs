@@ -43,6 +43,8 @@
 //!   e qualquer outro valor bloqueiam.
 //! - O journal é local e não processa segredos: só XML fiscal, hashes,
 //!   identificadores e estados.
+//! - [`diagnostico`] concentra as verificações ponta a ponta, usadas igualmente
+//!   pela CLI, pelo Python e pelo MCP.
 //!
 //! Status: implementação da Etapa 3 (`docs/plano-mvp.md`, issue #13).
 
@@ -71,6 +73,8 @@ pub mod xml;
 
 #[cfg(feature = "fachada")]
 pub mod bootstrap;
+#[cfg(feature = "fachada")]
+pub mod diagnostico;
 #[cfg(feature = "fachada")]
 mod emissor;
 #[cfg(feature = "fachada")]

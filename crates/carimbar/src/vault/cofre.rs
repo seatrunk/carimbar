@@ -89,6 +89,8 @@ pub struct Cofre {
     provedor: Box<dyn ProvedorKek>,
 }
 
+type SegredosCertificado = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
 impl std::fmt::Debug for Cofre {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cofre")
@@ -204,8 +206,41 @@ impl Cofre {
     ) -> Result<MetadadosCertificado, ErroCofre> {
         validar_id(id)?;
         let certificado = CertificadoA1::abrir(pfx, senha, empresa)?;
-        let agora = agora();
+        self.gravar_certificado(empresa, id, pfx, senha, &certificado)
+    }
 
+    /// Importa um PKCS#12 A1 para uso exclusivo de diagnóstico.
+    ///
+    /// Valida senha, chave, cadeia e presença do CNPJ do titular, mas aceita
+    /// certificado expirado ou com titular divergente do CNPJ da empresa. A
+    /// emissão e a assinatura continuam usando [`Cofre::certificado`], estrito.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`ErroCofre::JaExiste`] para identificador repetido,
+    /// [`ErroCofre::Certificado`] para PFX/senha/chave/cadeia inválidos e
+    /// [`ErroCofre::Parametro`] para identificador fora do formato.
+    pub fn importar_para_diagnostico(
+        &mut self,
+        empresa: &Cnpj,
+        id: &str,
+        pfx: &[u8],
+        senha: &str,
+    ) -> Result<MetadadosCertificado, ErroCofre> {
+        validar_id(id)?;
+        let certificado = CertificadoA1::abrir_para_diagnostico(pfx, senha)?;
+        self.gravar_certificado(empresa, id, pfx, senha, &certificado)
+    }
+
+    fn gravar_certificado(
+        &mut self,
+        empresa: &Cnpj,
+        id: &str,
+        pfx: &[u8],
+        senha: &str,
+        certificado: &CertificadoA1,
+    ) -> Result<MetadadosCertificado, ErroCofre> {
+        let agora = agora();
         let metadados = MetadadosCertificado {
             empresa: *empresa,
             id: id.to_owned(),
@@ -411,6 +446,37 @@ impl Cofre {
     /// [`ErroCofre::RegistroAdulterado`] quando o registro não autentica e
     /// [`ErroCofre::Certificado`] quando o A1 já expirou.
     pub fn certificado(&self, empresa: &Cnpj, id: &str) -> Result<CertificadoA1, ErroCofre> {
+        let (pfx, senha) = self.segredos_do_certificado(empresa, id)?;
+        let senha = std::str::from_utf8(senha.as_slice())
+            .map_err(|_| ErroCofre::Formato("senha armazenada ilegível".to_owned()))?;
+        CertificadoA1::abrir(pfx.as_slice(), senha, empresa).map_err(ErroCofre::from)
+    }
+
+    /// Decifra e devolve o certificado A1 para avaliação de diagnóstico.
+    ///
+    /// Não recusa por expiração nem por titular divergente; o diagnóstico
+    /// compara o titular com o CNPJ da empresa e a validade com o relógio.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de leitura e decifra de [`Cofre::certificado`],
+    /// além de erro de validação do PKCS#12, chave, cadeia ou SAN.
+    pub fn certificado_para_diagnostico(
+        &self,
+        empresa: &Cnpj,
+        id: &str,
+    ) -> Result<CertificadoA1, ErroCofre> {
+        let (pfx, senha) = self.segredos_do_certificado(empresa, id)?;
+        let senha = std::str::from_utf8(senha.as_slice())
+            .map_err(|_| ErroCofre::Formato("senha armazenada ilegível".to_owned()))?;
+        CertificadoA1::abrir_para_diagnostico(pfx.as_slice(), senha).map_err(ErroCofre::from)
+    }
+
+    fn segredos_do_certificado(
+        &self,
+        empresa: &Cnpj,
+        id: &str,
+    ) -> Result<SegredosCertificado, ErroCofre> {
         let cnpj = empresa.as_str();
         let linha = self
             .conn
@@ -437,13 +503,9 @@ impl Cofre {
         };
         let versao = u32::try_from(versao).map_err(|_| ErroCofre::RegistroAdulterado)?;
         let dek = abrir_dek(self.provedor.as_ref(), cnpj, versao, &dek_selada)?;
-
         let pfx = abrir_segredo(&dek, "pfx", cnpj, id, versao, &pfx_selado)?;
         let senha = abrir_segredo(&dek, "senha", cnpj, id, versao, &senha_selada)?;
-        let senha = std::str::from_utf8(senha.as_slice())
-            .map_err(|_| ErroCofre::Formato("senha armazenada ilegível".to_owned()))?;
-
-        CertificadoA1::abrir(pfx.as_slice(), senha, empresa).map_err(ErroCofre::from)
+        Ok((pfx, senha))
     }
 
     /// Remove um certificado da empresa.

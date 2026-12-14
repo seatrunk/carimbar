@@ -13,7 +13,7 @@
 use crate::erro::ErroEmissor;
 use crate::nfse::DocumentoDistribuido;
 use crate::types::{Cnpj, TpAmb};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -208,6 +208,25 @@ impl Journal {
     /// Abre ou cria o journal no caminho informado.
     pub fn abrir(caminho: impl AsRef<Path>) -> Result<Self, ErroEmissor> {
         Self::iniciar(Connection::open(caminho)?)
+    }
+
+    /// Abre um journal existente somente para leitura, sem criar ou migrar.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de SQLite ou de versão de schema quando o arquivo não pode
+    /// ser lido no modo somente leitura.
+    pub fn abrir_leitura(caminho: impl AsRef<Path>) -> Result<Self, ErroEmissor> {
+        let conn = Connection::open_with_flags(caminho, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let versao: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !(0..=VERSAO_SCHEMA).contains(&versao) {
+            return Err(ErroEmissor::VersaoJournalIncompativel {
+                encontrada: versao,
+                suportada: VERSAO_SCHEMA,
+            });
+        }
+        Ok(Self { conn })
     }
 
     /// Cria um journal efêmero em memória.
