@@ -70,6 +70,8 @@ pub mod vault;
 pub mod xml;
 
 #[cfg(feature = "fachada")]
+pub mod bootstrap;
+#[cfg(feature = "fachada")]
 mod emissor;
 #[cfg(feature = "fachada")]
 mod erro;

@@ -17,6 +17,7 @@ from ._carimbar import (
     ErroTransporteCarimbar,
     ErroValidacao,
     __version__,
+    inicializar,
     validar_chave_acesso,
     validar_cnpj,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "ErroTransporteCarimbar",
     "ErroValidacao",
     "__version__",
+    "inicializar",
     "validar_chave_acesso",
     "validar_cnpj",
 ]

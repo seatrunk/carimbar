@@ -1,11 +1,13 @@
 //! Testes de processo da CLI com certificado sintético e transporte replay.
 
 use carimbar::Journal;
+use carimbar::bootstrap::{self, AmbienteVars};
 use carimbar::dsig::verificar;
 use carimbar::nfse::comprimir_b64;
 use carimbar::types::{Cnpj, TpAmb};
-use carimbar::vault::{ChaveMestra, Cofre};
+use carimbar::vault::{ChaveMestra, Chaveiro, ChaveiroMemoria, Cofre, SERVICO_CHAVEIRO};
 use carimbar::xml::Documento;
+use carimbar_cli::cli;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -101,7 +103,6 @@ fn comando(dir: &Path, args: &[&str]) -> Command {
         .env("CARIMBAR_JOURNAL", dir.join("journal.db"))
         .env("CARIMBAR_SENHA_PFX", SENHA)
         .env_remove("CARIMBAR_PRODUCAO")
-        // A escolha do certificado precisa vir do teste, nunca do ambiente.
         .env_remove("CARIMBAR_CERTIFICADO")
         .args(args);
     comando
@@ -156,7 +157,17 @@ fn importar_certificado(dir: &Path, id: &str) {
     );
 }
 
+fn inicializar(dir: &Path) {
+    let saida = rodar(&mut comando(dir, &["init"]));
+    assert!(
+        saida.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
 fn preparar_empresa(dir: &Path) {
+    inicializar(dir);
     importar_certificado(dir, "a1");
 }
 
@@ -191,9 +202,24 @@ fn help_e_version_funcionam() {
 #[test]
 fn falta_de_empresa_tem_codigo_de_uso() {
     let dir = diretorio("sem-empresa");
+    inicializar(&dir);
     let saida = rodar(&mut comando(&dir, &["empresa", "listar"]));
-    assert_eq!(saida.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&saida.stderr).contains("--empresa"));
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    assert_eq!(saida.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("--empresa é obrigatório"), "{stderr}");
+    assert!(!stderr.contains("carimbar init"), "{stderr}");
+}
+
+#[test]
+fn sem_empresa_e_sem_cofre_falha_no_init_sem_criar_arquivo() {
+    let dir = diretorio("sem-empresa-sem-cofre");
+    let saida = rodar(&mut comando(&dir, &["empresa", "listar"]));
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    assert_ne!(saida.status.code(), Some(0), "stderr={stderr}");
+    assert!(stderr.contains("rode carimbar init"), "{stderr}");
+    assert!(!stderr.contains("--empresa é obrigatório"), "{stderr}");
+    assert!(!dir.join("cofre.db").exists());
+    assert!(!dir.join("journal.db").exists());
 }
 
 #[test]
@@ -254,7 +280,6 @@ fn dois_certificados_sem_escolha_falha() {
     preparar_empresa(&dir);
     importar_certificado(&dir, "b1");
     std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
-    // Replay vazio: qualquer acesso à rede terminaria em "replay sem resposta".
     std::fs::write(
         dir.join("replay.json"),
         json!({"respostas": []}).to_string(),
@@ -300,7 +325,6 @@ fn certificado_explicito_governa_assinatura() {
     std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
     replay_autorizado(&dir);
 
-    // A ordem do cofre é "a1", "b1"; a escolha explícita aponta para "b1".
     let saida = rodar(&mut comando(
         &dir,
         &[
@@ -377,7 +401,6 @@ fn kill_switch_bloqueia_promocao_de_producao() {
 
 #[test]
 fn promover_sem_carimbar_producao_bloqueia() {
-    // `comando()` remove `CARIMBAR_PRODUCAO`; a ausência da variável bloqueia.
     let dir = diretorio("producao-ausente");
     preparar_empresa(&dir);
     let saida = rodar(&mut comando(
@@ -507,4 +530,163 @@ fn fluxo_nfe_simulado_pela_cli() {
     assert_eq!(json["estado"], "autorizada");
     assert_eq!(json["chave"], chave);
     assert!(dir.join("autorizada.xml").exists());
+}
+
+#[test]
+fn init_cli_usa_diretorio_padrao_chaveiro_em_memoria_e_e_idempotente() {
+    let dir = diretorio("init-memoria");
+    let env = AmbienteVars {
+        xdg_data_home: Some(dir.join("xdg")),
+        home: Some(dir.join("home")),
+        appdata: Some(dir.join("appdata")),
+        ..AmbienteVars::default()
+    };
+    let chaveiro = ChaveiroMemoria::novo();
+    cli::executar_com_ambiente(["carimbar", "init"], env.clone(), &chaveiro)
+        .expect("primeiro init");
+    let dados = bootstrap::diretorio_dados(&env).expect("diretório de dados");
+    let cofre_path = dados.join("cofre.db");
+    let journal_path = dados.join("journal.db");
+    assert!(cofre_path.is_file());
+    assert!(journal_path.is_file());
+
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    Journal::abrir(&journal_path)
+        .expect("journal do primeiro init")
+        .garantir_empresa(&empresa)
+        .expect("empresa gravada no journal");
+
+    let conta = bootstrap::conta_chaveiro(&cofre_path).expect("conta");
+    let kek_antes = chaveiro
+        .obter(SERVICO_CHAVEIRO, &conta)
+        .expect("obtém KEK")
+        .expect("KEK gravada pelo init");
+    cli::executar_com_ambiente(["carimbar", "init"], env.clone(), &chaveiro).expect("segundo init");
+    let kek_depois = chaveiro
+        .obter(SERVICO_CHAVEIRO, &conta)
+        .expect("obtém KEK")
+        .expect("KEK preservada");
+    assert_eq!(&kek_antes[..], &kek_depois[..]);
+    assert!(cofre_path.is_file());
+    assert!(journal_path.is_file());
+    assert!(
+        Journal::abrir(&journal_path)
+            .expect("journal do segundo init")
+            .ambiente_empresa(&empresa)
+            .is_ok(),
+        "a empresa gravada antes do segundo init precisa continuar no journal"
+    );
+
+    cli::executar_com_ambiente(
+        ["carimbar", "--empresa", CNPJ, "empresa", "listar"],
+        env,
+        &chaveiro,
+    )
+    .expect("lista após init");
+}
+
+#[test]
+fn empresa_listar_sem_init_falha_com_rode_carimbar_init_sem_criar_cofre() {
+    let dir = diretorio("sem-init-memoria");
+    let env = AmbienteVars {
+        xdg_data_home: Some(dir.join("xdg")),
+        home: Some(dir.join("home")),
+        appdata: Some(dir.join("appdata")),
+        ..AmbienteVars::default()
+    };
+    let chaveiro = ChaveiroMemoria::novo();
+    let cofre_path = bootstrap::diretorio_dados(&env)
+        .expect("diretório de dados")
+        .join("cofre.db");
+    let erro = cli::executar_com_ambiente(
+        ["carimbar", "--empresa", CNPJ, "empresa", "listar"],
+        env,
+        &chaveiro,
+    )
+    .expect_err("sem init deveria falhar");
+    assert_ne!(erro.codigo(), 0);
+    assert!(erro.to_string().contains("rode carimbar init"), "{erro}");
+    assert!(!cofre_path.exists());
+}
+
+#[test]
+fn processo_sem_init_falha_com_rode_carimbar_init_sem_criar_arquivo() {
+    let dir = diretorio("proc-sem-init");
+    let dados = dir.join("xdg");
+    let saida = rodar(
+        Command::new(bin())
+            .current_dir(&dir)
+            .env_remove("CARIMBAR_KEK")
+            .env_remove("CARIMBAR_COFRE")
+            .env_remove("CARIMBAR_JOURNAL")
+            .env_remove("CARIMBAR_RAIZES")
+            .env_remove("CARIMBAR_PRODUCAO")
+            .env_remove("CARIMBAR_CERTIFICADO")
+            .env("XDG_DATA_HOME", &dados)
+            .env("HOME", dir.join("home"))
+            .env("APPDATA", dir.join("appdata"))
+            .args(["--empresa", CNPJ, "empresa", "listar"]),
+    );
+    assert_ne!(saida.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    assert!(stderr.contains("rode carimbar init"), "{stderr}");
+    let cofre = bootstrap::diretorio_dados(&AmbienteVars {
+        xdg_data_home: Some(dados),
+        home: Some(dir.join("home")),
+        appdata: Some(dir.join("appdata")),
+        ..AmbienteVars::default()
+    })
+    .expect("diretório")
+    .join("cofre.db");
+    assert!(!cofre.exists());
+}
+
+fn comando_init(dir: &Path, dados: &Path) -> Command {
+    let mut comando = Command::new(bin());
+    comando
+        .current_dir(dir)
+        .env_remove("CARIMBAR_COFRE")
+        .env_remove("CARIMBAR_JOURNAL")
+        .env_remove("CARIMBAR_RAIZES")
+        .env_remove("CARIMBAR_PRODUCAO")
+        .env_remove("CARIMBAR_CERTIFICADO")
+        .env("CARIMBAR_KEK", KEK)
+        .env("XDG_DATA_HOME", dados)
+        .env("HOME", dir.join("home"))
+        .env("APPDATA", dir.join("appdata"))
+        .args(["init"]);
+    comando
+}
+
+#[test]
+fn processo_init_com_env_kek_cria_no_diretorio_padrao_e_e_idempotente() {
+    let dir = diretorio("proc-init");
+    let dados = dir.join("xdg");
+    let primeira = rodar(&mut comando_init(&dir, &dados));
+    assert!(
+        primeira.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&primeira.stderr)
+    );
+    let cofre = bootstrap::diretorio_dados(&AmbienteVars {
+        xdg_data_home: Some(dados.clone()),
+        home: Some(dir.join("home")),
+        appdata: Some(dir.join("appdata")),
+        ..AmbienteVars::default()
+    })
+    .expect("diretório")
+    .join("cofre.db");
+    let journal = cofre.with_file_name("journal.db");
+    assert!(cofre.is_file());
+    assert!(journal.is_file());
+    Cofre::abrir(&cofre, Box::new(ChaveMestra::de_bytes([7; 32])))
+        .expect("cofre abre com a KEK explícita");
+    let segunda = rodar(&mut comando_init(&dir, &dados));
+    assert!(
+        segunda.status.success(),
+        "segundo init: {}",
+        String::from_utf8_lossy(&segunda.stderr)
+    );
+    Cofre::abrir(&cofre, Box::new(ChaveMestra::de_bytes([7; 32])))
+        .expect("KEK preservada após segundo init");
 }

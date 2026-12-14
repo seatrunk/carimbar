@@ -36,7 +36,6 @@ nfe-sha1 = ["carimbar/nfe-sha1"]
 carimbar.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"
-time = { version = "0.3", features = ["formatting", "macros"] }
 base64 = { version = "0.22", optional = true }
 getrandom = { version = "0.4", optional = true }
 rmcp = { version = "3.9", features = ["transport-io"], optional = true }

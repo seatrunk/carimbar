@@ -197,8 +197,6 @@ impl Cofre {
             valido_de: certificado.valido_desde(),
             valido_ate: certificado.valido_ate(),
             sha256: sha256_hex(certificado.certificado_der()),
-            // O banco guarda segundos; truncar aqui mantém o retorno igual ao
-            // que será lido em `listar`.
             importado_em: tempo(agora),
         };
 
