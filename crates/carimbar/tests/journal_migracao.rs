@@ -1,0 +1,242 @@
+//! Testes de transições protegidas e migração de schema do journal.
+
+use carimbar::types::{Cnpj, TpAmb};
+use carimbar::{ErroEmissor, EstadoOperacao, Journal, TipoOperacao};
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CNPJ: &str = "00000001000136";
+
+fn copia_temporaria(nome: &str) -> PathBuf {
+    let unico = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duracao| duracao.as_nanos())
+        .unwrap_or_default();
+    let caminho = std::env::temp_dir().join(format!("carimbar-{nome}-{unico}.db"));
+    let _ = std::fs::remove_file(&caminho);
+    caminho
+}
+
+fn fixture_0_0_3() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("journal_0_0_3.db")
+}
+
+fn user_version(caminho: &Path) -> i64 {
+    let conn = Connection::open(caminho).expect("abre sqlite");
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("lê user_version")
+}
+
+fn fotografar(caminho: &Path) -> Vec<String> {
+    let conn = Connection::open(caminho).expect("abre sqlite");
+    let mut saida = Vec::new();
+    for tabela in [
+        "empresas",
+        "operacoes",
+        "adn_cursor",
+        "numeracao",
+        "adn_documentos",
+    ] {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {tabela}"))
+            .expect("prepara consulta");
+        let colunas = stmt.column_count();
+        let linhas = stmt
+            .query_map([], |row| {
+                let mut campos = Vec::new();
+                for indice in 0..colunas {
+                    let valor: rusqlite::types::Value = row.get(indice)?;
+                    campos.push(format!("{valor:?}"));
+                }
+                Ok(format!("{tabela}:{}", campos.join("|")))
+            })
+            .expect("consulta")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("linhas");
+        saida.extend(linhas);
+    }
+    saida.sort();
+    saida
+}
+
+fn operacao_terminal(journal: &mut Journal, chave: &str, destino: EstadoOperacao) -> i64 {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            TipoOperacao::EmitirNfse,
+            chave,
+            &carimbar::hash_conteudo(chave),
+            "<DPS/>",
+        )
+        .expect("cria");
+    assert!(
+        journal
+            .reivindicar_envio(operacao.id, "<assinada/>")
+            .expect("reivindica")
+    );
+    match destino {
+        EstadoOperacao::Autorizada => journal
+            .marcar_autorizada(operacao.id, "chave-sintetica", "<NFSe/>", Some("135"))
+            .expect("autorizada"),
+        EstadoOperacao::Cancelada => journal
+            .marcar_cancelada(operacao.id, "<evento/>")
+            .expect("cancelada"),
+        EstadoOperacao::Denegada => journal
+            .marcar_denegada(operacao.id, "chave-sintetica", Some("135"), "110: denegada")
+            .expect("denegada"),
+        EstadoOperacao::Rejeitada => journal
+            .marcar_rejeitada(operacao.id, "539: rejeitada")
+            .expect("rejeitada"),
+        outro => panic!("estado terminal inesperado: {outro:?}"),
+    }
+    operacao.id
+}
+
+#[test]
+fn journal_novo_nasce_na_versao_1() {
+    let caminho = copia_temporaria("novo");
+    let journal = Journal::abrir(&caminho).expect("abre novo");
+    drop(journal);
+    assert_eq!(user_version(&caminho), 1);
+}
+
+#[test]
+fn migra_journal_0_0_3_preservando_registros() {
+    let caminho = copia_temporaria("migracao");
+    std::fs::copy(fixture_0_0_3(), &caminho).expect("copia fixture");
+    assert_eq!(user_version(&caminho), 0);
+    let antes = fotografar(&caminho);
+
+    let journal = Journal::abrir(&caminho).expect("migra");
+    assert_eq!(user_version(&caminho), 1);
+    let depois = fotografar(&caminho);
+    assert_eq!(depois, antes);
+
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    assert_eq!(
+        journal.ambiente_empresa(&empresa).expect("ambiente"),
+        TpAmb::Producao
+    );
+    assert_eq!(
+        journal.certificado_producao(&empresa).expect("certificado"),
+        Some("cert-sintetico-0".to_owned())
+    );
+    let autorizada = journal
+        .buscar(
+            &empresa,
+            TpAmb::Producao,
+            TipoOperacao::EmitirNfse,
+            "DPS-000000000000000000000000000000000000000000000000000001",
+        )
+        .expect("busca")
+        .expect("operação autorizada");
+    assert_eq!(autorizada.estado, EstadoOperacao::Autorizada);
+    assert_eq!(autorizada.chave_nfse.as_deref(), Some("chave-sintetica-1"));
+    assert_eq!(autorizada.xml_retorno.as_deref(), Some("<NFSe/>"));
+    assert_eq!(autorizada.criado_em, 1700000200);
+    assert_eq!(
+        journal
+            .total_operacoes(&empresa, TpAmb::Producao)
+            .expect("total produção"),
+        2
+    );
+    assert_eq!(
+        journal
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total homologação"),
+        1
+    );
+    assert_eq!(
+        journal
+            .adn_cursor(&empresa, TpAmb::Producao)
+            .expect("cursor"),
+        7
+    );
+    let documentos = journal
+        .adn_documentos(&empresa, TpAmb::Producao)
+        .expect("documentos");
+    assert_eq!(documentos.len(), 1);
+    assert_eq!(documentos[0].nsu, 7);
+    assert_eq!(documentos[0].xml, "<NFSeDoc/>");
+    assert_eq!(
+        journal
+            .reservar_numero_nfe(&empresa, TpAmb::Producao, 1)
+            .expect("numero"),
+        43
+    );
+}
+
+#[test]
+fn versao_futura_falha_sem_tocar_no_arquivo() {
+    let caminho = copia_temporaria("futura");
+    {
+        let conn = Connection::open(&caminho).expect("cria sqlite");
+        conn.execute_batch(
+            "CREATE TABLE operacoes (id INTEGER PRIMARY KEY, estado TEXT NOT NULL);
+             INSERT INTO operacoes (id, estado) VALUES (1, 'autorizada');
+             PRAGMA user_version = 99;",
+        )
+        .expect("prepara versão futura");
+    }
+    let bytes_antes = std::fs::read(&caminho).expect("lê bytes");
+    let modificado_antes = std::fs::metadata(&caminho)
+        .expect("lê metadados")
+        .modified()
+        .expect("mtime");
+
+    let erro = Journal::abrir(&caminho).expect_err("recusa versão futura");
+    assert!(matches!(
+        erro,
+        ErroEmissor::VersaoJournalIncompativel {
+            encontrada: 99,
+            suportada: 1
+        }
+    ));
+
+    let bytes_depois = std::fs::read(&caminho).expect("lê bytes");
+    let modificado_depois = std::fs::metadata(&caminho)
+        .expect("lê metadados")
+        .modified()
+        .expect("mtime");
+    assert_eq!(bytes_depois, bytes_antes);
+    assert_eq!(modificado_depois, modificado_antes);
+    assert_eq!(user_version(&caminho), 99);
+}
+
+#[test]
+fn estados_terminais_nao_rebaixam_para_desconhecida() {
+    let mut journal = Journal::em_memoria().expect("journal");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let terminais = [
+        EstadoOperacao::Autorizada,
+        EstadoOperacao::Cancelada,
+        EstadoOperacao::Denegada,
+        EstadoOperacao::Rejeitada,
+    ];
+    for (indice, estado) in terminais.into_iter().enumerate() {
+        let chave = format!("DPS-{indice}");
+        let id = operacao_terminal(&mut journal, &chave, estado);
+        let antes = journal.operacao(id).expect("lê");
+        assert_eq!(antes.estado, estado);
+        let erro = journal
+            .marcar_desconhecida(id, "erro de corrida")
+            .expect_err("recusa rebaixamento");
+        assert!(matches!(
+            erro,
+            ErroEmissor::EstadoInvalido {
+                id: recusado,
+                estado: atual,
+                ..
+            } if recusado == id && atual == estado.as_str()
+        ));
+        let depois = journal.operacao(id).expect("lê");
+        assert_eq!(depois, antes);
+    }
+}

@@ -34,6 +34,14 @@ pub enum ErroEmissor {
     /// Falha no journal local.
     #[error("journal: {0}")]
     Journal(String),
+    /// O journal foi criado por uma versão de schema mais nova que a suportada.
+    #[error("journal com versão de schema {encontrada} não suportada (máxima {suportada})")]
+    VersaoJournalIncompativel {
+        /// Versão encontrada no arquivo.
+        encontrada: i64,
+        /// Versão máxima suportada.
+        suportada: i64,
+    },
     /// A empresa ainda não foi configurada no journal.
     #[error("empresa {0} não cadastrada")]
     EmpresaNaoEncontrada(Cnpj),
