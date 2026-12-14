@@ -141,7 +141,10 @@ impl fmt::Debug for AmbienteVars {
         f.debug_struct("AmbienteVars")
             .field("carimbar_cofre", &self.carimbar_cofre)
             .field("carimbar_journal", &self.carimbar_journal)
-            .field("carimbar_kek", &self.carimbar_kek.as_ref().map(|_| "<oculta>"))
+            .field(
+                "carimbar_kek",
+                &self.carimbar_kek.as_ref().map(|_| "<oculta>"),
+            )
             .field("carimbar_raizes", &self.carimbar_raizes)
             .field("xdg_data_home", &self.xdg_data_home)
             .field("home", &self.home)

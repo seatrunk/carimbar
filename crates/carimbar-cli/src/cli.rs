@@ -419,7 +419,9 @@ fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Re
         return Ok(());
     }
     let cofre = bootstrap.abrir_cofre()?;
-    let empresa = cli.empresa.ok_or_else(|| ErroCli::uso("--empresa é obrigatório"))?;
+    let empresa = cli
+        .empresa
+        .ok_or_else(|| ErroCli::uso("--empresa é obrigatório"))?;
     if config.replay.is_some() && !cfg!(debug_assertions) {
         return Err(ErroCli::operacional(
             "replay disponível apenas em build de depuração",
