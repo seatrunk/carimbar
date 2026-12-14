@@ -399,7 +399,7 @@ fn matriz_de_transicoes_por_metodo() {
                 );
                 continue;
             }
-            let erro = resultado.err().expect("origem proibida recusada");
+            let erro = resultado.expect_err("origem proibida recusada");
             assert!(
                 matches!(
                     erro,
