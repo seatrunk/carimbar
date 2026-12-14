@@ -12,6 +12,16 @@ pub enum ErroCertificado {
     /// O conteúdo não é um PKCS#12 válido.
     #[error("arquivo PKCS#12 inválido")]
     ArquivoInvalido,
+    /// O PKCS#12 usa uma cifra que este crate não lê, como RC2-128 ou RC4.
+    ///
+    /// A mensagem traz o comando `openssl pkcs12` que converte o arquivo em um
+    /// PKCS#12 moderno (PBES2 com AES e MAC SHA-256).
+    #[error(
+        "algoritmo de cifra do PKCS#12 não suportado; converta para um PKCS#12 moderno com: \
+         openssl pkcs12 -in antigo.p12 -legacy -nodes -out moderno.pem && openssl pkcs12 \
+         -export -in moderno.pem -out moderno.p12 -certpbe AES-256-CBC -keypbe AES-256-CBC"
+    )]
+    AlgoritmoNaoSuportado,
     /// O arquivo excede o tamanho máximo aceito.
     #[error("arquivo PKCS#12 maior que {limite} bytes")]
     ArquivoGrande {
