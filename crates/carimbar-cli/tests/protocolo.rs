@@ -827,3 +827,370 @@ fn xml_do_pedido_e_identico_entre_cli_e_mcp() {
     assert_eq!(xml_mcp, XML_PEDIDO_EQUIVALENCIA);
     assert_eq!(xml_cli, xml_mcp);
 }
+
+fn caminho(caminho: &Path) -> &str {
+    caminho.to_str().expect("caminho UTF-8")
+}
+
+fn porta_livre() -> u16 {
+    let ouvinte = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("porta livre");
+    ouvinte.local_addr().expect("endereço").port()
+}
+
+fn esperar_porta(porta: u16) {
+    for _ in 0..200 {
+        if std::net::TcpStream::connect(("127.0.0.1", porta)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("porta {porta} não abriu");
+}
+
+struct ServidorTls {
+    filho: Child,
+    url: String,
+    raizes: PathBuf,
+}
+
+impl Drop for ServidorTls {
+    fn drop(&mut self) {
+        let _ = self.filho.kill();
+        let _ = self.filho.wait();
+    }
+}
+
+fn servidor_tls(dir: &Path) -> ServidorTls {
+    let ca_chave = dir.join("diag-ca.key");
+    let ca_cert = dir.join("diag-ca.pem");
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        caminho(&ca_chave),
+    ]);
+    openssl(&[
+        "req",
+        "-x509",
+        "-new",
+        "-key",
+        caminho(&ca_chave),
+        "-out",
+        caminho(&ca_cert),
+        "-days",
+        "2",
+        "-sha256",
+        "-subj",
+        "/CN=CA SINTETICA DIAGNOSTICO MCP",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+    let servidor_chave = dir.join("diag-srv.key");
+    let servidor_pedido = dir.join("diag-srv.csr");
+    let servidor_cert = dir.join("diag-srv.pem");
+    let extensoes = dir.join("diag-srv.ext");
+    std::fs::write(
+        &extensoes,
+        concat!(
+            "basicConstraints=critical,CA:FALSE\n",
+            "keyUsage=critical,digitalSignature,keyEncipherment\n",
+            "extendedKeyUsage=serverAuth\n",
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        ),
+    )
+    .expect("extensões do servidor");
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        caminho(&servidor_chave),
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-key",
+        caminho(&servidor_chave),
+        "-out",
+        caminho(&servidor_pedido),
+        "-subj",
+        "/CN=localhost",
+    ]);
+    openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        caminho(&servidor_pedido),
+        "-CA",
+        caminho(&ca_cert),
+        "-CAkey",
+        caminho(&ca_chave),
+        "-CAcreateserial",
+        "-days",
+        "2",
+        "-sha256",
+        "-extfile",
+        caminho(&extensoes),
+        "-out",
+        caminho(&servidor_cert),
+    ]);
+    let raizes = dir.join("diag-raizes");
+    std::fs::create_dir_all(&raizes).expect("diretório de raízes");
+    openssl(&[
+        "x509",
+        "-in",
+        caminho(&ca_cert),
+        "-outform",
+        "der",
+        "-out",
+        caminho(&raizes.join("ca.der")),
+    ]);
+
+    let porta = porta_livre();
+    let filho = Command::new("openssl")
+        .arg("s_server")
+        .arg("-accept")
+        .arg(porta.to_string())
+        .arg("-cert")
+        .arg(&servidor_cert)
+        .arg("-key")
+        .arg(&servidor_chave)
+        .arg("-www")
+        .arg("-quiet")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("inicia openssl s_server");
+    esperar_porta(porta);
+    ServidorTls {
+        filho,
+        url: format!("https://127.0.0.1:{porta}"),
+        raizes,
+    }
+}
+
+fn iniciar_com_ambiente(
+    dir: &Path,
+    extras: &[(&str, String)],
+) -> (Child, mpsc::Receiver<String>, ChildStdin) {
+    let mut comando = Command::new(env!("CARGO_BIN_EXE_carimbar-mcp"));
+    comando
+        .env("CARIMBAR_KEK", KEK)
+        .env("CARIMBAR_COFRE", dir.join("cofre.db"))
+        .env("CARIMBAR_JOURNAL", dir.join("journal.db"))
+        .env("CARIMBAR_MCP_TTL_SEGUNDOS", "60")
+        .env_remove("CARIMBAR_CERTIFICADO")
+        .env_remove("CARIMBAR_RAIZES")
+        .env_remove("CARIMBAR_RELOGIO")
+        .env_remove("CARIMBAR_REPLAY")
+        .env_remove("CARIMBAR_SONDA_SEFIN")
+        .env_remove("CARIMBAR_SONDA_ADN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (chave, valor) in extras {
+        comando.env(chave, valor);
+    }
+    let mut filho = comando.spawn().expect("inicia carimbar-mcp");
+    let stdout = filho.stdout.take().expect("stdout");
+    let (receptor, recebido) = mpsc::channel();
+    std::thread::spawn(move || {
+        let leitor = BufReader::new(stdout);
+        for linha in leitor.lines() {
+            let Ok(linha) = linha else { break };
+            if receptor.send(linha).is_err() {
+                break;
+            }
+        }
+    });
+    let entrada = filho.stdin.take().expect("stdin");
+    (filho, recebido, entrada)
+}
+
+fn cofre_com_perfil(dir: &Path) {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let mut cofre = Cofre::criar(
+        &dir.join("cofre.db"),
+        Box::new(ChaveMestra::de_bytes([9; 32])),
+    )
+    .expect("cria cofre");
+    cofre
+        .importar(&empresa, "a1", &pfx(dir, "a1"), SENHA)
+        .expect("importa certificado");
+    cofre
+        .configurar_empresa(&empresa, &perfil_mei())
+        .expect("configura perfil");
+}
+
+fn perfil_mei() -> PerfilEmpresa {
+    PerfilEmpresa {
+        razao_social: "Empresa Sintetica MCP".to_owned(),
+        inscricao_municipal: None,
+        email: None,
+        municipio: "3550308".to_owned(),
+        op_simp_nac: OpSimplesNacional::Mei,
+        reg_ap_trib_sn: None,
+        reg_esp_trib: RegimeEspecialTributacao::Nenhum,
+        p_tot_trib_sn: None,
+        serie_padrao: 1,
+        servico_padrao: None,
+    }
+}
+
+fn replay_convenio(dir: &Path) {
+    let corpo = json!({
+        "parametrosConvenio": {
+            "tipoConvenioDeserializationSetter": 1,
+            "aderenteAmbienteNacional": "1",
+            "aderenteEmissorNacional": "1",
+            "situacaoEmissaoPadraoContribuintesRFB": "1",
+            "aderenteMAN": "1"
+        }
+    })
+    .to_string();
+    let replay = json!({"respostas":[{"url_contem":"convenio","status":200,"corpo":corpo}]});
+    std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+}
+
+fn chamar_diagnostico(
+    entrada: &mut ChildStdin,
+    recebido: &mpsc::Receiver<String>,
+    id: u64,
+) -> Value {
+    let chamada = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": "diagnosticar", "arguments": {"empresa": CNPJ}}
+    });
+    writeln!(entrada, "{chamada}").expect("tools/call");
+    entrada.flush().expect("flush");
+    let resposta = ler_resposta(recebido, id);
+    if resposta["result"]["isError"] == json!(true) {
+        return resposta;
+    }
+    let texto = resposta["result"]["content"][0]["text"]
+        .as_str()
+        .expect("texto do relatório");
+    serde_json::from_str(texto).expect("JSON do relatório de diagnóstico")
+}
+
+#[test]
+fn mcp_diagnostico_aprova_ambiente_completo() {
+    let dir = diretorio();
+    cofre_com_perfil(&dir);
+    replay_convenio(&dir);
+    let servidor = servidor_tls(&dir);
+    let (mut filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            ("CARIMBAR_REPLAY", caminho(&dir.join("replay.json")).to_owned()),
+            ("CARIMBAR_RAIZES", caminho(&servidor.raizes).to_owned()),
+            ("CARIMBAR_SONDA_SEFIN", format!("{}/nfse", servidor.url)),
+            (
+                "CARIMBAR_SONDA_ADN",
+                format!("{}/contribuintes/DFe/0", servidor.url),
+            ),
+        ],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 7);
+
+    assert_eq!(relatorio["ok"], true, "{relatorio}");
+    let verificacoes = relatorio["verificacoes"]
+        .as_array()
+        .expect("lista de verificações");
+    assert_eq!(verificacoes.len(), 7);
+    for chave in [
+        "cofre",
+        "perfil",
+        "certificado",
+        "ambiente",
+        "convenio",
+        "sefin",
+        "adn",
+    ] {
+        let item = verificacoes
+            .iter()
+            .find(|item| item["chave"] == chave)
+            .unwrap_or_else(|| panic!("{chave} ausente: {relatorio}"));
+        assert_eq!(item["status"], "ok", "{chave}: {relatorio}");
+    }
+    drop(entrada);
+    let _ = filho.kill();
+    let _ = filho.wait();
+    while let Ok(linha) = recebido.try_recv() {
+        let valor: Value = serde_json::from_str(&linha).expect("stdout deve continuar JSON");
+        assert!(valor.get("jsonrpc").is_some(), "{valor}");
+    }
+}
+
+#[test]
+fn mcp_diagnostico_com_falhas_devolve_relatorio_completo() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    {
+        let mut cofre = Cofre::criar(
+            &dir.join("cofre.db"),
+            Box::new(ChaveMestra::de_bytes([9; 32])),
+        )
+        .expect("cria cofre");
+        cofre
+            .importar(&empresa, "a1", &pfx(&dir, "a1"), SENHA)
+            .expect("importa certificado");
+    }
+    let porta = porta_livre();
+    let (mut filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            (
+                "CARIMBAR_SONDA_SEFIN",
+                format!("https://127.0.0.1:{porta}/nfse"),
+            ),
+            (
+                "CARIMBAR_SONDA_ADN",
+                format!("https://127.0.0.1:{porta}/contribuintes/DFe/0"),
+            ),
+        ],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+
+    let relatorio = chamar_diagnostico(&mut entrada, &recebido, 9);
+
+    assert_eq!(relatorio["ok"], false, "{relatorio}");
+    let verificacoes = relatorio["verificacoes"]
+        .as_array()
+        .expect("lista de verificações");
+    assert_eq!(verificacoes.len(), 7);
+    let item = |chave: &str| {
+        verificacoes
+            .iter()
+            .find(|item| item["chave"] == chave)
+            .unwrap_or_else(|| panic!("{chave} ausente: {relatorio}"))
+            .clone()
+    };
+    assert_eq!(item("cofre")["status"], "ok");
+    assert_eq!(item("certificado")["status"], "ok");
+    assert_eq!(item("perfil")["status"], "falha");
+    assert_eq!(item("convenio")["status"], "falha");
+    assert_eq!(item("ambiente")["status"], "ok");
+    assert_eq!(item("sefin")["classificacao"], "falha_de_rede");
+    assert_eq!(item("adn")["classificacao"], "falha_de_rede");
+
+    drop(entrada);
+    let _ = filho.kill();
+    let _ = filho.wait();
+    while let Ok(linha) = recebido.try_recv() {
+        let valor: Value = serde_json::from_str(&linha).expect("stdout deve continuar JSON");
+        assert!(valor.get("jsonrpc").is_some(), "{valor}");
+    }
+}

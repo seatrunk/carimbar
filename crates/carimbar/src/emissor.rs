@@ -15,6 +15,7 @@
 //! antes de qualquer nova tentativa.
 
 use crate::cert::CertificadoA1;
+use crate::diagnostico::{Diagnostico, RelatorioDiagnostico, UrlsSonda};
 use crate::dsig::{assinar, verificar};
 #[cfg(feature = "nfe-sha1")]
 use crate::endpoints::Uf;
@@ -28,6 +29,7 @@ use crate::nfse::{
     PerfilFiscalPedido, Rejeicao, ResultadoEmissao, ResultadoEvento, StatusDistribuicao,
     identidade_pedido, ler_pedido,
 };
+use crate::transport::SondaMtls;
 use crate::types::{Ambiente, ChaveAcesso, Cnpj, ConfirmacaoProducao, ModeloDocumento, TpAmb};
 use crate::vault::{Cofre, MetadadosCertificado};
 use crate::xml::Documento;
@@ -230,6 +232,8 @@ pub struct Emissor<'a> {
     certificado_id: Option<String>,
     cache_parametros: CacheParametros,
     relogio: Option<SystemTime>,
+    sonda: Option<&'a dyn SondaMtls>,
+    urls_sonda: UrlsSonda,
 }
 
 impl std::fmt::Debug for Emissor<'_> {
@@ -277,6 +281,8 @@ impl<'a> Emissor<'a> {
             certificado_id: None,
             cache_parametros: CacheParametros::padrao(),
             relogio: None,
+            sonda: None,
+            urls_sonda: UrlsSonda::default(),
         })
     }
 
@@ -284,6 +290,41 @@ impl<'a> Emissor<'a> {
     pub fn com_relogio(mut self, instante: SystemTime) -> Self {
         self.relogio = Some(instante);
         self
+    }
+
+    /// Define a sonda mTLS usada por [`Emissor::diagnosticar`].
+    ///
+    /// Sem sonda, as verificações de Sefin e ADN falham com o motivo, e as
+    /// demais continuam valendo.
+    pub fn com_sonda(mut self, sonda: &'a dyn SondaMtls) -> Self {
+        self.sonda = Some(sonda);
+        self
+    }
+
+    /// Define as URLs de teste das sondas de diagnóstico.
+    pub fn com_urls_sonda(mut self, urls: UrlsSonda) -> Self {
+        self.urls_sonda = urls;
+        self
+    }
+
+    /// Diagnostica cofre, perfil, certificado, ambiente, convênio, Sefin e ADN.
+    ///
+    /// Cada verificação roda de forma independente e o relatório sempre volta
+    /// completo: a falha de um item nunca esconde os seguintes. A consulta de
+    /// convênio e as sondas são de leitura, sem efeito fiscal.
+    pub fn diagnosticar(&self) -> RelatorioDiagnostico {
+        let mut diagnostico = Diagnostico::novo(
+            self.empresa,
+            self.ambiente().tp_amb(),
+            self.kill_switch.as_ref(),
+            self.relogio(),
+        );
+        diagnostico.certificado = self.certificado_id.as_deref();
+        diagnostico.cofre = Some(&self.cofre);
+        diagnostico.executor = Some(self.executor);
+        diagnostico.sonda = self.sonda;
+        diagnostico.urls = self.urls_sonda.clone();
+        diagnostico.executar()
     }
 
     /// Identificador da venda persistido para a operação, se houver.

@@ -6,6 +6,7 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
+use carimbar::diagnostico::{RelatorioDiagnostico, UrlsSonda};
 use carimbar::nfe::ErroNfe as ErroNfeModelo;
 use carimbar::nfse::{ChaveNfse, ErroNfse, EventoCancelamento, Executor, MotivoCancelamento};
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
@@ -505,6 +506,56 @@ fn executar_com_config<T>(
     f(&mut emissor)
 }
 
+fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String> {
+    let urls = UrlsSonda::do_ambiente()?;
+    let bootstrap = Bootstrap::novo(
+        config.opcoes(),
+        AmbienteVars::do_processo(),
+        &SystemChaveiro,
+    );
+    let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
+    let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
+    let certificado = Emissor::resolver_certificado(
+        &cofre,
+        &journal,
+        &config.empresa,
+        config.certificado.as_deref(),
+    )
+    .map_err(|erro| erro.to_string())?;
+    let executor = bootstrap
+        .criar_executor(&cofre, &config.empresa, &certificado)
+        .map_err(|erro| erro.to_string())?;
+    let sonda = bootstrap
+        .criar_sonda(&cofre, &config.empresa, &certificado)
+        .map_err(|erro| erro.to_string())?;
+    let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())
+        .map_err(|erro| erro.to_string())?;
+    emissor.selecionar_certificado(certificado);
+    if let Some(relogio) = config.relogio {
+        emissor = emissor.com_relogio(relogio);
+    }
+    let emissor = emissor.com_sonda(sonda.as_ref()).com_urls_sonda(urls);
+    Ok(emissor.diagnosticar())
+}
+
+fn relatorio_dict(py: Python<'_>, relatorio: &RelatorioDiagnostico) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("ok", relatorio.ok)?;
+    dict.set_item("empresa", relatorio.empresa.as_str())?;
+    dict.set_item("ambiente", relatorio.ambiente.as_str())?;
+    let mut verificacoes = Vec::with_capacity(relatorio.verificacoes.len());
+    for verificacao in &relatorio.verificacoes {
+        let item = PyDict::new(py);
+        item.set_item("chave", verificacao.chave)?;
+        item.set_item("status", verificacao.status.as_str())?;
+        item.set_item("classificacao", verificacao.classificacao)?;
+        item.set_item("detalhe", verificacao.detalhe.as_str())?;
+        verificacoes.push(item.unbind());
+    }
+    dict.set_item("verificacoes", verificacoes)?;
+    Ok(dict.unbind())
+}
+
 fn validar_config(config: &ConfigPy) -> PyResult<()> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
@@ -551,7 +602,7 @@ impl EmissorPy {
 
     /// Cria o emissor com um arquivo de respostas simuladas (somente testes).
     #[staticmethod]
-    #[pyo3(signature = (cofre, journal, empresa, kek_hex, replay, relogio=None))]
+    #[pyo3(signature = (cofre, journal, empresa, kek_hex, replay, relogio=None, raizes=None))]
     fn com_replay(
         cofre: &str,
         journal: &str,
@@ -559,6 +610,7 @@ impl EmissorPy {
         kek_hex: Option<&str>,
         replay: &str,
         relogio: Option<i64>,
+        raizes: Option<String>,
     ) -> PyResult<Self> {
         let config = ConfigPy {
             cofre: PathBuf::from(cofre),
@@ -566,7 +618,7 @@ impl EmissorPy {
             empresa: cnpj(empresa)?,
             kek: kek_hex.map(kek).transpose()?,
             certificado: None,
-            raizes: None,
+            raizes: raizes.map(PathBuf::from),
             replay: Some(PathBuf::from(replay)),
             relogio: relogio.map(instante_de_segundos).transpose()?,
         };
@@ -889,6 +941,15 @@ impl EmissorPy {
         }
         dict.set_item("aliquotas", aliquotas)?;
         Ok(dict.unbind())
+    }
+
+    /// Diagnostica o ambiente de emissão e devolve o relatório estruturado.
+    fn diagnosticar(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let config = self.config.clone();
+        let relatorio = py
+            .detach(move || diagnosticar_config(&config))
+            .map_err(ErroCarimbar::new_err)?;
+        relatorio_dict(py, &relatorio)
     }
 
     fn estado_operacao(&self, py: Python<'_>, operacao: i64) -> PyResult<Py<PyDict>> {

@@ -21,7 +21,7 @@ use crate::journal::Journal;
 use crate::nfse::{DataHoraFiscal, ErroNfse, Executor};
 use crate::transport::{
     ClienteMtls, ErroEnvio, ErroTransporte, Identidade, Opcoes as OpcoesTransporte, Requisicao,
-    Resposta,
+    Resposta, SondaMtls,
 };
 use crate::types::Cnpj;
 use crate::vault::{
@@ -398,14 +398,39 @@ impl<'a> Bootstrap<'a> {
         if let Some(caminho) = &self.opcoes.replay {
             return Ok(Box::new(ExecutorReplay::de_arquivo(caminho)?));
         }
+        Ok(Box::new(self.cliente_mtls(cofre, empresa, certificado_id)?))
+    }
+
+    /// Cria a sonda mTLS do diagnóstico, sempre com o transporte real.
+    ///
+    /// O replay não vale aqui por escolha: o diagnóstico precisa medir a
+    /// conexão TLS de verdade, e a sonda só lê.
+    pub fn criar_sonda(
+        &self,
+        cofre: &Cofre,
+        empresa: &Cnpj,
+        certificado_id: &str,
+    ) -> Result<Box<dyn SondaMtls>, ErroBootstrap> {
+        Ok(Box::new(self.cliente_mtls(cofre, empresa, certificado_id)?))
+    }
+
+    fn cliente_mtls(
+        &self,
+        cofre: &Cofre,
+        empresa: &Cnpj,
+        certificado_id: &str,
+    ) -> Result<ClienteMtls, ErroBootstrap> {
         let certificado = cofre.certificado(empresa, certificado_id)?;
         let identidade = Identidade::do_a1(&certificado)?;
         let opcoes = OpcoesTransporte::default();
-        let cliente = match self.resolver_raizes()? {
-            Some(diretorio) => ClienteMtls::com_diretorio_raizes(identidade, &diretorio, opcoes)?,
-            None => ClienteMtls::com_raizes_padrao(identidade, opcoes)?,
-        };
-        Ok(Box::new(cliente))
+        match self.resolver_raizes()? {
+            Some(diretorio) => Ok(ClienteMtls::com_diretorio_raizes(
+                identidade,
+                &diretorio,
+                opcoes,
+            )?),
+            None => Ok(ClienteMtls::com_raizes_padrao(identidade, opcoes)?),
+        }
     }
 
     /// Relógio fiscal seguro, respeitando o relógio injetado.

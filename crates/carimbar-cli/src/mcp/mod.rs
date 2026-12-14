@@ -12,6 +12,7 @@ use base64::Engine;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, Opcoes};
+use carimbar::diagnostico::UrlsSonda;
 use carimbar::nfse::{
     Aliquota, ChaveNfse, ConsultaAliquotas, EventoCancelamento, InscricaoFederal,
     MotivoCancelamento, ParametrosConvenio,
@@ -382,6 +383,12 @@ struct ConsultarAliquotaReq {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DiagnosticarReq {
+    #[schemars(description = "CNPJ da empresa")]
+    empresa: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct EstadoOperacaoReq {
     empresa: String,
     operacao: i64,
@@ -724,6 +731,55 @@ impl ServidorCarimbar {
             "tipo": operacao.tipo.as_str(),
             "erro": operacao.erro,
         })))
+    }
+
+    /// Diagnostica o ambiente de emissão da empresa.
+    #[tool(
+        description = "Diagnóstico somente leitura do ambiente: cofre e KEK, perfil fiscal, certificado, kill switch e ambiente, convênio municipal no ADN e conexão mTLS com Sefin e ADN. Cada verificação é independente e o relatório traz todas."
+    )]
+    fn diagnosticar(
+        &self,
+        Parameters(req): Parameters<DiagnosticarReq>,
+    ) -> Result<Json<Value>, String> {
+        let empresa = parse_empresa(&req.empresa)?;
+        let urls = UrlsSonda::do_ambiente()?;
+        let bootstrap = Bootstrap::novo(
+            self.config.opcoes(),
+            AmbienteVars::do_processo(),
+            &SystemChaveiro,
+        );
+        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
+        let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
+        let certificado = Emissor::resolver_certificado(
+            &cofre,
+            &journal,
+            &empresa,
+            self.config.certificado.as_deref(),
+        )
+        .map_err(|erro| erro.to_string())?;
+        let executor = bootstrap
+            .criar_executor(&cofre, &empresa, &certificado)
+            .map_err(|erro| erro.to_string())?;
+        let sonda = bootstrap
+            .criar_sonda(&cofre, &empresa, &certificado)
+            .map_err(|erro| erro.to_string())?;
+        let mut emissor = Emissor::com_kill_switch(
+            cofre,
+            journal,
+            empresa,
+            executor.as_ref(),
+            Box::new(KillSwitchCompartilhado(self.config.kill_switch.clone())),
+        )
+        .map_err(|erro| erro.to_string())?;
+        emissor.selecionar_certificado(certificado);
+        if let Some(relogio) = self.config.relogio {
+            emissor = emissor.com_relogio(relogio);
+        }
+        let emissor = emissor.com_sonda(sonda.as_ref()).com_urls_sonda(urls);
+        let relatorio = emissor.diagnosticar();
+        serde_json::to_value(&relatorio)
+            .map(Json)
+            .map_err(|erro| format!("relatório de diagnóstico: {erro}"))
     }
 
     /// Consulta o perfil fiscal da empresa.

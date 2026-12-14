@@ -15,8 +15,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use carimbar::transport::{
-    ClienteMtls, ErroEnvio, ErroTransporte, Identidade, Metodo, Opcoes, Requisicao, Resposta,
-    carregar_diretorio, envelope_soap12, raizes_padrao,
+    ClassificacaoSonda, ClienteMtls, ErroEnvio, ErroTransporte, Identidade, Metodo, Opcoes,
+    Requisicao, Resposta, SondaMtls, carregar_diretorio, envelope_soap12, raizes_padrao,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -920,4 +920,134 @@ fn raizes_der_vendorizadas_batem_com_sha256sums() {
 
     assert_eq!(presentes, listados, "DER fora do SHA256SUMS");
     assert_eq!(listados.len(), 5, "esperava as cinco raízes ICP-Brasil");
+}
+
+#[test]
+fn sonda_ok_aceita_http_200_e_http_404() {
+    let servidor = Servidor::iniciar(
+        true,
+        vec![
+            Comportamento::Responder(resposta("200 OK", &[("Content-Type", "text/plain")], b"ok")),
+            Comportamento::Responder(resposta("404 Not Found", &[], b"")),
+        ],
+    );
+    let cliente = cliente(true);
+
+    let primeira = cliente.sondar(&servidor.url("/nfse"));
+    assert_eq!(
+        primeira.classificacao,
+        ClassificacaoSonda::Ok,
+        "{}",
+        primeira.detalhe
+    );
+    assert_eq!(primeira.status_http, Some(200));
+    assert!(primeira.sucesso());
+
+    let segunda = cliente.sondar(&servidor.url("/contribuintes/DFe/0"));
+    assert_eq!(
+        segunda.classificacao,
+        ClassificacaoSonda::Ok,
+        "{}",
+        segunda.detalhe
+    );
+    assert_eq!(segunda.status_http, Some(404));
+    assert_eq!(servidor.total(), 2);
+
+    let pedido = String::from_utf8_lossy(&servidor.pedidos()[0]).to_string();
+    assert!(pedido.starts_with("GET /nfse HTTP/1.1\r\n"), "{pedido}");
+    assert!(pedido.contains("Connection: close"));
+    assert!(!pedido.contains("Content-Length:"));
+}
+
+#[test]
+fn sonda_classifica_http_401_e_403_como_certificado_recusado() {
+    let servidor = Servidor::iniciar(
+        true,
+        vec![
+            Comportamento::Responder(resposta("401 Unauthorized", &[], b"")),
+            Comportamento::Responder(resposta("403 Forbidden", &[], b"")),
+        ],
+    );
+    let cliente = cliente(true);
+
+    for esperado in [401_u16, 403] {
+        let resultado = cliente.sondar(&servidor.url("/nfse"));
+        assert_eq!(
+            resultado.classificacao,
+            ClassificacaoSonda::CertificadoRecusado,
+            "{}",
+            resultado.detalhe
+        );
+        assert_eq!(resultado.status_http, Some(esperado));
+        assert!(!resultado.sucesso());
+    }
+}
+
+#[test]
+fn sonda_classifica_identidade_recusada_pelo_servidor() {
+    let servidor = Servidor::iniciar(true, vec![]);
+    let pki = pki();
+    let intruso = identidade(&pki.intruso_certificado, &pki.intruso_chave);
+    let cliente = ClienteMtls::novo(
+        intruso,
+        std::slice::from_ref(&pki.ca_confiavel),
+        opcoes(),
+    )
+    .expect("cliente mTLS");
+
+    let resultado = cliente.sondar(&servidor.url("/nfse"));
+
+    assert_eq!(
+        resultado.classificacao,
+        ClassificacaoSonda::CertificadoRecusado,
+        "{}",
+        resultado.detalhe
+    );
+    assert_eq!(servidor.total(), 0);
+}
+
+#[test]
+fn sonda_classifica_encerramento_apos_handshake_como_falha_tls() {
+    let servidor = Servidor::iniciar(true, vec![Comportamento::Silencio]);
+    let cliente = cliente(true);
+
+    let resultado = cliente.sondar(&servidor.url("/nfse"));
+
+    assert_eq!(
+        resultado.classificacao,
+        ClassificacaoSonda::FalhaTls,
+        "{}",
+        resultado.detalhe
+    );
+    assert!(
+        resultado.detalhe.contains("renegociação recusada"),
+        "a mensagem precisa avisar sobre renegociação em TLS 1.2: {}",
+        resultado.detalhe
+    );
+}
+
+#[test]
+fn sonda_classifica_porta_fechada_como_falha_de_rede() {
+    let porta = porta_livre();
+    let cliente = cliente(true);
+
+    let resultado = cliente.sondar(&format!("https://127.0.0.1:{porta}/nfse"));
+
+    assert_eq!(
+        resultado.classificacao,
+        ClassificacaoSonda::FalhaDeRede,
+        "{}",
+        resultado.detalhe
+    );
+    assert!(resultado.status_http.is_none());
+}
+
+#[test]
+fn sonda_classifica_url_invalida_como_falha_de_rede() {
+    let cliente = cliente(true);
+    let sonda: &dyn SondaMtls = &cliente;
+
+    let resultado = sonda.sondar("http://127.0.0.1/nfse");
+
+    assert_eq!(resultado.classificacao, ClassificacaoSonda::FalhaDeRede);
 }

@@ -8,7 +8,9 @@
 //! - HTTP/1.1 mínimo e estrito, sem redirecionamento e sem reuso de conexão;
 //! - corpo SOAP 1.2 ou JSON já serializado;
 //! - classificação de falhas entre "ainda não enviei" e "resultado
-//!   desconhecido", para que envios de emissão nunca sejam repetidos às cegas.
+//!   desconhecido", para que envios de emissão nunca sejam repetidos às cegas;
+//! - sonda mTLS de diagnóstico ([`ClienteMtls::sondar`]), que envia um único
+//!   `GET` sem efeito fiscal e classifica o resultado em [`ClassificacaoSonda`].
 //!
 //! # Exemplo
 //!
@@ -54,6 +56,9 @@ mod raizes;
 mod requisicao;
 
 pub use erro::{ErroEnvio, ErroTransporte};
-pub use http::{ClienteMtls, Identidade, LIMITE_PADRAO, Opcoes, Resposta};
+pub use http::{
+    ClassificacaoSonda, ClienteMtls, Identidade, LIMITE_PADRAO, Opcoes, Resposta, ResultadoSonda,
+    SondaMtls,
+};
 pub use raizes::{RaizesPadrao, carregar_diretorio, raizes_padrao};
 pub use requisicao::{Metodo, Requisicao, envelope_soap12};

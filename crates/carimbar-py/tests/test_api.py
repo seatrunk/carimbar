@@ -3,8 +3,11 @@
 import base64
 import gzip
 import json
+import socket
 import sqlite3
+import ssl
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -590,3 +593,188 @@ def test_pedido_apos_rejeicao_cria_nova_operacao_com_numero_novo(tmp_path, monke
     assert len(operacoes) == 2
     assert [operacao["estado"] for operacao in operacoes] == ["rejeitada", "autorizada"]
     assert "<nDPS>2</nDPS>" in operacoes[1]["xml_preparado"]
+
+
+def replay_convenio(diretorio: Path) -> Path:
+    corpo = json.dumps(
+        {
+            "parametrosConvenio": {
+                "tipoConvenioDeserializationSetter": 1,
+                "aderenteAmbienteNacional": "1",
+                "aderenteEmissorNacional": "1",
+                "situacaoEmissaoPadraoContribuintesRFB": "1",
+                "aderenteMAN": "1",
+            }
+        }
+    )
+    caminho = diretorio / "replay-convenio.json"
+    caminho.write_text(
+        json.dumps({"respostas": [{"url_contem": "convenio", "status": 200, "corpo": corpo}]})
+    )
+    return caminho
+
+
+def servidor_tls(diretorio: Path):
+    ca_chave = diretorio / "diag-ca.key"
+    ca_cert = diretorio / "diag-ca.pem"
+    servidor_chave = diretorio / "diag-srv.key"
+    servidor_pedido = diretorio / "diag-srv.csr"
+    servidor_cert = diretorio / "diag-srv.pem"
+    extensoes = diretorio / "diag-srv.ext"
+    subprocess.run(
+        [
+            "openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+            "-out", str(ca_chave),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-new", "-key", str(ca_chave), "-out", str(ca_cert),
+            "-days", "2", "-sha256", "-subj", "/CN=CA SINTETICA PY",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+    )
+    extensoes.write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+    )
+    subprocess.run(
+        [
+            "openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+            "-out", str(servidor_chave),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "req", "-new", "-key", str(servidor_chave), "-out", str(servidor_pedido),
+            "-subj", "/CN=localhost",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "x509", "-req", "-in", str(servidor_pedido), "-CA", str(ca_cert),
+            "-CAkey", str(ca_chave), "-CAcreateserial", "-days", "2", "-sha256",
+            "-extfile", str(extensoes), "-out", str(servidor_cert),
+        ],
+        check=True,
+    )
+    raizes = diretorio / "diag-raizes"
+    raizes.mkdir(exist_ok=True)
+    subprocess.run(
+        [
+            "openssl", "x509", "-in", str(ca_cert), "-outform", "der",
+            "-out", str(raizes / "ca.der"),
+        ],
+        check=True,
+    )
+
+    contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    contexto.load_cert_chain(str(servidor_cert), str(servidor_chave))
+    ouvinte = socket.socket()
+    ouvinte.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ouvinte.bind(("127.0.0.1", 0))
+    ouvinte.listen(8)
+    porta = ouvinte.getsockname()[1]
+
+    def atender():
+        while True:
+            try:
+                conexao, _ = ouvinte.accept()
+            except OSError:
+                return
+            try:
+                with contexto.wrap_socket(conexao, server_side=True) as tls:
+                    tls.settimeout(5)
+                    try:
+                        tls.recv(4096)
+                    except OSError:
+                        pass
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            except OSError:
+                conexao.close()
+
+    threading.Thread(target=atender, daemon=True).start()
+    return porta, raizes, ouvinte
+
+
+def porta_fechada() -> int:
+    soquete = socket.socket()
+    soquete.bind(("127.0.0.1", 0))
+    porta = soquete.getsockname()[1]
+    soquete.close()
+    return porta
+
+
+def verificacoes(relatorio: dict) -> dict:
+    return {item["chave"]: item for item in relatorio["verificacoes"]}
+
+
+def test_diagnostico_aprova_ambiente_completo(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    porta, raizes, ouvinte = servidor_tls(tmp_path)
+    try:
+        monkeypatch.setenv("CARIMBAR_SONDA_SEFIN", f"https://127.0.0.1:{porta}/nfse")
+        monkeypatch.setenv(
+            "CARIMBAR_SONDA_ADN", f"https://127.0.0.1:{porta}/contribuintes/DFe/0"
+        )
+        emissor = carimbar.Emissor.com_replay(
+            str(tmp_path / "cofre.db"),
+            str(tmp_path / "journal.db"),
+            CNPJ,
+            KEK,
+            str(replay_convenio(tmp_path)),
+            None,
+            str(raizes),
+        )
+
+        relatorio = emissor.diagnosticar()
+    finally:
+        ouvinte.close()
+
+    assert relatorio["ok"] is True, relatorio
+    assert relatorio["empresa"] == CNPJ
+    assert relatorio["ambiente"] == "homologacao"
+    itens = verificacoes(relatorio)
+    assert len(itens) == 7
+    for chave in ("cofre", "perfil", "certificado", "ambiente", "convenio", "sefin", "adn"):
+        assert itens[chave]["status"] == "ok", (chave, relatorio)
+    assert itens["sefin"]["classificacao"] == "ok"
+    assert itens["adn"]["classificacao"] == "ok"
+    for item in relatorio["verificacoes"]:
+        assert isinstance(item["detalhe"], str)
+        assert item["classificacao"] in (None, "ok", "certificado_recusado", "renegociacao", "falha_tls", "falha_de_rede")
+
+
+def test_diagnostico_reporta_falhas_independentes(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
+    porta = porta_fechada()
+    monkeypatch.setenv("CARIMBAR_SONDA_SEFIN", f"https://127.0.0.1:{porta}/nfse")
+    monkeypatch.setenv("CARIMBAR_SONDA_ADN", f"https://127.0.0.1:{porta}/contribuintes/DFe/0")
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_convenio(tmp_path)),
+        4102444800,
+    )
+
+    relatorio = emissor.diagnosticar()
+
+    assert relatorio["ok"] is False, relatorio
+    itens = verificacoes(relatorio)
+    assert itens["cofre"]["status"] == "ok"
+    assert itens["certificado"]["status"] == "falha"
+    assert itens["perfil"]["status"] == "falha"
+    assert itens["convenio"]["status"] == "falha"
+    assert itens["ambiente"]["status"] == "ok"
+    assert itens["sefin"]["classificacao"] == "falha_de_rede"
+    assert itens["adn"]["classificacao"] == "falha_de_rede"
