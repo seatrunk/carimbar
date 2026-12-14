@@ -115,7 +115,7 @@ fn exportar_com_cifras(
     cifras: &[&str],
 ) -> Vec<u8> {
     let pfx = dir.join(format!("{nome}.p12"));
-    let mut args: Vec<String> = ["pkcs12", "export"].map(String::from).to_vec();
+    let mut args: Vec<String> = ["pkcs12", "-export"].map(String::from).to_vec();
     args.extend(cifras.iter().map(|cifra| String::from(*cifra)));
     args.extend(
         [
@@ -160,7 +160,8 @@ fn oid_em_der(oid: &str) -> Vec<u8> {
 
 fn usa_oid(pfx: &[u8], oid: &str) -> bool {
     let der = oid_em_der(oid);
-    pfx.windows(der.len()).any(|janela| janela == der.as_slice())
+    pfx.windows(der.len())
+        .any(|janela| janela == der.as_slice())
 }
 
 /// PKCS#12 A1 sintético com CNPJ no SAN (chave RSA 2048).
@@ -587,12 +588,7 @@ fn pfx_legado_com_rc2_40_e_senha_incorreta_e_recusado() {
 fn pfx_com_3des_importa_e_abre() {
     let (pfx, dir, cert) = a1_com_cifras(
         "3des",
-        &[
-            "-certpbe",
-            "PBE-SHA1-3DES",
-            "-keypbe",
-            "PBE-SHA1-3DES",
-        ],
+        &["-certpbe", "PBE-SHA1-3DES", "-keypbe", "PBE-SHA1-3DES"],
     );
     assert!(
         usa_oid(&pfx, "1.2.840.113549.1.12.1.3"),

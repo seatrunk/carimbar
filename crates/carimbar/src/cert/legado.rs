@@ -123,12 +123,11 @@ fn desembrulhar(pfx: &[u8], senha: &str) -> Desembrulho {
         return Desembrulho::Intacto;
     };
     let senha = senha_bmp(senha);
-    if let Some(mac) = partes.mac.as_ref() {
-        if let Some((comparado, salt, iteracoes)) = mac_sha1(mac.valor) {
-            let chave = kdf_pkcs12(&senha, salt, ID_MAC, iteracoes, TAMANHO_SHA1);
-            if !confere(&hmac_sha1(&chave, partes.auth_safe), comparado) {
-                return Desembrulho::SenhaIncorreta;
-            }
+    let mac = partes.mac.as_ref().and_then(|mac| mac_sha1(mac.valor));
+    if let Some((comparado, salt, iteracoes)) = mac {
+        let chave = kdf_pkcs12(&senha, salt, ID_MAC, iteracoes, TAMANHO_SHA1);
+        if !confere(&hmac_sha1(&chave, partes.auth_safe), comparado) {
+            return Desembrulho::SenhaIncorreta;
         }
     }
     let mut reescritos = Vec::with_capacity(partes.cofres.len());
@@ -462,7 +461,13 @@ fn hmac_sha1(chave: &[u8], mensagem: &[u8]) -> [u8; TAMANHO_SHA1] {
 }
 
 fn sha1(dados: &[u8]) -> [u8; TAMANHO_SHA1] {
-    let mut estado = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+    let mut estado = [
+        0x6745_2301_u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
     let mut mensagem = dados.to_vec();
     let bits = (dados.len() as u64).wrapping_mul(8);
     mensagem.push(0x80);
