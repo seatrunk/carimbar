@@ -240,3 +240,212 @@ fn estados_terminais_nao_rebaixam_para_desconhecida() {
         assert_eq!(depois, antes);
     }
 }
+
+type Persistir = fn(&mut Journal, i64) -> Result<(), ErroEmissor>;
+
+struct Caso {
+    metodo: &'static str,
+    destino: EstadoOperacao,
+    permitidas: &'static [EstadoOperacao],
+    persistir: Persistir,
+}
+
+fn estados() -> [EstadoOperacao; 9] {
+    [
+        EstadoOperacao::Preparada,
+        EstadoOperacao::Enviada,
+        EstadoOperacao::Autorizada,
+        EstadoOperacao::Rejeitada,
+        EstadoOperacao::FalhaAntesDoEnvio,
+        EstadoOperacao::Desconhecida,
+        EstadoOperacao::Denegada,
+        EstadoOperacao::NaoEncontrada,
+        EstadoOperacao::Cancelada,
+    ]
+}
+
+fn persistir_autorizada(journal: &mut Journal, id: i64) -> Result<(), ErroEmissor> {
+    journal.marcar_autorizada(id, "chave-sintetica", "<NFSe/>", Some("135"))
+}
+
+fn persistir_rejeitada(journal: &mut Journal, id: i64) -> Result<(), ErroEmissor> {
+    journal.marcar_rejeitada(id, "539: rejeitada")
+}
+
+fn persistir_falha_antes_envio(journal: &mut Journal, id: i64) -> Result<(), ErroEmissor> {
+    journal.marcar_falha_antes_envio(id, "falha de transporte")
+}
+
+fn persistir_desconhecida(journal: &mut Journal, id: i64) -> Result<(), ErroEmissor> {
+    journal.marcar_desconhecida(id, "108: paralisado")
+}
+
+fn persistir_nao_encontrada(journal: &mut Journal, id: i64) -> Result<(), ErroEmissor> {
+    journal.marcar_nao_encontrada(id, "217: nao consta")
+}
+
+fn persistir_cancelada(journal: &mut Journal, id: i64) -> Result<(), ErroEmissor> {
+    journal.marcar_cancelada(id, "<evento/>")
+}
+
+fn persistir_denegada(journal: &mut Journal, id: i64) -> Result<(), ErroEmissor> {
+    journal.marcar_denegada(id, "chave-sintetica", Some("135"), "110: denegada")
+}
+
+fn casos() -> Vec<Caso> {
+    vec![
+        Caso {
+            metodo: "marcar_autorizada",
+            destino: EstadoOperacao::Autorizada,
+            permitidas: &[
+                EstadoOperacao::Preparada,
+                EstadoOperacao::Enviada,
+                EstadoOperacao::Desconhecida,
+            ],
+            persistir: persistir_autorizada,
+        },
+        Caso {
+            metodo: "marcar_rejeitada",
+            destino: EstadoOperacao::Rejeitada,
+            permitidas: &[EstadoOperacao::Enviada, EstadoOperacao::Desconhecida],
+            persistir: persistir_rejeitada,
+        },
+        Caso {
+            metodo: "marcar_falha_antes_envio",
+            destino: EstadoOperacao::FalhaAntesDoEnvio,
+            permitidas: &[EstadoOperacao::Enviada],
+            persistir: persistir_falha_antes_envio,
+        },
+        Caso {
+            metodo: "marcar_desconhecida",
+            destino: EstadoOperacao::Desconhecida,
+            permitidas: &[EstadoOperacao::Enviada, EstadoOperacao::Desconhecida],
+            persistir: persistir_desconhecida,
+        },
+        Caso {
+            metodo: "marcar_nao_encontrada",
+            destino: EstadoOperacao::NaoEncontrada,
+            permitidas: &[EstadoOperacao::Enviada, EstadoOperacao::Desconhecida],
+            persistir: persistir_nao_encontrada,
+        },
+        Caso {
+            metodo: "marcar_cancelada",
+            destino: EstadoOperacao::Cancelada,
+            permitidas: &[
+                EstadoOperacao::Autorizada,
+                EstadoOperacao::Enviada,
+                EstadoOperacao::Desconhecida,
+            ],
+            persistir: persistir_cancelada,
+        },
+        Caso {
+            metodo: "marcar_denegada",
+            destino: EstadoOperacao::Denegada,
+            permitidas: &[EstadoOperacao::Enviada, EstadoOperacao::Desconhecida],
+            persistir: persistir_denegada,
+        },
+    ]
+}
+
+fn produzir(journal: &mut Journal, chave: &str, alvo: EstadoOperacao) -> Result<i64, ErroEmissor> {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            TipoOperacao::EmitirNfse,
+            chave,
+            &carimbar::hash_conteudo(chave),
+            "<DPS/>",
+        )
+        .expect("cria");
+    let id = operacao.id;
+    if alvo == EstadoOperacao::Preparada {
+        return Ok(id);
+    }
+    assert!(journal.reivindicar_envio(id, "<assinada/>")?);
+    match alvo {
+        EstadoOperacao::Preparada | EstadoOperacao::Enviada => {}
+        EstadoOperacao::Autorizada => persistir_autorizada(journal, id)?,
+        EstadoOperacao::Rejeitada => persistir_rejeitada(journal, id)?,
+        EstadoOperacao::FalhaAntesDoEnvio => persistir_falha_antes_envio(journal, id)?,
+        EstadoOperacao::Desconhecida => persistir_desconhecida(journal, id)?,
+        EstadoOperacao::NaoEncontrada => persistir_nao_encontrada(journal, id)?,
+        EstadoOperacao::Cancelada => persistir_cancelada(journal, id)?,
+        EstadoOperacao::Denegada => persistir_denegada(journal, id)?,
+    }
+    Ok(id)
+}
+
+#[test]
+fn matriz_de_transicoes_por_metodo() {
+    let mut journal = Journal::em_memoria().expect("journal");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    for caso in casos() {
+        let metodo = caso.metodo;
+        for origem in estados() {
+            let origem_txt = origem.as_str();
+            let chave = format!("DPS-{metodo}-{origem_txt}");
+            let id = produzir(&mut journal, &chave, origem).expect("prepara");
+            let antes = journal.operacao(id).expect("lê");
+            let resultado = (caso.persistir)(&mut journal, id);
+            if caso.permitidas.contains(&origem) {
+                assert!(resultado.is_ok(), "{metodo} deveria aceitar {origem:?}");
+                let depois = journal.operacao(id).expect("lê");
+                assert_eq!(depois.estado, caso.destino, "{metodo} a partir de {origem:?}");
+                continue;
+            }
+            let erro = resultado.err().expect("origem proibida recusada");
+            assert!(
+                matches!(
+                    erro,
+                    ErroEmissor::EstadoInvalido {
+                        id: recusado,
+                        estado,
+                        ..
+                    } if recusado == id && estado == origem_txt
+                ),
+                "{metodo} de {origem:?}: {erro:?}"
+            );
+            assert_eq!(journal.operacao(id).expect("lê"), antes, "{metodo} de {origem:?}");
+        }
+    }
+}
+
+#[test]
+fn versao_negativa_falha_sem_tocar_no_arquivo() {
+    let caminho = copia_temporaria("negativa");
+    {
+        let conn = Connection::open(&caminho).expect("cria sqlite");
+        conn.execute_batch(
+            "CREATE TABLE operacoes (id INTEGER PRIMARY KEY, estado TEXT NOT NULL);
+             INSERT INTO operacoes (id, estado) VALUES (1, 'autorizada');
+             PRAGMA user_version = -1;",
+        )
+        .expect("prepara versão negativa");
+    }
+    let bytes_antes = std::fs::read(&caminho).expect("lê bytes");
+    let modificado_antes = std::fs::metadata(&caminho)
+        .expect("lê metadados")
+        .modified()
+        .expect("mtime");
+
+    let erro = Journal::abrir(&caminho).expect_err("recusa negativa");
+    assert!(matches!(
+        erro,
+        ErroEmissor::VersaoJournalIncompativel {
+            encontrada: -1,
+            suportada: 1
+        }
+    ));
+
+    let bytes_depois = std::fs::read(&caminho).expect("lê bytes");
+    let modificado_depois = std::fs::metadata(&caminho)
+        .expect("lê metadados")
+        .modified()
+        .expect("mtime");
+    assert_eq!(bytes_depois, bytes_antes);
+    assert_eq!(modificado_depois, modificado_antes);
+    assert_eq!(user_version(&caminho), -1);
+}

@@ -197,19 +197,28 @@ impl Journal {
     fn iniciar(mut conn: Connection) -> Result<Self, ErroEmissor> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let versao: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if versao > VERSAO_SCHEMA {
+        if versao < 0 || versao > VERSAO_SCHEMA {
             return Err(ErroEmissor::VersaoJournalIncompativel {
                 encontrada: versao,
                 suportada: VERSAO_SCHEMA,
             });
         }
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        criar_schema(&tx)?;
         if versao < VERSAO_SCHEMA {
-            tx.pragma_update(None, "user_version", VERSAO_SCHEMA)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let versao: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if versao > VERSAO_SCHEMA {
+                return Err(ErroEmissor::VersaoJournalIncompativel {
+                    encontrada: versao,
+                    suportada: VERSAO_SCHEMA,
+                });
+            }
+            if versao < VERSAO_SCHEMA {
+                criar_schema(&tx)?;
+                tx.pragma_update(None, "user_version", VERSAO_SCHEMA)?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -445,7 +454,7 @@ impl Journal {
         let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'falha_antes_envio', erro = ?2, atualizado_em = ?3
-             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','enviada','desconhecida')",
+             WHERE id = ?1 AND estado IN ('enviada')",
             params![id, erro, agora()],
         )?;
         self.exigir_transicao(id, alteradas, "marcar falha antes do envio")
@@ -455,7 +464,7 @@ impl Journal {
     pub fn marcar_desconhecida(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
         let alteradas = self.conn.execute(
             "UPDATE operacoes SET estado = 'desconhecida', erro = ?2, atualizado_em = ?3
-             WHERE id = ?1 AND estado IN ('preparada','enviada','desconhecida')",
+             WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
             params![id, erro, agora()],
         )?;
         self.exigir_transicao(id, alteradas, "marcar desconhecida")
