@@ -79,13 +79,14 @@ jobs:
           diff_path="$RUNNER_TEMP/trava.diff"
           log="$RUNNER_TEMP/mutantes-shard-$SHARD.log"
           json="$RUNNER_TEMP/mutantes-shard-$SHARD.json"
+          shard_idx=$((SHARD - 1))
           set +e
           python3 scripts/trava/mutantes.py preparar --repo . --base "$BASE_SHA" --saida "$diff_path" 2>&1 | tee "$log"
           codigo=${PIPESTATUS[0]}
           set -e
           if [[ "$codigo" -eq 0 ]]; then
             set +e
-            timeout "$TETO_MUTANTES" cargo mutants --in-diff "$diff_path" --all-features -p carimbar -p carimbar-cli --shard "$SHARD/4" 2>&1 | tee -a "$log"
+            timeout "$TETO_MUTANTES" cargo mutants --in-diff "$diff_path" --all-features -p carimbar -p carimbar-cli --shard "$shard_idx/4" 2>&1 | tee -a "$log"
             codigo=${PIPESTATUS[0]}
             set -e
           fi
@@ -159,7 +160,8 @@ jobs:
           if [[ -n "$INPUT_REGEX" ]]; then
             args+=(--re "$INPUT_REGEX")
           fi
-          args+=(--shard "$SHARD/4")
+          shard_idx=$((SHARD - 1))
+          args+=(--shard "$shard_idx/4")
           set +e
           timeout "$TETO_DIRIGIDO" "${args[@]}" 2>&1 | tee "$log"
           codigo=${PIPESTATUS[0]}

@@ -134,6 +134,14 @@ class TestMutantes(unittest.TestCase):
             erro = mutantes.avaliar_resultado_shard(repo, 1, "", sem_outcomes)
             self.assertFalse(erro.passou)
             self.assertIn("exit code 1", erro.mensagem)
+            sem_rust = mutantes.avaliar_resultado_shard(
+                repo,
+                0,
+                "INFO Diff changes no Rust source files\n",
+                sem_outcomes,
+            )
+            self.assertTrue(sem_rust.passou)
+            self.assertEqual(sem_rust.mensagem, "nada a mutar")
 
     def test_timeout_124_mensagem_log_e_resumo(self):
         with tempfile.TemporaryDirectory() as repo:

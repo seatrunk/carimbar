@@ -415,7 +415,7 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None):
             erros.append("erro do cargo-mutants: exit code 3 sem timeout de mutante")
     else:
         if codigo == 0 and re.search(
-            r"(?i)(no mutants|0 mutants|zero mutants|found 0 mutants|nenhum mutante)",
+            r"(?i)(no mutants|0 mutants|zero mutants|found 0 mutants|nenhum mutante|diff changes no rust source files|no mutants to test)",
             texto_log,
         ):
             nada_a_mutar = True
