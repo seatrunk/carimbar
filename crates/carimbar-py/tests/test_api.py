@@ -1209,8 +1209,6 @@ def test_emissor_sem_replay_ignora_sondas_do_ambiente_no_release(tmp_path, monke
 
 @pytest.mark.sem_replay
 def test_wheel_de_release_nao_expoe_com_replay():
-    if hasattr(carimbar.Emissor, "com_replay"):
-        pytest.skip("build Python com a feature replay ativa")
     assert not hasattr(carimbar.Emissor, "com_replay")
 
 

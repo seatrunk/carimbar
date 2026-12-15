@@ -198,7 +198,7 @@ jobs:
           python -m pip install --upgrade pip pytest
           python -m pip install dist/*.whl
           python -m pytest crates/carimbar-py/tests -q -m "not replay"
-          python -m pytest crates/carimbar-py/tests -q -k test_wheel_de_release_nao_expoe_com_replay
+          python -m pytest crates/carimbar-py/tests -q -m sem_replay
 
   sdist:
     needs: [verificar]

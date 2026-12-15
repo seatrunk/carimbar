@@ -185,6 +185,7 @@ impl UrlsSonda {
     ///
     /// Use apenas em testes ou em replay explicitamente habilitado; o
     /// chamador de release não deve expor esta leitura.
+    #[cfg(any(debug_assertions, feature = "replay"))]
     pub fn do_ambiente_teste() -> Self {
         let sefin = std::env::var(VARIAVEL_SONDA_SEFIN)
             .ok()
