@@ -870,9 +870,7 @@ fn confirmar_nfe_recusa_assinatura_de_outro_certificado() {
     let cofre = cofre_com_a1(&dir_emissor, &empresa);
     let pfx_outro = pfx(&dir_outro);
     let certificado = CertificadoA1::abrir(&pfx_outro, SENHA, &empresa).expect("A1 de outro");
-    let xml = nota()
-        .para_xml_assinado(&certificado)
-        .expect("assina NF-e");
+    let xml = nota().para_xml_assinado(&certificado).expect("assina NF-e");
     let journal = Journal::em_memoria().expect("journal");
     let executor = ExecutorFalso::com(vec![]);
     let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
@@ -976,19 +974,14 @@ fn reconciliar_nfe_denegada_usa_chave_do_protocolo() {
     let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
     let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
     let (retorno, codigo) = match &resultado {
-        ResultadoNfe::Denegada {
-            chave, codigo, ..
-        } => (chave, codigo),
+        ResultadoNfe::Denegada { chave, codigo, .. } => (chave, codigo),
         outro => panic!("302 denega: {outro:?}"),
     };
     assert_eq!(retorno.as_str(), chave_protocolo.as_str());
     assert_eq!(codigo, "302");
     let estado = emissor.journal().operacao(id).expect("op");
     assert_eq!(estado.estado, EstadoOperacao::Denegada);
-    assert_eq!(
-        estado.chave_nfse.as_deref(),
-        Some(chave_protocolo.as_str())
-    );
+    assert_eq!(estado.chave_nfse.as_deref(), Some(chave_protocolo.as_str()));
 }
 
 struct AssinanteFalso;
