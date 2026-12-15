@@ -862,6 +862,135 @@ fn emissor_recibo_104_autoriza() {
     );
 }
 
+#[test]
+fn confirmar_nfe_recusa_assinatura_de_outro_certificado() {
+    let dir_emissor = diretorio();
+    let dir_outro = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let cofre = cofre_com_a1(&dir_emissor, &empresa);
+    let pfx_outro = pfx(&dir_outro);
+    let certificado = CertificadoA1::abrir(&pfx_outro, SENHA, &empresa).expect("A1 de outro");
+    let xml = nota()
+        .para_xml_assinado(&certificado)
+        .expect("assina NF-e");
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara NF-e");
+    let erro = emissor
+        .confirmar_nfe(preparada.id())
+        .expect_err("certificado de outro A1 deve ser recusado");
+    assert!(matches!(
+        erro,
+        carimbar::ErroEmissor::CertificadoDeOutraEmpresa
+    ));
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(preparada.id())
+            .expect("op")
+            .estado,
+        EstadoOperacao::Preparada
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn confirmar_nfe_recupera_estado_apos_corrida_na_reivindicacao() {
+    for (nome, estado, erro) in [
+        ("autorizada", "autorizada", None),
+        ("rejeitada", "rejeitada", Some("539: rejeitada")),
+    ] {
+        let dir = diretorio();
+        let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+        let cofre = cofre_com_a1(&dir, &empresa);
+        let caminho = dir.join(format!("journal-{nome}.db"));
+        let _ = std::fs::remove_file(&caminho);
+        let journal = Journal::abrir(&caminho).expect("journal");
+        let executor = ExecutorFalso::com(vec![]);
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let preparada = emissor
+            .preparar_nfe_xml(&nota().para_xml().expect("XML da NF-e"))
+            .expect("prepara NF-e");
+        let id = preparada.id();
+        let atualizacao = match erro {
+            Some(erro) => format!("estado = '{estado}', erro = '{erro}'"),
+            None => format!("estado = '{estado}', xml_retorno = '<nfeProc/>'"),
+        };
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER corrida BEFORE UPDATE OF estado ON operacoes
+             WHEN NEW.estado = 'enviada'
+             BEGIN
+               UPDATE operacoes SET {atualizacao} WHERE id = OLD.id;
+               SELECT RAISE(IGNORE);
+             END;"
+        ))
+        .expect("trigger de corrida");
+        drop(conn);
+        let resultado = emissor.confirmar_nfe(id).expect("confirma");
+        match erro {
+            Some(erro) => match resultado {
+                ResultadoNfe::Rejeitada {
+                    operacao, motivo, ..
+                } => {
+                    assert_eq!(operacao, id);
+                    assert_eq!(motivo, erro);
+                }
+                outro => panic!("esperava rejeição recuperada: {outro:?}"),
+            },
+            None => match resultado {
+                ResultadoNfe::Autorizada { operacao, xml, .. } => {
+                    assert_eq!(operacao, id);
+                    assert_eq!(xml, "<nfeProc/>");
+                }
+                outro => panic!("esperava autorização recuperada: {outro:?}"),
+            },
+        }
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado.as_str(),
+            estado
+        );
+        assert!(executor.pedidos().is_empty());
+    }
+}
+
+#[test]
+fn reconciliar_nfe_denegada_usa_chave_do_protocolo() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let cofre = cofre_com_a1(&dir, &empresa);
+    let original = nota();
+    let chave = original.chave().expect("chave");
+    let xml = original.para_xml().expect("XML");
+    let mut outra = nota();
+    outra.numero = 2;
+    let chave_protocolo = outra.chave().expect("outra chave");
+    let mut journal = Journal::em_memoria().expect("journal");
+    let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+    let executor = ExecutorFalso::com(vec![resposta_consulta(
+        "302",
+        chave_protocolo.as_str(),
+        Some("302"),
+    )]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+    let (retorno, codigo) = match &resultado {
+        ResultadoNfe::Denegada {
+            chave, codigo, ..
+        } => (chave, codigo),
+        outro => panic!("302 denega: {outro:?}"),
+    };
+    assert_eq!(retorno.as_str(), chave_protocolo.as_str());
+    assert_eq!(codigo, "302");
+    let estado = emissor.journal().operacao(id).expect("op");
+    assert_eq!(estado.estado, EstadoOperacao::Denegada);
+    assert_eq!(
+        estado.chave_nfse.as_deref(),
+        Some(chave_protocolo.as_str())
+    );
+}
+
 struct AssinanteFalso;
 
 impl Signer for AssinanteFalso {
