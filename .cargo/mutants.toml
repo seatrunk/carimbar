@@ -1,4 +1,3 @@
 exclude_re = [
-    # motivo: mutante equivalente quando o segundo argumento do teste e zero
     "^crates/carimbar/src/types/mod[.]rs:24:7: replace [+] with - in soma_zero$",
 ]
