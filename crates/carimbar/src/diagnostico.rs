@@ -45,8 +45,10 @@ use crate::types::{Cnpj, TpAmb};
 use crate::vault::{Cofre, PerfilEmpresa};
 
 /// Variáveis de ambiente que apontam as sondas para outro endereço.
+#[cfg(any(debug_assertions, feature = "replay"))]
 const VARIAVEL_SONDA_SEFIN: &str = "CARIMBAR_SONDA_SEFIN";
 /// Variável de ambiente da sonda do ADN.
+#[cfg(any(debug_assertions, feature = "replay"))]
 const VARIAVEL_SONDA_ADN: &str = "CARIMBAR_SONDA_ADN";
 
 /// Chave estável da verificação de cofre e KEK.
