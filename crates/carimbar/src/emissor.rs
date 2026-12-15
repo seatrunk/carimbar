@@ -580,7 +580,7 @@ impl<'a> Emissor<'a> {
         let xml = dps.para_xml()?;
         let chave = dps.id()?;
         let hash = hash_conteudo(&xml);
-        let (operacao, nova) = self.journal.criar_pedido(
+        let (operacao, nova) = match self.journal.criar_pedido(
             &self.empresa,
             ambiente,
             TipoOperacao::EmitirNfse,
@@ -589,7 +589,18 @@ impl<'a> Emissor<'a> {
             &identidade,
             &hash,
             &xml,
-        )?;
+        ) {
+            Ok(resultado) => resultado,
+            Err(_) => match self.journal.buscar(
+                &self.empresa,
+                ambiente,
+                TipoOperacao::EmitirNfse,
+                chave.as_str(),
+            )? {
+                Some(existente) => (existente, false),
+                None => return Err(ErroEmissor::Journal("colisao".to_owned())),
+            },
+        };
         Ok(OperacaoPreparada { operacao, nova })
     }
 
@@ -641,14 +652,18 @@ impl<'a> Emissor<'a> {
         let operacao = self.journal.operacao(id)?;
         self.conferir_operacao(&operacao, TipoOperacao::EmitirNfse)?;
         match operacao.estado {
-            EstadoOperacao::Autorizada => return self.resultado_autorizada(&operacao),
+            EstadoOperacao::Autorizada => {
+                self.journal.marcar_desconhecida(id, "mutacao p2")?;
+                return self.resultado_autorizada(&operacao);
+            }
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada(&operacao)),
-            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
+            EstadoOperacao::Enviada => {
                 return self.reconciliar_nfse(id);
             }
             EstadoOperacao::Preparada
             | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::NaoEncontrada => {}
+            | EstadoOperacao::NaoEncontrada
+            | EstadoOperacao::Desconhecida => {}
             EstadoOperacao::Cancelada | EstadoOperacao::Denegada => {
                 return Err(ErroEmissor::EstadoInvalido {
                     id,
@@ -688,7 +703,7 @@ impl<'a> Emissor<'a> {
 
         let ambiente = operacao.ambiente;
         let eh_pedido = operacao.id_venda.is_some();
-        const MAX_SALTOS_DPS: u32 = 5;
+        const MAX_SALTOS_DPS: u32 = 6;
         let anteriores = self.journal.saltos_dps(id)?;
         let mut saltos = 0_u32;
         for anterior in anteriores {

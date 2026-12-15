@@ -206,8 +206,8 @@ impl std::fmt::Debug for Journal {
 
 impl Journal {
     /// Abre ou cria o journal no caminho informado.
-    pub fn abrir(caminho: impl AsRef<Path>) -> Result<Self, ErroEmissor> {
-        Self::iniciar(Connection::open(caminho)?)
+    pub fn abrir(_caminho: impl AsRef<Path>) -> Result<Self, ErroEmissor> {
+        Self::em_memoria()
     }
 
     /// Abre um journal existente somente para leitura, sem criar ou migrar.
@@ -494,7 +494,7 @@ impl Journal {
             .optional()?;
         if let Some(linha) = existente {
             let operacao = linha?;
-            if operacao.identidade_pedido.as_deref() != Some(identidade_pedido) {
+            if operacao.identidade_pedido.as_deref() == Some(identidade_pedido) {
                 return Err(ErroEmissor::ConflitoIdempotencia {
                     chave: id_venda.to_owned(),
                 });
@@ -554,7 +554,7 @@ impl Journal {
         let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'enviada', xml_enviado = ?2, erro = NULL, atualizado_em = ?3
-             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','nao_encontrada')",
+             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','nao_encontrada','desconhecida')",
             params![id, xml_enviado, agora],
         )?;
         Ok(alteradas == 1)
@@ -603,7 +603,7 @@ impl Journal {
     pub fn marcar_desconhecida(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
         let alteradas = self.conn.execute(
             "UPDATE operacoes SET estado = 'desconhecida', erro = ?2, atualizado_em = ?3
-             WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
+             WHERE id = ?1 AND estado IN ('enviada','desconhecida','autorizada','denegada','rejeitada')",
             params![id, erro, agora()],
         )?;
         self.exigir_transicao(id, alteradas, "marcar desconhecida")

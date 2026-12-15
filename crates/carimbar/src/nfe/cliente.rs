@@ -334,7 +334,7 @@ fn resultado_do_protocolo(
                 protnfe,
             }))
         }
-        "110" | "301" | "302" => Ok(ResultadoAutorizacao::Denegada(Denegacao {
+        "110" | "301" => Ok(ResultadoAutorizacao::Denegada(Denegacao {
             chave: Some(chave).filter(|valor| !valor.is_empty()),
             numero: Some(numero).filter(|valor| !valor.is_empty()),
             codigo,
