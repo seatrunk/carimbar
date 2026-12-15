@@ -233,7 +233,10 @@ def parse_erros_compilacao(saida):
             linha_num = span.get("line_start") or 0
             if arquivo:
                 locais.append((str(arquivo), int(linha_num)))
-        erros.append({"mensagem": str(mensagem.get("message") or ""), "locais": locais})
+        texto_mensagem = str(mensagem.get("message") or "")
+        if not locais and mensagem.get("code") is None and texto_mensagem.startswith("aborting due to "):
+            continue
+        erros.append({"mensagem": texto_mensagem, "locais": locais})
     if erros:
         return erros
     if build_finished is True or tem_execucao_teste:

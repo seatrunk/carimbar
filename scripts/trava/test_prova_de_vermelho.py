@@ -186,7 +186,26 @@ class TestProvaDeVermelho(unittest.TestCase):
                             ],
                         },
                     }
-                    return pv.ResultadoCargo(101, json.dumps(mensagem))
+                    sumario = {
+                        "reason": "compiler-message",
+                        "message": {
+                            "level": "error",
+                            "code": None,
+                            "spans": [],
+                            "message": "aborting due to 1 previous error",
+                        },
+                    }
+                    build_falhou = {"reason": "build-finished", "success": False}
+                    return pv.ResultadoCargo(
+                        101,
+                        "\n".join(
+                            [
+                                json.dumps(mensagem),
+                                json.dumps(sumario),
+                                json.dumps(build_falhou),
+                            ]
+                        ),
+                    )
                 if nome == "resto":
                     return pv.ResultadoCargo(101, "test resto ... FAILED\n")
                 return pv.ResultadoCargo(0, f"test {nome} ... ok\n")
@@ -202,6 +221,83 @@ class TestProvaDeVermelho(unittest.TestCase):
                 atual = arquivo_aberto.read()
             self.assertNotIn("funcao_inexistente", atual)
             self.assertIn("fn resto", atual)
+
+    def test_segunda_passada_mista_compile_com_sumario_e_red_por_assertion(self):
+        with tempfile.TemporaryDirectory() as worktree:
+            arquivo = "crates/carimbar/tests/t.rs"
+            texto = (
+                "fn aux_novo() { funcao_inexistente(); }\n"
+                "#[test]\n"
+                "fn novo() { aux_novo(); }\n"
+                "#[test]\n"
+                "fn resto() { assert_eq!(1, 2); }\n"
+            )
+            escrever(worktree, arquivo, texto)
+            funcoes = comum.analisar_arquivo_rust(texto, arquivo)
+            selecionados = [
+                teste_selecionado(worktree, arquivo, next(f for f in funcoes if f.nome_completo == "novo")),
+                teste_selecionado(worktree, arquivo, next(f for f in funcoes if f.nome_completo == "resto")),
+            ]
+            chamadas = []
+
+            def executor(wt, pacote, alvo, nome, todas_features):
+                chamadas.append(nome)
+                with open(os.path.join(wt, arquivo), "r", encoding="utf-8") as arquivo_aberto:
+                    atual = arquivo_aberto.read()
+                if "funcao_inexistente" in atual:
+                    linha = atual[:atual.index("funcao_inexistente")].count("\n") + 1
+                    mensagem = {
+                        "reason": "compiler-message",
+                        "message": {
+                            "level": "error",
+                            "message": "cannot find function",
+                            "spans": [
+                                {
+                                    "file_name": arquivo,
+                                    "line_start": linha,
+                                    "is_primary": True,
+                                }
+                            ],
+                        },
+                    }
+                    sumario = {
+                        "reason": "compiler-message",
+                        "message": {
+                            "level": "error",
+                            "code": None,
+                            "spans": [],
+                            "message": "aborting due to 1 previous error",
+                        },
+                    }
+                    build_falhou = {"reason": "build-finished", "success": False}
+                    return pv.ResultadoCargo(
+                        101,
+                        "\n".join(
+                            [
+                                json.dumps(mensagem),
+                                json.dumps(sumario),
+                                json.dumps(build_falhou),
+                            ]
+                        ),
+                    )
+                if nome == "resto":
+                    return pv.ResultadoCargo(101, "test resto ... FAILED\n")
+                return pv.ResultadoCargo(0, f"test {nome} ... ok\n")
+
+            vereditos = pv.rodar_prova_na_base(worktree, selecionados, executor=executor)
+            por_nome = {t.nome_completo: (veredito, ok) for t, veredito, ok in vereditos}
+            self.assertEqual(por_nome["novo"][1], True)
+            self.assertIn("erro de compilação em", por_nome["novo"][0])
+            self.assertEqual(por_nome["resto"], ("vermelho: resto", True))
+            self.assertEqual(chamadas, ["novo", "resto"])
+            self.assertNotIn("unattributable", str(vereditos))
+
+    def test_build_finished_false_sem_compiler_message_devolve_erro_compilacao(self):
+        saida = json.dumps({"reason": "build-finished", "success": False})
+        self.assertEqual(
+            pv.parse_erros_compilacao(saida),
+            [{"mensagem": "falha de compilação", "locais": []}],
+        )
 
     def test_modulo_nao_atribuivel_reprova_restante(self):
         with tempfile.TemporaryDirectory() as worktree:
@@ -347,10 +443,20 @@ class TestProvaDeVermelho(unittest.TestCase):
             },
         }
         build_falhou = {"reason": "build-finished", "success": False}
+        sumario = {
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "code": None,
+                "spans": [],
+                "message": "aborting due to 1 previous error",
+            },
+        }
         saida = "\n".join(
             [
                 json.dumps({"reason": "compiler-artifact", "success": True}),
                 json.dumps(mensagem),
+                json.dumps(sumario),
                 json.dumps(build_falhou),
                 "error: could not compile `carimbar` (test \"foo\") due to 1 previous error",
             ]
