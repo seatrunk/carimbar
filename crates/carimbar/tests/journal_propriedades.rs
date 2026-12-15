@@ -1,4 +1,5 @@
 #![cfg(feature = "fachada")]
+#![allow(missing_docs)]
 
 use carimbar::nfse::{
     ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EventoCancelamento,
@@ -363,10 +364,6 @@ impl ExecutorFalso {
 
     fn limpar_respostas(&self) {
         self.respostas.lock().expect("respostas").clear();
-    }
-
-    fn registros(&self) -> Vec<Registro> {
-        self.registros.lock().expect("registros").clone()
     }
 
     fn registros_desde(&self, inicio: usize) -> Vec<Registro> {
@@ -1061,12 +1058,14 @@ impl<'a> Cenario<'a> {
                 .collect();
             let saltos = self.ler_saltos();
             let requisicoes = novos.iter().map(resumir_requisicao).collect();
-            self.trace.as_mut().expect("trace").push(PassoTrace {
-                resultado: resultado.clone(),
-                requisicoes,
-                estados,
-                saltos,
-            });
+            if let Some(trace) = self.trace.as_mut() {
+                trace.push(PassoTrace {
+                    resultado: resultado.clone(),
+                    requisicoes,
+                    estados,
+                    saltos,
+                });
+            }
         }
         resultado
     }
@@ -1807,7 +1806,6 @@ fn caso_lote_estrategia() -> impl Strategy<Value = CasoLote> {
 struct CasoP5 {
     caso_lote: CasoLote,
     cstat_protocolo: String,
-    cstat_recibo_protocolo: String,
     cstat_consulta: String,
     cstat_outro: String,
     com_protocolo_extra: bool,
@@ -1818,26 +1816,19 @@ fn caso_p5_estrategia() -> impl Strategy<Value = CasoP5> {
     (
         caso_lote_estrategia(),
         cstat_categorias(),
-        cstat_categorias(),
         cstat_generico(),
         cstat_generico(),
         any::<bool>(),
     )
         .prop_map(
-            |(
-                caso_lote,
-                cstat_protocolo,
-                cstat_recibo_protocolo,
-                cstat_consulta,
-                cstat_outro,
-                com_protocolo_extra,
-            )| CasoP5 {
-                caso_lote,
-                cstat_protocolo,
-                cstat_recibo_protocolo,
-                cstat_consulta,
-                cstat_outro,
-                com_protocolo_extra,
+            |(caso_lote, cstat_protocolo, cstat_consulta, cstat_outro, com_protocolo_extra)| {
+                CasoP5 {
+                    caso_lote,
+                    cstat_protocolo,
+                    cstat_consulta,
+                    cstat_outro,
+                    com_protocolo_extra,
+                }
             },
         )
 }
