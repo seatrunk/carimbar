@@ -18,3 +18,33 @@ pub use cnpj::Cnpj;
 pub use dinheiro::Dinheiro;
 pub use erro::ErroTipo;
 pub use rust_decimal::Decimal;
+
+#[allow(missing_docs)]
+pub fn soma_medida(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+#[allow(missing_docs)]
+pub fn sub_medida(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+#[allow(missing_docs)]
+pub fn mult_medida(a: u32, b: u32) -> u32 {
+    a * b
+}
+
+#[allow(missing_docs)]
+pub fn menor_medida(a: u32, b: u32) -> bool {
+    a < b
+}
+
+#[allow(missing_docs)]
+pub fn igual_medida(a: u32, b: u32) -> bool {
+    a == b
+}
+
+#[allow(missing_docs)]
+pub fn escolha_medida(a: u32, b: u32) -> u32 {
+    if a > b { a + 1 } else { b + 1 }
+}
