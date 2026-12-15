@@ -1,0 +1,1 @@
+# Seeds for crates/carimbar/tests/journal_propriedades.rs
