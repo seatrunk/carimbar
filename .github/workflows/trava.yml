@@ -77,11 +77,12 @@ jobs:
         run: |
           set -uo pipefail
           diff_path="$RUNNER_TEMP/trava.diff"
+          auditoria="$RUNNER_TEMP/trava-auditoria-$SHARD.json"
           log="$RUNNER_TEMP/mutantes-shard-$SHARD.log"
           json="$RUNNER_TEMP/mutantes-shard-$SHARD.json"
           shard_idx=$((SHARD - 1))
           set +e
-          python3 scripts/trava/mutantes.py preparar --repo . --base "$BASE_SHA" --saida "$diff_path" 2>&1 | tee "$log"
+          python3 scripts/trava/mutantes.py preparar --repo . --base "$BASE_SHA" --saida "$diff_path" --auditoria-json "$auditoria" 2>&1 | tee "$log"
           codigo=${PIPESTATUS[0]}
           set -e
           if [[ "$codigo" -eq 0 ]]; then
@@ -90,7 +91,7 @@ jobs:
             codigo=${PIPESTATUS[0]}
             set -e
           fi
-          python3 scripts/trava/mutantes.py resultado-shard --repo . --base "$BASE_SHA" --shard "$SHARD" --log "$log" --codigo "$codigo" --saida-json "$json"
+          python3 scripts/trava/mutantes.py resultado-shard --repo . --base "$BASE_SHA" --shard "$SHARD" --log "$log" --codigo "$codigo" --saida-json "$json" --auditoria-json "$auditoria"
       - name: Publica resultado do shard
         if: always()
         uses: actions/upload-artifact@v4
@@ -167,10 +168,10 @@ jobs:
           codigo=${PIPESTATUS[0]}
           set -e
           if [[ "$codigo" -eq 124 ]]; then
-            echo "diff grande demais: quebre a tarefa" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "teto excedido na mutação dirigida" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
             exit 1
           fi
-          if [[ "$codigo" -ne 0 ]]; then
+          if [[ "$codigo" -ne 0 && "$codigo" -ne 3 ]]; then
             exit "$codigo"
           fi
       - name: Publica relatório do shard dirigido

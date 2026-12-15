@@ -196,15 +196,28 @@ def parse_erros_compilacao(saida):
     erros = []
     texto = limpar_ansi(saida)
     linhas = texto.splitlines()
+    build_finished = None
+    tem_execucao_teste = False
     for linha in linhas:
         limpa = linha.strip()
+        if re.match(r"^test\s+\S+\s+\.\.\.\s+(ok|FAILED|ignored)\b", limpa) or limpa.startswith("test result:"):
+            tem_execucao_teste = True
         if not limpa.startswith("{"):
             continue
         try:
             objeto = json.loads(limpa)
         except json.JSONDecodeError:
             continue
-        if objeto.get("reason") != "compiler-message":
+        if not isinstance(objeto, dict):
+            continue
+        motivo = objeto.get("reason")
+        if motivo == "build-finished":
+            if objeto.get("success") is True:
+                build_finished = True
+            elif objeto.get("success") is False:
+                build_finished = False
+            continue
+        if motivo != "compiler-message":
             continue
         mensagem = objeto.get("message")
         if not isinstance(mensagem, dict):
@@ -223,21 +236,30 @@ def parse_erros_compilacao(saida):
         erros.append({"mensagem": str(mensagem.get("message") or ""), "locais": locais})
     if erros:
         return erros
+    if build_finished is True or tem_execucao_teste:
+        return []
     i = 0
     while i < len(linhas):
         linha = linhas[i]
-        if re.match(r"^\s*error(?:\[[^\]]+\])?:", linha):
+        if re.match(r"^\s*error\[[^\]]+\]:", linha):
             locais = []
             j = i + 1
             while j < len(linhas) and j < i + 8:
                 m = re.match(r"^\s*-->\s+(.+?):(\d+):\d+\s*$", linhas[j])
                 if m:
                     locais.append((m.group(1), int(m.group(2))))
-                if re.match(r"^\s*error(?:\[[^\]]+\])?:", linhas[j]):
+                if re.match(r"^\s*error\[[^\]]+\]:", linhas[j]):
                     break
                 j += 1
             erros.append({"mensagem": linha.strip(), "locais": locais})
         i += 1
+    if not erros:
+        for linha in linhas:
+            if "could not compile" in linha:
+                erros.append({"mensagem": linha.strip(), "locais": []})
+                break
+    if not erros and build_finished is False:
+        erros.append({"mensagem": "falha de compilação", "locais": []})
     return erros
 
 

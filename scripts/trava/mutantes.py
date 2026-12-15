@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import comum
 
@@ -31,6 +31,8 @@ class ResultadoShard:
     missed: list
     nada_a_mutar: bool
     status: str
+    erros_auditoria: list = field(default_factory=list)
+    avisos_auditoria: list = field(default_factory=list)
 
 
 def localizar_linhas_itens_exclude_re(texto):
@@ -304,11 +306,6 @@ def executar_auditoria(repo):
     return erros, avisos
 
 
-def casar_mutante(entrada, linhas):
-    padrao = re.compile(entrada.regex)
-    return [linha for linha in linhas if padrao.search(linha)]
-
-
 def nome_mutante_cenario(cenario):
     if isinstance(cenario, str):
         if cenario in ("Baseline", "baseline"):
@@ -340,7 +337,30 @@ def status_resumo(summary):
     return ""
 
 
-def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None):
+def normalizar_auditoria(auditoria):
+    if not isinstance(auditoria, dict):
+        return [], []
+    erros = auditoria.get("erros") or []
+    avisos = auditoria.get("avisos") or []
+    if not isinstance(erros, list):
+        erros = []
+    if not isinstance(avisos, list):
+        avisos = []
+    return [str(erro) for erro in erros], [str(aviso) for aviso in avisos]
+
+
+def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None, auditoria=None):
+    erros_auditoria, avisos_auditoria = normalizar_auditoria(auditoria)
+    if erros_auditoria:
+        return ResultadoShard(
+            passou=False,
+            mensagem="; ".join(erros_auditoria),
+            missed=[],
+            nada_a_mutar=False,
+            status="falhou",
+            erros_auditoria=erros_auditoria,
+            avisos_auditoria=avisos_auditoria,
+        )
     if diretorio_saida is None:
         diretorio_saida = os.path.join(repo, "mutants.out")
     if codigo == 124:
@@ -350,6 +370,8 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None):
             missed=[],
             nada_a_mutar=False,
             status="falhou",
+            erros_auditoria=erros_auditoria,
+            avisos_auditoria=avisos_auditoria,
         )
     texto_log = log_texto or ""
     arquivo_outcomes = os.path.join(diretorio_saida, "outcomes.json")
@@ -369,6 +391,8 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None):
                 missed=[],
                 nada_a_mutar=False,
                 status="falhou",
+                erros_auditoria=erros_auditoria,
+                avisos_auditoria=avisos_auditoria,
             )
         if isinstance(dados, dict):
             outcomes = dados.get("outcomes", [])
@@ -430,6 +454,8 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None):
             missed=missed,
             nada_a_mutar=nada_a_mutar,
             status="falhou",
+            erros_auditoria=erros_auditoria,
+            avisos_auditoria=avisos_auditoria,
         )
     if missed:
         return ResultadoShard(
@@ -438,6 +464,8 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None):
             missed=missed,
             nada_a_mutar=False,
             status="falhou",
+            erros_auditoria=erros_auditoria,
+            avisos_auditoria=avisos_auditoria,
         )
     if nada_a_mutar:
         mensagem = "nada a mutar"
@@ -449,6 +477,8 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None):
         missed=[],
         nada_a_mutar=nada_a_mutar,
         status="ok",
+        erros_auditoria=erros_auditoria,
+        avisos_auditoria=avisos_auditoria,
     )
 
 
@@ -460,6 +490,8 @@ def linhas_resultado_shard(shard, resultado):
         linhas.append(resultado.mensagem)
         for nome in resultado.missed:
             linhas.append(f"missed: {nome}")
+    for aviso in resultado.avisos_auditoria:
+        linhas.append(f"aviso: {aviso}")
     return linhas
 
 
@@ -472,6 +504,8 @@ def gravar_resultado_shard(caminho, shard, resultado, codigo):
         "mensagem": resultado.mensagem,
         "missed": resultado.missed,
         "nada_a_mutar": resultado.nada_a_mutar,
+        "erros_auditoria": resultado.erros_auditoria,
+        "avisos_auditoria": resultado.avisos_auditoria,
     }
     os.makedirs(os.path.dirname(caminho) or ".", exist_ok=True)
     with open(caminho, "w", encoding="utf-8") as arquivo:
@@ -496,6 +530,8 @@ def consolidar(repo, base_ref, diretorio_artefatos, resultado_shards, labels, co
     linhas = ["## mutantes", f"resultado dos shards: {resultado_shards}"]
     todos_ok = resultado_shards == "success"
     missed_consolidados = []
+    erros_auditoria = []
+    avisos_auditoria = []
     for shard in (1, 2, 3, 4):
         entrada = por_shard.get(str(shard))
         if entrada is None:
@@ -510,8 +546,18 @@ def consolidar(repo, base_ref, diretorio_artefatos, resultado_shards, labels, co
         for nome in entrada.get("missed") or []:
             if nome not in missed_consolidados:
                 missed_consolidados.append(nome)
+        for erro in entrada.get("erros_auditoria") or []:
+            if isinstance(erro, str) and erro not in erros_auditoria:
+                erros_auditoria.append(erro)
+        for aviso in entrada.get("avisos_auditoria") or []:
+            if isinstance(aviso, str) and aviso not in avisos_auditoria:
+                avisos_auditoria.append(aviso)
     for nome in missed_consolidados:
         linhas.append(f"missed: {nome}")
+    for erro in erros_auditoria:
+        linhas.append(erro)
+    for aviso in avisos_auditoria:
+        linhas.append(f"aviso: {aviso}")
     try:
         base = comum.merge_base(repo, base_ref)
         producao = comum.arquivos_producao_alterados(repo, base)
@@ -532,7 +578,30 @@ def consolidar(repo, base_ref, diretorio_artefatos, resultado_shards, labels, co
     return todos_ok, linhas
 
 
-def preparar_cli(repo, base_ref, saida_diff):
+def gravar_auditoria(caminho, erros, avisos):
+    if not caminho:
+        return
+    os.makedirs(os.path.dirname(caminho) or ".", exist_ok=True)
+    with open(caminho, "w", encoding="utf-8") as arquivo:
+        json.dump(
+            {"erros": list(erros), "avisos": list(avisos)},
+            arquivo,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+
+def ler_auditoria(caminho):
+    if not caminho or not os.path.isfile(caminho):
+        return None
+    try:
+        with open(caminho, "r", encoding="utf-8") as arquivo:
+            return json.load(arquivo)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def preparar_cli(repo, base_ref, saida_diff, auditoria_json=""):
     erros, avisos = executar_auditoria(repo)
     linhas = ["## auditoria de mutantes"]
     for aviso in avisos:
@@ -547,16 +616,18 @@ def preparar_cli(repo, base_ref, saida_diff):
             except Exception as erro:
                 erros.append(f"erro ao preparar diff: {erro}")
                 linhas.append(f"erro ao preparar diff: {erro}")
+    gravar_auditoria(auditoria_json, erros, avisos)
     comum.escrever_resumo(linhas)
     return 1 if erros else 0
 
 
-def resultado_shard_cli(repo, shard, log_path, codigo, saida_json):
+def resultado_shard_cli(repo, shard, log_path, codigo, saida_json, auditoria_json=""):
     log_texto = ""
     if os.path.isfile(log_path):
         with open(log_path, "r", encoding="utf-8", errors="replace") as arquivo:
             log_texto = arquivo.read()
-    resultado = avaliar_resultado_shard(repo, codigo, log_texto)
+    auditoria = ler_auditoria(auditoria_json)
+    resultado = avaliar_resultado_shard(repo, codigo, log_texto, auditoria=auditoria)
     gravar_resultado_shard(saida_json, int(shard), resultado, codigo)
     linhas = linhas_resultado_shard(int(shard), resultado)
     if not resultado.passou and resultado.mensagem == "diff grande demais: quebre a tarefa":
@@ -581,10 +652,7 @@ def main(argv=None):
     p_preparar.add_argument("--repo", default=".")
     p_preparar.add_argument("--base", default=os.environ.get("BASE_SHA", ""))
     p_preparar.add_argument("--saida", required=True)
-    p_diff = sub.add_parser("diff")
-    p_diff.add_argument("--repo", default=".")
-    p_diff.add_argument("--base", required=True)
-    p_diff.add_argument("--saida", required=True)
+    p_preparar.add_argument("--auditoria-json", default="")
     p_resultado = sub.add_parser("resultado-shard")
     p_resultado.add_argument("--repo", default=".")
     p_resultado.add_argument("--base", default="")
@@ -592,6 +660,7 @@ def main(argv=None):
     p_resultado.add_argument("--log", required=True)
     p_resultado.add_argument("--codigo", type=int, required=True)
     p_resultado.add_argument("--saida-json", required=True)
+    p_resultado.add_argument("--auditoria-json", default="")
     p_consolidar = sub.add_parser("consolidar")
     p_consolidar.add_argument("--repo", default=".")
     p_consolidar.add_argument("--base", default="")
@@ -599,14 +668,7 @@ def main(argv=None):
     p_consolidar.add_argument("--resultado-shards", default="")
     args = parser.parse_args(argv)
     if args.comando == "preparar":
-        return preparar_cli(args.repo, args.base, args.saida)
-    if args.comando == "diff":
-        try:
-            gerar_diff(args.repo, args.base, args.saida)
-        except Exception as erro:
-            sys.stderr.write(f"erro: {erro}\n")
-            return 1
-        return 0
+        return preparar_cli(args.repo, args.base, args.saida, args.auditoria_json)
     if args.comando == "resultado-shard":
         return resultado_shard_cli(
             args.repo,
@@ -614,6 +676,7 @@ def main(argv=None):
             args.log,
             args.codigo,
             args.saida_json,
+            args.auditoria_json,
         )
     if args.comando == "consolidar":
         labels = comum.ler_labels(os.environ.get("PR_LABELS", ""))

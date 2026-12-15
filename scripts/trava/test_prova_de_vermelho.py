@@ -275,6 +275,177 @@ class TestProvaDeVermelho(unittest.TestCase):
             self.assertEqual(por_nome_veredito["ausente"][1], False)
             self.assertIn("passou na base: ausente", por_nome_veredito["ausente"][0])
 
+    def test_transcricao_cargo_json_falha_por_assertion_e_panic(self):
+        build_ok = {"reason": "build-finished", "success": True}
+        falha_assertion = "\n".join(
+            [
+                json.dumps(build_ok),
+                "running 1 test",
+                "test foo ... FAILED",
+                "",
+                "failures:",
+                "",
+                "---- foo stdout ----",
+                "thread 'foo' panicked at crates/carimbar/tests/foo.rs:10:5:",
+                "assertion `left == right` failed",
+                "  left: 1",
+                " right: 2",
+                "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+                "",
+                "failures:",
+                "    foo",
+                "",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+                "",
+                "error: test failed, to rerun pass `-p carimbar --test foo`",
+            ]
+        )
+        self.assertEqual(pv.parse_erros_compilacao(falha_assertion), [])
+        self.assertEqual(pv.interpretar_saida_teste(101, falha_assertion, "foo"), {"tipo": "red"})
+
+        falha_panic = "\n".join(
+            [
+                json.dumps(build_ok),
+                "running 1 test",
+                "test bar ... FAILED",
+                "",
+                "failures:",
+                "",
+                "---- bar stdout ----",
+                "thread 'bar' panicked at crates/carimbar/tests/foo.rs:20:9:",
+                "panic explicito",
+                "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+                "",
+                "failures:",
+                "    bar",
+                "",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+                "",
+                "error: test failed, to rerun pass `-p carimbar --test foo`",
+            ]
+        )
+        self.assertEqual(pv.parse_erros_compilacao(falha_panic), [])
+        self.assertEqual(pv.interpretar_saida_teste(101, falha_panic, "bar"), {"tipo": "red"})
+        self.assertEqual(
+            pv.parse_erros_compilacao("error: test failed, to rerun pass `-p carimbar --test foo`\n"),
+            [],
+        )
+
+    def test_transcricao_cargo_json_erro_compilacao_real(self):
+        mensagem = {
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "message": "mismatched types",
+                "spans": [
+                    {
+                        "file_name": "crates/carimbar/tests/foo.rs",
+                        "line_start": 12,
+                        "is_primary": True,
+                    }
+                ],
+            },
+        }
+        build_falhou = {"reason": "build-finished", "success": False}
+        saida = "\n".join(
+            [
+                json.dumps({"reason": "compiler-artifact", "success": True}),
+                json.dumps(mensagem),
+                json.dumps(build_falhou),
+                "error: could not compile `carimbar` (test \"foo\") due to 1 previous error",
+            ]
+        )
+        esperado = {
+            "tipo": "compile",
+            "erros": [
+                {
+                    "mensagem": "mismatched types",
+                    "locais": [("crates/carimbar/tests/foo.rs", 12)],
+                }
+            ],
+        }
+        self.assertEqual(pv.interpretar_saida_teste(101, saida, "foo"), esperado)
+        self.assertEqual(pv.parse_erros_compilacao(saida), esperado["erros"])
+
+        fallback = "error[E0425]: cannot find value `x` in this scope\n --> crates/carimbar/tests/foo.rs:3:5\n"
+        self.assertEqual(
+            pv.parse_erros_compilacao(fallback),
+            [
+                {
+                    "mensagem": "error[E0425]: cannot find value `x` in this scope",
+                    "locais": [("crates/carimbar/tests/foo.rs", 3)],
+                }
+            ],
+        )
+
+    def test_transcricao_cargo_json_ignorado_e_ausente(self):
+        build_ok = {"reason": "build-finished", "success": True}
+        ignorado = "\n".join(
+            [
+                json.dumps(build_ok),
+                "running 1 test",
+                "test foo ... ignored",
+                "",
+                "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            ]
+        )
+        self.assertEqual(pv.interpretar_saida_teste(0, ignorado, "foo"), {"tipo": "ignored"})
+        ausente = "\n".join(
+            [
+                json.dumps(build_ok),
+                "running 0 tests",
+                "",
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            ]
+        )
+        self.assertEqual(pv.interpretar_saida_teste(0, ausente, "foo"), {"tipo": "absent"})
+
+    def test_rodar_prova_na_base_falha_assertion_e_panic_fecha_red(self):
+        with tempfile.TemporaryDirectory() as worktree:
+            arquivo = "crates/carimbar/tests/t.rs"
+            texto = (
+                "#[test]\n"
+                "fn falha_assert() { assert_eq!(1, 2); }\n"
+                "#[test]\n"
+                "fn falha_panic() { panic!(\"falhou\"); }\n"
+            )
+            escrever(worktree, arquivo, texto)
+            funcoes = comum.analisar_arquivo_rust(texto, arquivo)
+            por_nome = {f.nome_completo: f for f in funcoes}
+            selecionados = [
+                teste_selecionado(worktree, arquivo, por_nome["falha_assert"]),
+                teste_selecionado(worktree, arquivo, por_nome["falha_panic"]),
+            ]
+
+            def executar(wt, pacote, alvo, nome, todas_features):
+                build_ok = json.dumps({"reason": "build-finished", "success": True})
+                if nome == "falha_assert":
+                    saida = "\n".join(
+                        [
+                            build_ok,
+                            f"running 1 test\ntest {nome} ... FAILED",
+                            "thread 'falha_assert' panicked at crates/carimbar/tests/t.rs:2:27:\nassertion `left == right` failed",
+                            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+                            "error: test failed, to rerun pass `-p carimbar --test t`",
+                        ]
+                    )
+                    return pv.ResultadoCargo(101, saida)
+                saida = "\n".join(
+                    [
+                        build_ok,
+                        f"running 1 test\ntest {nome} ... FAILED",
+                        "thread 'falha_panic' panicked at crates/carimbar/tests/t.rs:4:27:\nfalhou",
+                        "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+                        "error: test failed, to rerun pass `-p carimbar --test t`",
+                    ]
+                )
+                return pv.ResultadoCargo(101, saida)
+
+            vereditos = pv.rodar_prova_na_base(worktree, selecionados, executor=executar)
+            por_nome_veredito = {t.nome_completo: (v, ok) for t, v, ok in vereditos}
+            self.assertEqual(por_nome_veredito["falha_assert"], ("vermelho: falha_assert", True))
+            self.assertEqual(por_nome_veredito["falha_panic"], ("vermelho: falha_panic", True))
+
     def test_nao_executavel_quando_cfg_exclui_em_todas_as_passadas(self):
         with tempfile.TemporaryDirectory() as worktree:
             arquivo = "crates/carimbar/tests/t.rs"

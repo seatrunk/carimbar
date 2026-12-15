@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import comum
 import mutantes
@@ -246,6 +247,97 @@ class TestMutantes(unittest.TestCase):
             self.assertIn("sem-vermelho: motivo", "\n".join(linhas2))
             ok3, _ = mutantes.consolidar(repo, sha, artefatos, "success", [], "")
             self.assertTrue(ok3)
+
+    def test_auditoria_propaga_erros_e_avisos_ate_resumo_consolidado(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                ".cargo/mutants.toml": (
+                    "exclude_re = [\n"
+                    "  # motivo: amplo\n"
+                    "  \"replace\",\n"
+                    "  # motivo: sem match\n"
+                    "  \"^nao_casa$\",\n"
+                    "]\n"
+                ),
+                "crates/x/Cargo.toml": "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+                "crates/x/src/lib.rs": (
+                    "fn ok() {}\n"
+                    "#[mutants::skip]\n"
+                    "fn pulado() {}\n"
+                ),
+                "scripts/trava/a.py": "x = 1\n",
+            }
+            sha = criar_repo(repo, base)
+            diff = os.path.join(repo, "trava.diff")
+            auditoria = os.path.join(repo, "auditoria.json")
+            log = os.path.join(repo, "shard.log")
+            linhas_mutantes = [
+                "crates/x/src/lib.rs:1: replace ok with ???",
+                "crates/x/src/lib.rs:2: replace foo with bar",
+            ]
+            with patch.object(mutantes, "listar_mutantes", return_value=linhas_mutantes):
+                codigo_prep = mutantes.preparar_cli(repo, "", diff, auditoria)
+            self.assertEqual(codigo_prep, 1)
+            with open(auditoria, "r", encoding="utf-8") as arquivo:
+                dados_auditoria = json.load(arquivo)
+            self.assertIn("exclusão ampla demais: replace", dados_auditoria["erros"])
+            self.assertIn(
+                "supressão proibida: crates/x/src/lib.rs:2",
+                dados_auditoria["erros"],
+            )
+            self.assertIn(
+                "exclusão sem mutante correspondente: ^nao_casa$",
+                dados_auditoria["avisos"],
+            )
+
+            artefatos = os.path.join(repo, "artefatos")
+            os.makedirs(artefatos)
+            for shard in (1, 2):
+                saida_json = os.path.join(artefatos, f"mutantes-shard-{shard}.json")
+                codigo_shard = mutantes.resultado_shard_cli(
+                    repo,
+                    str(shard),
+                    log,
+                    codigo_prep,
+                    saida_json,
+                    auditoria,
+                )
+                self.assertEqual(codigo_shard, 1)
+                with open(saida_json, "r", encoding="utf-8") as arquivo:
+                    dados_shard = json.load(arquivo)
+                self.assertFalse(dados_shard["passou"])
+                self.assertIn("exclusão ampla demais: replace", dados_shard["mensagem"])
+                self.assertIn(
+                    "supressão proibida: crates/x/src/lib.rs:2",
+                    dados_shard["mensagem"],
+                )
+                self.assertNotIn("erro do cargo-mutants", dados_shard["mensagem"])
+                self.assertEqual(
+                    dados_shard["avisos_auditoria"],
+                    ["exclusão sem mutante correspondente: ^nao_casa$"],
+                )
+            for shard in (3, 4):
+                escrever(
+                    repo,
+                    f"artefatos/mutantes-shard-{shard}.json",
+                    json.dumps(
+                        {
+                            "shard": shard,
+                            "status": "ok",
+                            "passou": True,
+                            "mensagem": "nada a mutar",
+                            "missed": [],
+                        }
+                    ),
+                )
+            ok, linhas = mutantes.consolidar(repo, sha, artefatos, "failure", [], "")
+            self.assertFalse(ok)
+            self.assertEqual(linhas.count("exclusão ampla demais: replace"), 1)
+            self.assertEqual(linhas.count("supressão proibida: crates/x/src/lib.rs:2"), 1)
+            self.assertEqual(
+                linhas.count("aviso: exclusão sem mutante correspondente: ^nao_casa$"),
+                1,
+            )
 
 
 if __name__ == "__main__":
