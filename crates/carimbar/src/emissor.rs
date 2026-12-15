@@ -643,13 +643,12 @@ impl<'a> Emissor<'a> {
         match operacao.estado {
             EstadoOperacao::Autorizada => return self.resultado_autorizada(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada(&operacao)),
-            EstadoOperacao::Enviada => {
+            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
                 return self.reconciliar_nfse(id);
             }
             EstadoOperacao::Preparada
             | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::NaoEncontrada
-            | EstadoOperacao::Desconhecida => {}
+            | EstadoOperacao::NaoEncontrada => {}
             EstadoOperacao::Cancelada | EstadoOperacao::Denegada => {
                 return Err(ErroEmissor::EstadoInvalido {
                     id,
@@ -2060,10 +2059,12 @@ impl<'a> Emissor<'a> {
         let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
         let mut dps = Dps::ler(&documento)?;
         let numero_anterior = dps.numero.get();
-        let serie = dps.serie.get();
-        let numero_novo =
-            self.journal
-                .reservar_numero_dps(&self.empresa, operacao.ambiente, serie)?;
+        let numero_novo = numero_anterior + 1;
+        if numero_novo > 999_999_999_999_999 {
+            return Err(ErroEmissor::Journal(
+                "numeração da DPS acima do limite".to_owned(),
+            ));
+        }
         dps.numero = NumeroDps::new(numero_novo)?;
         let novo_xml_preparado = dps.para_xml()?;
         let novo_id = dps.id()?;
