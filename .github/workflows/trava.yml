@@ -44,7 +44,9 @@ jobs:
       - name: Roda testes da trava
         run: python3 -m unittest discover -s scripts/trava -v
       - name: Instala dependências nativas
-        run: sudo apt-get update && sudo apt-get install -y xmlsec1 libssl-dev pkg-config
+        run: |
+          sudo apt-get update || echo "aviso: apt-get update falhou; seguindo com as listas existentes"
+          sudo apt-get install -y xmlsec1 libssl-dev pkg-config
       - name: Roda prova de vermelho
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -66,7 +68,9 @@ jobs:
           fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
       - name: Instala dependências nativas
-        run: sudo apt-get update && sudo apt-get install -y xmlsec1 libssl-dev pkg-config
+        run: |
+          sudo apt-get update || echo "aviso: apt-get update falhou; seguindo com as listas existentes"
+          sudo apt-get install -y xmlsec1 libssl-dev pkg-config
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
@@ -80,15 +84,14 @@ jobs:
           auditoria="$RUNNER_TEMP/trava-auditoria-$SHARD.json"
           log="$RUNNER_TEMP/mutantes-shard-$SHARD.log"
           json="$RUNNER_TEMP/mutantes-shard-$SHARD.json"
-          shard_idx=$((SHARD - 1))
           set +e
           python3 scripts/trava/mutantes.py preparar --repo . --base "$BASE_SHA" --saida "$diff_path" --auditoria-json "$auditoria" 2>&1 | tee "$log"
           codigo=${PIPESTATUS[0]}
           set -e
           if [[ "$codigo" -eq 0 ]]; then
             set +e
-            timeout "$TETO_MUTANTES" cargo mutants --in-diff "$diff_path" --all-features -p carimbar -p carimbar-cli --shard "$shard_idx/4" 2>&1 | tee -a "$log"
-            codigo=${PIPESTATUS[0]}
+            python3 scripts/trava/mutantes.py rodar-shard --repo . --diff "$diff_path" --shard "$SHARD" --teto "$TETO_MUTANTES" --log "$log"
+            codigo=$?
             set -e
           fi
           python3 scripts/trava/mutantes.py resultado-shard --repo . --base "$BASE_SHA" --shard "$SHARD" --log "$log" --codigo "$codigo" --saida-json "$json" --auditoria-json "$auditoria"
@@ -101,6 +104,7 @@ jobs:
             ${{ runner.temp }}/mutantes-shard-${{ matrix.shard }}.json
             ${{ runner.temp }}/mutantes-shard-${{ matrix.shard }}.log
           if-no-files-found: ignore
+          overwrite: true
 
   mutantes:
     if: always() && github.event_name == 'pull_request'
@@ -138,7 +142,9 @@ jobs:
           fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
       - name: Instala dependências nativas
-        run: sudo apt-get update && sudo apt-get install -y xmlsec1 libssl-dev pkg-config
+        run: |
+          sudo apt-get update || echo "aviso: apt-get update falhou; seguindo com as listas existentes"
+          sudo apt-get install -y xmlsec1 libssl-dev pkg-config
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}

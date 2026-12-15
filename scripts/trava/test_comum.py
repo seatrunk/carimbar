@@ -173,6 +173,48 @@ proptest! {
             self.assertIn(".github/workflows/outro.yml", texto)
             self.assertIn("scripts/trava/novo.py", texto)
 
+    def test_valvulas_nao_marca_entrada_inalterada_nem_motivo_vazio(self):
+        base = (
+            "exclude_re = [\n"
+            "  # motivo: alfa\n"
+            "  \"^a$\",\n"
+            "]\n"
+        )
+        solto = (
+            "exclude_re = [\n"
+            "  # motivo: solto\n"
+            "  # motivo: alfa\n"
+            "  \"^a$\",\n"
+            "]\n"
+        )
+        self.assertEqual(
+            comum.ler_entradas_config_mutantes(solto),
+            [("alfa", "^a$")],
+        )
+        sem_motivo = "exclude_re = [\n  \"^a$\",\n]\n"
+        self.assertEqual(
+            comum.ler_entradas_config_mutantes(sem_motivo),
+            [("", "^a$")],
+        )
+        with tempfile.TemporaryDirectory() as repo:
+            head = {
+                ".cargo/mutants.toml": solto,
+            }
+            sha = criar_repo(repo, {".cargo/mutants.toml": base}, head)
+            itens = comum.coletar_valvulas(repo, sha, [], "")
+            self.assertFalse(any("^a$" in item for item in itens))
+
+            head_sem = {
+                ".cargo/mutants.toml": "exclude_re = [\n  \"^b$\",\n]\n",
+            }
+        with tempfile.TemporaryDirectory() as repo:
+            sha2 = criar_repo(repo, {".cargo/mutants.toml": base}, head_sem)
+            itens2 = comum.coletar_valvulas(repo, sha2, [], "")
+            texto = "\n".join(itens2)
+            self.assertIn("^b$", texto)
+            self.assertNotIn("(motivo: )", texto)
+            self.assertNotIn("(motivo:", texto)
+
 
 if __name__ == "__main__":
     unittest.main()
