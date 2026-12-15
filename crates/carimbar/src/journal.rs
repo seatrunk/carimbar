@@ -554,7 +554,7 @@ impl Journal {
         let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'enviada', xml_enviado = ?2, erro = NULL, atualizado_em = ?3
-             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','nao_encontrada')",
+             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','nao_encontrada','desconhecida')",
             params![id, xml_enviado, agora],
         )?;
         Ok(alteradas == 1)

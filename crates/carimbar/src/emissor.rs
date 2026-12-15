@@ -643,12 +643,13 @@ impl<'a> Emissor<'a> {
         match operacao.estado {
             EstadoOperacao::Autorizada => return self.resultado_autorizada(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada(&operacao)),
-            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
+            EstadoOperacao::Enviada => {
                 return self.reconciliar_nfse(id);
             }
             EstadoOperacao::Preparada
             | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::NaoEncontrada => {}
+            | EstadoOperacao::NaoEncontrada
+            | EstadoOperacao::Desconhecida => {}
             EstadoOperacao::Cancelada | EstadoOperacao::Denegada => {
                 return Err(ErroEmissor::EstadoInvalido {
                     id,
