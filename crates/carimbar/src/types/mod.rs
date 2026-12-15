@@ -20,6 +20,6 @@ pub use erro::ErroTipo;
 pub use rust_decimal::Decimal;
 
 #[allow(missing_docs)]
-pub fn menor(a: u32, b: u32) -> bool {
-    a < b
+pub fn soma_zero(a: u32, b: u32) -> u32 {
+    a + b
 }

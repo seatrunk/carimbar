@@ -1,7 +1,4 @@
-use carimbar::types::menor;
-
 #[test]
-fn menor_prova() {
-    assert!(menor(1, 2));
-    assert!(!menor(2, 1));
+fn soma_zero_prova() {
+    assert_eq!(carimbar::types::soma_zero(7, 0), 7);
 }
