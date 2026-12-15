@@ -1,7 +1,5 @@
-use carimbar::types::menor;
-
 #[test]
 fn menor_prova() {
-    assert!(menor(1, 2));
-    assert!(!menor(2, 1));
+    assert!(carimbar::types::menor(1, 2));
+    assert!(!carimbar::types::menor(2, 1));
 }
