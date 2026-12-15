@@ -207,12 +207,7 @@ impl std::fmt::Debug for Journal {
 impl Journal {
     /// Abre ou cria o journal no caminho informado.
     pub fn abrir(caminho: impl AsRef<Path>) -> Result<Self, ErroEmissor> {
-        let journal = Self::iniciar(Connection::open(caminho)?)?;
-        journal.conn.execute_batch(
-            "DELETE FROM saltos_dps;
-             UPDATE operacoes SET xml_enviado = NULL WHERE id_venda IS NOT NULL;",
-        )?;
-        Ok(journal)
+        Self::iniciar(Connection::open(caminho)?)
     }
 
     /// Abre um journal existente somente para leitura, sem criar ou migrar.
@@ -559,7 +554,7 @@ impl Journal {
         let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'enviada', xml_enviado = ?2, erro = NULL, atualizado_em = ?3
-             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio')",
+             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','nao_encontrada')",
             params![id, xml_enviado, agora],
         )?;
         Ok(alteradas == 1)
