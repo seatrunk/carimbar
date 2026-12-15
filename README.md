@@ -59,7 +59,7 @@ O carimbar existe para quem quer emitir direto, com:
 - Cofre multiempresa de certificados A1, com envelope encryption, rotação de chaves e auditoria encadeada.
 - Fachada `Emissor` com journal local, idempotência, reconciliação e bloqueio explícito de produção.
 - DANFSe e DANFE em PDF gerados a partir do XML autorizado.
-- Transporte HTTP/1.1 sobre mTLS com SOAP 1.2 e JSON, sem raízes de confiança embutidas.
+- Transporte HTTP/1.1 sobre mTLS com SOAP 1.2 e JSON; raízes de confiança embutidas (`webpki-roots` + raízes ICP-Brasil em DER), sobrescritíveis por `--raizes`/`CARIMBAR_RAIZES`.
 
 **Interfaces**
 - CLI `carimbar`.
@@ -131,37 +131,83 @@ Os crates `carimbar-types`, `carimbar-cert`, `carimbar-endpoints` e
 
 ### Python
 
+Início rápido até uma NFS-e autorizada em homologação (produção restrita), com
+dados sintéticos. No caminho padrão, `carimbar.inicializar` cria o cofre e o
+journal e guarda a KEK no chaveiro do sistema; não é obrigatório informar KEK
+nem diretório de raízes (as raízes padrão são embutidas e podem ser
+sobrescritas por `raizes=` ou `CARIMBAR_RAIZES`).
+
+```bash
+pip install carimbar
+```
+
 ```python
+import carimbar
 from carimbar import Cofre, Emissor
 
-# Use uma KEK real, com 64 caracteres hexadecimais.
-kek = "07" * 32
+caminho_cofre = "carimbar-cofre.db"
+caminho_journal = "carimbar-journal.db"
 
-cofre = Cofre("carimbar-cofre.db", kek)
+# Inicializa cofre e journal (idempotente). Sem CARIMBAR_KEK, usa o chaveiro.
+carimbar.inicializar(caminho_cofre, caminho_journal)
+
 with open("a1.p12", "rb") as arquivo:
-    cofre.importar(
-        "00000001000136",  # CNPJ
-        "a1",              # id do certificado
-        arquivo.read(),
-        "senha-do-pfx",
-    )
+    pfx = arquivo.read()
 
-emissor = Emissor(
-    "carimbar-cofre.db",
-    "carimbar-journal.db",
-    "00000001000136",
-    kek,
-    raizes="raizes-der",
+cofre = Cofre(caminho_cofre)
+cofre.importar(
+    "00000001000136",  # CNPJ sintético
+    "a1",              # id do certificado
+    pfx,
+    "senha-do-pfx-sintetico",
 )
 
-with open("dps.xml", encoding="utf-8") as arquivo:
-    dps_xml = arquivo.read()
+# Perfil fiscal de ME/EPP optante do Simples Nacional.
+cofre.configurar_empresa(
+    "00000001000136",
+    {
+        "razao_social": "Empresa Sintetica",
+        "municipio": "3550308",
+        "op_simp_nac": 3,
+        "reg_ap_trib_sn": 1,
+        "reg_esp_trib": 0,
+        "p_tot_trib_sn": "5.00",
+        "serie_padrao": 1,
+        "servico_padrao": {
+            "codigo": "010101",
+            "descricao": "Consultoria",
+        },
+    },
+)
 
-resultado = emissor.emitir(dps_xml)
+emissor = Emissor(caminho_cofre, caminho_journal, "00000001000136")
+
+relatorio = emissor.diagnosticar()
+assert relatorio["ok"], relatorio
+
+pedido = {
+    "id_venda": "venda-0001",
+    "valor": "10.00",
+    "servico": {"codigo": "010101", "descricao": "Consultoria"},
+    "tomador": {
+        "documento": "52998224725",
+        "nome": "Tomador Sintetico",
+        "email": "tomador@exemplo.com.br",
+    },
+}
+
+resultado = emissor.emitir_pedido(pedido)
+print(resultado["estado"], resultado["chave"])
 
 with open("danfse.pdf", "wb") as arquivo:
     arquivo.write(emissor.gerar_danfse(resultado["operacao"]))
 ```
+
+O pedido também pode ser preparado antes com `emissor.preparar_pedido(pedido)`
+e confirmado depois com `emissor.confirmar_emissao(operacao)`. Para enviar uma
+DPS em XML cru, use `emissor.emitir(dps_xml)`. Em produção, a promoção e a
+confirmação explícita continuam bloqueadas pelo kill switch e pelo aviso acima;
+não use esta versão para produção real.
 
 - Operações bloqueantes liberam o GIL.
 - As exceções distinguem validação, rejeição fiscal, transporte, produção, conflito e cofre.
@@ -169,21 +215,74 @@ with open("danfse.pdf", "wb") as arquivo:
 
 ### CLI
 
-```bash
-export CARIMBAR_KEK=...        # 64 caracteres hexadecimais
-export CARIMBAR_SENHA_PFX=...  # senha do A1 (nunca em argumento)
-export CARIMBAR_RAIZES=...     # diretório com raízes de confiança em DER
+Início rápido até uma NFS-e autorizada em homologação (produção restrita), com
+o CNPJ sintético `00000001000136`. No caminho padrão, `carimbar init` gera a
+KEK e a guarda no chaveiro do sistema, e as raízes de confiança já vêm
+embutidas (`webpki-roots` + ICP-Brasil); `CARIMBAR_KEK` e `CARIMBAR_RAIZES`
+(neste caso, ou `--raizes`) são apenas sobrescritas opcionais.
 
-# Importa o certificado A1 para o cofre
+```bash
+# 1. Instale a CLI (ou baixe o binário da release)
+cargo install carimbar-cli
+
+# 2. Inicialize o cofre e o journal no diretório padrão da plataforma
+carimbar init
+
+# 3. Importe o certificado A1 sintético (a senha vem do ambiente)
+export CARIMBAR_SENHA_PFX='senha-do-pfx-sintetico'
 carimbar --empresa 00000001000136 \
   empresa importar --id a1 --pfx a1.p12
 
-# Emite a NFS-e e gera o PDF
+# 4. Configure o perfil fiscal de ME/EPP optante do Simples Nacional.
+#    Para MEI: --op-simp-nac 2 e omita --reg-ap-trib-sn e --p-tot-trib-sn.
 carimbar --empresa 00000001000136 \
-  emitir --dps dps.xml --xml-saida nfse.xml --pdf-saida danfse.pdf
+  empresa configurar \
+  --razao-social "Empresa Sintetica" \
+  --municipio 3550308 \
+  --op-simp-nac 3 \
+  --reg-ap-trib-sn 1 \
+  --p-tot-trib-sn 5.00 \
+  --serie 1 \
+  --servico-codigo 010101 \
+  --servico-descricao "Consultoria"
+
+# 5. Diagnostique cofre, perfil, certificado, convênio, Sefin e ADN
+carimbar --empresa 00000001000136 diagnostico
+
+# 6. Grave um pedido JSON válido (valores decimais são texto)
+cat > pedido.json <<'JSON'
+{
+  "id_venda": "venda-0001",
+  "valor": "10.00",
+  "servico": {
+    "codigo": "010101",
+    "descricao": "Consultoria"
+  },
+  "tomador": {
+    "documento": "52998224725",
+    "nome": "Tomador Sintetico",
+    "email": "tomador@exemplo.com.br"
+  }
+}
+JSON
+
+# 7. Emita a NFS-e. XML autorizado e DANFSe são opcionais.
+carimbar --empresa 00000001000136 \
+  emitir --pedido pedido.json \
+  --xml-saida nfse.xml --pdf-saida danfse.pdf
 ```
 
-Com a feature `nfe-sha1`, a CLI também aceita `emitir-nfe`, `consultar-nfe` e `danfe-nfe`. A saída humana é o padrão; use `--json` para JSON.
+`--pedido -` lê o JSON da entrada padrão. O pedido aceita os campos `id_venda`,
+`valor`, `servico`, `tomador`, `intermediario`, `competencia`,
+`local_prestacao`, `serie` e `percentual_tributos_sn`, sem campos
+desconhecidos; `float` não é aceito em campo fiscal. Para enviar uma DPS em XML
+cru, troque `--pedido pedido.json` por `--dps dps.xml`. O ambiente inicial é
+homologação (produção restrita); produção real continua bloqueada pelo aviso
+acima.
+
+Com a feature `nfe-sha1`, a CLI também aceita `emitir-nfe`, `consultar-nfe`,
+`danfe-nfe`, `cancelar-nfe`, `cce-nfe`, `inutilizar-nfe` e `reconciliar-nfe`.
+A saída humana é o padrão; use `--json` para JSON.
 
 **Códigos de saída**
 
@@ -221,7 +320,7 @@ O servidor expõe ferramentas `preparar_*` e `confirmar_*` em **duas fases**:
 1. `preparar_*` valida e persiste a operação **sem enviar**, e devolve um token de uso único com validade de 300 segundos (ajustável em `CARIMBAR_MCP_TTL_SEGUNDOS`).
 2. `confirmar_*` consome o token e envia a operação.
 
-Importação de certificado, promoção de produção e segredos ficam exclusivamente na CLI, fora do alcance do agente.
+Importação de certificado, promoção de produção e segredos ficam exclusivamente na CLI, fora do alcance do agente. O perfil fiscal é somente leitura no MCP (`perfil_empresa`); a configuração fica na CLI (`carimbar empresa configurar`) e no Python (`Cofre.configurar_empresa`).
 
 ## Segurança e produção
 
@@ -256,6 +355,8 @@ O acompanhamento central está na [issue #4](https://github.com/seatrunk/carimba
 
 - [Plano de implementação do MVP](docs/plano-mvp.md)
 - [Contratos fiscais, arquitetura e limites](docs/contratos-fiscais.md)
+- [Quem pode usar hoje](docs/quem-pode-usar.md)
+- [Rejeições e códigos de status](docs/rejeicoes.md)
 - [Release e publicação](docs/release.md)
 - [Homologação manual protegida](docs/homologacao.md)
 
