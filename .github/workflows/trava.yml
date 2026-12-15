@@ -1,0 +1,197 @@
+name: Trava
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+  workflow_dispatch:
+    inputs:
+      files:
+        description: Arquivos ou globs para mutação dirigida
+        required: false
+        default: ""
+      regex:
+        description: Regex de nomes de mutantes
+        required: false
+        default: ""
+      teto:
+        description: Teto de tempo por shard
+        required: false
+        default: "60m"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trava-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  TETO_MUTANTES: "30m"
+  CARGO_MUTANTS_VERSION: "27.1.0"
+  CARIMBAR_PRODUCAO: "0"
+
+jobs:
+  prova-de-vermelho:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - name: Roda testes da trava
+        run: python3 -m unittest discover -s scripts/trava -v
+      - name: Instala dependências nativas
+        run: sudo apt-get update && sudo apt-get install -y xmlsec1 libssl-dev pkg-config
+      - name: Roda prova de vermelho
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 scripts/trava/prova_de_vermelho.py --repo . --base "$BASE_SHA"
+
+  mutantes-shard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - name: Instala dependências nativas
+        run: sudo apt-get update && sudo apt-get install -y xmlsec1 libssl-dev pkg-config
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
+      - name: Auditoria e shard de mutantes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -uo pipefail
+          diff_path="$RUNNER_TEMP/trava.diff"
+          log="$RUNNER_TEMP/mutantes-shard-$SHARD.log"
+          json="$RUNNER_TEMP/mutantes-shard-$SHARD.json"
+          set +e
+          python3 scripts/trava/mutantes.py preparar --repo . --base "$BASE_SHA" --saida "$diff_path" 2>&1 | tee "$log"
+          codigo=${PIPESTATUS[0]}
+          set -e
+          if [[ "$codigo" -eq 0 ]]; then
+            set +e
+            timeout "$TETO_MUTANTES" cargo mutants --in-diff "$diff_path" --all-features -p carimbar -p carimbar-cli --shard "$SHARD/4" 2>&1 | tee -a "$log"
+            codigo=${PIPESTATUS[0]}
+            set -e
+          fi
+          python3 scripts/trava/mutantes.py resultado-shard --repo . --base "$BASE_SHA" --shard "$SHARD" --log "$log" --codigo "$codigo" --saida-json "$json"
+      - name: Publica resultado do shard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutantes-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/mutantes-shard-${{ matrix.shard }}.json
+            ${{ runner.temp }}/mutantes-shard-${{ matrix.shard }}.log
+          if-no-files-found: ignore
+
+  mutantes:
+    if: always() && github.event_name == 'pull_request'
+    needs: [mutantes-shard]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: mutantes-shard-*
+          path: ${{ runner.temp }}/mutantes-artefatos
+          merge-multiple: true
+      - name: Consolida resultado dos mutantes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          RESULTADO_SHARDS: ${{ needs.mutantes-shard.result }}
+        run: python3 scripts/trava/mutantes.py consolidar --repo . --base "$BASE_SHA" --artefatos "$RUNNER_TEMP/mutantes-artefatos" --resultado-shards "$RESULTADO_SHARDS"
+
+  mutantes-dirigido-shard:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - name: Instala dependências nativas
+        run: sudo apt-get update && sudo apt-get install -y xmlsec1 libssl-dev pkg-config
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
+      - name: Executa mutação dirigida no shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          INPUT_FILES: ${{ inputs.files }}
+          INPUT_REGEX: ${{ inputs.regex }}
+          TETO_DIRIGIDO: ${{ inputs.teto || '60m' }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/mutantes-dirigido-$SHARD.log"
+          args=(cargo mutants --all-features -p carimbar -p carimbar-cli)
+          if [[ -n "$INPUT_FILES" ]]; then
+            read -r -a arquivos <<< "$INPUT_FILES"
+            for arquivo in "${arquivos[@]}"; do
+              args+=(--file "$arquivo")
+            done
+          fi
+          if [[ -n "$INPUT_REGEX" ]]; then
+            args+=(--re "$INPUT_REGEX")
+          fi
+          args+=(--shard "$SHARD/4")
+          set +e
+          timeout "$TETO_DIRIGIDO" "${args[@]}" 2>&1 | tee "$log"
+          codigo=${PIPESTATUS[0]}
+          set -e
+          if [[ "$codigo" -eq 124 ]]; then
+            echo "diff grande demais: quebre a tarefa" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
+          fi
+          if [[ "$codigo" -ne 0 ]]; then
+            exit "$codigo"
+          fi
+      - name: Publica relatório do shard dirigido
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutantes-dirigido-shard-${{ matrix.shard }}
+          path: |
+            mutants.out/**
+            ${{ runner.temp }}/mutantes-dirigido-${{ matrix.shard }}.log
+          if-no-files-found: ignore
+
+  mutantes-dirigido-relatorio:
+    if: always() && github.event_name == 'workflow_dispatch'
+    needs: [mutantes-dirigido-shard]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutantes-dirigido-shard-*
+          path: relatorio-mutantes-dirigido
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mutantes-dirigido-relatorio
+          path: relatorio-mutantes-dirigido
+          if-no-files-found: ignore

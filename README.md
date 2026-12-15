@@ -364,6 +364,17 @@ O acompanhamento central está na [issue #4](https://github.com/seatrunk/carimba
 
 Contribuições são bem-vindas. Leia o [CONTRIBUTING.md](CONTRIBUTING.md) antes de abrir um PR e lembre-se: nunca inclua certificados, senhas ou XMLs reais em issues, PRs ou testes.
 
+### Travas de CI
+
+Todo PR roda dois checks obrigatórios no workflow `Trava`:
+
+- `prova-de-vermelho`: copia os testes alterados para a árvore base e exige que cada teste selecionado falhe lá por asserção, panic, timeout ou erro de compilação atribuível. Também exige ao menos um teste selecionado quando há mudança em código de produção.
+- `mutantes`: valida `.cargo/mutants.toml`, proíbe `mutants::skip` e a dependência `mutants`, e roda `cargo mutants` no diff para `carimbar` e `carimbar-cli`, reprovando qualquer mutante `missed`.
+
+Para isentar a `prova-de-vermelho` quando a mudança não tem como provar vermelho, como um PR que só altera dependência em `Cargo.toml` sem mudança de comportamento testável, use o rótulo `sem-vermelho` e inclua no corpo do PR uma linha `Sem vermelho: <motivo>`. O motivo é obrigatório e a isenção **não** dispensa o check `mutantes`. PRs que não alteram código de produção são isentos automaticamente e listam no resumo os testes `#[test]` removidos.
+
+Exclusões de mutantes equivalentes ficam em `.cargo/mutants.toml`, usando apenas a chave `exclude_re`; cada regex deve ter uma linha `# motivo: <texto>` imediatamente acima e casar com exatamente um mutante da lista completa. Qualquer outra chave no arquivo reprova o check.
+
 ## Licenças
 
 - A lib e o MCP usam a licença **Apache-2.0** (veja [LICENSE](LICENSE)).

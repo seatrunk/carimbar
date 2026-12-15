@@ -1,0 +1,244 @@
+import json
+import os
+import tempfile
+import unittest
+
+import comum
+import mutantes
+from util_teste import criar_repo, escrever
+
+
+class TestMutantes(unittest.TestCase):
+    def test_config_valida_lista_vazia(self):
+        validacao = mutantes.validar_config_mutantes("exclude_re = []\n", [])
+        self.assertEqual(validacao.erros, [])
+        self.assertEqual(validacao.entradas, [])
+
+    def test_config_reprova_chave_nao_permitida(self):
+        texto = 'exclude_globs = ["x"]\nexclude_re = []\n'
+        validacao = mutantes.validar_config_mutantes(texto, [])
+        self.assertTrue(any("chave não permitida" in e for e in validacao.erros))
+        texto2 = 'features = ["xsd"]\nexclude_re = []\n'
+        validacao2 = mutantes.validar_config_mutantes(texto2, [])
+        self.assertTrue(any("features" in e for e in validacao2.erros))
+
+    def test_config_reprova_entrada_sem_motivo_ou_motivo_vazio(self):
+        sem = 'exclude_re = [\n  "^foo$",\n]\n'
+        validacao = mutantes.validar_config_mutantes(sem, ["a.rs:1: x"])
+        self.assertTrue(any("entrada sem motivo" in e for e in validacao.erros))
+        vazio = 'exclude_re = [\n  # motivo:   \n  "^foo$",\n]\n'
+        validacao2 = mutantes.validar_config_mutantes(vazio, ["a.rs:1: x"])
+        self.assertTrue(any("entrada sem motivo" in e for e in validacao2.erros))
+
+    def test_config_conta_zero_um_e_mais_de_um_match(self):
+        linhas = [
+            "crates/a/src/lib.rs:1: replace foo with bar",
+            "crates/a/src/lib.rs:2: replace baz with qux",
+        ]
+        texto_zero = (
+            "exclude_re = [\n"
+            "  # motivo: inexistente\n"
+            "  \"^nao_casa$\",\n"
+            "]\n"
+        )
+        zero = mutantes.validar_config_mutantes(texto_zero, linhas)
+        self.assertEqual(zero.erros, [])
+        self.assertEqual(len(zero.avisos), 1)
+        texto_um = (
+            "exclude_re = [\n"
+            "  # motivo: unico\n"
+            "  \"^crates/a/src/lib.rs:1:\",\n"
+            "]\n"
+        )
+        um = mutantes.validar_config_mutantes(texto_um, linhas)
+        self.assertEqual(um.erros, [])
+        self.assertEqual(um.avisos, [])
+        texto_muitos = (
+            "exclude_re = [\n"
+            "  # motivo: amplo\n"
+            "  \"replace\",\n"
+            "]\n"
+        )
+        muitos = mutantes.validar_config_mutantes(texto_muitos, linhas)
+        self.assertEqual(muitos.erros, ["exclusão ampla demais: replace"])
+
+    def test_auditar_supressoes_skip_e_dependencia_mutants(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "Cargo.toml": "[workspace]\nmembers = [\"crates/x\"]\n",
+                "crates/x/Cargo.toml": (
+                    "[package]\nname = \"x\"\nversion = \"0.1.0\"\n"
+                    "[dev-dependencies]\nmutants = \"0.1\"\n"
+                ),
+                "crates/x/src/lib.rs": (
+                    "fn ok() {}\n"
+                    "#[mutants::skip]\n"
+                    "fn pulado() {}\n"
+                ),
+            }
+            criar_repo(repo, base)
+            ocorrencias, dependencias = mutantes.auditar_supressoes(repo)
+            self.assertEqual(ocorrencias, ["crates/x/src/lib.rs:2"])
+            self.assertEqual(dependencias, ["crates/x/Cargo.toml"])
+            self.assertTrue(mutantes.detectar_dependencia_mutants({"dependencies": {"x": "1"}}) is False)
+            self.assertTrue(
+                mutantes.detectar_dependencia_mutants(
+                    {"dev-dependencies": {"mutants": {"package": "mutants", "version": "1"}}}
+                )
+            )
+
+    def test_resultado_shard_missed_timeout_unviable_caught(self):
+        with tempfile.TemporaryDirectory() as repo:
+            saida = os.path.join(repo, "mutants.out")
+            os.makedirs(saida)
+            nome_missed = "crates/a/src/lib.rs:10:5: replace foo with bar"
+            outcomes = {
+                "outcomes": [
+                    {"scenario": "Baseline", "summary": "Success"},
+                    {"scenario": {"Mutant": {"name": "m_caught"}}, "summary": "CaughtMutant"},
+                    {"scenario": {"Mutant": {"name": "m_timeout"}}, "summary": "Timeout"},
+                    {"scenario": {"Mutant": {"name": "m_unviable"}}, "summary": "Unviable"},
+                    {"scenario": {"Mutant": {"name": nome_missed}}, "summary": "MissedMutant"},
+                ]
+            }
+            escrever(repo, "mutants.out/outcomes.json", json.dumps(outcomes))
+            escrever(repo, "mutants.out/missed.txt", nome_missed + "\n")
+            resultado = mutantes.avaliar_resultado_shard(repo, 2, "", saida)
+            self.assertFalse(resultado.passou)
+            self.assertEqual(resultado.missed, [nome_missed])
+            linhas = "\n".join(mutantes.linhas_resultado_shard(1, resultado))
+            self.assertIn(nome_missed, linhas)
+
+            outcomes_permitidos = {
+                "outcomes": [
+                    {"scenario": "Baseline", "summary": "Success"},
+                    {"scenario": {"Mutant": {"name": "m_caught"}}, "summary": "CaughtMutant"},
+                    {"scenario": {"Mutant": {"name": "m_timeout"}}, "summary": "Timeout"},
+                    {"scenario": {"Mutant": {"name": "m_unviable"}}, "summary": "Unviable"},
+                ]
+            }
+            escrever(repo, "mutants.out/outcomes.json", json.dumps(outcomes_permitidos))
+            escrever(repo, "mutants.out/missed.txt", "")
+            permitido = mutantes.avaliar_resultado_shard(repo, 3, "", saida)
+            self.assertTrue(permitido.passou)
+            self.assertEqual(permitido.missed, [])
+
+            escrever(repo, "mutants.out/outcomes.json", json.dumps({"outcomes": [{"scenario": "Baseline", "summary": "Success"}]}))
+            vazio = mutantes.avaliar_resultado_shard(repo, 0, "", saida)
+            self.assertTrue(vazio.passou)
+            self.assertTrue(vazio.nada_a_mutar)
+            self.assertEqual(vazio.mensagem, "nada a mutar")
+
+            sem_outcomes = os.path.join(repo, "outro")
+            os.makedirs(sem_outcomes)
+            erro = mutantes.avaliar_resultado_shard(repo, 1, "", sem_outcomes)
+            self.assertFalse(erro.passou)
+            self.assertIn("exit code 1", erro.mensagem)
+
+    def test_timeout_124_mensagem_log_e_resumo(self):
+        with tempfile.TemporaryDirectory() as repo:
+            resultado = mutantes.avaliar_resultado_shard(repo, 124, "", os.path.join(repo, "x"))
+            self.assertFalse(resultado.passou)
+            self.assertEqual(resultado.mensagem, "diff grande demais: quebre a tarefa")
+            linhas = "\n".join(mutantes.linhas_resultado_shard(2, resultado))
+            self.assertIn("diff grande demais: quebre a tarefa", linhas)
+
+            log = os.path.join(repo, "shard.log")
+            escrever(repo, "shard.log", "")
+            json_saida = os.path.join(repo, "shard.json")
+            resumo = os.path.join(repo, "summary.md")
+            antigo = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = resumo
+            try:
+                codigo = mutantes.resultado_shard_cli(repo, "2", log, 124, json_saida)
+            finally:
+                if antigo is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = antigo
+            self.assertEqual(codigo, 1)
+            with open(resumo, "r", encoding="utf-8") as arquivo:
+                texto_resumo = arquivo.read()
+            self.assertIn("diff grande demais: quebre a tarefa", texto_resumo)
+            with open(log, "r", encoding="utf-8") as arquivo:
+                texto_log = arquivo.read()
+            self.assertIn("diff grande demais: quebre a tarefa", texto_log)
+            with open(json_saida, "r", encoding="utf-8") as arquivo:
+                dados = json.load(arquivo)
+            self.assertFalse(dados["passou"])
+            self.assertEqual(dados["mensagem"], "diff grande demais: quebre a tarefa")
+
+    def test_consolidar_verifica_sucesso_lista_missed_e_valvulas(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                ".github/workflows/x.yml": "name: X\n",
+                "scripts/trava/a.py": "x = 1\n",
+            }
+            head = {
+                ".github/workflows/x.yml": "name: X\non: {}\n",
+                "scripts/trava/a.py": "x = 2\n",
+            }
+            sha = criar_repo(repo, base, head)
+            artefatos = os.path.join(repo, "artefatos")
+            os.makedirs(artefatos)
+            for shard in (1, 2, 3, 4):
+                dados = {
+                    "shard": shard,
+                    "status": "ok",
+                    "passou": True,
+                    "mensagem": "nada a mutar",
+                    "missed": [],
+                }
+                if shard == 1:
+                    dados = {
+                        "shard": 1,
+                        "status": "falhou",
+                        "passou": False,
+                        "mensagem": "mutantes missed",
+                        "missed": ["crates/a/src/lib.rs:3: replace x with y"],
+                    }
+                with open(os.path.join(artefatos, f"mutantes-shard-{shard}.json"), "w", encoding="utf-8") as arquivo:
+                    json.dump(dados, arquivo)
+            ok, linhas = mutantes.consolidar(
+                repo,
+                sha,
+                artefatos,
+                "success",
+                [],
+                "",
+            )
+            self.assertFalse(ok)
+            texto = "\n".join(linhas)
+            self.assertIn("crates/a/src/lib.rs:3: replace x with y", texto)
+            self.assertIn("VÁLVULAS USADAS", texto)
+            self.assertIn(".github/workflows/x.yml", texto)
+            self.assertIn("scripts/trava/a.py", texto)
+
+            for shard in (1, 2, 3, 4):
+                with open(os.path.join(artefatos, f"mutantes-shard-{shard}.json"), "w", encoding="utf-8") as arquivo:
+                    json.dump(
+                        {
+                            "shard": shard,
+                            "status": "ok",
+                            "passou": True,
+                            "mensagem": "nada a mutar",
+                            "missed": [],
+                        },
+                        arquivo,
+                    )
+            ok2, linhas2 = mutantes.consolidar(
+                repo,
+                sha,
+                artefatos,
+                "failure",
+                ["sem-vermelho"],
+                "Sem vermelho: motivo",
+            )
+            self.assertFalse(ok2)
+            self.assertIn("sem-vermelho: motivo", "\n".join(linhas2))
+            ok3, _ = mutantes.consolidar(repo, sha, artefatos, "success", [], "")
+            self.assertTrue(ok3)
+
+
+if __name__ == "__main__":
+    unittest.main()
