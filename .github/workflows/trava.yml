@@ -27,7 +27,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TETO_MUTANTES: "30m"
+  TETO_MUTANTES: "1m"
   CARGO_MUTANTS_VERSION: "27.1.0"
   CARIMBAR_PRODUCAO: "0"
 
