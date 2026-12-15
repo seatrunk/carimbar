@@ -24,15 +24,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "nfe-sha1")]
+use carimbar::ResultadoNfe;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::endpoints::Uf;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::nfe::{
     ClienteNfe, Contingencia, Destinatario, Emitente, Endereco, ErroNfe,
     EventoCancelamento as EventoCancelamentoNfe, IbsCbsItem, Item, NotaFiscal, Pagamento,
-    ResultadoAutorizacao, ResultadoNfe, TotalIbsCbs,
+    ResultadoAutorizacao, TotalIbsCbs,
 };
 
 const CNPJ: &str = "00000001000136";
@@ -1051,7 +1053,7 @@ impl<'a> Cenario<'a> {
             );
         }
         self.sincronizar();
-        if let Some(trace) = self.trace.as_mut() {
+        if self.trace.is_some() {
             let estados = self
                 .ultimos
                 .iter()
@@ -1059,7 +1061,7 @@ impl<'a> Cenario<'a> {
                 .collect();
             let saltos = self.ler_saltos();
             let requisicoes = novos.iter().map(resumir_requisicao).collect();
-            trace.push(PassoTrace {
+            self.trace.as_mut().expect("trace").push(PassoTrace {
                 resultado: resultado.clone(),
                 requisicoes,
                 estados,
