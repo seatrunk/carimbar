@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -175,6 +176,7 @@ def listar_mutantes(repo):
             "cargo",
             "mutants",
             "--list",
+            "--json",
             "--all-features",
             "-p",
             "carimbar",
@@ -190,7 +192,20 @@ def listar_mutantes(repo):
     if resultado.returncode != 0:
         detalhe = (resultado.stderr or resultado.stdout or "").strip()
         raise RuntimeError(detalhe or f"cargo mutants --list saiu {resultado.returncode}")
-    return [linha for linha in resultado.stdout.splitlines() if linha.strip()]
+    saida = resultado.stdout.strip()
+    if not saida:
+        return []
+    try:
+        dados = json.loads(saida)
+    except json.JSONDecodeError:
+        return [linha for linha in resultado.stdout.splitlines() if linha.strip()]
+    if not isinstance(dados, list):
+        return []
+    nomes = []
+    for item in dados:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            nomes.append(item["name"])
+    return nomes
 
 
 def detectar_dependencia_mutants(objeto):
@@ -578,6 +593,52 @@ def consolidar(repo, base_ref, diretorio_artefatos, resultado_shards, labels, co
     return todos_ok, linhas
 
 
+def _rodar_com_log(comando, repo, log_path, runner=None):
+    if runner is not None:
+        return runner(comando, repo, log_path)
+    with open(log_path, "a", encoding="utf-8") as arquivo_log:
+        processo = subprocess.Popen(
+            comando,
+            cwd=repo,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for linha in processo.stdout or []:
+            arquivo_log.write(linha)
+            sys.stdout.write(linha)
+        sys.stdout.flush()
+        return processo.wait()
+
+
+def executar_shard(repo, diff_path, shard, teto, log_path, runner=None):
+    shard_idx = int(shard) - 1
+    comando = [
+        "timeout",
+        str(teto),
+        "cargo",
+        "mutants",
+        "--in-diff",
+        diff_path,
+        "--all-features",
+        "-p",
+        "carimbar",
+        "-p",
+        "carimbar-cli",
+        "--shard",
+        f"{shard_idx}/4",
+    ]
+    codigo = _rodar_com_log(comando, repo, log_path, runner=runner)
+    if codigo == 4:
+        mensagem = "repetição: cargo-mutants saiu 4 (baseline falhou); repetindo uma vez"
+        with open(log_path, "a", encoding="utf-8") as arquivo_log:
+            arquivo_log.write(mensagem + "\n")
+        comum.escrever_resumo([mensagem])
+        shutil.rmtree(os.path.join(repo, "mutants.out"), ignore_errors=True)
+        codigo = _rodar_com_log(comando, repo, log_path, runner=runner)
+    return codigo
+
+
 def gravar_auditoria(caminho, erros, avisos):
     if not caminho:
         return
@@ -653,6 +714,12 @@ def main(argv=None):
     p_preparar.add_argument("--base", default=os.environ.get("BASE_SHA", ""))
     p_preparar.add_argument("--saida", required=True)
     p_preparar.add_argument("--auditoria-json", default="")
+    p_rodar = sub.add_parser("rodar-shard")
+    p_rodar.add_argument("--repo", default=".")
+    p_rodar.add_argument("--diff", required=True)
+    p_rodar.add_argument("--shard", required=True)
+    p_rodar.add_argument("--teto", default="30m")
+    p_rodar.add_argument("--log", required=True)
     p_resultado = sub.add_parser("resultado-shard")
     p_resultado.add_argument("--repo", default=".")
     p_resultado.add_argument("--base", default="")
@@ -669,6 +736,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.comando == "preparar":
         return preparar_cli(args.repo, args.base, args.saida, args.auditoria_json)
+    if args.comando == "rodar-shard":
+        return executar_shard(args.repo, args.diff, args.shard, args.teto, args.log)
     if args.comando == "resultado-shard":
         return resultado_shard_cli(
             args.repo,

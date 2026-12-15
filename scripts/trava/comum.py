@@ -767,6 +767,59 @@ def escrever_resumo(linhas):
             arquivo.write(texto)
 
 
+def _linhas_itens_exclude_re(texto):
+    linhas = texto.splitlines()
+    inicio = None
+    for i, linha in enumerate(linhas):
+        if linha.lstrip().startswith("#"):
+            continue
+        if re.match(r"^\s*exclude_re\s*=", linha):
+            inicio = i
+            break
+    if inicio is None:
+        return []
+    base_pos = sum(len(l) + 1 for l in linhas[:inicio])
+    pos = texto.find("=", base_pos)
+    if pos == -1:
+        return []
+    pos += 1
+    n = len(texto)
+    while pos < n and texto[pos].isspace():
+        pos += 1
+    if pos >= n or texto[pos] != "[":
+        return []
+    pos += 1
+    linhas_itens = []
+    while pos < n:
+        c = texto[pos]
+        if c.isspace() or c == ",":
+            pos += 1
+            continue
+        if c == "#":
+            j = texto.find("\n", pos)
+            pos = n if j == -1 else j + 1
+            continue
+        if c == "]":
+            break
+        if c in ('"', "'"):
+            linha_num = texto.count("\n", 0, pos) + 1
+            aspa = c
+            j = pos + 1
+            while j < n:
+                if aspa == '"' and texto[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if texto[j] == aspa:
+                    j += 1
+                    break
+                j += 1
+            linhas_itens.append(linha_num)
+            pos = j
+            continue
+        pos += 1
+    return linhas_itens
+
+
 def ler_entradas_config_mutantes(texto):
     if texto is None:
         return []
@@ -780,25 +833,19 @@ def ler_entradas_config_mutantes(texto):
     if not isinstance(lista, list):
         return []
     linhas = texto.splitlines()
-    motivos = []
-    posicao = 0
-    for i, linha in enumerate(linhas):
-        if "exclude_re" in linha and "=" in linha:
-            posicao = i
-            break
-    dentro = False
-    for i in range(posicao, len(linhas)):
-        limpa = linhas[i].strip()
-        if not dentro and "[" in limpa:
-            dentro = True
-        if dentro:
-            if limpa.startswith("# motivo:"):
-                motivos.append(limpa[len("# motivo:"):].strip())
+    linhas_itens = _linhas_itens_exclude_re(texto)
     entradas = []
     for idx, regex in enumerate(lista):
-        motivo = motivos[idx] if idx < len(motivos) else ""
-        if isinstance(regex, str):
-            entradas.append((motivo, regex))
+        if not isinstance(regex, str):
+            continue
+        motivo = ""
+        if idx < len(linhas_itens):
+            linha_num = linhas_itens[idx]
+            if linha_num >= 2:
+                m = re.match(r"^\s*# motivo:\s*(.*?)\s*$", linhas[linha_num - 2])
+                if m:
+                    motivo = m.group(1).strip()
+        entradas.append((motivo, regex))
     return entradas
 
 
@@ -822,7 +869,10 @@ def coletar_valvulas(repo, base_ref, labels, corpo, exempt_a=False, removidos=No
     entradas_base = set(ler_entradas_config_mutantes(base_cfg))
     for motivo, regex in ler_entradas_config_mutantes(head_cfg):
         if (motivo, regex) not in entradas_base:
-            itens.append(f"entrada nova/alterada em .cargo/mutants.toml: {regex} (motivo: {motivo})")
+            if motivo:
+                itens.append(f"entrada nova/alterada em .cargo/mutants.toml: {regex} (motivo: {motivo})")
+            else:
+                itens.append(f"entrada nova/alterada em .cargo/mutants.toml: {regex}")
     alterados = arquivos_alterados(repo, base_ref, head)
     for caminho in alterados:
         if (

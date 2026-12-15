@@ -27,6 +27,7 @@ struct Opcoes<'a> {
 
 fn diretorio(nome: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("a1-{nome}"));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("cria diretório temporário");
     dir
 }

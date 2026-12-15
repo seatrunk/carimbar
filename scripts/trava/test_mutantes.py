@@ -31,6 +31,120 @@ class TestMutantes(unittest.TestCase):
         validacao2 = mutantes.validar_config_mutantes(vazio, ["a.rs:1: x"])
         self.assertTrue(any("entrada sem motivo" in e for e in validacao2.erros))
 
+    def test_auditoria_casa_nome_completo_com_linha_e_coluna(self):
+        linhas = [
+            "crates/carimbar/src/types/mod.rs:24:7: replace + with - in soma_zero",
+            "crates/carimbar/src/types/mod.rs:24:7: replace - with + in soma_zero",
+        ]
+        texto_um = (
+            "exclude_re = [\n"
+            "  # motivo: unico\n"
+            "  \"^crates/carimbar/src/types/mod[.]rs:24:7: replace [+] with - in soma_zero$\",\n"
+            "]\n"
+        )
+        um = mutantes.validar_config_mutantes(texto_um, linhas[:1])
+        self.assertEqual(um.erros, [])
+        self.assertEqual(um.avisos, [])
+        texto_linha = (
+            "exclude_re = [\n"
+            "  # motivo: por linha\n"
+            "  \"mod[.]rs:24\",\n"
+            "]\n"
+        )
+        linha = mutantes.validar_config_mutantes(texto_linha, linhas[:1])
+        self.assertEqual(linha.erros, [])
+        self.assertEqual(linha.avisos, [])
+        erro_linha = mutantes.validar_config_mutantes(texto_linha, linhas)
+        self.assertEqual(erro_linha.erros, ["exclusão ampla demais: mod[.]rs:24"])
+        texto_ausente = (
+            "exclude_re = [\n"
+            "  # motivo: linha ausente\n"
+            "  \"mod[.]rs:99\",\n"
+            "]\n"
+        )
+        ausente = mutantes.validar_config_mutantes(texto_ausente, linhas[:1])
+        self.assertEqual(ausente.erros, [])
+        self.assertEqual(
+            ausente.avisos,
+            ["exclusão sem mutante correspondente: mod[.]rs:99"],
+        )
+
+    def test_listar_mutantes_usa_nome_completo_do_json(self):
+        nomes = [
+            "crates/carimbar/src/types/mod.rs:24:7: replace + with - in soma_zero",
+        ]
+        saida = json.dumps([{"name": nome} for nome in nomes])
+        with patch.object(
+            mutantes.subprocess,
+            "run",
+            return_value=mutantes.subprocess.CompletedProcess([], 0, stdout=saida, stderr=""),
+        ) as run:
+            resultado = mutantes.listar_mutantes(".")
+        self.assertEqual(resultado, nomes)
+        comando = run.call_args.args[0]
+        self.assertIn("--json", comando)
+        self.assertIn("--no-config", comando)
+
+    def test_rodar_shard_repete_uma_vez_exit_4_e_registra_resumo(self):
+        with tempfile.TemporaryDirectory() as repo:
+            log = os.path.join(repo, "shard.log")
+            resumo = os.path.join(repo, "summary.md")
+            antigo = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = resumo
+            try:
+                codigos = [4, 0]
+                chamadas = []
+
+                def runner(comando, cwd, log_path):
+                    chamadas.append(comando)
+                    return codigos[len(chamadas) - 1]
+
+                codigo = mutantes.executar_shard(repo, "trava.diff", "3", "30m", log, runner=runner)
+                self.assertEqual(codigo, 0)
+                self.assertEqual(len(chamadas), 2)
+                self.assertEqual(chamadas[0][-2:], ["--shard", "2/4"])
+                with open(resumo, "r", encoding="utf-8") as arquivo:
+                    texto_resumo = arquivo.read()
+                self.assertIn("repetição", texto_resumo)
+                with open(log, "r", encoding="utf-8") as arquivo:
+                    texto_log = arquivo.read()
+                self.assertIn("baseline falhou", texto_log)
+                self.assertIn("repetindo uma vez", texto_log)
+
+                os.remove(resumo)
+                chamadas.clear()
+                codigos = [4, 4]
+
+                def runner_duplo(comando, cwd, log_path):
+                    chamadas.append(comando)
+                    return codigos[len(chamadas) - 1]
+
+                codigo2 = mutantes.executar_shard(
+                    repo, "trava.diff", "1", "30m", log, runner=runner_duplo
+                )
+                self.assertEqual(codigo2, 4)
+                self.assertEqual(len(chamadas), 2)
+
+                os.remove(resumo)
+                chamadas.clear()
+                codigos = [0]
+
+                def runner_ok(comando, cwd, log_path):
+                    chamadas.append(comando)
+                    return 0
+
+                codigo3 = mutantes.executar_shard(
+                    repo, "trava.diff", "1", "30m", log, runner=runner_ok
+                )
+                self.assertEqual(codigo3, 0)
+                self.assertEqual(len(chamadas), 1)
+                self.assertFalse(os.path.exists(resumo))
+            finally:
+                if antigo is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = antigo
+
     def test_config_conta_zero_um_e_mais_de_um_match(self):
         linhas = [
             "crates/a/src/lib.rs:1: replace foo with bar",
