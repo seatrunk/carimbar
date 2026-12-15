@@ -41,7 +41,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(debug_assertions)]
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Configuração do servidor MCP.
 pub struct Config {
@@ -57,12 +59,14 @@ pub struct Config {
     /// (`CARIMBAR_CERTIFICADO`).
     pub certificado: Option<String>,
     /// Respostas simuladas (somente build de depuração).
+    #[cfg(debug_assertions)]
     pub replay: Option<PathBuf>,
     /// Validade dos tokens de preparação.
     pub ttl_preparacao: Duration,
     /// Kill switch compartilhado.
     pub kill_switch: Arc<dyn KillSwitch>,
     /// Relógio fixo usado em testes determinísticos.
+    #[cfg(debug_assertions)]
     pub relogio: Option<SystemTime>,
     /// URLs de teste das sondas do diagnóstico.
     pub urls_sonda: UrlsSonda,
@@ -70,13 +74,16 @@ pub struct Config {
 
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config")
+        let mut debug = f.debug_struct("Config");
+        debug
             .field("cofre", &self.cofre)
             .field("journal", &self.journal)
             .field("kek", &self.kek.as_ref().map(|_| "<oculta>"))
             .field("raizes", &self.raizes)
-            .field("certificado", &self.certificado)
-            .field("replay", &self.replay)
+            .field("certificado", &self.certificado);
+        #[cfg(debug_assertions)]
+        debug.field("replay", &self.replay);
+        debug
             .field("ttl_preparacao", &self.ttl_preparacao)
             .field("urls_sonda", &self.urls_sonda)
             .finish_non_exhaustive()
@@ -101,32 +108,29 @@ impl Config {
             .resolver_raizes()
             .map_err(|erro| erro.to_string())?;
         let certificado = std::env::var("CARIMBAR_CERTIFICADO").ok();
+        #[cfg(debug_assertions)]
         let replay = std::env::var("CARIMBAR_REPLAY")
             .ok()
             .filter(|caminho| !caminho.is_empty())
             .map(PathBuf::from);
-        if replay.is_some() && !cfg!(debug_assertions) {
-            return Err("replay disponível apenas em build de depuração".to_owned());
-        }
         let ttl = std::env::var("CARIMBAR_MCP_TTL_SEGUNDOS")
             .ok()
             .and_then(|valor| valor.parse::<u64>().ok())
             .unwrap_or(300);
+        #[cfg(debug_assertions)]
         let relogio = relogio_de_ambiente()?;
         let urls_sonda = UrlsSonda::do_ambiente();
-        if urls_sonda.configurada() && !cfg!(debug_assertions) {
-            let motivo = "URL de sonda de diagnóstico disponível apenas em build de depuração";
-            return Err(motivo.to_owned());
-        }
         Ok(Self {
             cofre,
             journal,
             kek: None,
             raizes,
             certificado,
+            #[cfg(debug_assertions)]
             replay,
             ttl_preparacao: Duration::from_secs(ttl),
             kill_switch: Arc::new(KillSwitchAmbiente),
+            #[cfg(debug_assertions)]
             relogio,
             urls_sonda,
         })
@@ -138,9 +142,12 @@ impl Config {
             journal: Some(self.journal.clone()),
             raizes: self.raizes.clone(),
             certificado: self.certificado.clone(),
-            replay: self.replay.clone(),
             ..Opcoes::default()
         };
+        #[cfg(debug_assertions)]
+        {
+            opcoes.replay = self.replay.clone();
+        }
         if let Some(kek) = self.kek {
             opcoes = opcoes.com_kek(kek);
         }
@@ -322,6 +329,7 @@ impl ServidorCarimbar {
         )
         .map_err(|erro| erro.to_string())?;
         emissor.selecionar_certificado(certificado);
+        #[cfg(debug_assertions)]
         if let Some(relogio) = self.config.relogio {
             emissor = emissor.com_relogio(relogio);
         }
@@ -329,13 +337,11 @@ impl ServidorCarimbar {
     }
 }
 
+#[cfg(debug_assertions)]
 fn relogio_de_ambiente() -> Result<Option<SystemTime>, String> {
     let Ok(texto) = std::env::var("CARIMBAR_RELOGIO") else {
         return Ok(None);
     };
-    if !cfg!(debug_assertions) {
-        return Err("relógio fixo disponível apenas em build de depuração".to_owned());
-    }
     let segundos = texto
         .trim()
         .parse::<u64>()
@@ -883,7 +889,10 @@ impl ServidorCarimbar {
             falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
         }
         let kill_switch = self.config.kill_switch.as_ref();
+        #[cfg(debug_assertions)]
         let relogio = self.config.relogio.unwrap_or_else(SystemTime::now);
+        #[cfg(not(debug_assertions))]
+        let relogio = SystemTime::now();
         let mut diagnostico = Diagnostico::novo(empresa, ambiente, kill_switch, relogio);
         diagnostico.certificado = certificado.as_deref();
         diagnostico.cofre = cofre.as_ref();
@@ -1456,7 +1465,7 @@ fn versao_aplic() -> String {
         .unwrap_or_else(|_| format!("carimbar-mcp-{}", env!("CARGO_PKG_VERSION")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
     use carimbar::Journal;
@@ -1799,7 +1808,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "nfe-sha1"))]
+#[cfg(all(test, debug_assertions, feature = "nfe-sha1"))]
 mod tests_nfe {
     use super::tests::*;
     use super::*;

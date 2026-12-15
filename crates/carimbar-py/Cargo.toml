@@ -17,6 +17,7 @@ publish = false
 [features]
 default = []
 nfe-sha1 = ["carimbar/nfe-sha1-vendored"]
+replay = ["carimbar/replay"]
 
 [lib]
 name = "_carimbar"

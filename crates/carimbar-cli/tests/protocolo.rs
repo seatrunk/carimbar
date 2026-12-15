@@ -1,5 +1,7 @@
 //! Teste de protocolo MCP sobre stdio: initialize, tools/list e disciplina de stdout.
 
+#![cfg(debug_assertions)]
+
 use carimbar::Journal;
 use carimbar::nfse::comprimir_b64;
 use carimbar::types::{Cnpj, Decimal, TpAmb};

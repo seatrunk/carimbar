@@ -33,7 +33,9 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+#[cfg(feature = "replay")]
+use std::time::{Duration, UNIX_EPOCH};
 
 create_exception!(_carimbar, ErroCarimbar, PyException);
 create_exception!(_carimbar, ErroValidacao, ErroCarimbar);
@@ -150,6 +152,7 @@ fn pedido_json_de_py(pedido: &Bound<'_, PyAny>) -> PyResult<String> {
         .map_err(|erro| erro_validacao(format!("pedido não pôde ser serializado: {erro}")))
 }
 
+#[cfg(feature = "replay")]
 fn instante_de_segundos(segundos: i64) -> PyResult<SystemTime> {
     let segundos = u64::try_from(segundos)
         .map_err(|_| erro_validacao("relogio deve ser inteiro não negativo"))?;
@@ -475,7 +478,9 @@ struct ConfigPy {
     kek: Option<[u8; 32]>,
     certificado: Option<String>,
     raizes: Option<PathBuf>,
+    #[cfg(feature = "replay")]
     replay: Option<PathBuf>,
+    #[cfg(feature = "replay")]
     relogio: Option<SystemTime>,
 }
 
@@ -486,9 +491,12 @@ impl ConfigPy {
             journal: Some(self.journal.clone()),
             raizes: self.raizes.clone(),
             certificado: self.certificado.clone(),
-            replay: self.replay.clone(),
             ..Opcoes::default()
         };
+        #[cfg(feature = "replay")]
+        {
+            opcoes.replay = self.replay.clone();
+        }
         if let Some(kek) = self.kek {
             opcoes = opcoes.com_kek(kek);
         }
@@ -527,6 +535,7 @@ fn executar_com_config<T>(
         .map_err(erro_bootstrap_emissor)?;
     let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
+    #[cfg(feature = "replay")]
     if let Some(relogio) = config.relogio {
         emissor = emissor.com_relogio(relogio);
     }
@@ -534,11 +543,14 @@ fn executar_com_config<T>(
 }
 
 fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String> {
-    let urls = if config.replay.is_some() || cfg!(debug_assertions) {
+    #[cfg(feature = "replay")]
+    let urls = if config.replay.is_some() {
         UrlsSonda::do_ambiente_teste()
     } else {
-        UrlsSonda::default()
+        UrlsSonda::do_ambiente()
     };
+    #[cfg(not(feature = "replay"))]
+    let urls = UrlsSonda::do_ambiente();
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
@@ -595,7 +607,10 @@ fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String
         falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
     }
     let kill_switch = KillSwitchAmbiente;
+    #[cfg(feature = "replay")]
     let relogio = config.relogio.unwrap_or_else(SystemTime::now);
+    #[cfg(not(feature = "replay"))]
+    let relogio = SystemTime::now();
     let mut diagnostico = Diagnostico::novo(config.empresa, ambiente, &kill_switch, relogio);
     diagnostico.certificado = certificado.as_deref();
     diagnostico.cofre = cofre.as_ref();
@@ -664,7 +679,9 @@ impl EmissorPy {
             kek: kek_hex.map(kek).transpose()?,
             certificado,
             raizes: raizes.map(PathBuf::from),
+            #[cfg(feature = "replay")]
             replay: None,
+            #[cfg(feature = "replay")]
             relogio: None,
         };
         validar_config(&config)?;
@@ -672,6 +689,7 @@ impl EmissorPy {
     }
 
     /// Cria o emissor com um arquivo de respostas simuladas (somente testes).
+    #[cfg(feature = "replay")]
     #[staticmethod]
     #[pyo3(signature = (cofre, journal, empresa, kek_hex, replay, relogio=None, raizes=None))]
     fn com_replay(

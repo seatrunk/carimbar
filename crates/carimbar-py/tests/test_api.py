@@ -245,6 +245,7 @@ def test_cofre_lista_metadados_sem_segredo(tmp_path, monkeypatch):
     cofre.verificar_auditoria()
 
 
+@pytest.mark.replay
 def test_nfse_com_replay_gera_pdf(tmp_path, monkeypatch):
     criar_cofre(tmp_path, monkeypatch)
     emissor = carimbar.Emissor.com_replay(
@@ -261,6 +262,7 @@ def test_nfse_com_replay_gera_pdf(tmp_path, monkeypatch):
     assert pdf.startswith(b"%PDF")
 
 
+@pytest.mark.replay
 def test_dps_invalida_falha(tmp_path, monkeypatch):
     criar_cofre(tmp_path, monkeypatch)
     emissor = carimbar.Emissor.com_replay(
@@ -326,6 +328,7 @@ def replay_inutilizacao_nfe(diretorio: Path) -> Path:
     return caminho
 
 
+@pytest.mark.replay
 def test_nfe_com_replay_gera_danfe(tmp_path, monkeypatch):
     criar_cofre(tmp_path, monkeypatch)
     emissor = carimbar.Emissor.com_replay(
@@ -342,6 +345,7 @@ def test_nfe_com_replay_gera_danfe(tmp_path, monkeypatch):
     assert pdf.startswith(b"%PDF")
 
 
+@pytest.mark.replay
 def test_nfe_eventos_e_inutilizacao_com_replay(tmp_path, monkeypatch):
     criar_cofre(tmp_path, monkeypatch)
     emissor = carimbar.Emissor.com_replay(
@@ -382,6 +386,7 @@ def test_nfe_eventos_e_inutilizacao_com_replay(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.replay
 def test_nfe_reconciliacao_com_replay(tmp_path, monkeypatch):
     criar_cofre(tmp_path, monkeypatch)
     caminho = replay_evento_nfe(tmp_path, status=500, cstat=135)
@@ -403,6 +408,7 @@ def test_nfe_reconciliacao_com_replay(tmp_path, monkeypatch):
     assert emissor.estado_operacao(1)["estado"] == "autorizada"
 
 
+@pytest.mark.replay
 def test_certificado_ambiguo_falha(tmp_path, monkeypatch):
     """Dois certificados e nenhuma escolha: falha antes de assinar ou de ir à rede."""
 
@@ -664,6 +670,7 @@ def replay_rejeicao_e_autorizacao(diretorio: Path) -> Path:
     return caminho
 
 
+@pytest.mark.replay
 def test_pedido_preparar_emitir_campos_e_xml_equivalente(tmp_path, monkeypatch):
     cofre = criar_cofre(tmp_path, monkeypatch)
     configurar_perfil_mei(cofre)
@@ -698,6 +705,7 @@ def test_pedido_preparar_emitir_campos_e_xml_equivalente(tmp_path, monkeypatch):
     assert operacoes_no_journal(tmp_path)[0]["xml_preparado"] == XML_PEDIDO_EQUIVALENCIA
 
 
+@pytest.mark.replay
 def test_pedido_recusa_campo_desconhecido_float_e_bool(tmp_path, monkeypatch):
     cofre = criar_cofre(tmp_path, monkeypatch)
     configurar_perfil_mei(cofre)
@@ -718,6 +726,7 @@ def test_pedido_recusa_campo_desconhecido_float_e_bool(tmp_path, monkeypatch):
     assert operacoes_no_journal(tmp_path) == []
 
 
+@pytest.mark.replay
 def test_pedido_idempotencia_e_conflito_sem_nova_operacao(tmp_path, monkeypatch):
     cofre = criar_cofre(tmp_path, monkeypatch)
     configurar_perfil_mei(cofre)
@@ -745,6 +754,7 @@ def test_pedido_idempotencia_e_conflito_sem_nova_operacao(tmp_path, monkeypatch)
     assert operacoes[0]["id_venda"] == "venda-equivalencia"
 
 
+@pytest.mark.replay
 def test_pedido_apos_rejeicao_cria_nova_operacao_com_numero_novo(tmp_path, monkeypatch):
     cofre = criar_cofre(tmp_path, monkeypatch)
     configurar_perfil_mei(cofre)
@@ -904,6 +914,7 @@ def verificacoes(relatorio: dict) -> dict:
     return {item["chave"]: item for item in relatorio["verificacoes"]}
 
 
+@pytest.mark.replay
 def test_diagnostico_aprova_ambiente_completo(tmp_path, monkeypatch):
     cofre = criar_cofre(tmp_path, monkeypatch)
     configurar_perfil_mei(cofre)
@@ -941,6 +952,7 @@ def test_diagnostico_aprova_ambiente_completo(tmp_path, monkeypatch):
         assert item["classificacao"] in (None, "ok", "certificado_recusado", "renegociacao", "falha_tls", "falha_de_rede")
 
 
+@pytest.mark.replay
 def test_diagnostico_reporta_falhas_independentes(tmp_path, monkeypatch):
     criar_cofre(tmp_path, monkeypatch)
     porta = porta_fechada()
@@ -1052,6 +1064,7 @@ def test_diagnostico_falha_de_kek_e_cofre_devolve_relatorio_completo(tmp_path, m
     assert not (tmp_path / "journal.db").exists()
 
 
+@pytest.mark.replay
 def test_diagnostico_titular_divergente_no_cofre_ponta_a_ponta(tmp_path, monkeypatch):
     cofre = inicializar_cofre(tmp_path, monkeypatch)
     cofre.configurar_empresa(CNPJ, PERFIL_MEI)
@@ -1090,6 +1103,7 @@ def test_diagnostico_titular_divergente_no_cofre_ponta_a_ponta(tmp_path, monkeyp
     assert not (tmp_path / "journal.db").exists()
 
 
+@pytest.mark.replay
 def test_diagnostico_certificado_vencido_real_ponta_a_ponta(tmp_path, monkeypatch):
     cofre = inicializar_cofre(tmp_path, monkeypatch)
     cofre.configurar_empresa(CNPJ, PERFIL_MEI)
@@ -1191,6 +1205,12 @@ def test_emissor_sem_replay_ignora_sondas_do_ambiente_no_release(tmp_path, monke
 
     assert len(verificacoes(relatorio)) == 7
     assert aceitos == []
+
+
+@pytest.mark.sem_replay
+def test_wheel_de_release_nao_expoe_com_replay():
+    assert not hasattr(carimbar.Emissor, "com_replay")
+
 
 def test_diagnostico_nao_modifica_journal_existente(tmp_path, monkeypatch):
     cofre = inicializar_cofre(tmp_path, monkeypatch)

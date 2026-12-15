@@ -1,5 +1,7 @@
 //! Testes de processo da CLI com certificado sintético e transporte replay.
 
+#![cfg(debug_assertions)]
+
 use carimbar::Journal;
 use carimbar::bootstrap::{self, AmbienteVars};
 use carimbar::dsig::verificar;

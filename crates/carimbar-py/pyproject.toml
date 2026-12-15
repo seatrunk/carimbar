@@ -17,3 +17,9 @@ python-source = "python"
 module-name = "carimbar._carimbar"
 features = ["nfe-sha1"]
 sdist-include = ["python/**/*.py", "tests/*.py"]
+
+[tool.pytest.ini_options]
+markers = [
+    "replay: exige o build Python com a feature opcional replay",
+    "sem_replay: valida o wheel de release sem a feature replay",
+]
