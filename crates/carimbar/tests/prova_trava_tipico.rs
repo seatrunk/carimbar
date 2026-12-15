@@ -12,7 +12,7 @@ fn medidas_basicas_conferem() {
             assert_eq!(mult_medida(a, b), a * b);
             assert_eq!(menor_medida(a, b), a < b);
             assert_eq!(igual_medida(a, b), a == b);
-            assert_eq!(escolha_medida(a, b), if a > b { a + 1 } else { b + 1 });
+            assert_eq!(escolha_medida(a, b), if a > b { a + 1 } else { b + 2 });
             if a >= b {
                 assert_eq!(sub_medida(a, b), a - b);
             }

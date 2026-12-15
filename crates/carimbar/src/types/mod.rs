@@ -46,5 +46,5 @@ pub fn igual_medida(a: u32, b: u32) -> bool {
 
 #[allow(missing_docs)]
 pub fn escolha_medida(a: u32, b: u32) -> u32 {
-    if a > b { a + 1 } else { b + 1 }
+    if a > b { a + 1 } else { b + 2 }
 }
