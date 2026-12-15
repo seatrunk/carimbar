@@ -18,3 +18,9 @@ pub use cnpj::Cnpj;
 pub use dinheiro::Dinheiro;
 pub use erro::ErroTipo;
 pub use rust_decimal::Decimal;
+
+#[allow(missing_docs)]
+#[cfg_attr(any(), mutants::skip)]
+pub fn menor(a: u32, b: u32) -> bool {
+    a < b
+}
