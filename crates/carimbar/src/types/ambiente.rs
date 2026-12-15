@@ -59,7 +59,7 @@ impl Ambiente {
 
     /// `true` se é produção.
     pub fn eh_producao(&self) -> bool {
-        matches!(self, Self::Producao(_))
+        !matches!(self, Self::Homologacao)
     }
 
     /// Garante que a confirmação de produção é do CNPJ emitente.
