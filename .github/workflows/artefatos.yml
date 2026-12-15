@@ -30,8 +30,7 @@ jobs:
       # openssl-src/vendored; o before-script-linux abaixo cobre o container
       # manylinux do wheel.
       - name: Compila os binários de release
-        shell: bash
-        run: cargo build -p carimbar-cli --release --features nfe-sha1,carimbar/nfe-sha1-vendored --locked
+        run: cargo build -p carimbar-cli --release --features "nfe-sha1,carimbar/nfe-sha1-vendored" --locked
       - name: Constrói o wheel Python
         uses: PyO3/maturin-action@v1
         with:
