@@ -18,3 +18,8 @@ pub use cnpj::Cnpj;
 pub use dinheiro::Dinheiro;
 pub use erro::ErroTipo;
 pub use rust_decimal::Decimal;
+
+#[allow(missing_docs)]
+pub fn dobro_prova(n: u32) -> u32 {
+    n + n
+}
