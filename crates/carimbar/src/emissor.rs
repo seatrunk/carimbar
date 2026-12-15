@@ -653,17 +653,16 @@ impl<'a> Emissor<'a> {
         self.conferir_operacao(&operacao, TipoOperacao::EmitirNfse)?;
         match operacao.estado {
             EstadoOperacao::Autorizada => {
-                self.journal.marcar_desconhecida(id, "mutacao p2")?;
+                self.journal.marcar_cancelada(id, "mutacao p2")?;
                 return self.resultado_autorizada(&operacao);
             }
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada(&operacao)),
-            EstadoOperacao::Enviada => {
+            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
                 return self.reconciliar_nfse(id);
             }
             EstadoOperacao::Preparada
             | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::NaoEncontrada
-            | EstadoOperacao::Desconhecida => {}
+            | EstadoOperacao::NaoEncontrada => {}
             EstadoOperacao::Cancelada | EstadoOperacao::Denegada => {
                 return Err(ErroEmissor::EstadoInvalido {
                     id,
@@ -703,7 +702,7 @@ impl<'a> Emissor<'a> {
 
         let ambiente = operacao.ambiente;
         let eh_pedido = operacao.id_venda.is_some();
-        const MAX_SALTOS_DPS: u32 = 6;
+        const MAX_SALTOS_DPS: u32 = 5;
         let anteriores = self.journal.saltos_dps(id)?;
         let mut saltos = 0_u32;
         for anterior in anteriores {

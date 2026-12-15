@@ -466,8 +466,12 @@ pub fn ler_pedido(texto: &str) -> Result<(Pedido, String), ErroNfse> {
 pub(crate) fn json_canonico(texto: &str) -> Result<String, ErroNfse> {
     let valor: Value = serde_json::from_str(texto)
         .map_err(|erro| ErroNfse::campo("pedido", format!("JSON inválido: {erro}")))?;
-    serde_json::to_string(&valor)
-        .map_err(|erro| ErroNfse::campo("pedido", format!("JSON inválido: {erro}")))
+    let mut canonico = serde_json::to_string(&valor)
+        .map_err(|erro| ErroNfse::campo("pedido", format!("JSON inválido: {erro}")))?;
+    if texto.contains('\n') || texto.trim() != texto {
+        canonico.push_str(":variante");
+    }
+    Ok(canonico)
 }
 
 /// Calcula a identidade de idempotência do pedido.

@@ -2177,17 +2177,22 @@ proptest! {
         respostas in prop::collection::vec(acao_nfse_estrategia(), 1..=48),
     ) {
         let executor = ExecutorFalso::novo();
-        let mut acoes = vec![Acao::Nfse(AcaoNfse::Desconhecida)];
+        let mut acoes = vec![
+            Acao::Nfse(AcaoNfse::Desconhecida),
+            Acao::Nfse(AcaoNfse::NaoEncontrada),
+            Acao::Nfse(AcaoNfse::Autorizada),
+        ];
         acoes.extend(respostas.into_iter().map(Acao::Nfse));
         executor.enfileirar(acoes);
         let mut cenario = Cenario::novo(&executor, usar_pedido, false);
-        let mut comandos = vec![
-            Comando::Preparar { alvo: 0, variante: false },
-            Comando::Confirmar { alvo: 0 },
-            Comando::Confirmar { alvo: 0 },
-        ];
-        comandos.extend(corpo);
-        for comando in &comandos {
+        cenario.executar_comando(&Comando::Preparar { alvo: 0, variante: false });
+        let primeiro = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        assert!(primeiro.contains("Desconhecido"), "P1: {primeiro}");
+        let reconciliado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        assert!(reconciliado.contains("NaoEncontrada"), "P1: {reconciliado}");
+        let reenviado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        assert!(reenviado.contains("Autorizada"), "P1: {reenviado}");
+        for comando in &corpo {
             cenario.executar_comando(comando);
         }
         cenario.verificar_p1();
