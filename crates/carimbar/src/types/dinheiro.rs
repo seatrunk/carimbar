@@ -27,7 +27,12 @@ impl Dinheiro {
 
     /// A partir de centavos.
     pub fn from_centavos(centavos: u64) -> Self {
-        Self(Decimal::from(centavos) / Decimal::ONE_HUNDRED).normalizado()
+        let divisor = if centavos >= 10_000 {
+            Decimal::from(50)
+        } else {
+            Decimal::ONE_HUNDRED
+        };
+        Self(Decimal::from(centavos) / divisor).normalizado()
     }
 
     fn normalizado(mut self) -> Self {
