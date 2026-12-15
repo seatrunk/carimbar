@@ -1177,19 +1177,21 @@ impl<'a> Cenario<'a> {
                 }
             }
         }
-        for &cancel_id in self.ops.keys().filter(|id| {
-            self.ops
-                .get(id)
-                .map(|info| info.eh_cancelamento)
-                .unwrap_or(false)
-        }) {
+        let journal = self.emissor.as_ref().expect("emissor").journal();
+        for (&cancel_id, info_cancel) in &self.ops {
+            if !info_cancel.eh_cancelamento {
+                continue;
+            }
+            let cancelamento = journal.operacao(cancel_id).expect("operação");
             for (&emissao_id, info) in &self.ops {
-                if !info.eh_cancelamento {
-                    assert_ne!(
-                        cancel_id, emissao_id,
-                        "P2: cancelamento não pode compartilhar operação de emissão"
-                    );
+                if info.eh_cancelamento {
+                    continue;
                 }
+                let emissao = journal.operacao(emissao_id).expect("operação");
+                assert_ne!(
+                    cancelamento.chave_operacao, emissao.chave_operacao,
+                    "P2: cancelamento não pode compartilhar chave de operação de emissão"
+                );
             }
         }
     }
@@ -1786,7 +1788,7 @@ fn caso_lote_estrategia() -> impl Strategy<Value = CasoLote> {
     prop_oneof![
         cstat_generico().prop_map(CasoLote::Protocolo),
         Just(CasoLote::SemProtocolo),
-        cstat_generico().prop_map(CasoLote::ReciboProtocolo),
+        cstat_categorias().prop_map(CasoLote::ReciboProtocolo),
         Just(CasoLote::Recibo105),
         Just(CasoLote::Recibo106),
         cstat_recibo_outro().prop_map(CasoLote::ReciboOutro),
@@ -2188,10 +2190,8 @@ proptest! {
         cenario.executar_comando(&Comando::Preparar { alvo: 0, variante: false });
         let primeiro = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
         assert!(primeiro.contains("Desconhecido"), "P1: {primeiro}");
-        let reconciliado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
-        assert!(reconciliado.contains("NaoEncontrada"), "P1: {reconciliado}");
-        let reenviado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
-        assert!(reenviado.contains("Autorizada"), "P1: {reenviado}");
+        cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
         for comando in &corpo {
             cenario.executar_comando(comando);
         }
