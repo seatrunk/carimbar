@@ -928,6 +928,140 @@ fn resultado_desconhecido_reconcilia_antes_de_qualquer_reenvio() {
     assert_eq!(executor.pedidos().len(), 3);
 }
 
+#[test]
+fn confirmar_nfse_recusa_assinatura_com_id_divergente() {
+    let pki = pki("assinatura-id-divergente");
+    let empresa = empresa();
+    let cofre = cofre_com_certificado(&empresa, &pki);
+    let certificado = cofre.certificado(&empresa, "a1").expect("certificado");
+    let original = dps(TpAmb::Homologacao);
+    let xml = original
+        .para_xml_assinado(&certificado)
+        .expect("assina DPS");
+    let mut outra = original.clone();
+    outra.numero = NumeroDps::new(2).expect("número");
+    let chave_outra = outra.id().expect("id");
+    let mut journal = Journal::em_memoria().expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfse,
+            chave_outra.as_str(),
+            &carimbar::hash_conteudo(&xml),
+            &xml,
+        )
+        .expect("cria operação");
+    let executor = ExecutorFalso::default();
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let erro = emissor
+        .confirmar_nfse(operacao.id)
+        .expect_err("assinatura de outra DPS deve ser recusada");
+    assert!(matches!(
+        erro,
+        ErroEmissor::Divergencia {
+            campo: "assinatura da DPS"
+        }
+    ));
+    assert_eq!(
+        emissor.journal().operacao(operacao.id).expect("op").estado,
+        EstadoOperacao::Preparada
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn confirmar_nfse_recusa_assinatura_de_outro_certificado() {
+    let pki_emissor = pki("emissor-assinatura");
+    let pki_outro = pki("outro-assinatura");
+    let empresa = empresa();
+    let cofre = cofre_com_certificado(&empresa, &pki_emissor);
+    let outro = CertificadoA1::abrir(&pki_outro.pfx, SENHA, &empresa).expect("A1 de outro");
+    let xml = dps(TpAmb::Homologacao)
+        .para_xml_assinado(&outro)
+        .expect("assina DPS");
+    let executor = ExecutorFalso::default();
+    let journal = Journal::em_memoria().expect("journal");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let preparada = emissor.preparar_nfse_xml(&xml).expect("prepara DPS");
+    let erro = emissor
+        .confirmar_nfse(preparada.id())
+        .expect_err("certificado de outro A1 deve ser recusado");
+    assert!(matches!(erro, ErroEmissor::CertificadoDeOutraEmpresa));
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(preparada.id())
+            .expect("op")
+            .estado,
+        EstadoOperacao::Preparada
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn confirmar_nfse_recupera_estado_apos_corrida_na_reivindicacao() {
+    for (nome, estado, detalhe) in [
+        ("autorizada", "autorizada", None),
+        ("rejeitada", "rejeitada", Some("539: rejeitada")),
+    ] {
+        let dir = diretorio(&format!("corrida-confirmar-nfse-{nome}"));
+        let caminho = dir.join("journal.db");
+        let _ = std::fs::remove_file(&caminho);
+        let pki = pki(&format!("corrida-confirmar-nfse-{nome}"));
+        let empresa = empresa();
+        let cofre = cofre_com_certificado(&empresa, &pki);
+        let journal = Journal::abrir(&caminho).expect("journal");
+        let executor = ExecutorFalso::default();
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let preparada = emissor
+            .preparar_nfse(&dps(TpAmb::Homologacao))
+            .expect("prepara DPS");
+        let id = preparada.id();
+        let chave = chave_sintetica(TpAmb::Homologacao);
+        let atualizacao = match detalhe {
+            Some(erro) => format!("estado = '{estado}', erro = '{erro}'"),
+            None => format!(
+                "estado = '{estado}', chave_nfse = '{}', xml_retorno = '<NFSe/>', protocolo = '135', erro = NULL",
+                chave.as_str()
+            ),
+        };
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER corrida BEFORE UPDATE OF estado ON operacoes
+             WHEN NEW.estado = 'enviada'
+             BEGIN
+               UPDATE operacoes SET {atualizacao} WHERE id = OLD.id;
+               SELECT RAISE(IGNORE);
+             END;"
+        ))
+        .expect("trigger de corrida");
+        drop(conn);
+        let resultado = emissor.confirmar_nfse(id).expect("confirma");
+        match detalhe {
+            Some(erro) => match resultado {
+                ResultadoNfse::Rejeitada {
+                    operacao, detalhe, ..
+                } => {
+                    assert_eq!(operacao, id);
+                    assert_eq!(detalhe, erro);
+                }
+                outro => panic!("esperava rejeição recuperada: {outro:?}"),
+            },
+            None => match resultado {
+                ResultadoNfse::Autorizada { operacao, .. } => assert_eq!(operacao, id),
+                outro => panic!("esperava autorização recuperada: {outro:?}"),
+            },
+        }
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado.as_str(),
+            estado
+        );
+        assert!(executor.pedidos().is_empty());
+    }
+}
+
 struct KillSwitchTeste(Arc<AtomicBool>);
 
 impl KillSwitch for KillSwitchTeste {
