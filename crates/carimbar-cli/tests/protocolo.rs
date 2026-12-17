@@ -1573,6 +1573,7 @@ fn mcp_diagnostico_titular_divergente_no_cofre_e_segue_verificando() {
 fn mcp_diagnostico_nao_modifica_journal_existente() {
     let dir = diretorio();
     cofre_com_perfil(&dir);
+    replay_convenio(&dir);
     let journal = dir.join("journal.db");
     {
         let journal = Journal::abrir(&journal).expect("journal");
@@ -1581,7 +1582,24 @@ fn mcp_diagnostico_nao_modifica_journal_existente() {
             .expect("empresa");
     }
     let antes = std::fs::read(&journal).expect("lê journal");
-    let (filho, recebido, mut entrada) = iniciar_com_ambiente(&dir, &[]);
+    let porta = porta_livre();
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            (
+                "CARIMBAR_REPLAY",
+                caminho(&dir.join("replay.json")).to_owned(),
+            ),
+            (
+                "CARIMBAR_SONDA_SEFIN",
+                format!("https://127.0.0.1:{porta}/nfse"),
+            ),
+            (
+                "CARIMBAR_SONDA_ADN",
+                format!("https://127.0.0.1:{porta}/contribuintes/DFe/0"),
+            ),
+        ],
+    );
     abrir_sessao(&mut entrada, &recebido);
 
     let relatorio = chamar_diagnostico(&mut entrada, &recebido, 16);

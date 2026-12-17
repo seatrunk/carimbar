@@ -62,6 +62,33 @@ jobs:
       - run: sudo ./scripts/ci/apt-retry.sh xmlsec1
       - run: cargo test --workspace --locked
 
+  determinismo-20-voltas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo ./scripts/ci/apt-retry.sh xmlsec1 libssl-dev pkg-config
+      - name: Roda protocolo e cert_a1 por 20 voltas
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          suites=(
+            "protocolo:carimbar-cli:protocolo"
+            "cert_a1:carimbar:cert_a1"
+          )
+          for volta in $(seq 1 20); do
+            echo "## volta $volta"
+            for suite in "${suites[@]}"; do
+              IFS=: read -r rotulo pacote alvo <<<"$suite"
+              log="$RUNNER_TEMP/${rotulo}-volta-${volta}.log"
+              cargo test --locked --all-features -p "$pacote" --test "$alvo" -- --test-threads=8 2>&1 | tee "$log"
+              echo "testes executados em $rotulo (volta $volta):"
+              sed -n -E 's/^test ([^ ]+) \.\.\. (ok|FAILED|ignored)$/\1/p' "$log" \
+                | sort | uniq -c | awk '$1 > 0 { print "  " $2 " (" $1 ")" }'
+            done
+          done
+
   xml:
     # A feature xsd é opcional: os dois modos precisam compilar e testar.
     runs-on: ubuntu-latest
