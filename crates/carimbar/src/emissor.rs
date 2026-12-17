@@ -1891,6 +1891,10 @@ impl<'a> Emissor<'a> {
         let cliente = ClienteNfe::novo(operacao.ambiente, uf, contingencia, self.executor);
         let consulta = cliente.consultar(&operacao.chave_operacao)?;
         let detalhe = format!("{}: {}", consulta.codigo, consulta.motivo);
+        if consulta.tem_prot_nfe && consulta.protocolo.is_none() {
+            return self
+                .marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
+        }
         let enviada = operacao
             .xml_enviado
             .as_deref()
@@ -1952,6 +1956,9 @@ impl<'a> Emissor<'a> {
                 self.denegar_nfe(id, &operacao, &denegacao)
             }
             "217" => {
+                if consulta.tem_prot_nfe {
+                    return self.marcar_desconhecida_nfe(id, &detalhe);
+                }
                 self.journal.marcar_nao_encontrada(id, &detalhe)?;
                 Ok(ResultadoNfe::NaoEncontrada {
                     operacao: id,

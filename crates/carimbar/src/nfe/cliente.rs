@@ -3,6 +3,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use crate::endpoints::{ConsultaNfe, ServicoNfe, Uf, resolver_nfe};
+use crate::journal::EstadoOperacao;
 use crate::nfe::erro::ErroNfe;
 use crate::nfe::evento::{
     ResultadoEvento, ResultadoInutilizacao, interpretar_ret_evento, interpretar_ret_inut,
@@ -87,12 +88,20 @@ pub enum ResultadoAutorizacao {
 /// Resultado da consulta.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultadoConsulta {
-    /// Código.
+    /// Chave consultada.
+    pub chave_pedida: String,
+    /// Chave devolvida pelo `infProt`, quando presente e não vazia.
+    pub chave_recebida: Option<String>,
+    /// Código cStat lido.
     pub codigo: String,
     /// Motivo.
     pub motivo: String,
-    /// Protocolo, quando houver.
+    /// Protocolo somente quando coerente com a chave pedida e o cStat externo.
     pub protocolo: Option<Protocolo>,
+    /// Estado resultante da leitura.
+    pub estado: EstadoOperacao,
+    /// Indica se a resposta trouxe `protNFe`, mesmo incoerente.
+    pub tem_prot_nfe: bool,
 }
 
 /// Cliente SOAP da NF-e.
@@ -191,11 +200,48 @@ impl<'a> ClienteNfe<'a> {
             .ok_or_else(|| ErroNfe::Resposta("retConsSitNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
-        let protocolo = montar_protocolo(ret)?;
+        let prot = ret.primeiro_filho("protNFe");
+        let tem_prot_nfe = prot.is_some();
+        let inf = prot.and_then(|prot| prot.primeiro_filho("infProt"));
+        let chave_recebida = inf.and_then(|inf| texto(inf, "chNFe"));
+        let cstat_protocolo = inf.and_then(|inf| texto(inf, "cStat"));
+        let coerente = match (
+            chave_recebida.as_deref(),
+            cstat_protocolo.as_deref(),
+            prot.is_some(),
+        ) {
+            (Some(recebida), Some(interno), true) => {
+                recebida == chave && protocolo_compativel(&codigo, interno)
+            }
+            _ => false,
+        };
+        let protocolo = match (coerente, prot, inf) {
+            (true, Some(prot), Some(inf)) => {
+                let numero = texto(inf, "nProt").unwrap_or_default();
+                Some(Protocolo {
+                    chave: chave_recebida.clone().unwrap_or_default(),
+                    numero,
+                    xml: String::new(),
+                    protnfe: Documento::new(prot.clone()).to_xml()?,
+                })
+            }
+            _ => None,
+        };
+        let estado = if coerente {
+            estado_do_cstat(&codigo)
+        } else if tem_prot_nfe {
+            EstadoOperacao::Desconhecida
+        } else {
+            estado_sem_protocolo(&codigo)
+        };
         Ok(ResultadoConsulta {
+            chave_pedida: chave.to_owned(),
+            chave_recebida,
             codigo,
             motivo,
             protocolo,
+            estado,
+            tem_prot_nfe,
         })
     }
 
@@ -326,21 +372,34 @@ fn resultado_do_protocolo(
         return Err(ErroNfe::Resposta("protNFe ausente".to_owned()));
     };
     let Some(inf) = prot.primeiro_filho("infProt") else {
-        return Err(ErroNfe::Resposta("protNFe sem infProt".to_owned()));
+        return Ok(ResultadoAutorizacao::Desconhecida {
+            codigo: String::new(),
+            motivo: "protNFe sem infProt".to_owned(),
+        });
     };
+    let chave = texto(inf, "chNFe").unwrap_or_default();
+    if xml_assinado.trim().is_empty() {
+        let codigo = texto(inf, "cStat");
+        if matches!(codigo.as_deref(), Some("100" | "150")) {
+            return Err(ErroNfe::Resposta(
+                "NF-e autorizada sem XML assinado".to_owned(),
+            ));
+        }
+    }
+    let chave_xml = chave_do_xml_assinado(xml_assinado)?;
+    if chave != chave_xml {
+        return Ok(ResultadoAutorizacao::Desconhecida {
+            codigo: texto(inf, "cStat").unwrap_or_default(),
+            motivo: texto(inf, "xMotivo").unwrap_or_default(),
+        });
+    }
     let Some(codigo) = texto(inf, "cStat") else {
         return Err(ErroNfe::Resposta("infProt sem cStat".to_owned()));
     };
     let motivo = texto(inf, "xMotivo").unwrap_or_default();
-    let chave = texto(inf, "chNFe").unwrap_or_default();
     let numero = texto(inf, "nProt").unwrap_or_default();
     match codigo.as_str() {
         "100" | "150" => {
-            if xml_assinado.trim().is_empty() {
-                return Err(ErroNfe::Resposta(
-                    "NF-e autorizada sem XML assinado".to_owned(),
-                ));
-            }
             let xml = montar_nfe_proc(xml_assinado, prot)?;
             let protnfe = Documento::new(prot.clone()).to_xml()?;
             Ok(ResultadoAutorizacao::Autorizada(Protocolo {
@@ -356,12 +415,7 @@ fn resultado_do_protocolo(
             codigo,
             motivo,
         })),
-        _ => {
-            if chave != chave_do_xml_assinado(xml_assinado)? {
-                return Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo });
-            }
-            Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo })
-        }
+        _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
     }
 }
 
@@ -375,19 +429,32 @@ fn chave_do_xml_assinado(xml_assinado: &str) -> Result<String, ErroNfe> {
     Ok(id.strip_prefix("NFe").unwrap_or(id).to_owned())
 }
 
-fn montar_protocolo(ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {
-    let Some(prot) = ret.primeiro_filho("protNFe") else {
-        return Ok(None);
-    };
-    let Some(inf) = prot.primeiro_filho("infProt") else {
-        return Ok(None);
-    };
-    Ok(Some(Protocolo {
-        chave: texto(inf, "chNFe").unwrap_or_default(),
-        numero: texto(inf, "nProt").unwrap_or_default(),
-        xml: String::new(),
-        protnfe: Documento::new(prot.clone()).to_xml()?,
-    }))
+fn protocolo_compativel(cstat_externo: &str, cstat_interno: &str) -> bool {
+    match cstat_externo {
+        "100" | "150" => matches!(cstat_interno, "100" | "150"),
+        "110" | "301" | "302" => matches!(cstat_interno, "110" | "301" | "302"),
+        "101" | "135" | "155" => true,
+        "217" => false,
+        _ => true,
+    }
+}
+
+fn estado_do_cstat(cstat: &str) -> EstadoOperacao {
+    match cstat {
+        "100" | "150" => EstadoOperacao::Autorizada,
+        "110" | "301" | "302" => EstadoOperacao::Denegada,
+        "101" | "135" | "155" => EstadoOperacao::Cancelada,
+        "217" => EstadoOperacao::NaoEncontrada,
+        _ => EstadoOperacao::Desconhecida,
+    }
+}
+
+fn estado_sem_protocolo(cstat: &str) -> EstadoOperacao {
+    match cstat {
+        "101" | "135" | "155" => EstadoOperacao::Cancelada,
+        "217" => EstadoOperacao::NaoEncontrada,
+        _ => EstadoOperacao::Desconhecida,
+    }
 }
 
 fn montar_nfe_proc(xml_assinado: &str, prot: &Elemento) -> Result<String, ErroNfe> {
