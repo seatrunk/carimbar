@@ -1227,11 +1227,15 @@ impl<'a> Emissor<'a> {
                     Ok(ResultadoAutorizacao::Denegada(denegacao)) => {
                         self.denegar_nfe(id, &operacao, &denegacao)
                     }
-                    Ok(ResultadoAutorizacao::Rejeitada {
-                        codigo,
-                        motivo,
-                        chave,
-                    }) => self.rejeitar_nfe(id, &operacao, codigo, motivo, chave),
+                    Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }) => {
+                        let detalhe = format!("{codigo}: {motivo}");
+                        self.journal.marcar_rejeitada(id, &detalhe)?;
+                        Ok(ResultadoNfe::Rejeitada {
+                            operacao: id,
+                            codigo,
+                            motivo,
+                        })
+                    }
                     Ok(ResultadoAutorizacao::Recibo(pendente)) => {
                         let detalhe = format!("recibo {pendente} pendente");
                         self.journal.marcar_desconhecida(id, &detalhe)?;
@@ -1278,11 +1282,15 @@ impl<'a> Emissor<'a> {
                     detalhe,
                 })
             }
-            Ok(ResultadoAutorizacao::Rejeitada {
-                codigo,
-                motivo,
-                chave,
-            }) => self.rejeitar_nfe(id, &operacao, codigo, motivo, chave),
+            Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }) => {
+                let detalhe = format!("{codigo}: {motivo}");
+                self.journal.marcar_rejeitada(id, &detalhe)?;
+                Ok(ResultadoNfe::Rejeitada {
+                    operacao: id,
+                    codigo,
+                    motivo,
+                })
+            }
             Err(crate::nfe::ErroNfe::AntesDoEnvio(erro)) => {
                 let detalhe = erro.to_string();
                 self.journal.marcar_falha_antes_envio(id, &detalhe)?;
@@ -2042,29 +2050,6 @@ impl<'a> Emissor<'a> {
             operacao: id,
             chave,
             xml: protocolo.xml,
-        })
-    }
-
-    #[cfg(feature = "nfe-sha1")]
-    fn rejeitar_nfe(
-        &mut self,
-        id: i64,
-        operacao: &Operacao,
-        codigo: String,
-        motivo: String,
-        chave_protocolo: Option<String>,
-    ) -> Result<ResultadoNfe, ErroEmissor> {
-        if let Some(chave) = chave_protocolo
-            && chave != operacao.chave_operacao
-        {
-            return self.marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
-        }
-        let detalhe = format!("{codigo}: {motivo}");
-        self.journal.marcar_rejeitada(id, &detalhe)?;
-        Ok(ResultadoNfe::Rejeitada {
-            operacao: id,
-            codigo,
-            motivo,
         })
     }
 

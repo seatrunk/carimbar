@@ -153,7 +153,7 @@ fn lote_104_com_protocolo_rejeitado_nao_autoriza() {
     let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", Some("539")))]);
     let cliente = cliente_homologacao(&executor);
     let resultado = cliente.autorizar_xml(NFE).expect("resposta");
-    let ResultadoAutorizacao::Rejeitada { codigo, motivo, .. } = resultado else {
+    let ResultadoAutorizacao::Rejeitada { codigo, motivo } = resultado else {
         panic!("lote 104 rejeitado não autoriza: {resultado:?}");
     };
     assert_eq!(codigo, "539");
@@ -306,7 +306,7 @@ fn lote_cstat_108_109_656_999_desconhecida_e_225_rejeitada() {
     let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("225", None))]);
     let cliente = cliente_homologacao(&executor);
     let resultado = cliente.autorizar_xml(NFE).expect("resposta");
-    let ResultadoAutorizacao::Rejeitada { codigo, motivo, .. } = resultado else {
+    let ResultadoAutorizacao::Rejeitada { codigo, motivo } = resultado else {
         panic!("225 deveria rejeitar: {resultado:?}");
     };
     assert_eq!(codigo, "225");

@@ -79,8 +79,6 @@ pub enum ResultadoAutorizacao {
     Rejeitada {
         /// Código SEFAZ.
         codigo: String,
-        /// Chave do `infProt`; `None` quando a rejeição veio sem protocolo.
-        chave: Option<String>,
         /// Motivo.
         motivo: String,
     },
@@ -147,11 +145,7 @@ impl<'a> ClienteNfe<'a> {
             "108" | "109" | "656" | "999" => {
                 Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo })
             }
-            _ => Ok(ResultadoAutorizacao::Rejeitada {
-                codigo,
-                motivo,
-                chave: None,
-            }),
+            _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
         }
     }
 
@@ -362,12 +356,23 @@ fn resultado_do_protocolo(
             codigo,
             motivo,
         })),
-        _ => Ok(ResultadoAutorizacao::Rejeitada {
-            codigo,
-            motivo,
-            chave: Some(chave),
-        }),
+        _ => {
+            if chave != chave_do_xml_assinado(xml_assinado)? {
+                return Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo });
+            }
+            Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo })
+        }
     }
+}
+
+fn chave_do_xml_assinado(xml_assinado: &str) -> Result<String, ErroNfe> {
+    let documento = Documento::parse(xml_assinado.as_bytes())?;
+    let inf = procurar(&documento, "infNFe")
+        .ok_or_else(|| ErroNfe::Resposta("infNFe ausente".to_owned()))?;
+    let id = inf
+        .atributo("Id")
+        .ok_or_else(|| ErroNfe::Resposta("infNFe sem Id".to_owned()))?;
+    Ok(id.strip_prefix("NFe").unwrap_or(id).to_owned())
 }
 
 fn montar_protocolo(ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {

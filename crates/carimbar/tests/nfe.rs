@@ -1348,8 +1348,7 @@ fn reconciliar_nfe_exige_chave_e_grupo_do_protocolo() {
     for externo in ["100", "150", "110", "301", "302"] {
         let mut journal = Journal::em_memoria().expect("journal");
         let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
-        let cofre =
-            Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+        let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
         let executor = ExecutorFalso::com(vec![resposta_consulta_prot_sem_inf_prot(externo)]);
         let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
         let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
@@ -1506,7 +1505,11 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
     assert_eq!(protocolo.numero.as_str(), numero_protocolo);
     assert!(protocolo.protnfe.contains("<cStat>301</cStat>"));
     let motivo = motivo_protocolo("301");
-    assert!(protocolo.protnfe.contains(&format!("<xMotivo>{motivo}</xMotivo>")));
+    assert!(
+        protocolo
+            .protnfe
+            .contains(&format!("<xMotivo>{motivo}</xMotivo>"))
+    );
 
     let cento_e_dez_com_302 = emissor
         .consultar_nfe(&chave)
@@ -1520,7 +1523,11 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
     assert_eq!(protocolo.numero.as_str(), numero_protocolo);
     assert!(protocolo.protnfe.contains("<cStat>302</cStat>"));
     let motivo = motivo_protocolo("302");
-    assert!(protocolo.protnfe.contains(&format!("<xMotivo>{motivo}</xMotivo>")));
+    assert!(
+        protocolo
+            .protnfe
+            .contains(&format!("<xMotivo>{motivo}</xMotivo>"))
+    );
 
     assert_eq!(
         snapshot_journal(&caminho),
@@ -1664,9 +1671,9 @@ fn evento_nfe_com_falha_antes_do_envio_preserva_detalhe_do_transporte() {
     let cofre = cofre_com_a1(&dir, &empresa);
     let journal = Journal::em_memoria().expect("journal");
     let executor = ExecutorFalso::com_resultados(vec![
-        Err(ErroEnvio::ResultadoDesconhecido(
-            ErroTransporte::Timeout("leitura"),
-        )),
+        Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+            "leitura",
+        ))),
         Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Timeout(
             "reconciliacao",
         ))),
