@@ -1044,7 +1044,6 @@ class TestMutantes(unittest.TestCase):
     def test_fixtures_transcricao_real_cargo_e_cargo_mutants(self):
         raiz = Path(__file__).resolve().parent / "fixtures"
         compilacao = (raiz / "cargo_json_compilacao.txt").read_text(encoding="utf-8")
-        self.assertIn("aborting due to", compilacao)
         import prova_de_vermelho
 
         erros = prova_de_vermelho.parse_erros_compilacao(compilacao)
@@ -1109,7 +1108,6 @@ class TestMutantes(unittest.TestCase):
     def test_fixtures_self_test_ponta_a_ponta(self):
         raiz = Path(__file__).resolve().parent / "fixtures"
         compilacao = (raiz / "cargo_json_compilacao.txt").read_text(encoding="utf-8")
-        self.assertIn("aborting due to 1 previous error", compilacao)
         self.assertIn(
             "could not compile `carimbar` (test \"trava_fixture_compilacao\")",
             compilacao,

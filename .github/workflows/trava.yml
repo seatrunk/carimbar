@@ -255,33 +255,3 @@ jobs:
           name: mutantes-dirigido-relatorio
           path: relatorio-mutantes-dirigido
           if-no-files-found: ignore
-
-  fixture-topico14:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
-      - name: Instala dependências nativas
-        run: |
-          sudo apt-get update || echo "aviso: apt-get update falhou; seguindo com as listas existentes"
-          sudo apt-get install -y xmlsec1 libssl-dev pkg-config
-      - name: Captura saída real de compilação com cargo JSON
-        run: |
-          set -uo pipefail
-          rustup toolchain install 1.89 --profile minimal
-          out="$RUNNER_TEMP/fixtures-topico14"
-          mkdir -p "$out"
-          printf '%s\n' '#[test]' 'fn falha() {' '    let _x: i32 = "erro";' '}' > crates/carimbar/tests/trava_fixture_compilacao.rs
-          set +e
-          cargo +1.89 test --locked -p carimbar --test trava_fixture_compilacao --all-features --no-run --message-format=json > "$out/comp.out" 2> "$out/comp.err"
-          set -e
-          rm -f crates/carimbar/tests/trava_fixture_compilacao.rs
-          cat "$out/comp.out" > "$out/cargo_json_compilacao.txt"
-          printf '\n' >> "$out/cargo_json_compilacao.txt"
-          cat "$out/comp.err" >> "$out/cargo_json_compilacao.txt"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fixture-topico14
-          path: ${{ runner.temp }}/fixtures-topico14/*.txt
