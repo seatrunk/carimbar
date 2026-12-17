@@ -14,6 +14,9 @@ use crate::xml::{Documento, Elemento, No, Nome};
 /// Executor de uma requisição HTTP.
 pub use crate::nfse::Executor;
 
+const PROTOCOLO_DIVERGENTE: &str = "protocolo com chave divergente da operação";
+const CONSULTA_INCOERENTE: &str = "protocolo incoerente com a consulta";
+
 /// Contingência da NF-e.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Contingencia {
@@ -169,6 +172,12 @@ impl<'a> ClienteNfe<'a> {
             .ok_or_else(|| ErroNfe::Resposta("retEnviNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
+        if codigo == "104" {
+            return resultado_do_protocolo(ret, xml_assinado, &codigo);
+        }
+        if let Some(resultado) = protocolo_incoerente_do_lote(ret, xml_assinado, &codigo)? {
+            return Ok(resultado);
+        }
         match codigo.as_str() {
             "103" => {
                 let recibo = ret
@@ -177,7 +186,6 @@ impl<'a> ClienteNfe<'a> {
                     .unwrap_or_default();
                 Ok(ResultadoAutorizacao::Recibo(recibo))
             }
-            "104" => resultado_do_protocolo(ret, xml_assinado),
             "108" | "109" | "656" | "999" => {
                 Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo })
             }
@@ -206,7 +214,10 @@ impl<'a> ClienteNfe<'a> {
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
         if codigo == "104" {
-            return resultado_do_protocolo(ret, xml_assinado);
+            return resultado_do_protocolo(ret, xml_assinado, &codigo);
+        }
+        if let Some(resultado) = protocolo_incoerente_do_lote(ret, xml_assinado, &codigo)? {
+            return Ok(resultado);
         }
         if matches!(codigo.as_str(), "105" | "106") {
             return Ok(ResultadoAutorizacao::Recibo(recibo.to_owned()));
@@ -226,22 +237,23 @@ impl<'a> ClienteNfe<'a> {
         let ret = procurar(&documento, "retConsSitNFe")
             .ok_or_else(|| ErroNfe::Resposta("retConsSitNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
-        let motivo = texto(ret, "xMotivo").unwrap_or_default();
+        let motivo_externo = texto(ret, "xMotivo").unwrap_or_default();
         let prot = ret.primeiro_filho("protNFe");
         let tem_prot_nfe = prot.is_some();
         let inf = prot.and_then(|prot| prot.primeiro_filho("infProt"));
         let chave_recebida = inf.and_then(|inf| texto(inf, "chNFe"));
         let cstat_protocolo = inf.and_then(|inf| texto(inf, "cStat"));
-        let coerente = match (
-            chave_recebida.as_deref(),
-            cstat_protocolo.as_deref(),
-            prot.is_some(),
-        ) {
-            (Some(recebida), Some(interno), true) => {
-                recebida == chave && protocolo_compativel(&codigo, interno)
-            }
-            _ => false,
+        let coerente = if tem_prot_nfe {
+            let chave_coerente = chave_recebida.as_deref() == Some(chave);
+            let interno_ok = matches!(codigo.as_str(), "101" | "135" | "155")
+                || cstat_protocolo
+                    .as_deref()
+                    .is_some_and(|interno| protocolo_compativel(&codigo, interno));
+            chave_coerente && interno_ok
+        } else {
+            true
         };
+        let incoerente = tem_prot_nfe && !coerente;
         let protocolo = match (coerente, prot, inf) {
             (true, Some(prot), Some(inf)) => {
                 let numero = texto(inf, "nProt").unwrap_or_default();
@@ -254,10 +266,15 @@ impl<'a> ClienteNfe<'a> {
             }
             _ => None,
         };
-        let estado = if coerente {
-            estado_do_cstat(&codigo)
-        } else if tem_prot_nfe {
+        let motivo = if incoerente {
+            CONSULTA_INCOERENTE.to_owned()
+        } else {
+            motivo_externo
+        };
+        let estado = if incoerente {
             SituacaoConsulta::Desconhecida
+        } else if tem_prot_nfe {
+            estado_do_cstat(&codigo)
         } else {
             estado_sem_protocolo(&codigo)
         };
@@ -391,16 +408,42 @@ fn texto(elemento: &Elemento, local: &str) -> Option<String> {
         .filter(|valor| !valor.is_empty())
 }
 
+fn protocolo_incoerente_do_lote(
+    ret: &Elemento,
+    xml_assinado: &str,
+    codigo_externo: &str,
+) -> Result<Option<ResultadoAutorizacao>, ErroNfe> {
+    let Some(prot) = ret.primeiro_filho("protNFe") else {
+        return Ok(None);
+    };
+    let Some(inf) = prot.primeiro_filho("infProt") else {
+        return Ok(Some(ResultadoAutorizacao::Desconhecida {
+            codigo: codigo_externo.to_owned(),
+            motivo: "protNFe sem infProt".to_owned(),
+        }));
+    };
+    let chave = texto(inf, "chNFe").unwrap_or_default();
+    let chave_xml = chave_do_xml_assinado(xml_assinado)?;
+    if chave != chave_xml {
+        return Ok(Some(ResultadoAutorizacao::Desconhecida {
+            codigo: codigo_externo.to_owned(),
+            motivo: PROTOCOLO_DIVERGENTE.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+
 fn resultado_do_protocolo(
     ret: &Elemento,
     xml_assinado: &str,
+    codigo_externo: &str,
 ) -> Result<ResultadoAutorizacao, ErroNfe> {
     let Some(prot) = ret.primeiro_filho("protNFe") else {
         return Err(ErroNfe::Resposta("protNFe ausente".to_owned()));
     };
     let Some(inf) = prot.primeiro_filho("infProt") else {
         return Ok(ResultadoAutorizacao::Desconhecida {
-            codigo: String::new(),
+            codigo: codigo_externo.to_owned(),
             motivo: "protNFe sem infProt".to_owned(),
         });
     };
@@ -416,8 +459,8 @@ fn resultado_do_protocolo(
     let chave_xml = chave_do_xml_assinado(xml_assinado)?;
     if chave != chave_xml {
         return Ok(ResultadoAutorizacao::Desconhecida {
-            codigo: texto(inf, "cStat").unwrap_or_default(),
-            motivo: texto(inf, "xMotivo").unwrap_or_default(),
+            codigo: codigo_externo.to_owned(),
+            motivo: PROTOCOLO_DIVERGENTE.to_owned(),
         });
     }
     let Some(codigo) = texto(inf, "cStat") else {

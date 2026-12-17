@@ -127,6 +127,35 @@ fn ret_consulta_recibo(cstat: &str, cstat_protocolo: Option<&str>) -> Vec<u8> {
     ))
 }
 
+fn prot_nfe_custom(
+    chave: Option<&str>,
+    numero: &str,
+    cstat: Option<&str>,
+    motivo: &str,
+) -> String {
+    let chnfe = chave
+        .map(|chave| format!("<chNFe>{chave}</chNFe>"))
+        .unwrap_or_default();
+    let cstat = cstat
+        .map(|cstat| format!("<cStat>{cstat}</cStat>"))
+        .unwrap_or_default();
+    format!(
+        r#"<protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic>{chnfe}<dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>{numero}</nProt><digVal>AAAA</digVal>{cstat}<xMotivo>{motivo}</xMotivo></infProt></protNFe>"#
+    )
+}
+
+fn ret_lote_custom(cstat: &str, protocolo: &str) -> Vec<u8> {
+    envelope(&format!(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retEnviNFe>"#
+    ))
+}
+
+fn ret_recibo_custom(cstat: &str, protocolo: &str) -> Vec<u8> {
+    envelope(&format!(
+        r#"<retConsReciNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><nRec>1234</nRec><cStat>{cstat}</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsReciNFe>"#
+    ))
+}
+
 fn cliente_homologacao<'a>(executor: &'a dyn Executor) -> ClienteNfe<'a> {
     ClienteNfe::novo(
         TpAmb::Homologacao,
@@ -296,7 +325,7 @@ fn consulta_com_protocolo_sem_cstat_resulta_desconhecida() {
     assert_eq!(resultado.chave_pedida, CHAVE);
     assert_eq!(resultado.chave_recebida.as_deref(), Some(CHAVE));
     assert_eq!(resultado.codigo, "100");
-    assert_eq!(resultado.motivo, "Autorizado");
+    assert_eq!(resultado.motivo, "protocolo incoerente com a consulta");
     assert_eq!(resultado.estado.as_str(), "desconhecida");
     assert!(resultado.tem_prot_nfe);
     assert!(resultado.protocolo.is_none());
@@ -313,6 +342,7 @@ fn consulta_com_protocolo_fora_do_grupo_resulta_desconhecida() {
     assert_eq!(resultado.chave_pedida, CHAVE);
     assert_eq!(resultado.chave_recebida.as_deref(), Some(CHAVE));
     assert_eq!(resultado.codigo, "100");
+    assert_eq!(resultado.motivo, "protocolo incoerente com a consulta");
     assert_eq!(resultado.estado.as_str(), "desconhecida");
     assert!(resultado.tem_prot_nfe);
     assert!(resultado.protocolo.is_none());
@@ -329,10 +359,57 @@ fn consulta_com_prot_nfe_sem_inf_prot_resulta_desconhecida() {
     assert_eq!(resultado.chave_pedida, CHAVE);
     assert_eq!(resultado.chave_recebida, None);
     assert_eq!(resultado.codigo, "100");
-    assert_eq!(resultado.motivo, "Autorizado");
+    assert_eq!(resultado.motivo, "protocolo incoerente com a consulta");
     assert_eq!(resultado.estado.as_str(), "desconhecida");
     assert!(resultado.tem_prot_nfe);
     assert!(resultado.protocolo.is_none());
+}
+
+#[test]
+fn consulta_com_protocolo_incoerente_nao_devolve_dados_de_outra_nota() {
+    let numero_b = "999999999999999";
+    let motivo_externo = format!("Situacao da NF-e {OUTRA_CHAVE} protocolo {numero_b}");
+    let protocolo = prot_nfe_custom(
+        Some(OUTRA_CHAVE),
+        numero_b,
+        Some("100"),
+        "Autorizado o uso da NF-e",
+    );
+    let corpo = envelope(&format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>100</cStat><xMotivo>{motivo_externo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
+    ));
+    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.consultar(CHAVE).expect("consulta");
+    assert_eq!(resultado.chave_pedida, CHAVE);
+    assert_eq!(resultado.chave_recebida.as_deref(), Some(OUTRA_CHAVE));
+    assert_eq!(resultado.estado.as_str(), "desconhecida");
+    assert_eq!(resultado.motivo, "protocolo incoerente com a consulta");
+    assert!(!resultado.motivo.contains(OUTRA_CHAVE));
+    assert!(!resultado.motivo.contains(numero_b));
+    assert!(resultado.tem_prot_nfe);
+    assert!(resultado.protocolo.is_none());
+}
+
+#[test]
+fn consulta_de_cancelamento_com_chave_propria_aceita_inf_prot_sem_cstat() {
+    for cstat in ["101", "135", "155"] {
+        let protocolo = prot_nfe_custom(Some(CHAVE), "135", None, "Cancelamento");
+        let corpo = envelope(&format!(
+            r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Cancelamento</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
+        ));
+        let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+        let cliente = cliente_homologacao(&executor);
+        let resultado = cliente.consultar(CHAVE).expect("consulta");
+        assert_eq!(resultado.codigo, cstat);
+        assert_eq!(resultado.estado.as_str(), "cancelada", "{cstat}");
+        assert_eq!(resultado.motivo, "Cancelamento");
+        assert!(resultado.tem_prot_nfe);
+        let protocolo = resultado.protocolo.expect("protocolo da chave");
+        assert_eq!(protocolo.chave, CHAVE);
+        assert_eq!(protocolo.numero, "135");
+        assert!(!protocolo.protnfe.contains("<cStat>"));
+    }
 }
 
 #[test]
@@ -387,11 +464,83 @@ fn rejeicao_interna_com_chave_divergente_resulta_desconhecida() {
                     ResultadoAutorizacao::Desconhecida {
                         ref codigo,
                         ref motivo,
-                    } if codigo.as_str() == "225" && motivo.as_str() == motivo_protocolo("225")
+                    } if codigo.as_str() == "104"
+                        && motivo.as_str() == "protocolo com chave divergente da operação"
                 ),
                 "via_recibo={via_recibo} {rotulo}: {resultado:?}"
             );
         }
+    }
+}
+
+#[test]
+fn lote_e_recibo_com_protocolo_de_outra_nota_nao_classificam_rejeicao() {
+    let numero_b = "999999999999999";
+    for via_recibo in [false, true] {
+        for (rotulo, chave) in [
+            ("ausente", None),
+            ("vazia", Some("")),
+            ("outra", Some(OUTRA_CHAVE)),
+        ] {
+            let motivo_b = format!("Protocolo {numero_b} da NF-e {OUTRA_CHAVE}");
+            let protocolo = prot_nfe_custom(chave, numero_b, Some("225"), &motivo_b);
+            let respostas = if via_recibo {
+                vec![resposta(ret_recibo_custom("225", &protocolo))]
+            } else {
+                vec![resposta(ret_lote_custom("225", &protocolo))]
+            };
+            let executor = ExecutorFalso::com(respostas);
+            let cliente = cliente_homologacao(&executor);
+            let resultado = if via_recibo {
+                cliente.consultar_recibo("1234", NFE)
+            } else {
+                cliente.autorizar_xml(NFE)
+            }
+            .expect("resposta");
+            let ResultadoAutorizacao::Desconhecida { codigo, motivo } = resultado else {
+                panic!("via_recibo={via_recibo} {rotulo}: {resultado:?}");
+            };
+            assert_eq!(codigo, "225", "via_recibo={via_recibo} {rotulo}");
+            assert_eq!(
+                motivo, "protocolo com chave divergente da operação",
+                "via_recibo={via_recibo} {rotulo}"
+            );
+            assert!(!motivo.contains(OUTRA_CHAVE));
+            assert!(!motivo.contains(numero_b));
+        }
+    }
+}
+
+#[test]
+fn lote_e_recibo_104_com_protocolo_de_outra_nota_nao_devolvem_dados_de_b() {
+    let numero_b = "999999999999999";
+    let motivo_b = format!("Protocolo {numero_b} da NF-e {OUTRA_CHAVE}");
+    for via_recibo in [false, true] {
+        let protocolo = prot_nfe_custom(Some(OUTRA_CHAVE), numero_b, Some("100"), &motivo_b);
+        let respostas = if via_recibo {
+            vec![resposta(ret_recibo_custom("104", &protocolo))]
+        } else {
+            vec![resposta(ret_lote_custom("104", &protocolo))]
+        };
+        let executor = ExecutorFalso::com(respostas);
+        let cliente = cliente_homologacao(&executor);
+        let resultado = if via_recibo {
+            cliente.consultar_recibo("1234", NFE)
+        } else {
+            cliente.autorizar_xml(NFE)
+        }
+        .expect("resposta");
+        let ResultadoAutorizacao::Desconhecida { codigo, motivo } = &resultado else {
+            panic!("via_recibo={via_recibo}: {resultado:?}");
+        };
+        assert_eq!(codigo, "104", "via_recibo={via_recibo}");
+        assert_eq!(
+            motivo, "protocolo com chave divergente da operação",
+            "via_recibo={via_recibo}"
+        );
+        let depuracao = format!("{resultado:?}");
+        assert!(!depuracao.contains(OUTRA_CHAVE));
+        assert!(!depuracao.contains(numero_b));
     }
 }
 
