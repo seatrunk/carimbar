@@ -925,6 +925,13 @@ fn classificacao_4xx_e_r6_da_emissao_em_tabela() {
             vec![erro_fiscal("E0004", "recortado")],
         ),
         (
+            "400 erro objeto valido",
+            400,
+            corpo_com_erro(serde_json::json!({"codigo": "E0500", "descricao": "erro unico"})),
+            ClassificacaoEmissao::Rejeitada,
+            vec![erro_fiscal("E0500", "erro unico")],
+        ),
+        (
             "400 e0014",
             400,
             corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
@@ -1112,6 +1119,13 @@ fn classificacao_4xx_e_r6_do_evento_em_tabela() {
             corpo_erros(serde_json::json!([{"codigo": " E0004 ", "descricao": "recortado"}])),
             ClassificacaoEvento::Rejeitado,
             vec![erro_fiscal("E0004", "recortado")],
+        ),
+        (
+            "400 erro objeto valido",
+            400,
+            corpo_com_erro(serde_json::json!({"codigo": "E0500", "descricao": "erro unico"})),
+            ClassificacaoEvento::Rejeitado,
+            vec![erro_fiscal("E0500", "erro unico")],
         ),
         (
             "400 e0014",
