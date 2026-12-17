@@ -645,12 +645,7 @@ fn executar_nfe(requisicao: &Requisicao, acao: &AcaoNfe) -> Result<Resposta, Err
                 cstat,
                 protocolo,
                 chave,
-            } => corpo_recibo_nfe(
-                requisicao,
-                cstat,
-                protocolo.as_deref(),
-                chave.as_deref(),
-            ),
+            } => corpo_recibo_nfe(requisicao, cstat, protocolo.as_deref(), chave.as_deref()),
             _ => corpo_recibo_nfe(requisicao, "999", None, None),
         }
     } else if url.contains("nfeconsultaprotocolo4") {
@@ -2483,6 +2478,7 @@ proptest! {
         raw_primeiro in any::<bool>(),
         via_xml in any::<bool>(),
     ) {
+        assert!(k >= 1, "P7: k deve ser positivo");
         let empresa = empresa();
         let cofre_path = copiar_cofre();
         let journal_path = caminho_unico("journal-p7");

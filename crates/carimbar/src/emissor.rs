@@ -1784,7 +1784,9 @@ impl<'a> Emissor<'a> {
         erro: ErroNfe,
         reconciliacao: bool,
     ) -> Result<ResultadoNfe, ErroEmissor> {
-        if let ErroNfe::AntesDoEnvio(erro) = &erro && !reconciliacao {
+        if let ErroNfe::AntesDoEnvio(erro) = &erro
+            && !reconciliacao
+        {
             let detalhe = erro.to_string();
             self.journal.marcar_falha_antes_envio(id, &detalhe)?;
             return Err(ErroEmissor::Nfe(ErroNfe::AntesDoEnvio(erro.clone())));

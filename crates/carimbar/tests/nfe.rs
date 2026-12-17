@@ -1499,6 +1499,34 @@ fn lote_cstat_108_109_656_999_grava_desconhecida_sem_reenvio() {
 }
 
 #[test]
+fn evento_nfe_com_falha_antes_do_envio_fica_falha_antes_envio() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar(&empresa, "a1", &pfx_bytes, SENHA)
+        .expect("A1");
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com_resultados(vec![Err(ErroEnvio::AntesDoEnvio(
+        ErroTransporte::Timeout("antes do envio"),
+    ))]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let preparada = emissor
+        .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+        .expect("prepara cancelamento");
+    let erro = emissor
+        .confirmar_cancelamento_nfe(preparada.id())
+        .expect_err("falha antes do envio");
+    assert!(matches!(
+        erro,
+        carimbar::ErroEmissor::Nfe(carimbar::nfe::ErroNfe::AntesDoEnvio(_))
+    ));
+    let operacao = emissor.journal().operacao(preparada.id()).expect("op");
+    assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
+}
+
+#[test]
 fn reconciliar_nfe_denegada_com_chave_de_outra_nota_nao_grava() {
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     let original = nota();
