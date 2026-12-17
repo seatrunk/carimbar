@@ -41,13 +41,18 @@ na emissão (XML cru ou pedido) quanto nos eventos, como o cancelamento:
    (`Rejeitada` na emissão, `Rejeitado` no evento). Sem código válido, vira
    erro HTTP e a operação fica `desconhecida`. HTTP 5xx ou falha de transporte
    depois da escrita vira resultado desconhecido e exige reconciliação.
+   Resposta 2xx sem o XML esperado também só vira rejeição quando traz ao
+   menos um código fiscal válido; sem código válido, a resposta é inválida e
+   a operação fica `desconhecida`.
 
-O código fiscal só é aceito quando o campo `codigo` (ou o alias `code`, quando
-`codigo` não traz um valor válido) é uma string JSON não vazia depois de
-retirar os espaços das pontas; número, `null`, booleano, objeto, lista e string
-só com espaços não contam. Se os dois campos aparecerem no mesmo erro, vale
-`codigo`. Numa coleção de erros, só contam as entradas com código válido. A
-Sefin não publica um formato fixo para o código, então qualquer string não
+O código fiscal só é aceito quando o campo `codigo` — ou o alias `code`, na
+ausência de `codigo` — é uma string JSON não vazia depois de retirar os
+espaços das pontas; número, `null`, booleano, objeto, lista e string só com
+espaços não contam. Se o campo `codigo` aparecer no erro, só ele é validado e
+o alias `code` é ignorado, mesmo que `codigo` seja inválido; se os dois campos
+tiverem valores válidos, vale `codigo`. Numa coleção de erros, só contam as
+entradas com código válido, e as entradas sem código válido são descartadas.
+A Sefin não publica um formato fixo para o código, então qualquer string não
 vazia passa — por exemplo `"404"` ou `"Not Found"` contam como código
 válido, mesmo fora do padrão fiscal `E...` (limite aceito por não haver formato
 publicado).

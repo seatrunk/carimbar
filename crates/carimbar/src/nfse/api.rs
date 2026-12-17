@@ -369,11 +369,12 @@ impl<'a> ClienteSefin<'a> {
                 versao_aplicativo: texto(&objeto, "versaoAplicativo"),
             }));
         }
-        if tem_erros(&objeto) {
-            return Ok(ResultadoEmissao::Rejeitada(rejeicao_do_objeto(&objeto)));
+        let rejeicao = rejeicao_do_objeto(&objeto);
+        if tem_codigo(&rejeicao) {
+            return Ok(ResultadoEmissao::Rejeitada(rejeicao));
         }
         Err(ErroNfse::Json(
-            "resposta de emissão sem nfseXmlGZipB64 nem erros".to_owned(),
+            "resposta de emissão sem nfseXmlGZipB64 nem código fiscal válido".to_owned(),
         ))
     }
 
@@ -409,11 +410,12 @@ impl<'a> ClienteSefin<'a> {
                 xml_evento: descomprimir_b64(&xml)?,
             }));
         }
-        if tem_erros(&objeto) {
-            return Ok(ResultadoEvento::Rejeitado(rejeicao_do_objeto(&objeto)));
+        let rejeicao = rejeicao_do_objeto(&objeto);
+        if tem_codigo(&rejeicao) {
+            return Ok(ResultadoEvento::Rejeitado(rejeicao));
         }
         Err(ErroNfse::Json(
-            "resposta de evento sem eventoXmlGZipB64 nem erros".to_owned(),
+            "resposta de evento sem eventoXmlGZipB64 nem código fiscal válido".to_owned(),
         ))
     }
 }
@@ -497,11 +499,6 @@ fn erros_do_objeto(objeto: &Map<String, Value>) -> Vec<ErroFiscal> {
                     adicionar(erro);
                 }
             }
-            Value::String(mensagem) => adicionar(ErroFiscal {
-                codigo: String::new(),
-                descricao: mensagem.clone(),
-                complemento: None,
-            }),
             _ => {}
         }
     }
@@ -510,14 +507,11 @@ fn erros_do_objeto(objeto: &Map<String, Value>) -> Vec<ErroFiscal> {
 
 fn erro_fiscal(valor: &Value) -> Option<ErroFiscal> {
     let objeto = valor.as_object()?;
-    let codigo = codigo_valido(objeto).unwrap_or_default();
+    let codigo = codigo_valido(objeto)?;
     let descricao = texto(objeto, "descricao")
         .or_else(|| texto(objeto, "mensagem"))
         .or_else(|| texto(objeto, "message"))
         .unwrap_or_default();
-    if codigo.is_empty() && descricao.is_empty() {
-        return None;
-    }
     Some(ErroFiscal {
         codigo,
         descricao,
@@ -526,18 +520,17 @@ fn erro_fiscal(valor: &Value) -> Option<ErroFiscal> {
 }
 
 fn codigo_valido(objeto: &Map<String, Value>) -> Option<String> {
-    ["codigo", "code"].iter().find_map(|campo| {
-        objeto
-            .get(*campo)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|codigo| !codigo.is_empty())
-            .map(str::to_owned)
-    })
-}
-
-fn tem_erros(objeto: &Map<String, Value>) -> bool {
-    !erros_do_objeto(objeto).is_empty()
+    let campo = if objeto.contains_key("codigo") {
+        "codigo"
+    } else {
+        "code"
+    };
+    objeto
+        .get(campo)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|codigo| !codigo.is_empty())
+        .map(str::to_owned)
 }
 
 fn tem_codigo(rejeicao: &Rejeicao) -> bool {
