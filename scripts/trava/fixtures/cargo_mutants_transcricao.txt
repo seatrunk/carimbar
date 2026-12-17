@@ -1,0 +1,14 @@
+Found 15 mutants to test
+[32mok      [0m Unmutated baseline in [36m173s[0m [2mbuild[0m + [36m31s[0m [2mtest[0m
+[32m INFO[0m Auto-set test timeout to 158s
+[31m[1mMISSED  [0m crates/carimbar/src/emissor.rs:667:33: replace [33m!=[0m with [38;5;11m==[0m in [38;5;13mEmissor<'a>::confirmar_nfse[0m in [36m17s[0m [2mbuild[0m + [36m32s[0m [2mtest[0m
+::warning file=crates/carimbar/src/emissor.rs,line=667,col=33,endLine=667,endCol=35,title=Missed mutant:: replace != with == in Emissor<'a>::confirmar_nfse
+[31m[1mMISSED  [0m crates/carimbar/src/emissor.rs:672:46: replace [33m!=[0m with [38;5;11m==[0m in [38;5;13mEmissor<'a>::confirmar_nfse[0m in [36m17s[0m [2mbuild[0m + [36m32s[0m [2mtest[0m
+::warning file=crates/carimbar/src/emissor.rs,line=672,col=46,endLine=672,endCol=48,title=Missed mutant:: replace != with == in Emissor<'a>::confirmar_nfse
+[31m[1mMISSED  [0m crates/carimbar/src/emissor.rs:680:17: delete match arm [33mEstadoOperacao::Autorizada[0m in [38;5;13mEmissor<'a>::confirmar_nfse[0m in [36m17s[0m [2mbuild[0m + [36m32s[0m [2mtest[0m
+::warning file=crates/carimbar/src/emissor.rs,line=680,col=17,endLine=680,endCol=81,title=Missed mutant:: delete match arm EstadoOperacao::Autorizada in Emissor<'a>::confirmar_nfse
+[31m[1mMISSED  [0m crates/carimbar/src/emissor.rs:681:17: delete match arm [33mEstadoOperacao::Rejeitada[0m in [38;5;13mEmissor<'a>::confirmar_nfse[0m in [36m17s[0m [2mbuild[0m + [36m31s[0m [2mtest[0m
+::warning file=crates/carimbar/src/emissor.rs,line=681,col=17,endLine=681,endCol=83,title=Missed mutant:: delete match arm EstadoOperacao::Rejeitada in Emissor<'a>::confirmar_nfse
+[31m[1mMISSED  [0m crates/carimbar/src/emissor.rs:682:17: delete match arm [33mEstadoOperacao::Enviada | EstadoOperacao::Desconhecida[0m in [38;5;13mEmissor<'a>::confirmar_nfse[0m in [36m17s[0m [2mbuild[0m + [36m31s[0m [2mtest[0m
+::warning file=crates/carimbar/src/emissor.rs,line=682,col=17,endLine=684,endCol=18,title=Missed mutant:: delete match arm EstadoOperacao::Enviada | EstadoOperacao::Desconhecida in Emissor<'a>::confirmar_nfse
+15 mutants tested in 11m: 5 missed, 9 caught, 1 unviable

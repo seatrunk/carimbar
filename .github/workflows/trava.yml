@@ -22,8 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: trava-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: trava-${{ github.ref }}-${{ github.event.action == 'edited' && github.run_id || 'principal' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,14 +32,30 @@ env:
   CARIMBAR_PRODUCAO: "0"
 
 jobs:
-  prova-de-vermelho:
+  evento:
     if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      relevante: ${{ steps.verificar.outputs.relevante }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verifica se a edição altera seção lida
+        id: verificar
+        run: python3 scripts/trava/evento.py
+
+  prova-de-vermelho:
+    name: ${{ (github.event.action == 'edited' && needs.evento.outputs.relevante != 'true') && 'prova-de-vermelho (edição irrelevante)' || 'prova-de-vermelho' }}
+    needs: [evento]
+    if: github.event_name == 'pull_request' && needs.evento.outputs.relevante == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - name: Base do merge commit
+        id: base
+        run: echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
       - name: Roda testes da trava
         run: python3 -m unittest discover -s scripts/trava -v
@@ -49,13 +65,38 @@ jobs:
           sudo apt-get install -y xmlsec1 libssl-dev pkg-config
       - name: Roda prova de vermelho
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 scripts/trava/prova_de_vermelho.py --repo . --base "$BASE_SHA"
 
+  mutantes-baseline:
+    name: ${{ (github.event.action == 'edited' && needs.evento.outputs.relevante != 'true') && 'mutantes-baseline (edição irrelevante)' || 'mutantes-baseline' }}
+    needs: [evento]
+    if: github.event_name == 'pull_request' && needs.evento.outputs.relevante == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Base do merge commit
+        id: base
+        run: echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+      - name: Instala dependências nativas
+        run: |
+          sudo apt-get update || echo "aviso: apt-get update falhou; seguindo com as listas existentes"
+          sudo apt-get install -y xmlsec1 libssl-dev pkg-config
+      - name: Roda baseline 2x na mesma árvore
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: python3 scripts/trava/mutantes.py baseline --repo . --base "$BASE_SHA" --log "$RUNNER_TEMP/mutantes-baseline.log"
+
   mutantes-shard:
-    if: github.event_name == 'pull_request'
+    name: ${{ (github.event.action == 'edited' && needs.evento.outputs.relevante != 'true') && 'mutantes-shard (edição irrelevante)' || 'mutantes-shard' }}
+    needs: [evento, mutantes-baseline]
+    if: github.event_name == 'pull_request' && needs.evento.outputs.relevante == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 50
     strategy:
@@ -63,9 +104,14 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
+      - name: Marca início do job
+        run: date +%s > "$RUNNER_TEMP/inicio-job"
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - name: Base do merge commit
+        id: base
+        run: echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
       - name: Instala dependências nativas
         run: |
@@ -76,7 +122,7 @@ jobs:
           tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
       - name: Auditoria e shard de mutantes
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
           SHARD: ${{ matrix.shard }}
         run: |
           set -uo pipefail
@@ -84,17 +130,18 @@ jobs:
           auditoria="$RUNNER_TEMP/trava-auditoria-$SHARD.json"
           log="$RUNNER_TEMP/mutantes-shard-$SHARD.log"
           json="$RUNNER_TEMP/mutantes-shard-$SHARD.json"
+          inicio_job=$(cat "$RUNNER_TEMP/inicio-job")
           set +e
           python3 scripts/trava/mutantes.py preparar --repo . --base "$BASE_SHA" --saida "$diff_path" --auditoria-json "$auditoria" 2>&1 | tee "$log"
           codigo=${PIPESTATUS[0]}
           set -e
           if [[ "$codigo" -eq 0 ]]; then
             set +e
-            python3 scripts/trava/mutantes.py rodar-shard --repo . --diff "$diff_path" --shard "$SHARD" --teto "$TETO_MUTANTES" --log "$log"
+            python3 scripts/trava/mutantes.py rodar-shard --repo . --diff "$diff_path" --base "$BASE_SHA" --shard "$SHARD" --teto "$TETO_MUTANTES" --inicio-job "$inicio_job" --limite-job "45m" --log "$log"
             codigo=$?
             set -e
           fi
-          python3 scripts/trava/mutantes.py resultado-shard --repo . --base "$BASE_SHA" --shard "$SHARD" --log "$log" --codigo "$codigo" --saida-json "$json" --auditoria-json "$auditoria"
+          python3 scripts/trava/mutantes.py resultado-shard --repo . --base "$BASE_SHA" --shard "$SHARD" --log "$log" --codigo "$codigo" --saida-json "$json" --auditoria-json "$auditoria" --teto "$TETO_MUTANTES"
       - name: Publica resultado do shard
         if: always()
         uses: actions/upload-artifact@v4
@@ -107,13 +154,17 @@ jobs:
           overwrite: true
 
   mutantes:
-    if: always() && github.event_name == 'pull_request'
-    needs: [mutantes-shard]
+    name: ${{ (github.event.action == 'edited' && needs.evento.outputs.relevante != 'true') && 'mutantes (edição irrelevante)' || 'mutantes' }}
+    if: always() && github.event_name == 'pull_request' && needs.evento.outputs.relevante == 'true'
+    needs: [evento, mutantes-shard]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - name: Base do merge commit
+        id: base
+        run: echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
@@ -122,7 +173,7 @@ jobs:
           merge-multiple: true
       - name: Consolida resultado dos mutantes
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PR_BODY: ${{ github.event.pull_request.body }}
           RESULTADO_SHARDS: ${{ needs.mutantes-shard.result }}
