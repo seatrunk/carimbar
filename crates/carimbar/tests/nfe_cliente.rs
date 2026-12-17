@@ -3,7 +3,7 @@
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
     ClienteNfe, Contingencia, ErroNfe, EventoCancelamento, Executor, Inutilizacao,
-    ResultadoAutorizacao, ResultadoEvento, ResultadoInutilizacao, SituacaoConsulta,
+    ResultadoAutorizacao, ResultadoEvento, ResultadoInutilizacao,
 };
 use carimbar::transport::{ErroEnvio, Requisicao, Resposta};
 use carimbar::types::{Cnpj, TpAmb};
@@ -274,7 +274,7 @@ fn consulta_por_chave_retorna_protocolo() {
     assert_eq!(resultado.chave_pedida, CHAVE);
     assert_eq!(resultado.chave_recebida.as_deref(), Some(CHAVE));
     assert_eq!(resultado.codigo, "100");
-    assert_eq!(resultado.estado, SituacaoConsulta::Autorizada);
+    assert_eq!(resultado.estado.as_str(), "autorizada");
     assert!(resultado.tem_prot_nfe);
     assert_eq!(resultado.protocolo.expect("protocolo").numero, "135");
     assert!(
@@ -297,7 +297,7 @@ fn consulta_com_protocolo_sem_cstat_resulta_desconhecida() {
     assert_eq!(resultado.chave_recebida.as_deref(), Some(CHAVE));
     assert_eq!(resultado.codigo, "100");
     assert_eq!(resultado.motivo, "Autorizado");
-    assert_eq!(resultado.estado, SituacaoConsulta::Desconhecida);
+    assert_eq!(resultado.estado.as_str(), "desconhecida");
     assert!(resultado.tem_prot_nfe);
     assert!(resultado.protocolo.is_none());
 }
@@ -313,7 +313,7 @@ fn consulta_com_protocolo_fora_do_grupo_resulta_desconhecida() {
     assert_eq!(resultado.chave_pedida, CHAVE);
     assert_eq!(resultado.chave_recebida.as_deref(), Some(CHAVE));
     assert_eq!(resultado.codigo, "100");
-    assert_eq!(resultado.estado, SituacaoConsulta::Desconhecida);
+    assert_eq!(resultado.estado.as_str(), "desconhecida");
     assert!(resultado.tem_prot_nfe);
     assert!(resultado.protocolo.is_none());
 }
@@ -330,7 +330,7 @@ fn consulta_com_prot_nfe_sem_inf_prot_resulta_desconhecida() {
     assert_eq!(resultado.chave_recebida, None);
     assert_eq!(resultado.codigo, "100");
     assert_eq!(resultado.motivo, "Autorizado");
-    assert_eq!(resultado.estado, SituacaoConsulta::Desconhecida);
+    assert_eq!(resultado.estado.as_str(), "desconhecida");
     assert!(resultado.tem_prot_nfe);
     assert!(resultado.protocolo.is_none());
 }
@@ -346,7 +346,7 @@ fn consulta_com_protocolo_denegado_coerente_devolve_protocolo() {
     assert_eq!(resultado.chave_pedida, CHAVE);
     assert_eq!(resultado.chave_recebida.as_deref(), Some(CHAVE));
     assert_eq!(resultado.codigo, "110");
-    assert_eq!(resultado.estado, SituacaoConsulta::Denegada);
+    assert_eq!(resultado.estado.as_str(), "denegada");
     assert!(resultado.tem_prot_nfe);
     let protocolo = resultado.protocolo.expect("protocolo coerente");
     assert_eq!(protocolo.chave.as_str(), CHAVE);

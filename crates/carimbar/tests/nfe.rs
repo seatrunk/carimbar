@@ -7,7 +7,7 @@ use carimbar::dsig::{ErroDsig, PerfilAssinatura, Signer, verificar_com_perfil};
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
     Destinatario, Emitente, Endereco, EventoCancelamento, EventoCce, IbsCbsItem, Inutilizacao,
-    Item, NotaFiscal, Pagamento, SituacaoConsulta, TotalIbsCbs,
+    Item, NotaFiscal, Pagamento, TotalIbsCbs,
 };
 use carimbar::nfse::Executor;
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
@@ -839,7 +839,7 @@ fn consulta_302_devolve_denegada() {
     assert_eq!(consulta.chave_recebida.as_deref(), Some(chave.as_str()));
     assert_eq!(consulta.codigo, "302");
     assert_eq!(consulta.motivo, motivo_protocolo("302"));
-    assert_eq!(consulta.estado, SituacaoConsulta::Denegada);
+    assert_eq!(consulta.estado.as_str(), "denegada");
     let protocolo = consulta.protocolo.expect("protocolo da denegação");
     assert_eq!(protocolo.chave, chave.as_str());
     assert_eq!(protocolo.numero, "135260000000001");
@@ -1594,7 +1594,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
         &'a str,
         &'a str,
         Option<&'a str>,
-        SituacaoConsulta,
+        &'a str,
         Option<(&'a str, &'a str, &'a str)>,
     );
     let expectativas: Vec<Expectativa<'_>> = vec![
@@ -1602,98 +1602,98 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             "302 com B",
             "302",
             Some(chave_b.as_str()),
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "100 com interno 302",
             "100",
             Some(chave.as_str()),
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "100 sem protocolo",
             "100",
             None,
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "100 sem chave",
             "100",
             None,
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "100 chave vazia",
             "100",
             None,
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "100 com B",
             "100",
             Some(chave_b.as_str()),
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "110 com 301",
             "110",
             Some(chave.as_str()),
-            SituacaoConsulta::Denegada,
+            "denegada",
             Some((chave.as_str(), numero_protocolo, "301")),
         ),
         (
             "110 com 302",
             "110",
             Some(chave.as_str()),
-            SituacaoConsulta::Denegada,
+            "denegada",
             Some((chave.as_str(), numero_protocolo, "302")),
         ),
         (
             "135 com protocolo A",
             "135",
             Some(chave.as_str()),
-            SituacaoConsulta::Cancelada,
+            "cancelada",
             Some((chave.as_str(), numero_protocolo, "135")),
         ),
         (
             "135 com B",
             "135",
             Some(chave_b.as_str()),
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "217 sem protocolo",
             "217",
             None,
-            SituacaoConsulta::NaoEncontrada,
+            "nao_encontrada",
             None,
         ),
         (
             "217 com A",
             "217",
             Some(chave.as_str()),
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "217 com B",
             "217",
             Some(chave_b.as_str()),
-            SituacaoConsulta::Desconhecida,
+            "desconhecida",
             None,
         ),
         (
             "100 com protocolo 150",
             "100",
             Some(chave.as_str()),
-            SituacaoConsulta::Autorizada,
+            "autorizada",
             Some((chave.as_str(), numero_protocolo, "150")),
         ),
     ];
@@ -1713,7 +1713,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
         );
         assert_eq!(consulta.codigo, codigo, "{rotulo}");
         assert_eq!(consulta.motivo, motivo_consulta(codigo), "{rotulo}");
-        assert_eq!(consulta.estado, estado, "{rotulo}");
+        assert_eq!(consulta.estado.as_str(), estado, "{rotulo}");
         match protocolo_esperado {
             Some((chave_esperada, numero_esperado, cstat_interno)) => {
                 assert!(consulta.tem_prot_nfe, "{rotulo}");
