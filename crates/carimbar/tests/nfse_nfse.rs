@@ -13,95 +13,14 @@ use carimbar::nfse::{
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, Decimal, Dinheiro, TpAmb};
-use carimbar::vault::{ChaveMestra, Cofre};
-use carimbar::{Emissor, EstadoOperacao, Journal};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 const CNPJ: &str = "00000001000136";
 const MUNICIPIO: &str = "3550308";
-const SENHA: &str = "senha-sintetica-123";
-const KEK: [u8; 32] = [7; 32];
-
-fn proximo_numero() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static CONTADOR: AtomicU64 = AtomicU64::new(0);
-    CONTADOR.fetch_add(1, Ordering::Relaxed)
-}
-
-fn diretorio(nome: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("nfse-{nome}"));
-    std::fs::create_dir_all(&dir).expect("cria diretório temporário");
-    dir
-}
-
-fn openssl(args: &[&str]) {
-    let saida = Command::new("openssl")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .env("CARIMBAR_SENHA_TESTE", SENHA)
-        .output()
-        .expect("openssl disponível no PATH");
-    assert!(
-        saida.status.success(),
-        "openssl {args:?}: {}",
-        String::from_utf8_lossy(&saida.stderr)
-    );
-}
-
-fn pfx_sintetico(nome: &str) -> Vec<u8> {
-    let unico = format!("{nome}-{}", proximo_numero());
-    let dir = diretorio(&unico);
-    let chave = dir.join("chave.pem");
-    let cert = dir.join("cert.pem");
-    let pfx = dir.join("a1.p12");
-    openssl(&[
-        "req",
-        "-x509",
-        "-nodes",
-        "-sha256",
-        "-days",
-        "3650",
-        "-newkey",
-        "rsa:2048",
-        "-keyout",
-        chave.to_str().expect("utf-8"),
-        "-out",
-        cert.to_str().expect("utf-8"),
-        "-subj",
-        &format!("/CN=EMPRESA SINTETICA {nome}"),
-        "-addext",
-        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
-    ]);
-    openssl(&[
-        "pkcs12",
-        "-export",
-        "-in",
-        cert.to_str().expect("utf-8"),
-        "-inkey",
-        chave.to_str().expect("utf-8"),
-        "-out",
-        pfx.to_str().expect("utf-8"),
-        "-passout",
-        "env:CARIMBAR_SENHA_TESTE",
-    ]);
-    std::fs::read(pfx).expect("lê pfx")
-}
 
 fn empresa() -> Cnpj {
     Cnpj::parse(CNPJ).expect("CNPJ sintético")
-}
-
-fn cofre_com_certificado(empresa: &Cnpj) -> Cofre {
-    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
-    cofre
-        .importar(empresa, "a1", &pfx_sintetico("emissor"), SENHA)
-        .expect("importa A1");
-    cofre
 }
 
 struct AssinanteFalso;
@@ -272,6 +191,29 @@ fn corpo_rejeicao() -> Vec<u8> {
         "dataHoraProcessamento": "2026-11-08T10:00:01-03:00",
         "idDps": "DPS355030810000000100013600001000000000000001",
         "erros": [{"codigo": "E0001", "descricao": "DPS invalida", "complemento": "campo X"}]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn corpo_erros(erros: serde_json::Value) -> Vec<u8> {
+    serde_json::json!({
+        "tipoAmbiente": 2,
+        "versaoAplicativo": "SefinNac_1.0.0",
+        "dataHoraProcessamento": "2026-11-08T10:00:01-03:00",
+        "idDps": "DPS-velho",
+        "erros": erros
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn corpo_com_erro(erro: serde_json::Value) -> Vec<u8> {
+    serde_json::json!({
+        "tipoAmbiente": 2,
+        "versaoAplicativo": "SefinNac_1.0.0",
+        "dataHoraProcessamento": "2026-11-08T10:00:01-03:00",
+        "erro": erro
     })
     .to_string()
     .into_bytes()
@@ -667,36 +609,6 @@ fn http_400_sem_codigo_nao_vira_rejeicao_fiscal() {
 }
 
 #[test]
-fn http_404_com_erro_string_deixa_operacao_desconhecida() {
-    let empresa = empresa();
-    let cofre = cofre_com_certificado(&empresa);
-    let journal = Journal::em_memoria().expect("journal");
-    let executor = ExecutorFalso::com(vec![Ok(resposta(404, "{\"erro\":\"Not Found\"}"))]);
-    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
-    let operacao = emissor
-        .preparar_nfse(&dps(TpAmb::Homologacao))
-        .expect("prepara")
-        .id();
-
-    let erro = emissor
-        .confirmar_nfse(operacao)
-        .expect_err("404 operacional");
-    match erro {
-        carimbar::ErroEmissor::Nfse(ErroNfse::Http { status, corpo }) => {
-            assert_eq!(status, 404);
-            assert!(corpo.contains("Not Found"), "corpo: {corpo:?}");
-        }
-        outro => panic!("esperava erro HTTP 404: {outro:?}"),
-    }
-    let estado = emissor
-        .journal()
-        .operacao(operacao)
-        .expect("operacao")
-        .estado;
-    assert_eq!(estado, EstadoOperacao::Desconhecida);
-}
-
-#[test]
 fn emitir_preserva_resultado_desconhecido_e_antenvio() {
     let executor = ExecutorFalso::com(vec![Err(ErroEnvio::ResultadoDesconhecido(
         ErroTransporte::Timeout("leitura"),
@@ -815,6 +727,405 @@ fn evento_rejeitado_e_interpretado() {
     assert!(matches!(resultado, ResultadoEvento::Rejeitado(_)));
 }
 
+#[derive(Clone, Copy)]
+enum ClassificacaoEmissao {
+    Duplicidade,
+    Rejeitada,
+    Http,
+}
+
+#[derive(Clone, Copy)]
+enum ClassificacaoEvento {
+    Rejeitado,
+    Http,
+}
+
+fn corpos_com_codigo_invalido() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "codigo numero",
+            corpo_erros(serde_json::json!([{"codigo": 404, "descricao": "x"}])),
+        ),
+        (
+            "codigo null",
+            corpo_erros(serde_json::json!([{"codigo": null, "descricao": "x"}])),
+        ),
+        (
+            "codigo booleano",
+            corpo_erros(serde_json::json!([{"codigo": true, "descricao": "x"}])),
+        ),
+        (
+            "codigo objeto",
+            corpo_erros(serde_json::json!([{"codigo": {"valor": "E0001"}, "descricao": "x"}])),
+        ),
+        (
+            "codigo lista",
+            corpo_erros(serde_json::json!([{"codigo": ["E0001"], "descricao": "x"}])),
+        ),
+        (
+            "codigo espacos",
+            corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "x"}])),
+        ),
+        (
+            "code numero",
+            corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+        ),
+        (
+            "code null",
+            corpo_erros(serde_json::json!([{"code": null, "message": "Not Found"}])),
+        ),
+    ]
+}
+
+#[test]
+fn classificacao_4xx_e_r6_da_emissao_em_tabela() {
+    let casos = [
+        (
+            "409 fiscal",
+            409,
+            corpo_rejeicao(),
+            ClassificacaoEmissao::Duplicidade,
+            "E0001",
+        ),
+        (
+            "409 corpo indecodificavel",
+            409,
+            b"<html>409</html>".to_vec(),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "409 corpo vazio",
+            409,
+            Vec::new(),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "409 sem codigo valido",
+            409,
+            corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "x"}])),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "401 com corpo fiscal",
+            401,
+            corpo_rejeicao(),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "403 com corpo fiscal",
+            403,
+            corpo_rejeicao(),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "408 com corpo fiscal",
+            408,
+            corpo_rejeicao(),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "429 com corpo fiscal",
+            429,
+            corpo_rejeicao(),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "400 code numero",
+            400,
+            corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "400 codigo so espacos",
+            400,
+            corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "DPS invalida"}])),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "400 sem codigo",
+            400,
+            corpo_erros(serde_json::json!([{"descricao": "DPS invalida"}])),
+            ClassificacaoEmissao::Http,
+            "",
+        ),
+        (
+            "400 codigo e code conflitantes",
+            400,
+            corpo_erros(serde_json::json!([{
+                "codigo": "E0001",
+                "code": "E9999",
+                "descricao": "DPS invalida"
+            }])),
+            ClassificacaoEmissao::Rejeitada,
+            "E0001",
+        ),
+        (
+            "400 colecao mista",
+            400,
+            corpo_erros(serde_json::json!([
+                {"codigo": 404, "descricao": "numero nao conta"},
+                {"codigo": "E0002", "descricao": "codigo valido"}
+            ])),
+            ClassificacaoEmissao::Rejeitada,
+            "E0002",
+        ),
+        (
+            "400 alias code valido",
+            400,
+            corpo_erros(serde_json::json!([{"code": "E0003", "descricao": "alias"}])),
+            ClassificacaoEmissao::Rejeitada,
+            "E0003",
+        ),
+        (
+            "400 codigo com espacos nas pontas",
+            400,
+            corpo_erros(serde_json::json!([{"codigo": " E0004 ", "descricao": "recortado"}])),
+            ClassificacaoEmissao::Rejeitada,
+            "E0004",
+        ),
+        (
+            "400 e0014",
+            400,
+            corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
+            ClassificacaoEmissao::Rejeitada,
+            "E0014",
+        ),
+        (
+            "409 e0014",
+            409,
+            corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
+            ClassificacaoEmissao::Duplicidade,
+            "E0014",
+        ),
+    ];
+    for (nome, status, corpo, esperado, codigo) in casos {
+        let executor = ExecutorFalso::com(vec![Ok(resposta(status, corpo.clone()))]);
+        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+        let resultado = cliente.emitir_xml("<DPS/>");
+        match (esperado, resultado) {
+            (
+                ClassificacaoEmissao::Duplicidade,
+                Ok(ResultadoEmissao::Duplicidade(rejeicao)),
+            )
+            | (ClassificacaoEmissao::Rejeitada, Ok(ResultadoEmissao::Rejeitada(rejeicao))) => {
+                assert!(rejeicao.contem_codigo(codigo), "{nome}: {rejeicao:?}");
+                assert!(!rejeicao.contem_codigo("404"), "{nome}: {rejeicao:?}");
+                if nome == "400 codigo e code conflitantes" {
+                    assert!(!rejeicao.contem_codigo("E9999"), "{nome}: {rejeicao:?}");
+                }
+            }
+            (
+                ClassificacaoEmissao::Http,
+                Err(ErroNfse::Http {
+                    status: obtido,
+                    corpo: lido,
+                }),
+            ) => {
+                assert_eq!(obtido, status, "{nome}");
+                assert_eq!(lido.as_bytes(), corpo.as_slice(), "{nome}");
+            }
+            (_, outro) => panic!("{nome}: resultado inesperado: {outro:?}"),
+        }
+    }
+    for (nome, corpo) in corpos_com_codigo_invalido() {
+        let executor = ExecutorFalso::com(vec![Ok(resposta(400, corpo.clone()))]);
+        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+        match cliente.emitir_xml("<DPS/>") {
+            Err(ErroNfse::Http {
+                status: 400,
+                corpo: lido,
+            }) => assert_eq!(lido.as_bytes(), corpo.as_slice(), "{nome}"),
+            outro => panic!("{nome}: esperava HTTP 400: {outro:?}"),
+        }
+    }
+}
+
+#[test]
+fn r6_codigo_fiscal_como_string_livre_passa() {
+    let casos = [
+        (
+            "404",
+            corpo_erros(
+                serde_json::json!([{"codigo": "404", "descricao": "Not Found"}]),
+            ),
+        ),
+        (
+            "Not Found",
+            corpo_erros(
+                serde_json::json!([{"code": "Not Found", "descricao": "texto livre"}]),
+            ),
+        ),
+    ];
+    for (codigo, corpo) in casos {
+        let executor = ExecutorFalso::com(vec![Ok(resposta(400, corpo))]);
+        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+        let resultado = cliente.emitir_xml("<DPS/>").expect("rejeição fiscal");
+        let ResultadoEmissao::Rejeitada(rejeicao) = resultado else {
+            panic!("{codigo}: esperava rejeição: {resultado:?}");
+        };
+        assert!(rejeicao.contem_codigo(codigo), "{codigo}: {rejeicao:?}");
+    }
+}
+
+#[test]
+fn classificacao_4xx_e_r6_do_evento_em_tabela() {
+    let pedido = evento(TpAmb::Homologacao)
+        .para_xml_assinado(&AssinanteFalso)
+        .expect("evento assinado");
+    let casos = [
+        (
+            "409 fiscal",
+            409,
+            corpo_rejeicao(),
+            ClassificacaoEvento::Rejeitado,
+            "E0001",
+        ),
+        (
+            "409 corpo indecodificavel",
+            409,
+            b"<html>409</html>".to_vec(),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "409 corpo vazio",
+            409,
+            Vec::new(),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "409 sem codigo valido",
+            409,
+            corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "x"}])),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "401 com corpo fiscal",
+            401,
+            corpo_rejeicao(),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "403 com corpo fiscal",
+            403,
+            corpo_rejeicao(),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "408 com corpo fiscal",
+            408,
+            corpo_rejeicao(),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "429 com corpo fiscal",
+            429,
+            corpo_rejeicao(),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "400 code numero",
+            400,
+            corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "400 codigo so espacos",
+            400,
+            corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "DPS invalida"}])),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "400 sem codigo",
+            400,
+            corpo_erros(serde_json::json!([{"descricao": "DPS invalida"}])),
+            ClassificacaoEvento::Http,
+            "",
+        ),
+        (
+            "400 codigo e code conflitantes",
+            400,
+            corpo_erros(serde_json::json!([{
+                "codigo": "E0001",
+                "code": "E9999",
+                "descricao": "DPS invalida"
+            }])),
+            ClassificacaoEvento::Rejeitado,
+            "E0001",
+        ),
+        (
+            "400 colecao mista",
+            400,
+            corpo_erros(serde_json::json!([
+                {"codigo": 404, "descricao": "numero nao conta"},
+                {"codigo": "E0002", "descricao": "codigo valido"}
+            ])),
+            ClassificacaoEvento::Rejeitado,
+            "E0002",
+        ),
+        (
+            "400 e0014",
+            400,
+            corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
+            ClassificacaoEvento::Rejeitado,
+            "E0014",
+        ),
+    ];
+    for (nome, status, corpo, esperado, codigo) in casos {
+        let executor = ExecutorFalso::com(vec![Ok(resposta(status, corpo.clone()))]);
+        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+        let resultado = cliente.registrar_evento_xml(&pedido);
+        match (esperado, resultado) {
+            (ClassificacaoEvento::Rejeitado, Ok(ResultadoEvento::Rejeitado(rejeicao))) => {
+                assert!(rejeicao.contem_codigo(codigo), "{nome}: {rejeicao:?}");
+                assert!(!rejeicao.contem_codigo("404"), "{nome}: {rejeicao:?}");
+                if nome == "400 codigo e code conflitantes" {
+                    assert!(!rejeicao.contem_codigo("E9999"), "{nome}: {rejeicao:?}");
+                }
+            }
+            (
+                ClassificacaoEvento::Http,
+                Err(ErroNfse::Http {
+                    status: obtido,
+                    corpo: lido,
+                }),
+            ) => {
+                assert_eq!(obtido, status, "{nome}");
+                assert_eq!(lido.as_bytes(), corpo.as_slice(), "{nome}");
+            }
+            (_, outro) => panic!("{nome}: resultado inesperado: {outro:?}"),
+        }
+    }
+    for (nome, corpo) in corpos_com_codigo_invalido() {
+        let executor = ExecutorFalso::com(vec![Ok(resposta(400, corpo.clone()))]);
+        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
+        match cliente.registrar_evento_xml(&pedido) {
+            Err(ErroNfse::Http {
+                status: 400,
+                corpo: lido,
+            }) => assert_eq!(lido.as_bytes(), corpo.as_slice(), "{nome}"),
+            outro => panic!("{nome}: esperava HTTP 400: {outro:?}"),
+        }
+    }
+}
+
 #[test]
 fn cliente_recusa_dps_de_outro_ambiente() {
     let executor = ExecutorFalso::default();
@@ -900,32 +1211,6 @@ fn pedido_json_completo() -> serde_json::Value {
         "local_prestacao": "3550308",
         "serie": 1
     })
-}
-
-fn perfil_empresa_mei() -> carimbar::vault::PerfilEmpresa {
-    carimbar::vault::PerfilEmpresa {
-        razao_social: "Empresa Sintetica MEI".to_owned(),
-        inscricao_municipal: None,
-        email: None,
-        municipio: MUNICIPIO.to_owned(),
-        op_simp_nac: carimbar::vault::OpSimplesNacional::Mei,
-        reg_ap_trib_sn: None,
-        reg_esp_trib: carimbar::vault::RegimeEspecialTributacao::Nenhum,
-        p_tot_trib_sn: None,
-        serie_padrao: 1,
-        servico_padrao: Some(carimbar::vault::ServicoPadrao {
-            codigo: "010101".to_owned(),
-            descricao: "Servico padrao sintetico".to_owned(),
-        }),
-    }
-}
-
-fn cofre_com_perfil_mei(empresa: &Cnpj) -> Cofre {
-    let mut cofre = cofre_com_certificado(empresa);
-    cofre
-        .configurar_empresa(empresa, &perfil_empresa_mei())
-        .expect("configura perfil");
-    cofre
 }
 
 #[test]
@@ -1103,42 +1388,3 @@ fn pedido_recusa_competencia_inexistente_e_serie_fora_do_intervalo() {
     assert!(Pedido::parse_json(&local.to_string()).is_err());
 }
 
-#[test]
-fn pedido_invalido_e_mei_com_percentual_falham_antes_do_journal_e_da_rede() {
-    let empresa = empresa();
-    let cofre = cofre_com_perfil_mei(&empresa);
-    let journal = Journal::em_memoria().expect("journal");
-    let executor = ExecutorFalso::default();
-    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
-    let invalidos = [
-        r#"{"id_venda":"venda-1","valor":"10.00","desconhecido":true}"#.to_owned(),
-        r#"{"id_venda":"com espaco","valor":"10.00"}"#.to_owned(),
-        r#"{"id_venda":"venda-1","valor":"12.345"}"#.to_owned(),
-        r#"{"id_venda":"venda-1","valor":"1e2"}"#.to_owned(),
-        r#"{"id_venda":"venda-1","valor":"1,5"}"#.to_owned(),
-        r#"{"id_venda":"venda-1","valor":"0"}"#.to_owned(),
-        r#"{"id_venda":"venda-1","valor":"10.00","percentual_tributos_sn":"2.00"}"#.to_owned(),
-    ];
-    for (indice, texto) in invalidos.iter().enumerate() {
-        let erro = emissor.emitir_pedido(texto).expect_err("pedido invalido");
-        if indice == invalidos.len() - 1 {
-            assert!(erro.to_string().contains("E0710"), "{erro}");
-        }
-    }
-    assert_eq!(
-        emissor
-            .journal()
-            .total_operacoes(&empresa, TpAmb::Homologacao)
-            .expect("total"),
-        0
-    );
-    assert!(executor.pedidos.borrow().is_empty());
-    let preparada = emissor
-        .preparar_pedido(r#"{"id_venda":"venda-ok","valor":"10.00"}"#)
-        .expect("pedido valido");
-    let operacao = emissor
-        .journal()
-        .operacao(preparada.id())
-        .expect("operacao");
-    assert!(operacao.xml_preparado.contains("<nDPS>1</nDPS>"));
-}

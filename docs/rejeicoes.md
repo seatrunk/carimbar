@@ -27,11 +27,30 @@ dado e repetir a operação é seguro: nenhuma operação foi criada.
 
 ### Rejeição da Sefin e retry automático de `E0014`
 
-O envio de emissão da NFS-e não repete uma requisição às cegas. Uma resposta
-HTTP 400 (exceto 401, 403, 408 e 429) com corpo de rejeição fiscal que traz
-código é tratada como rejeição; HTTP 409 é tratado como duplicidade; HTTP 5xx
-ou falha de transporte depois da escrita vira resultado desconhecido e exige
-reconciliação.
+A classificação das respostas HTTP da Sefin segue a precedência abaixo, tanto
+na emissão (XML cru ou pedido) quanto nos eventos, como o cancelamento:
+
+1. **HTTP 409:** com corpo JSON de erro que traga ao menos um código fiscal
+   válido, é duplicidade na emissão (`Duplicidade`) ou rejeição no evento
+   (`Rejeitado`). Sem corpo decodificável ou sem código válido, vira erro HTTP
+   (`ErroNfse::Http`) e a operação fica `desconhecida`. Na emissão por pedido
+   com `E0014`, o 409 segue a renumeração automática descrita abaixo.
+2. **HTTP 401, 403, 408 e 429:** sempre erro HTTP, seja qual for o corpo, e a
+   operação fica `desconhecida`.
+3. **Demais HTTP 4xx:** com ao menos um código fiscal válido, é rejeição
+   (`Rejeitada` na emissão, `Rejeitado` no evento). Sem código válido, vira
+   erro HTTP e a operação fica `desconhecida`. HTTP 5xx ou falha de transporte
+   depois da escrita vira resultado desconhecido e exige reconciliação.
+
+O código fiscal só é aceito quando o campo `codigo` (ou o alias `code`, quando
+`codigo` não traz um valor válido) é uma string JSON não vazia depois de
+retirar os espaços das pontas; número, `null`, booleano, objeto, lista e string
+só com espaços não contam. Se os dois campos aparecerem no mesmo erro, vale
+`codigo`. Numa coleção de erros, só contam as entradas com código válido. A
+Sefin não publica um formato fixo para o código, então qualquer string não
+vazia passa — por exemplo `"404"` ou `"Not Found"` contam como código
+válido, mesmo fora do padrão fiscal `E...` (limite aceito por não haver formato
+publicado).
 
 | Código | Causa | Como o carimbar reage | O que fazer |
 |--------|-------|-----------------------|-------------|

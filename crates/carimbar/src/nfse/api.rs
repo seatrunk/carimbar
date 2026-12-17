@@ -332,7 +332,7 @@ impl<'a> ClienteSefin<'a> {
 
     fn interpretar_emissao(&self, resposta: &Resposta) -> Result<ResultadoEmissao, ErroNfse> {
         if resposta.status == 409 {
-            return Ok(ResultadoEmissao::Duplicidade(rejeicao(resposta)?));
+            return Ok(ResultadoEmissao::Duplicidade(rejeicao_fiscal(resposta)?));
         }
         if (500..600).contains(&resposta.status) {
             return Ok(ResultadoEmissao::Desconhecido {
@@ -341,9 +341,9 @@ impl<'a> ClienteSefin<'a> {
         }
         if !resposta.sucesso() {
             let fiscal = if (400..500).contains(&resposta.status)
-                && !matches!(resposta.status, 401 | 403 | 408 | 429)
+                && !status_operacional(resposta.status)
             {
-                rejeicao(resposta).ok().filter(tem_codigo)
+                rejeicao_fiscal(resposta).ok()
             } else {
                 None
             };
@@ -384,8 +384,19 @@ impl<'a> ClienteSefin<'a> {
                 detalhe: format!("HTTP {}: {}", resposta.status, corpo_texto(resposta)),
             });
         }
-        if resposta.status == 409 || (400..500).contains(&resposta.status) {
-            return Ok(ResultadoEvento::Rejeitado(rejeicao(resposta)?));
+        if resposta.status == 409 {
+            return Ok(ResultadoEvento::Rejeitado(rejeicao_fiscal(resposta)?));
+        }
+        if (400..500).contains(&resposta.status) {
+            let rejeitada = if status_operacional(resposta.status) {
+                None
+            } else {
+                rejeicao_fiscal(resposta).ok()
+            };
+            if let Some(rejeitada) = rejeitada {
+                return Ok(ResultadoEvento::Rejeitado(rejeitada));
+            }
+            return Err(erro_http(resposta));
         }
         if !resposta.sucesso() {
             return Err(ErroNfse::Http {
@@ -434,15 +445,24 @@ fn objeto(resposta: &Resposta) -> Result<Map<String, Value>, ErroNfse> {
         .ok_or_else(|| ErroNfse::Json("corpo JSON não é um objeto".to_owned()))
 }
 
-fn rejeicao(resposta: &Resposta) -> Result<Rejeicao, ErroNfse> {
-    let objeto = objeto(resposta)?;
-    if !tem_erros(&objeto) {
-        return Err(ErroNfse::Http {
-            status: resposta.status,
-            corpo: corpo_texto(resposta),
-        });
+fn status_operacional(status: u16) -> bool {
+    matches!(status, 401 | 403 | 408 | 429)
+}
+
+fn rejeicao_fiscal(resposta: &Resposta) -> Result<Rejeicao, ErroNfse> {
+    let objeto = objeto(resposta).map_err(|_| erro_http(resposta))?;
+    let rejeicao = rejeicao_do_objeto(&objeto);
+    if !tem_codigo(&rejeicao) {
+        return Err(erro_http(resposta));
     }
-    Ok(rejeicao_do_objeto(&objeto))
+    Ok(rejeicao)
+}
+
+fn erro_http(resposta: &Resposta) -> ErroNfse {
+    ErroNfse::Http {
+        status: resposta.status,
+        corpo: corpo_texto(resposta),
+    }
 }
 
 fn rejeicao_do_objeto(objeto: &Map<String, Value>) -> Rejeicao {
@@ -491,9 +511,7 @@ fn erros_do_objeto(objeto: &Map<String, Value>) -> Vec<ErroFiscal> {
 
 fn erro_fiscal(valor: &Value) -> Option<ErroFiscal> {
     let objeto = valor.as_object()?;
-    let codigo = texto(objeto, "codigo")
-        .or_else(|| texto(objeto, "code"))
-        .unwrap_or_default();
+    let codigo = codigo_valido(objeto).unwrap_or_default();
     let descricao = texto(objeto, "descricao")
         .or_else(|| texto(objeto, "mensagem"))
         .or_else(|| texto(objeto, "message"))
@@ -505,6 +523,17 @@ fn erro_fiscal(valor: &Value) -> Option<ErroFiscal> {
         codigo,
         descricao,
         complemento: texto(objeto, "complemento"),
+    })
+}
+
+fn codigo_valido(objeto: &Map<String, Value>) -> Option<String> {
+    ["codigo", "code"].iter().find_map(|campo| {
+        objeto
+            .get(*campo)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|codigo| !codigo.is_empty())
+            .map(str::to_owned)
     })
 }
 
