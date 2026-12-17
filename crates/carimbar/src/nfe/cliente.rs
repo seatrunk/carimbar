@@ -3,7 +3,6 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use crate::endpoints::{ConsultaNfe, ServicoNfe, Uf, resolver_nfe};
-use crate::journal::EstadoOperacao;
 use crate::nfe::erro::ErroNfe;
 use crate::nfe::evento::{
     ResultadoEvento, ResultadoInutilizacao, interpretar_ret_evento, interpretar_ret_inut,
@@ -85,6 +84,34 @@ pub enum ResultadoAutorizacao {
     },
 }
 
+/// Situação devolvida pela consulta avulsa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SituacaoConsulta {
+    /// Autorização confirmada pelo protocolo.
+    Autorizada,
+    /// Denegação confirmada pelo protocolo.
+    Denegada,
+    /// Cancelamento confirmado.
+    Cancelada,
+    /// NF-e não encontrada.
+    NaoEncontrada,
+    /// Sem resultado conclusivo ou protocolo incoerente.
+    Desconhecida,
+}
+
+impl SituacaoConsulta {
+    /// Texto estável da situação.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Autorizada => "autorizada",
+            Self::Denegada => "denegada",
+            Self::Cancelada => "cancelada",
+            Self::NaoEncontrada => "nao_encontrada",
+            Self::Desconhecida => "desconhecida",
+        }
+    }
+}
+
 /// Resultado da consulta.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultadoConsulta {
@@ -98,8 +125,8 @@ pub struct ResultadoConsulta {
     pub motivo: String,
     /// Protocolo somente quando coerente com a chave pedida e o cStat externo.
     pub protocolo: Option<Protocolo>,
-    /// Estado resultante da leitura.
-    pub estado: EstadoOperacao,
+    /// Situação resultante da leitura.
+    pub estado: SituacaoConsulta,
     /// Indica se a resposta trouxe `protNFe`, mesmo incoerente.
     pub tem_prot_nfe: bool,
 }
@@ -230,7 +257,7 @@ impl<'a> ClienteNfe<'a> {
         let estado = if coerente {
             estado_do_cstat(&codigo)
         } else if tem_prot_nfe {
-            EstadoOperacao::Desconhecida
+            SituacaoConsulta::Desconhecida
         } else {
             estado_sem_protocolo(&codigo)
         };
@@ -439,21 +466,21 @@ fn protocolo_compativel(cstat_externo: &str, cstat_interno: &str) -> bool {
     }
 }
 
-fn estado_do_cstat(cstat: &str) -> EstadoOperacao {
+fn estado_do_cstat(cstat: &str) -> SituacaoConsulta {
     match cstat {
-        "100" | "150" => EstadoOperacao::Autorizada,
-        "110" | "301" | "302" => EstadoOperacao::Denegada,
-        "101" | "135" | "155" => EstadoOperacao::Cancelada,
-        "217" => EstadoOperacao::NaoEncontrada,
-        _ => EstadoOperacao::Desconhecida,
+        "100" | "150" => SituacaoConsulta::Autorizada,
+        "110" | "301" | "302" => SituacaoConsulta::Denegada,
+        "101" | "135" | "155" => SituacaoConsulta::Cancelada,
+        "217" => SituacaoConsulta::NaoEncontrada,
+        _ => SituacaoConsulta::Desconhecida,
     }
 }
 
-fn estado_sem_protocolo(cstat: &str) -> EstadoOperacao {
+fn estado_sem_protocolo(cstat: &str) -> SituacaoConsulta {
     match cstat {
-        "101" | "135" | "155" => EstadoOperacao::Cancelada,
-        "217" => EstadoOperacao::NaoEncontrada,
-        _ => EstadoOperacao::Desconhecida,
+        "101" | "135" | "155" => SituacaoConsulta::Cancelada,
+        "217" => SituacaoConsulta::NaoEncontrada,
+        _ => SituacaoConsulta::Desconhecida,
     }
 }
 
