@@ -1594,7 +1594,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
         &'a str,
         &'a str,
         Option<&'a str>,
-        EstadoOperacao,
+        SituacaoConsulta,
         Option<(&'a str, &'a str, &'a str)>,
     );
     let expectativas: Vec<Expectativa<'_>> = vec![
