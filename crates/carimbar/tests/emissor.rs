@@ -2529,9 +2529,13 @@ fn pedido_invalido_e_mei_com_percentual_falham_antes_do_journal_e_da_rede() {
         }])),
     ))]);
     let journal = Journal::em_memoria().expect("journal");
-    let mut emissor =
-        Emissor::novo(cofre_com_perfil_mei(&empresa, &pki), journal, empresa, &executor)
-            .expect("emissor");
+    let mut emissor = Emissor::novo(
+        cofre_com_perfil_mei(&empresa, &pki),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
     let preparada = emissor
         .preparar_pedido(r#"{"id_venda":"venda-r5","valor":"10.00"}"#)
         .expect("pedido valido");
