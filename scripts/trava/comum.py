@@ -696,7 +696,11 @@ def edicao_relevante(evento):
     if evento.get("action") != "edited":
         return True
     mudancas = evento.get("changes")
-    if not isinstance(mudancas, dict) or "body" not in mudancas:
+    if not isinstance(mudancas, dict):
+        return False
+    if "base" in mudancas:
+        return True
+    if "body" not in mudancas:
         return False
     corpo_mudanca = mudancas.get("body")
     antigo = corpo_mudanca.get("from") if isinstance(corpo_mudanca, dict) else ""

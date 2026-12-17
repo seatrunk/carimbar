@@ -684,6 +684,97 @@ class TestMutantes(unittest.TestCase):
             self.assertIn("fim", texto)
             self.assertIn("\ufffd", texto)
 
+    def test_sem_outcomes_found_10_20_100_reprova(self):
+        with tempfile.TemporaryDirectory() as repo:
+            saida = os.path.join(repo, "mutants.out")
+            os.makedirs(saida)
+            for quantidade in (10, 20, 100):
+                resultado = mutantes.avaliar_resultado_shard(
+                    repo,
+                    0,
+                    f"Found {quantidade} mutants to test\n",
+                    saida,
+                )
+                self.assertFalse(resultado.passou, quantidade)
+                self.assertIn("outcomes.json ausente", resultado.mensagem)
+            zero = mutantes.avaliar_resultado_shard(
+                repo,
+                0,
+                "Found 0 mutants to test\n",
+                saida,
+            )
+            self.assertTrue(zero.passou)
+            self.assertEqual(zero.mensagem, "nada a mutar")
+
+    def test_decodificacao_invalida_usa_replace_em_cada_leitura(self):
+        with tempfile.TemporaryDirectory() as repo:
+            bin_dir = os.path.join(repo, "bin")
+            os.makedirs(bin_dir)
+            cargo = os.path.join(bin_dir, "cargo")
+
+            def instalar_cargo(corpo):
+                with open(cargo, "w", encoding="utf-8") as arquivo:
+                    arquivo.write("#!/usr/bin/env python3\nimport sys\n" + corpo)
+                os.chmod(cargo, 0o755)
+
+            antigo_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = bin_dir + os.pathsep + antigo_path
+            try:
+                instalar_cargo(
+                    "sys.stdout.buffer.write("
+                    "b'[{\"name\":\"crates/x/src/lib.rs:1: replace \\xff in f\"}]')\n"
+                )
+                nomes = mutantes.listar_mutantes(repo)
+                self.assertEqual(len(nomes), 1)
+                self.assertIn("\ufffd", nomes[0])
+
+                instalar_cargo(
+                    "sys.stdout.buffer.write(b'test a ... ok\\n\\xff\\n')\n"
+                )
+                codigo, mensagem = mutantes.executar_baseline_idempotente(repo)
+                self.assertEqual(codigo, 0)
+                self.assertIn("idempotente", mensagem)
+            finally:
+                os.environ["PATH"] = antigo_path
+
+            criar_repo(
+                repo,
+                {
+                    "Cargo.toml": "[workspace]\nmembers = [\"crates/x\"]\n",
+                    "crates/x/Cargo.toml": "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+                    "crates/x/src/lib.rs": "fn ok() {}\n",
+                },
+            )
+            with open(
+                os.path.join(repo, "crates/x/src/lib.rs"), "wb"
+            ) as arquivo:
+                arquivo.write(b"// \xff\nfn ok() {}\n")
+            ocorrencias, dependencias = mutantes.auditar_supressoes(repo)
+            self.assertEqual(ocorrencias, [])
+            self.assertEqual(dependencias, [])
+
+            log = os.path.join(repo, "shard.log")
+            with open(log, "wb") as arquivo:
+                arquivo.write(b"nada a mutar\n\xff\n")
+            json_saida = os.path.join(repo, "shard.json")
+            resumo = os.path.join(repo, "summary.md")
+            antigo_resumo = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = resumo
+            try:
+                codigo = mutantes.resultado_shard_cli(
+                    repo, "1", log, 0, json_saida, teto="30m"
+                )
+            finally:
+                if antigo_resumo is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = antigo_resumo
+            self.assertEqual(codigo, 0)
+            with open(json_saida, "r", encoding="utf-8") as arquivo:
+                dados = json.load(arquivo)
+            self.assertTrue(dados["passou"])
+            self.assertEqual(dados["mensagem"], "nada a mutar")
+
     def test_parser_exclude_re_unico_em_comum(self):
         self.assertTrue(hasattr(comum, "localizar_linhas_itens_exclude_re"))
         self.assertTrue(hasattr(comum, "analisar_config_mutantes"))
@@ -973,7 +1064,8 @@ class TestMutantes(unittest.TestCase):
         )
 
         transcricao = (raiz / "cargo_mutants_transcricao.txt").read_text(encoding="utf-8")
-        self.assertIn("Found 11 mutants to test", transcricao)
+        self.assertIn("Found 15 mutants to test", transcricao)
+        self.assertEqual(transcricao.count("MISSED"), 5)
         self.assertEqual(mutantes.detectar_fase_timeout(transcricao), "mutação")
         with tempfile.TemporaryDirectory() as repo:
             saida = os.path.join(repo, "mutants.out")
@@ -993,8 +1085,17 @@ class TestMutantes(unittest.TestCase):
             self.assertEqual(
                 resultado.missed,
                 [
-                    "crates/carimbar/src/emissor.rs:1787:55: delete ! in "
-                    "Emissor<'a>::tratar_erro_evento_nfe"
+                    "crates/carimbar/src/emissor.rs:667:33: replace != with == in "
+                    "Emissor<'a>::confirmar_nfse",
+                    "crates/carimbar/src/emissor.rs:672:46: replace != with == in "
+                    "Emissor<'a>::confirmar_nfse",
+                    "crates/carimbar/src/emissor.rs:680:17: delete match arm "
+                    "EstadoOperacao::Autorizada in Emissor<'a>::confirmar_nfse",
+                    "crates/carimbar/src/emissor.rs:681:17: delete match arm "
+                    "EstadoOperacao::Rejeitada in Emissor<'a>::confirmar_nfse",
+                    "crates/carimbar/src/emissor.rs:682:17: delete match arm "
+                    "EstadoOperacao::Enviada | EstadoOperacao::Desconhecida in "
+                    "Emissor<'a>::confirmar_nfse",
                 ],
             )
 
@@ -1028,11 +1129,13 @@ class TestMutantes(unittest.TestCase):
         )
 
         transcricao = (raiz / "cargo_mutants_transcricao.txt").read_text(encoding="utf-8")
-        self.assertIn("11 mutants tested in 5m: 1 missed, 2 caught, 8 unviable", transcricao)
+        self.assertIn("15 mutants tested in 11m: 5 missed, 9 caught, 1 unviable", transcricao)
         outcomes = (raiz / "cargo_mutants_outcomes.json").read_text(encoding="utf-8")
         dados = json.loads(outcomes)
-        self.assertEqual(dados["total_mutants"], 11)
-        self.assertEqual(len(dados["outcomes"]), 12)
+        self.assertEqual(dados["total_mutants"], 15)
+        self.assertEqual(len(dados["outcomes"]), 16)
+        self.assertEqual(dados["cargo_mutants_version"], "27.1.0")
+        self.assertEqual(dados["missed"], 5)
         with tempfile.TemporaryDirectory() as repo:
             log = os.path.join(repo, "shard.log")
             escrever(repo, "shard.log", transcricao)
@@ -1059,12 +1162,12 @@ class TestMutantes(unittest.TestCase):
             with open(json_saida, "r", encoding="utf-8") as arquivo:
                 dados_shard = json.load(arquivo)
             self.assertFalse(dados_shard["passou"])
-            self.assertEqual(
+            self.assertEqual(len(dados_shard["missed"]), 5)
+            self.assertIn(
+                "crates/carimbar/src/emissor.rs:682:17: delete match arm "
+                "EstadoOperacao::Enviada | EstadoOperacao::Desconhecida in "
+                "Emissor<'a>::confirmar_nfse",
                 dados_shard["missed"],
-                [
-                    "crates/carimbar/src/emissor.rs:1787:55: delete ! in "
-                    "Emissor<'a>::tratar_erro_evento_nfe"
-                ],
             )
             with open(resumo, "r", encoding="utf-8") as arquivo:
                 self.assertIn("mutantes missed", arquivo.read())

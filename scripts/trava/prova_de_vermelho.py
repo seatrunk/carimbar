@@ -940,6 +940,66 @@ def funcoes_producao_alteradas(repo, base_ref, head="HEAD"):
     return alteradas, removidas, exemptas
 
 
+def _inicio_item_funcao(texto, inicio):
+    prefixo = texto[:inicio]
+    m = re.search(
+        r'(?:(?:pub(?:\s*\([^()]*\))?|async|unsafe|const|default|extern(?:\s+"[^"]*")?)\b\s*)+$',
+        prefixo,
+    )
+    if m:
+        return m.start()
+    return inicio
+
+
+def _remover_intervalo_funcao(texto, inicio, fim):
+    inicio = _inicio_item_funcao(texto, inicio)
+    linha_inicio = texto.rfind("\n", 0, inicio) + 1
+    linha_fim = texto.find("\n", fim)
+    if linha_fim == -1:
+        linha_fim = len(texto)
+    antes = texto[linha_inicio:inicio]
+    depois = texto[fim:linha_fim]
+    if not antes.strip() and not depois.strip():
+        fim_total = linha_fim + 1 if linha_fim < len(texto) else linha_fim
+        return texto[:linha_inicio] + texto[fim_total:]
+    return texto[:inicio] + texto[fim:]
+
+
+def _texto_sem_funcoes(texto, funcoes):
+    intervalos = sorted((f.inicio, f.fim) for f in funcoes)
+    resultado = texto
+    for inicio, fim in reversed(intervalos):
+        resultado = _remover_intervalo_funcao(resultado, inicio, fim)
+    return resultado
+
+
+def _isencao_so_remove_funcoes(repo, base, producao, exemptas):
+    if any(not caminho.endswith(".rs") for caminho in producao):
+        return False
+    encontrou_remocao = False
+    for caminho in producao:
+        base_texto = comum.git_mostrar_texto(repo, base, caminho)
+        head_texto = comum.git_mostrar_texto(repo, "HEAD", caminho)
+        if base_texto is None and head_texto is None:
+            continue
+        base_texto = base_texto or ""
+        head_texto = head_texto or ""
+        base_funcs = comum.analisar_arquivo_rust(base_texto, caminho)
+        head_funcs = comum.analisar_arquivo_rust(head_texto, caminho)
+        chaves_head = {f.chave for f in head_funcs}
+        chaves_exemptas = {f.chave for f in exemptas if f.arquivo == caminho}
+        removidas_base = [f for f in base_funcs if f.chave not in chaves_head]
+        isentas_head = [f for f in head_funcs if f.chave in chaves_exemptas]
+        isentas_base = [f for f in base_funcs if f.chave in chaves_exemptas]
+        if removidas_base or isentas_head:
+            encontrou_remocao = True
+        base_sem = _texto_sem_funcoes(base_texto, removidas_base + isentas_base)
+        head_sem = _texto_sem_funcoes(head_texto, isentas_head)
+        if base_sem != head_sem:
+            return False
+    return encontrou_remocao
+
+
 def _listar_funcoes_crate(worktree):
     funcoes = {}
     raiz = os.path.join(worktree, "crates")
@@ -1015,10 +1075,8 @@ def executar_cli(repo, base_ref, labels, corpo, executor=None):
         linhas.append(f"isento: rótulo sem-vermelho: {motivo}")
         linhas.extend(comum.criar_bloco_valvulas(valvulas))
         return 0, linhas
-    if (
-        not alteradas
-        and not any(not caminho.endswith(".rs") for caminho in producao)
-        and (removidas_funcoes or exemptas)
+    if not alteradas and _isencao_so_remove_funcoes(
+        repo, base, producao, exemptas
     ):
         linhas.append("isento: PR não altera função de produção")
         linhas.extend(comum.criar_bloco_valvulas(valvulas))

@@ -3,17 +3,15 @@
     {
       "scenario": "Baseline",
       "summary": "Success",
-      "log_path": "baseline/log.txt",
+      "log_path": "log/baseline.log",
       "diff_path": null,
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 117.0,
-          "process_status": {
-            "Success": null
-          },
+          "duration": 173.96534263,
+          "process_status": "Success",
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
             "--no-run",
             "--verbose",
@@ -23,13 +21,12 @@
         },
         {
           "phase": "Test",
-          "duration": 27.0,
-          "process_status": {
-            "Success": null
-          },
+          "duration": 31.466892497,
+          "process_status": "Success",
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
+            "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
           ]
@@ -39,21 +36,102 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:1787:55: delete ! in Emissor<'a>::tratar_erro_evento_nfe"
+          "name": "crates/carimbar/src/emissor.rs:641:9: replace Emissor<'a>::confirmar_nfse -> Result<ResultadoNfse, ErroEmissor> with Ok(Default::default())",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 641,
+              "column": 9
+            },
+            "end": {
+              "line": 771,
+              "column": 10
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_641_col_9.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_641_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.256230141,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/carimbar/src/emissor.rs:667:33: replace != with == in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 667,
+              "column": 33
+            },
+            "end": {
+              "line": 667,
+              "column": 35
+            }
+          },
+          "replacement": "==",
+          "genre": "BinaryOperator"
         }
       },
       "summary": "MissedMutant",
-      "log_path": "mutant-01/log.txt",
-      "diff_path": "mutant-01/diff.txt",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_667_col_33.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_667_col_33.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 19.0,
-          "process_status": {
-            "Success": null
-          },
+          "duration": 17.571977801,
+          "process_status": "Success",
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
             "--no-run",
             "--verbose",
@@ -63,13 +141,12 @@
         },
         {
           "phase": "Test",
-          "duration": 26.0,
-          "process_status": {
-            "Success": null
-          },
+          "duration": 32.18562639,
+          "process_status": "Success",
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
+            "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
           ]
@@ -79,21 +156,112 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:1693:9: replace + with - in Emissor<'a>::confirmar_nfse"
+          "name": "crates/carimbar/src/emissor.rs:672:46: replace != with == in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 672,
+              "column": 46
+            },
+            "end": {
+              "line": 672,
+              "column": 48
+            }
+          },
+          "replacement": "==",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_672_col_46.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_672_col_46.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 17.640162982,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 32.538185334,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/carimbar/src/emissor.rs:677:12: delete ! in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 677,
+              "column": 12
+            },
+            "end": {
+              "line": 677,
+              "column": 13
+            }
+          },
+          "replacement": "",
+          "genre": "UnaryOperator"
         }
       },
       "summary": "CaughtMutant",
-      "log_path": "mutant-02/log.txt",
-      "diff_path": "mutant-02/diff.txt",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_677_col_12.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_677_col_12.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 16.0,
-          "process_status": {
-            "Success": null
-          },
+          "duration": 17.51827558,
+          "process_status": "Success",
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
             "--no-run",
             "--verbose",
@@ -103,13 +271,14 @@
         },
         {
           "phase": "Test",
-          "duration": 21.0,
+          "duration": 7.073116801,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
+            "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
           ]
@@ -119,21 +288,242 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:1898:13: replace == with != in Emissor<'a>::reconciliar_nfe"
+          "name": "crates/carimbar/src/emissor.rs:680:17: delete match arm EstadoOperacao::Autorizada in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 680,
+              "column": 17
+            },
+            "end": {
+              "line": 680,
+              "column": 81
+            }
+          },
+          "replacement": "",
+          "genre": "MatchArm"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_680_col_17.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_680_col_17.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 17.600548222,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 32.074579404,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/carimbar/src/emissor.rs:681:17: delete match arm EstadoOperacao::Rejeitada in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 681,
+              "column": 17
+            },
+            "end": {
+              "line": 681,
+              "column": 83
+            }
+          },
+          "replacement": "",
+          "genre": "MatchArm"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_681_col_17.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_681_col_17.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 17.494405219,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 31.55433339,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/carimbar/src/emissor.rs:682:17: delete match arm EstadoOperacao::Enviada | EstadoOperacao::Desconhecida in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 682,
+              "column": 17
+            },
+            "end": {
+              "line": 684,
+              "column": 18
+            }
+          },
+          "replacement": "",
+          "genre": "MatchArm"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_682_col_17.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_682_col_17.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 17.378108257,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 31.66168077,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/carimbar/src/emissor.rs:718:69: replace && with || in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 718,
+              "column": 69
+            },
+            "end": {
+              "line": 718,
+              "column": 71
+            }
+          },
+          "replacement": "||",
+          "genre": "BinaryOperator"
         }
       },
       "summary": "CaughtMutant",
-      "log_path": "mutant-03/log.txt",
-      "diff_path": "mutant-03/diff.txt",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_718_col_69.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_718_col_69.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 16.0,
-          "process_status": {
-            "Success": null
-          },
+          "duration": 17.750203585,
+          "process_status": "Success",
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
             "--no-run",
             "--verbose",
@@ -143,39 +533,13 @@
         },
         {
           "phase": "Test",
-          "duration": 21.0,
+          "duration": 7.723594764,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
-            "--package=carimbar@0.0.4",
-            "--all-features"
-          ]
-        }
-      ]
-    },
-    {
-      "scenario": {
-        "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:1520:5: delete match arm EstadoOperacao::Autorizada in Emissor<'a>::confirmar_nfse"
-        }
-      },
-      "summary": "Unviable",
-      "log_path": "mutant-04/log.txt",
-      "diff_path": "mutant-04/diff.txt",
-      "phase_results": [
-        {
-          "phase": "Build",
-          "duration": 4.0,
-          "process_status": {
-            "Failure": 101
-          },
-          "argv": [
-            "cargo",
-            "test",
-            "--no-run",
             "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
@@ -186,23 +550,63 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:1710:9: replace return with () in Emissor<'a>::confirmar_nfse"
+          "name": "crates/carimbar/src/emissor.rs:718:34: replace && with || in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 718,
+              "column": 34
+            },
+            "end": {
+              "line": 718,
+              "column": 36
+            }
+          },
+          "replacement": "||",
+          "genre": "BinaryOperator"
         }
       },
-      "summary": "Unviable",
-      "log_path": "mutant-05/log.txt",
-      "diff_path": "mutant-05/diff.txt",
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_718_col_34.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_718_col_34.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 4.0,
+          "duration": 17.399429185,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 7.822146465,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
-            "--no-run",
             "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
@@ -213,23 +617,63 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:1761:17: delete match arm Some(_) in Emissor<'a>::tratar_erro_evento_nfe"
+          "name": "crates/carimbar/src/emissor.rs:718:79: replace < with == in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 718,
+              "column": 79
+            },
+            "end": {
+              "line": 718,
+              "column": 80
+            }
+          },
+          "replacement": "==",
+          "genre": "BinaryOperator"
         }
       },
-      "summary": "Unviable",
-      "log_path": "mutant-06/log.txt",
-      "diff_path": "mutant-06/diff.txt",
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_718_col_79.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_718_col_79.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 4.0,
+          "duration": 17.608348241,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 6.819413992,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
-            "--no-run",
             "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
@@ -240,23 +684,63 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:1902:9: replace && with || in Emissor<'a>::reconciliar_nfe"
+          "name": "crates/carimbar/src/emissor.rs:718:79: replace < with > in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 718,
+              "column": 79
+            },
+            "end": {
+              "line": 718,
+              "column": 80
+            }
+          },
+          "replacement": ">",
+          "genre": "BinaryOperator"
         }
       },
-      "summary": "Unviable",
-      "log_path": "mutant-07/log.txt",
-      "diff_path": "mutant-07/diff.txt",
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_718_col_79_001.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_718_col_79_001.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 4.0,
+          "duration": 17.163926888,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 6.577316639,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
-            "--no-run",
             "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
@@ -267,23 +751,63 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:1915:17: delete ! in Emissor<'a>::reconciliar_nfe"
+          "name": "crates/carimbar/src/emissor.rs:718:79: replace < with <= in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 718,
+              "column": 79
+            },
+            "end": {
+              "line": 718,
+              "column": 80
+            }
+          },
+          "replacement": "<=",
+          "genre": "BinaryOperator"
         }
       },
-      "summary": "Unviable",
-      "log_path": "mutant-08/log.txt",
-      "diff_path": "mutant-08/diff.txt",
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_718_col_79_002.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_718_col_79_002.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 4.0,
+          "duration": 17.791152184,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 7.434419674,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
-            "--no-run",
             "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
@@ -294,23 +818,63 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:2014:9: replace match arg with true in Emissor<'a>::consultar_nfe"
+          "name": "crates/carimbar/src/emissor.rs:719:32: replace += with -= in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 719,
+              "column": 32
+            },
+            "end": {
+              "line": 719,
+              "column": 34
+            }
+          },
+          "replacement": "-=",
+          "genre": "BinaryOperator"
         }
       },
-      "summary": "Unviable",
-      "log_path": "mutant-09/log.txt",
-      "diff_path": "mutant-09/diff.txt",
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_719_col_32.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_719_col_32.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 4.0,
+          "duration": 19.238428912,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 7.27837319,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
-            "--no-run",
             "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
@@ -321,23 +885,63 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:2238:9: replace != with == in Emissor<'a>::chave_da_negacao"
+          "name": "crates/carimbar/src/emissor.rs:719:32: replace += with *= in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 719,
+              "column": 32
+            },
+            "end": {
+              "line": 719,
+              "column": 34
+            }
+          },
+          "replacement": "*=",
+          "genre": "BinaryOperator"
         }
       },
-      "summary": "Unviable",
-      "log_path": "mutant-10/log.txt",
-      "diff_path": "mutant-10/diff.txt",
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_719_col_32_001.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_719_col_32_001.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 4.0,
+          "duration": 18.241863819,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 6.974280185,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
-            "--no-run",
             "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
@@ -348,23 +952,63 @@
     {
       "scenario": {
         "Mutant": {
-          "name": "crates/carimbar/src/emissor.rs:2242:13: delete return in Emissor<'a>::chave_da_negacao"
+          "name": "crates/carimbar/src/emissor.rs:733:34: replace && with || in Emissor<'a>::confirmar_nfse",
+          "package": "carimbar",
+          "file": "crates/carimbar/src/emissor.rs",
+          "function": {
+            "function_name": "Emissor<'a>::confirmar_nfse",
+            "return_type": "-> Result<ResultadoNfse, ErroEmissor>",
+            "span": {
+              "start": {
+                "line": 634,
+                "column": 5
+              },
+              "end": {
+                "line": 772,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 733,
+              "column": 34
+            },
+            "end": {
+              "line": 733,
+              "column": 36
+            }
+          },
+          "replacement": "||",
+          "genre": "BinaryOperator"
         }
       },
-      "summary": "Unviable",
-      "log_path": "mutant-11/log.txt",
-      "diff_path": "mutant-11/diff.txt",
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__carimbar__src__emissor.rs_line_733_col_34.log",
+      "diff_path": "diff/crates__carimbar__src__emissor.rs_line_733_col_34.diff",
       "phase_results": [
         {
           "phase": "Build",
-          "duration": 4.0,
+          "duration": 20.471078299,
+          "process_status": "Success",
+          "argv": [
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=carimbar@0.0.4",
+            "--all-features"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 6.472584454,
           "process_status": {
             "Failure": 101
           },
           "argv": [
-            "cargo",
+            "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo",
             "test",
-            "--no-run",
             "--verbose",
             "--package=carimbar@0.0.4",
             "--all-features"
@@ -373,13 +1017,13 @@
       ]
     }
   ],
-  "total_mutants": 11,
-  "missed": 1,
-  "caught": 2,
+  "total_mutants": 15,
+  "missed": 5,
+  "caught": 9,
   "timeout": 0,
-  "unviable": 8,
+  "unviable": 1,
   "success": 0,
-  "start_time": "2026-12-17T13:38:01.000Z",
-  "end_time": "2026-12-17T13:43:01.000Z",
+  "start_time": "2026-12-15T23:14:49.806313033Z",
+  "end_time": "2026-12-15T23:26:14.634767279Z",
   "cargo_mutants_version": "27.1.0"
 }

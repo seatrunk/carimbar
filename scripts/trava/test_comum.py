@@ -277,6 +277,37 @@ proptest! {
         self.assertTrue(comum.edicao_relevante(justificativa_adicionada))
         self.assertTrue(comum.edicao_relevante({"action": "synchronize"}))
         self.assertTrue(comum.edicao_relevante({"action": "labeled"}))
+        mudanca_base = {
+            "action": "edited",
+            "changes": {"base": {"ref": "main", "sha": "abc"}},
+            "pull_request": {"body": corpo},
+        }
+        self.assertTrue(comum.edicao_relevante(mudanca_base))
+        mudanca_base_e_corpo_irrelevante = {
+            "action": "edited",
+            "changes": {
+                "base": {"ref": "main", "sha": "def"},
+                "body": {"from": "## O quê\nOutro texto\n\nSem vermelho: refatoracao\n"},
+            },
+            "pull_request": {"body": corpo},
+        }
+        self.assertTrue(comum.edicao_relevante(mudanca_base_e_corpo_irrelevante))
+
+    def test_rodar_git_decodifica_saida_invalida_com_replace(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "teste@example.com")
+            git(repo, "config", "user.name", "Teste")
+            caminho = os.path.join(repo, "binario.bin")
+            with open(caminho, "wb") as arquivo:
+                arquivo.write(b"antes \xff\xfe depois\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "binario")
+            resultado = comum.rodar_git(repo, ["show", "HEAD:binario.bin"])
+            self.assertEqual(resultado.returncode, 0)
+            self.assertIn("antes", resultado.stdout)
+            self.assertIn("depois", resultado.stdout)
+            self.assertIn("\ufffd", resultado.stdout)
 
 
 if __name__ == "__main__":

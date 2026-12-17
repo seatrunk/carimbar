@@ -159,6 +159,12 @@ class TestTravaWorkflow(unittest.TestCase):
             "pull_request": {"body": "## O quê\n"},
         }
         self.assertEqual(self.rodar_evento(removida), "relevante=true")
+        base_alterada = {
+            "action": "edited",
+            "changes": {"base": {"ref": "main", "sha": "outro"}},
+            "pull_request": {"body": corpo},
+        }
+        self.assertEqual(self.rodar_evento(base_alterada), "relevante=true")
 
     def test_agregador_reprova_shard_ausente(self):
         with tempfile.TemporaryDirectory() as repo:

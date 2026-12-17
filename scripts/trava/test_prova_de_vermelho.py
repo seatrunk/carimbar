@@ -875,6 +875,91 @@ fn igual() { assert_eq!(2, 2); }
             self.assertEqual(codigo, 0)
             self.assertIn("isento: PR não altera função de produção", "\n".join(linhas))
 
+    def test_isencao_de_funcao_removida_reprova_mudanca_fora_de_funcao(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/lib.rs": (
+                    "pub const LIMITE: u32 = 10;\n"
+                    "pub struct Alvo { pub campo: u32 }\n"
+                    "pub static TOTAL: u32 = 1;\n"
+                    "pub fn removida() -> i32 { 1 }\n"
+                    "#[cfg(test)]\n"
+                    "mod testes { fn aux() -> i32 { 1 } }\n"
+                ),
+            }
+            head = {
+                "crates/carimbar/src/lib.rs": (
+                    "pub const LIMITE: u32 = 10;\n"
+                    "pub struct Alvo { pub campo: u32 }\n"
+                    "pub static TOTAL: u32 = 1;\n"
+                    "#[cfg(test)]\n"
+                    "mod testes { fn aux() -> i32 { 2 } }\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            codigo, linhas = pv.executar_cli(repo, sha, [], "")
+            self.assertEqual(codigo, 0)
+            self.assertIn("isento: PR não altera função de produção", "\n".join(linhas))
+
+        mudancas = (
+            ("pub const LIMITE: u32 = 10;", "pub const LIMITE: u32 = 9999;"),
+            (
+                "pub struct Alvo { pub campo: u32 }",
+                "pub struct Alvo { pub campo: u64 }",
+            ),
+            ("pub static TOTAL: u32 = 1;", "pub static TOTAL: u32 = 2;"),
+        )
+        for antes, depois in mudancas:
+            with self.subTest(depois=depois), tempfile.TemporaryDirectory() as repo:
+                base = {
+                    "crates/carimbar/src/lib.rs": (
+                        "pub const LIMITE: u32 = 10;\n"
+                        "pub struct Alvo { pub campo: u32 }\n"
+                        "pub static TOTAL: u32 = 1;\n"
+                        "pub fn removida() -> i32 { 1 }\n"
+                        "#[cfg(test)]\n"
+                        "mod testes { fn aux() -> i32 { 1 } }\n"
+                    ),
+                }
+                head = {
+                    "crates/carimbar/src/lib.rs": (
+                        "pub const LIMITE: u32 = 10;\n"
+                        "pub struct Alvo { pub campo: u32 }\n"
+                        "pub static TOTAL: u32 = 1;\n"
+                        "#[cfg(test)]\n"
+                        "mod testes { fn aux() -> i32 { 2 } }\n"
+                    ).replace(antes, depois),
+                }
+                sha = criar_repo(repo, base, head)
+                codigo, linhas = pv.executar_cli(repo, sha, [], "")
+                texto = "\n".join(linhas)
+                self.assertEqual(codigo, 1)
+                self.assertNotIn("isento: PR não altera função de produção", texto)
+
+    def test_executar_cargo_na_base_decodifica_saida_invalida_com_replace(self):
+        with tempfile.TemporaryDirectory() as worktree:
+            bin_dir = os.path.join(worktree, "bin")
+            os.makedirs(bin_dir)
+            cargo = os.path.join(bin_dir, "cargo")
+            escrever(
+                worktree,
+                "bin/cargo",
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "sys.stdout.buffer.write(b'test foo ... FAILED\\n\\xff\\n')\n"
+                "sys.exit(101)\n",
+            )
+            os.chmod(cargo, 0o755)
+            antigo = os.environ.get("PATH", "")
+            os.environ["PATH"] = bin_dir + os.pathsep + antigo
+            try:
+                resultado = pv.executar_cargo_na_base(worktree, "carimbar", "foo", "foo", True)
+            finally:
+                os.environ["PATH"] = antigo
+            self.assertEqual(resultado.codigo, 101)
+            self.assertIn("test foo ... FAILED", resultado.saida)
+            self.assertIn("\ufffd", resultado.saida)
+
     def test_cfg_so_isenta_quando_exclui_funcao_de_producao(self):
         with tempfile.TemporaryDirectory() as repo:
             base = {
