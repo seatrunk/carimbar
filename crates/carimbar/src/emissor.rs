@@ -1784,12 +1784,15 @@ impl<'a> Emissor<'a> {
         erro: ErroNfe,
         reconciliacao: bool,
     ) -> Result<ResultadoNfe, ErroEmissor> {
-        if let ErroNfe::AntesDoEnvio(erro) = &erro
-            && !reconciliacao
-        {
+        let antecipado = matches!(&erro, ErroNfe::AntesDoEnvio(_));
+        if antecipado {
             let detalhe = erro.to_string();
-            self.journal.marcar_falha_antes_envio(id, &detalhe)?;
-            return Err(ErroEmissor::Nfe(ErroNfe::AntesDoEnvio(erro.clone())));
+            if reconciliacao {
+                self.journal.marcar_desconhecida(id, &detalhe)?;
+            } else {
+                self.journal.marcar_falha_antes_envio(id, &detalhe)?;
+            }
+            return Err(ErroEmissor::Nfe(erro));
         }
         let desconhecida = matches!(
             &erro,

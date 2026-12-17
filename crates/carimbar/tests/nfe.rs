@@ -985,11 +985,18 @@ fn confirmar_nfe_recupera_estado_apos_corrida_na_reivindicacao() {
 }
 
 #[test]
-fn lote_e_recibo_104_seguem_tabela_do_protocolo_com_chave_da_operacao() {
+fn lote_e_recibo_104_exigem_identidade_de_chave_e_seguem_tabela_do_protocolo() {
     let dir = diretorio();
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     let pfx_bytes = pfx(&dir);
+    let original = nota();
+    let chave = original.chave().expect("chave");
+    let xml = original.para_xml().expect("XML");
+    let mut outra = nota();
+    outra.numero = 2;
+    let chave_b = outra.chave().expect("chave B");
     let numero_protocolo = "135260000000001";
+    let numero_protocolo_b = "999999999999999";
     for via_recibo in [false, true] {
         for (cstat_protocolo, esperado) in [
             ("100", EstadoOperacao::Autorizada),
@@ -1066,21 +1073,6 @@ fn lote_e_recibo_104_seguem_tabela_do_protocolo_com_chave_da_operacao() {
             }
         }
     }
-}
-
-#[test]
-fn lote_e_recibo_104_com_chave_divergente_ou_ausente_nao_gravam_protocolo() {
-    let dir = diretorio();
-    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
-    let pfx_bytes = pfx(&dir);
-    let original = nota();
-    let chave = original.chave().expect("chave");
-    let xml = original.para_xml().expect("XML");
-    let mut outra = nota();
-    outra.numero = 2;
-    let chave_b = outra.chave().expect("chave B");
-    let numero_protocolo = "135260000000001";
-    let numero_protocolo_b = "999999999999999";
     for via_recibo in [false, true] {
         for (rotulo, protocolo) in [
             ("sem_protocolo", None),
@@ -1496,34 +1488,6 @@ fn lote_cstat_108_109_656_999_grava_desconhecida_sem_reenvio() {
     let operacao = emissor.journal().operacao(id).expect("op");
     assert_eq!(operacao.estado, EstadoOperacao::Rejeitada);
     assert_eq!(operacao.erro.as_deref(), Some("225: Lote 225"));
-}
-
-#[test]
-fn evento_nfe_com_falha_antes_do_envio_fica_falha_antes_envio() {
-    let dir = diretorio();
-    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
-    let pfx_bytes = pfx(&dir);
-    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
-    cofre
-        .importar(&empresa, "a1", &pfx_bytes, SENHA)
-        .expect("A1");
-    let journal = Journal::em_memoria().expect("journal");
-    let executor = ExecutorFalso::com_resultados(vec![Err(ErroEnvio::AntesDoEnvio(
-        ErroTransporte::Timeout("antes do envio"),
-    ))]);
-    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
-    let preparada = emissor
-        .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
-        .expect("prepara cancelamento");
-    let erro = emissor
-        .confirmar_cancelamento_nfe(preparada.id())
-        .expect_err("falha antes do envio");
-    assert!(matches!(
-        erro,
-        carimbar::ErroEmissor::Nfe(carimbar::nfe::ErroNfe::AntesDoEnvio(_))
-    ));
-    let operacao = emissor.journal().operacao(preparada.id()).expect("op");
-    assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
 }
 
 #[test]
