@@ -36,17 +36,8 @@ fn bin() -> &'static str {
 
 fn diretorio(nome: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{nome}"));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("diretório");
-    for arquivo in [
-        "cofre.db",
-        "cofre.db-wal",
-        "cofre.db-shm",
-        "journal.db",
-        "journal.db-wal",
-        "journal.db-shm",
-    ] {
-        let _ = std::fs::remove_file(dir.join(arquivo));
-    }
     dir
 }
 
