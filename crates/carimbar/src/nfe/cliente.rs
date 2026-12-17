@@ -1,5 +1,7 @@
 //! Cliente SOAP 1.2 da NF-e: autorização, recibo e consulta.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use crate::endpoints::{ConsultaNfe, ServicoNfe, Uf, resolver_nfe};
 use crate::nfe::erro::ErroNfe;
 use crate::nfe::evento::{
@@ -140,6 +142,9 @@ impl<'a> ClienteNfe<'a> {
                 Ok(ResultadoAutorizacao::Recibo(recibo))
             }
             "104" => resultado_do_protocolo(ret, xml_assinado),
+            "108" | "109" | "656" | "999" => {
+                Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo })
+            }
             _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
         }
     }
@@ -186,7 +191,7 @@ impl<'a> ClienteNfe<'a> {
             .ok_or_else(|| ErroNfe::Resposta("retConsSitNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
-        let protocolo = montar_protocolo(ret, &codigo)?;
+        let protocolo = montar_protocolo(ret)?;
         Ok(ResultadoConsulta {
             codigo,
             motivo,
@@ -276,15 +281,26 @@ fn acao(servico: ServicoNfe) -> (&'static str, &'static str) {
             "http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4/nfeConsultaNF",
             "http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4",
         ),
-        ServicoNfe::RecepcaoEvento => (
-            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento",
-            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4",
+        ServicoNfe::StatusServico => (
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4/nfeStatusServicoNF",
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4",
         ),
         ServicoNfe::Inutilizacao => (
             "http://www.portalfiscal.inf.br/nfe/wsdl/NFeInutilizacao4/nfeInutilizacaoNF",
             "http://www.portalfiscal.inf.br/nfe/wsdl/NFeInutilizacao4",
         ),
-        _ => ("", ""),
+        ServicoNfe::RecepcaoEvento => (
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento",
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4",
+        ),
+        ServicoNfe::ConsultaCadastro => (
+            "http://www.portalfiscal.inf.br/nfe/wsdl/CadConsultaCadastro4/consultaCadastro",
+            "http://www.portalfiscal.inf.br/nfe/wsdl/CadConsultaCadastro4",
+        ),
+        ServicoNfe::DistribuicaoDfe => (
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistribuicaoDFe",
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe",
+        ),
     }
 }
 
@@ -344,24 +360,13 @@ fn resultado_do_protocolo(
     }
 }
 
-fn montar_protocolo(ret: &Elemento, codigo: &str) -> Result<Option<Protocolo>, ErroNfe> {
+fn montar_protocolo(ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {
     let Some(prot) = ret.primeiro_filho("protNFe") else {
         return Ok(None);
     };
     let Some(inf) = prot.primeiro_filho("infProt") else {
         return Err(ErroNfe::Resposta("protNFe sem infProt".to_owned()));
     };
-    if matches!(codigo, "100" | "150") {
-        match texto(inf, "cStat").as_deref() {
-            Some("100") | Some("150") => {}
-            Some(_) => {
-                return Err(ErroNfe::Resposta(
-                    "protNFe sem cStat de autorização".to_owned(),
-                ));
-            }
-            None => return Err(ErroNfe::Resposta("infProt sem cStat".to_owned())),
-        }
-    }
     Ok(Some(Protocolo {
         chave: texto(inf, "chNFe").unwrap_or_default(),
         numero: texto(inf, "nProt").unwrap_or_default(),
@@ -378,4 +383,59 @@ fn montar_nfe_proc(xml_assinado: &str, prot: &Elemento) -> Result<String, ErroNf
         .com_filho(No::Elemento(original.raiz().clone()))
         .com_filho(No::Elemento(prot.clone()));
     Ok(Documento::new(raiz).to_xml()?)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn acao_definida_para_os_oito_servicos() {
+        for (servico, acao_esperada, namespace_esperado) in [
+            (
+                ServicoNfe::Autorizacao,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeAutorizacao4/nfeAutorizacaoLote",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeAutorizacao4",
+            ),
+            (
+                ServicoNfe::RetAutorizacao,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRetAutorizacao4/nfeRetAutorizacaoLote",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRetAutorizacao4",
+            ),
+            (
+                ServicoNfe::ConsultaProtocolo,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4/nfeConsultaNF",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4",
+            ),
+            (
+                ServicoNfe::StatusServico,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4/nfeStatusServicoNF",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4",
+            ),
+            (
+                ServicoNfe::Inutilizacao,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeInutilizacao4/nfeInutilizacaoNF",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeInutilizacao4",
+            ),
+            (
+                ServicoNfe::RecepcaoEvento,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4",
+            ),
+            (
+                ServicoNfe::ConsultaCadastro,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/CadConsultaCadastro4/consultaCadastro",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/CadConsultaCadastro4",
+            ),
+            (
+                ServicoNfe::DistribuicaoDfe,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistribuicaoDFe",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe",
+            ),
+        ] {
+            let (acao, namespace) = acao(servico);
+            assert_eq!(acao, acao_esperada, "{servico:?}");
+            assert_eq!(namespace, namespace_esperado, "{servico:?}");
+        }
+    }
 }

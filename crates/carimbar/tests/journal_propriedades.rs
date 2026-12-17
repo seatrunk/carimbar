@@ -19,7 +19,6 @@ use carimbar::{
 };
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
-use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -316,6 +315,17 @@ enum AcaoNfse {
 
 #[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum VariacaoProtocolo {
+    Igual,
+    Ausente,
+    ChaveAusente,
+    ChaveVazia,
+    ChaveOutra,
+    Interno(String),
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AcaoNfe {
     Lote {
         cstat: String,
@@ -327,7 +337,7 @@ enum AcaoNfe {
     },
     Consulta {
         cstat: String,
-        com_protocolo: bool,
+        variacao: VariacaoProtocolo,
     },
     Evento {
         cstat: u16,
@@ -530,8 +540,17 @@ fn chave_nfe_da_requisicao(requisicao: &Requisicao) -> String {
 
 #[cfg(feature = "nfe-sha1")]
 fn protocolo_nfe(chave: &str, cstat: &str) -> String {
+    protocolo_nfe_com_chave(Some(chave), cstat)
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn protocolo_nfe_com_chave(chave: Option<&str>, cstat: &str) -> String {
+    let chnfe = match chave {
+        Some(chave) => format!("<chNFe>{chave}</chNFe>"),
+        None => String::new(),
+    };
     format!(
-        r#"<protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{chave}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>{cstat}</cStat><xMotivo>Motivo {cstat}</xMotivo></infProt></protNFe>"#
+        r#"<protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic>{chnfe}<dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>{cstat}</cStat><xMotivo>Motivo {cstat}</xMotivo></infProt></protNFe>"#
     )
 }
 
@@ -565,12 +584,22 @@ fn corpo_recibo_nfe(requisicao: &Requisicao, cstat: &str, protocolo: Option<&str
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn corpo_consulta_nfe(requisicao: &Requisicao, cstat: &str, com_protocolo: bool) -> Vec<u8> {
+fn corpo_consulta_nfe(
+    requisicao: &Requisicao,
+    cstat: &str,
+    variacao: &VariacaoProtocolo,
+) -> Vec<u8> {
     let chave = chave_nfe_da_requisicao(requisicao);
-    let prot = if com_protocolo {
-        protocolo_nfe(&chave, cstat)
-    } else {
-        String::new()
+    let prot = match variacao {
+        VariacaoProtocolo::Igual => protocolo_nfe(&chave, cstat),
+        VariacaoProtocolo::Ausente => String::new(),
+        VariacaoProtocolo::ChaveAusente => protocolo_nfe_com_chave(None, cstat),
+        VariacaoProtocolo::ChaveVazia => protocolo_nfe_com_chave(Some(""), cstat),
+        VariacaoProtocolo::ChaveOutra => {
+            let outra = nota_nfe(999_999_999).chave().expect("chave da outra nota");
+            protocolo_nfe(outra.as_str(), cstat)
+        }
+        VariacaoProtocolo::Interno(interno) => protocolo_nfe(&chave, interno),
     };
     format!(
         r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Situacao {cstat}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{prot}</retConsSitNFe>"#
@@ -611,11 +640,10 @@ fn executar_nfe(requisicao: &Requisicao, acao: &AcaoNfe) -> Result<Resposta, Err
         }
     } else if url.contains("nfeconsultaprotocolo4") {
         match acao {
-            AcaoNfe::Consulta {
-                cstat,
-                com_protocolo,
-            } => corpo_consulta_nfe(requisicao, cstat, *com_protocolo),
-            _ => corpo_consulta_nfe(requisicao, "999", false),
+            AcaoNfe::Consulta { cstat, variacao } => {
+                corpo_consulta_nfe(requisicao, cstat, variacao)
+            }
+            _ => corpo_consulta_nfe(requisicao, "999", &VariacaoProtocolo::Ausente),
         }
     } else if url.contains("nferecepcaoevento4") {
         match acao {
@@ -1354,29 +1382,20 @@ fn comparar_traces(esperado: &[PassoTrace], obtido: &[PassoTrace]) {
 }
 
 fn ultimo_dps(journal_path: &Path) -> Option<u64> {
-    let conn = Connection::open(journal_path).expect("abre journal para consulta");
-    let valor: Option<i64> = conn
-        .query_row(
-            "SELECT ultimo FROM numeracao
-             WHERE empresa = ?1 AND ambiente = 'homologacao' AND modelo = 'DPS' AND serie = 1",
-            params![CNPJ],
-            |row| row.get(0),
-        )
-        .optional()
-        .expect("lê numeração");
-    valor.map(|numero| u64::try_from(numero).expect("número positivo"))
+    let journal = Journal::abrir_leitura(journal_path).expect("abre journal para consulta");
+    journal
+        .ultimo_numero_dps(&empresa(), TpAmb::Homologacao, 1)
+        .expect("lê numeração")
 }
 
 fn contar_ativas(journal_path: &Path, id_venda: &str) -> i64 {
-    let conn = Connection::open(journal_path).expect("abre journal para consulta");
-    conn.query_row(
-        "SELECT COUNT(*) FROM operacoes
-         WHERE empresa = ?1 AND ambiente = 'homologacao' AND id_venda = ?2
-           AND estado != 'rejeitada'",
-        params![CNPJ, id_venda],
-        |row| row.get(0),
+    let journal = Journal::abrir_leitura(journal_path).expect("abre journal para consulta");
+    i64::from(
+        journal
+            .buscar_por_id_venda(&empresa(), TpAmb::Homologacao, id_venda)
+            .expect("busca operação ativa")
+            .is_some(),
     )
-    .expect("conta operações ativas")
 }
 
 fn verificar_p4_dps(numero: u64, reabrir: bool) {
@@ -1804,13 +1823,25 @@ fn caso_lote_estrategia() -> impl Strategy<Value = CasoLote> {
 }
 
 #[cfg(feature = "nfe-sha1")]
+fn variacao_protocolo_estrategia() -> impl Strategy<Value = VariacaoProtocolo> {
+    prop_oneof![
+        3 => Just(VariacaoProtocolo::Igual),
+        1 => Just(VariacaoProtocolo::Ausente),
+        1 => Just(VariacaoProtocolo::ChaveAusente),
+        1 => Just(VariacaoProtocolo::ChaveVazia),
+        1 => Just(VariacaoProtocolo::ChaveOutra),
+        1 => cstat_categorias().prop_map(VariacaoProtocolo::Interno),
+    ]
+}
+
+#[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Clone)]
 struct CasoP5 {
     caso_lote: CasoLote,
     cstat_protocolo: String,
     cstat_consulta: String,
     cstat_outro: String,
-    com_protocolo_extra: bool,
+    variacao_consulta: VariacaoProtocolo,
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -1820,19 +1851,34 @@ fn caso_p5_estrategia() -> impl Strategy<Value = CasoP5> {
         cstat_categorias(),
         cstat_generico(),
         cstat_generico(),
-        any::<bool>(),
+        variacao_protocolo_estrategia(),
     )
         .prop_map(
-            |(caso_lote, cstat_protocolo, cstat_consulta, cstat_outro, com_protocolo_extra)| {
+            |(caso_lote, cstat_protocolo, cstat_consulta, cstat_outro, variacao_consulta)| {
                 CasoP5 {
                     caso_lote,
                     cstat_protocolo,
                     cstat_consulta,
                     cstat_outro,
-                    com_protocolo_extra,
+                    variacao_consulta,
                 }
             },
         )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn cstat_interno_esperado(
+    cstat_externo: &str,
+    variacao: &VariacaoProtocolo,
+) -> Option<String> {
+    match variacao {
+        VariacaoProtocolo::Igual => Some(cstat_externo.to_owned()),
+        VariacaoProtocolo::Interno(interno) => Some(interno.clone()),
+        VariacaoProtocolo::Ausente
+        | VariacaoProtocolo::ChaveAusente
+        | VariacaoProtocolo::ChaveVazia
+        | VariacaoProtocolo::ChaveOutra => None,
+    }
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -2084,78 +2130,141 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
                 },
             );
             numero += 1;
+            let esperado = if matches!(cstat.as_str(), "108" | "109" | "656" | "999") {
+                EstadoOperacao::Desconhecida
+            } else {
+                EstadoOperacao::Rejeitada
+            };
+            let operacao = emissor.journal().operacao(id).expect("op");
             assert_eq!(
-                emissor.journal().operacao(id).expect("op").estado,
-                EstadoOperacao::Rejeitada,
-                "P5: lote {cstat} deveria rejeitar"
+                operacao.estado, esperado,
+                "P5: lote {cstat} inesperado"
             );
-            assert!(matches!(resultado, Ok(ResultadoNfe::Rejeitada { .. })));
+            if esperado == EstadoOperacao::Desconhecida {
+                assert!(
+                    matches!(resultado, Ok(ResultadoNfe::Desconhecida { .. })),
+                    "P5: lote {cstat} deveria desconhecer: {resultado:?}"
+                );
+                let detalhe = format!("{cstat}: Lote {cstat}");
+                assert_eq!(
+                    operacao.erro.as_deref(),
+                    Some(detalhe.as_str()),
+                    "P5: lote {cstat} sem código e motivo gravados"
+                );
+            } else {
+                assert!(matches!(resultado, Ok(ResultadoNfe::Rejeitada { .. })));
+            }
         }
     }
 
     let mut journal = Journal::em_memoria().expect("journal de reconciliação");
     journal.garantir_empresa(&empresa).expect("empresa");
-    let mut cenarios_consulta: Vec<(i64, String, bool)> = Vec::new();
-    let mut criar_operacao = |journal: &mut Journal, cstat: &str, com_protocolo: bool| {
-        let nota = nota_nfe(numero);
-        numero += 1;
-        let chave = nota.chave().expect("chave");
-        let xml = nota.para_xml().expect("XML da NF-e");
-        let (operacao, _) = journal
-            .criar(
-                &empresa,
-                TpAmb::Homologacao,
-                TipoOperacao::EmitirNfe,
-                chave.as_str(),
-                &hash_conteudo(&xml),
-                &xml,
-            )
-            .expect("cria operação NF-e");
-        assert!(
-            journal
-                .reivindicar_envio(operacao.id, &xml)
-                .expect("reivindica")
-        );
-        cenarios_consulta.push((operacao.id, cstat.to_owned(), com_protocolo));
-        operacao.id
-    };
+    let mut cenarios_consulta: Vec<(i64, String, VariacaoProtocolo)> = Vec::new();
+    let mut criar_operacao =
+        |journal: &mut Journal, cstat: &str, variacao: VariacaoProtocolo| {
+            let nota = nota_nfe(numero);
+            numero += 1;
+            let chave = nota.chave().expect("chave");
+            let xml = nota.para_xml().expect("XML da NF-e");
+            let (operacao, _) = journal
+                .criar(
+                    &empresa,
+                    TpAmb::Homologacao,
+                    TipoOperacao::EmitirNfe,
+                    chave.as_str(),
+                    &hash_conteudo(&xml),
+                    &xml,
+                )
+                .expect("cria operação NF-e");
+            assert!(
+                journal
+                    .reivindicar_envio(operacao.id, &xml)
+                    .expect("reivindica")
+            );
+            cenarios_consulta.push((operacao.id, cstat.to_owned(), variacao));
+            operacao.id
+        };
     for cstat in ["100", "150"] {
-        criar_operacao(&mut journal, cstat, true);
-        criar_operacao(&mut journal, cstat, false);
+        criar_operacao(&mut journal, cstat, VariacaoProtocolo::Igual);
+        criar_operacao(&mut journal, cstat, VariacaoProtocolo::Ausente);
     }
-    for cstat in ["101", "135", "155", "110", "301", "302", "217"] {
-        criar_operacao(&mut journal, cstat, caso.com_protocolo_extra);
+    for cstat in ["110", "301", "302"] {
+        criar_operacao(&mut journal, cstat, VariacaoProtocolo::Igual);
+        criar_operacao(&mut journal, cstat, VariacaoProtocolo::Ausente);
     }
-    criar_operacao(&mut journal, &caso.cstat_outro, caso.com_protocolo_extra);
+    criar_operacao(&mut journal, "100", caso.variacao_consulta.clone());
+    criar_operacao(&mut journal, "302", caso.variacao_consulta.clone());
+    criar_operacao(&mut journal, "110", caso.variacao_consulta.clone());
+    for cstat in ["101", "135", "155"] {
+        criar_operacao(&mut journal, cstat, caso.variacao_consulta.clone());
+    }
+    criar_operacao(&mut journal, "217", caso.variacao_consulta.clone());
+    criar_operacao(
+        &mut journal,
+        &caso.cstat_consulta,
+        caso.variacao_consulta.clone(),
+    );
+    criar_operacao(
+        &mut journal,
+        &caso.cstat_outro,
+        caso.variacao_consulta.clone(),
+    );
     drop(criar_operacao);
     let cofre_vazio = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
     let mut emissor_consulta =
         Emissor::novo(cofre_vazio, journal, empresa, &executor).expect("emissor");
-    for (id, cstat, com_protocolo) in cenarios_consulta {
+    for (id, cstat, variacao) in cenarios_consulta {
         let antes = resumir_operacao(&emissor_consulta.journal().operacao(id).expect("op"));
         executor.limpar_respostas();
         executor.enfileirar(vec![Acao::Nfe(AcaoNfe::Consulta {
             cstat: cstat.clone(),
-            com_protocolo,
+            variacao: variacao.clone(),
         })]);
         let resultado = emissor_consulta.reconciliar_nfe(id);
         let depois = resumir_operacao(&emissor_consulta.journal().operacao(id).expect("op"));
+        let interno = cstat_interno_esperado(&cstat, &variacao);
         match cstat.as_str() {
-            "100" | "150" if com_protocolo => {
+            "100" | "150" if matches!(interno.as_deref(), Some("100" | "150")) => {
                 assert_eq!(depois.estado, EstadoOperacao::Autorizada, "P5: {cstat}");
+                assert_eq!(
+                    depois.chave_nfse.as_deref(),
+                    Some(antes.chave_operacao.as_str()),
+                    "P5: {cstat} chave da autorização"
+                );
                 assert!(matches!(resultado, Ok(ResultadoNfe::Autorizada { .. })));
             }
-            "100" | "150" => {
-                assert!(resultado.is_err(), "P5: {cstat} sem protNFe deveria falhar");
-                assert_eq!(depois, antes, "P5: {cstat} sem protNFe alterou estado");
+            "110" | "301" | "302" if matches!(interno.as_deref(), Some("110" | "301" | "302")) => {
+                let interno = interno.expect("cStat interno da denegação");
+                let detalhe_esperado = format!("{interno}: Motivo {interno}");
+                assert_eq!(depois.estado, EstadoOperacao::Denegada, "P5: {cstat}");
+                assert_eq!(
+                    depois.chave_nfse.as_deref(),
+                    Some(antes.chave_operacao.as_str()),
+                    "P5: {cstat} chave da denegação"
+                );
+                assert_eq!(
+                    depois.erro.as_deref(),
+                    Some(detalhe_esperado.as_str()),
+                    "P5: {cstat} motivo do protocolo interno"
+                );
+                match resultado {
+                    Ok(ResultadoNfe::Denegada { codigo, motivo, .. }) => {
+                        assert_eq!(codigo, interno, "P5: {cstat} código interno");
+                        assert_eq!(motivo, format!("Motivo {interno}"), "P5: {cstat}");
+                    }
+                    outro => panic!("P5: {cstat} deveria denegar: {outro:?}"),
+                }
             }
             "101" | "135" | "155" => {
                 assert_eq!(depois.estado, EstadoOperacao::Cancelada, "P5: {cstat}");
                 assert!(matches!(resultado, Ok(ResultadoNfe::Cancelada { .. })));
             }
-            "110" | "301" | "302" => {
-                assert_eq!(depois.estado, EstadoOperacao::Denegada, "P5: {cstat}");
-                assert!(matches!(resultado, Ok(ResultadoNfe::Denegada { .. })));
+            "110" | "301" | "302" | "100" | "150" => {
+                assert_eq!(depois.estado, EstadoOperacao::Desconhecida, "P5: {cstat}");
+                assert!(matches!(resultado, Ok(ResultadoNfe::Desconhecida { .. })));
+                assert!(depois.chave_nfse.is_none(), "P5: {cstat} gravou chave");
+                assert!(depois.protocolo.is_none(), "P5: {cstat} gravou protocolo");
+                assert!(depois.xml_retorno.is_none(), "P5: {cstat} gravou XML");
             }
             "217" => {
                 assert_eq!(depois.estado, EstadoOperacao::NaoEncontrada, "P5: {cstat}");
@@ -2168,7 +2277,6 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
         }
     }
 }
-
 proptest! {
     #![proptest_config(config_proptest())]
 
@@ -2190,8 +2298,10 @@ proptest! {
         cenario.executar_comando(&Comando::Preparar { alvo: 0, variante: false });
         let primeiro = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
         assert!(primeiro.contains("Desconhecido"), "P1: {primeiro}");
-        cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
-        cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        let reconciliado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        assert!(reconciliado.contains("NaoEncontrada"), "P1: {reconciliado}");
+        let reenviado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        assert!(reenviado.contains("Autorizada"), "P1: {reenviado}");
         for comando in &corpo {
             cenario.executar_comando(comando);
         }

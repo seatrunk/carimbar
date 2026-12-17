@@ -14,6 +14,8 @@
 //! reenviado às cegas: [`Emissor::reconciliar_nfse`] consulta o estado na Sefin
 //! antes de qualquer nova tentativa.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use crate::cert::CertificadoA1;
 use crate::diagnostico::{Diagnostico, RelatorioDiagnostico, UrlsSonda};
 use crate::dsig::{assinar, verificar};
@@ -358,7 +360,7 @@ impl<'a> Emissor<'a> {
     pub fn ambiente(&self) -> Ambiente {
         match self.journal.ambiente_empresa(&self.empresa) {
             Ok(TpAmb::Producao) => Ambiente::producao(ConfirmacaoProducao::new(self.empresa)),
-            _ => Ambiente::Homologacao,
+            Ok(TpAmb::Homologacao) | Err(_) => Ambiente::Homologacao,
         }
     }
 
@@ -679,10 +681,13 @@ impl<'a> Emissor<'a> {
             return match atual.estado {
                 EstadoOperacao::Autorizada => self.resultado_autorizada(&atual),
                 EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada(&atual)),
-                EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
-                    Err(ErroEmissor::EmAndamento(id))
-                }
-                _ => Err(ErroEmissor::EmAndamento(id)),
+                EstadoOperacao::Preparada
+                | EstadoOperacao::Enviada
+                | EstadoOperacao::FalhaAntesDoEnvio
+                | EstadoOperacao::Desconhecida
+                | EstadoOperacao::Denegada
+                | EstadoOperacao::NaoEncontrada
+                | EstadoOperacao::Cancelada => Err(ErroEmissor::EmAndamento(id)),
             };
         }
 
@@ -1199,41 +1204,25 @@ impl<'a> Emissor<'a> {
                 EstadoOperacao::Rejeitada => {
                     Ok(self.resultado_rejeitada_nfe(&self.journal.operacao(id)?))
                 }
-                _ => Err(ErroEmissor::EmAndamento(id)),
+                EstadoOperacao::Preparada
+                | EstadoOperacao::Enviada
+                | EstadoOperacao::Desconhecida
+                | EstadoOperacao::FalhaAntesDoEnvio
+                | EstadoOperacao::Denegada
+                | EstadoOperacao::NaoEncontrada
+                | EstadoOperacao::Cancelada => Err(ErroEmissor::EmAndamento(id)),
             };
         }
         let cliente = ClienteNfe::novo(operacao.ambiente, uf, contingencia, self.executor);
         match cliente.autorizar_xml(&xml) {
             Ok(ResultadoAutorizacao::Autorizada(protocolo)) => {
-                self.journal.marcar_autorizada(
-                    id,
-                    &protocolo.chave,
-                    &protocolo.xml,
-                    Some(&protocolo.numero),
-                )?;
-                Ok(ResultadoNfe::Autorizada {
-                    operacao: id,
-                    chave: ChaveAcesso::parse(&protocolo.chave)
-                        .map_err(|erro| ErroEmissor::Nfe(erro.into()))?,
-                    xml: protocolo.xml,
-                })
+                self.autorizar_por_protocolo_nfe(id, &operacao, protocolo)
             }
             Ok(ResultadoAutorizacao::Recibo(recibo)) => {
                 let consulta = cliente.consultar_recibo(&recibo, &xml);
                 match consulta {
                     Ok(ResultadoAutorizacao::Autorizada(protocolo)) => {
-                        self.journal.marcar_autorizada(
-                            id,
-                            &protocolo.chave,
-                            &protocolo.xml,
-                            Some(&protocolo.numero),
-                        )?;
-                        Ok(ResultadoNfe::Autorizada {
-                            operacao: id,
-                            chave: ChaveAcesso::parse(&protocolo.chave)
-                                .map_err(|erro| ErroEmissor::Nfe(erro.into()))?,
-                            xml: protocolo.xml,
-                        })
+                        self.autorizar_por_protocolo_nfe(id, &operacao, protocolo)
                     }
                     Ok(ResultadoAutorizacao::Denegada(denegacao)) => {
                         self.denegar_nfe(id, &operacao, &denegacao)
@@ -1558,7 +1547,13 @@ impl<'a> Emissor<'a> {
             return match atual.estado {
                 EstadoOperacao::Autorizada => self.resultado_evento_nfe(&atual),
                 EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada_evento_nfe(&atual)),
-                _ => Err(ErroEmissor::EmAndamento(id)),
+                EstadoOperacao::Preparada
+                | EstadoOperacao::Enviada
+                | EstadoOperacao::FalhaAntesDoEnvio
+                | EstadoOperacao::Desconhecida
+                | EstadoOperacao::Denegada
+                | EstadoOperacao::NaoEncontrada
+                | EstadoOperacao::Cancelada => Err(ErroEmissor::EmAndamento(id)),
             };
         }
         let uf = uf_do_evento_nfe(&operacao.xml_preparado)?;
@@ -1829,7 +1824,9 @@ impl<'a> Emissor<'a> {
                     xml,
                 })
             }
-            _ => Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id)),
+            TipoOperacao::EmitirNfse
+            | TipoOperacao::CancelarNfse
+            | TipoOperacao::EmitirNfe => Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id)),
         }
     }
 
@@ -1849,11 +1846,10 @@ impl<'a> Emissor<'a> {
 
     /// Reconcilia uma NF-e enviada/desconhecida pela consulta de protocolo.
     ///
-    /// O `cStat` da consulta decide o estado: 100 e 150 gravam a autorização
-    /// com o `nfeProc`, 101, 135 e 155 gravam cancelamento, 110, 301 e 302
-    /// gravam denegação com a chave e o protocolo, 217 é o único código que
-    /// marca a operação como não encontrada e libera reenvio. Os demais gravam
-    /// desconhecida, com o motivo, e não liberam reenvio.
+    /// Autorização (100/150) e denegação (110/301/302) só são gravadas quando o
+    /// `protNFe` tem a chave da operação e o `infProt/cStat` pertence ao mesmo
+    /// grupo do `cStat` externo. 101, 135 e 155 cancelam, 217 marca não
+    /// encontrada e libera reenvio, e os demais casos gravam desconhecida.
     #[cfg(feature = "nfe-sha1")]
     pub fn reconciliar_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
@@ -1872,7 +1868,12 @@ impl<'a> Emissor<'a> {
                 EstadoOperacao::Autorizada => self.resultado_autorizada_nfe(&operacao),
                 EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada_nfe(&operacao)),
                 EstadoOperacao::Denegada => self.resultado_denegada_nfe(&operacao),
-                _ => Err(ErroEmissor::EstadoInvalido {
+                EstadoOperacao::Preparada
+                | EstadoOperacao::Enviada
+                | EstadoOperacao::FalhaAntesDoEnvio
+                | EstadoOperacao::Desconhecida
+                | EstadoOperacao::NaoEncontrada
+                | EstadoOperacao::Cancelada => Err(ErroEmissor::EstadoInvalido {
                     id,
                     estado: operacao.estado.as_str(),
                     acao: "reconciliar NF-e",
@@ -1884,10 +1885,6 @@ impl<'a> Emissor<'a> {
         let cliente = ClienteNfe::novo(operacao.ambiente, uf, contingencia, self.executor);
         let consulta = cliente.consultar(&operacao.chave_operacao)?;
         let detalhe = format!("{}: {}", consulta.codigo, consulta.motivo);
-        let numero = consulta
-            .protocolo
-            .as_ref()
-            .map(|protocolo| protocolo.numero.clone());
         let enviada = operacao
             .xml_enviado
             .as_deref()
@@ -1895,17 +1892,21 @@ impl<'a> Emissor<'a> {
         match consulta.codigo.as_str() {
             "100" | "150" => {
                 let Some(protocolo) = consulta.protocolo.as_ref() else {
-                    return Err(ErroEmissor::Nfe(crate::nfe::ErroNfe::Resposta(
-                        "consulta autorizada sem protNFe".to_owned(),
-                    )));
+                    return self.marcar_desconhecida_nfe(id, &detalhe);
                 };
+                let chave = chave_da_operacao_nfe(&operacao)?;
+                if protocolo.chave != chave.as_str() {
+                    return self
+                        .marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
+                }
+                let (cstat_protocolo, _) = dados_inf_prot_nfe(&protocolo.protnfe)?;
+                if !matches!(cstat_protocolo.as_str(), "100" | "150") {
+                    return self.marcar_desconhecida_nfe(id, &detalhe);
+                }
                 let xml = protocolo.nfe_proc(enviada)?;
-                let chave = match ChaveAcesso::parse(&operacao.chave_operacao) {
-                    Ok(chave) => chave,
-                    Err(erro) => return Err(ErroEmissor::Nfe(erro.into())),
-                };
+                let numero = protocolo.numero.clone();
                 self.journal
-                    .marcar_autorizada(id, chave.as_str(), &xml, numero.as_deref())?;
+                    .marcar_autorizada(id, chave.as_str(), &xml, Some(numero.as_str()))?;
                 Ok(ResultadoNfe::Autorizada {
                     operacao: id,
                     chave,
@@ -1913,6 +1914,10 @@ impl<'a> Emissor<'a> {
                 })
             }
             "101" | "135" | "155" => {
+                let numero = consulta
+                    .protocolo
+                    .as_ref()
+                    .map(|protocolo| protocolo.numero.clone());
                 self.journal.marcar_cancelada(id, enviada)?;
                 Ok(ResultadoNfe::Cancelada {
                     operacao: id,
@@ -1920,15 +1925,25 @@ impl<'a> Emissor<'a> {
                 })
             }
             "110" | "301" | "302" => {
+                let Some(protocolo) = consulta.protocolo.as_ref() else {
+                    return self.marcar_desconhecida_nfe(id, &detalhe);
+                };
+                let chave = chave_da_operacao_nfe(&operacao)?;
+                if protocolo.chave != chave.as_str() {
+                    return self
+                        .marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
+                }
+                let (codigo_protocolo, motivo_protocolo) =
+                    dados_inf_prot_nfe(&protocolo.protnfe)?;
+                if !matches!(codigo_protocolo.as_str(), "110" | "301" | "302") {
+                    return self.marcar_desconhecida_nfe(id, &detalhe);
+                }
                 let denegacao = Denegacao {
-                    chave: consulta
-                        .protocolo
-                        .as_ref()
-                        .map(|protocolo| protocolo.chave.clone())
-                        .filter(|chave| !chave.is_empty()),
-                    numero: numero.filter(|numero| !numero.is_empty()),
-                    codigo: consulta.codigo.clone(),
-                    motivo: consulta.motivo.clone(),
+                    chave: Some(chave.as_str().to_owned()),
+                    numero: Some(protocolo.numero.clone())
+                        .filter(|numero| !numero.is_empty()),
+                    codigo: codigo_protocolo,
+                    motivo: motivo_protocolo,
                 };
                 self.denegar_nfe(id, &operacao, &denegacao)
             }
@@ -1939,13 +1954,7 @@ impl<'a> Emissor<'a> {
                     detalhe,
                 })
             }
-            _ => {
-                self.journal.marcar_desconhecida(id, &detalhe)?;
-                Ok(ResultadoNfe::Desconhecida {
-                    operacao: id,
-                    detalhe,
-                })
-            }
+            _ => self.marcar_desconhecida_nfe(id, &detalhe),
         }
     }
 
@@ -2017,15 +2026,62 @@ impl<'a> Emissor<'a> {
     }
 
     #[cfg(feature = "nfe-sha1")]
+    fn autorizar_por_protocolo_nfe(
+        &mut self,
+        id: i64,
+        operacao: &Operacao,
+        protocolo: crate::nfe::Protocolo,
+    ) -> Result<ResultadoNfe, ErroEmissor> {
+        if protocolo.chave != operacao.chave_operacao {
+            return self.marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
+        }
+        let chave = chave_da_operacao_nfe(operacao)?;
+        self.journal.marcar_autorizada(
+            id,
+            chave.as_str(),
+            &protocolo.xml,
+            Some(&protocolo.numero),
+        )?;
+        Ok(ResultadoNfe::Autorizada {
+            operacao: id,
+            chave,
+            xml: protocolo.xml,
+        })
+    }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn marcar_desconhecida_nfe(
+        &mut self,
+        id: i64,
+        detalhe: &str,
+    ) -> Result<ResultadoNfe, ErroEmissor> {
+        self.journal.marcar_desconhecida(id, detalhe)?;
+        Ok(ResultadoNfe::Desconhecida {
+            operacao: id,
+            detalhe: detalhe.to_owned(),
+        })
+    }
+
+    #[cfg(feature = "nfe-sha1")]
     fn denegar_nfe(
         &mut self,
         id: i64,
         operacao: &Operacao,
         denegacao: &Denegacao,
     ) -> Result<ResultadoNfe, ErroEmissor> {
-        let chave = chave_da_denegacao(operacao, denegacao)?;
+        let chave = chave_da_operacao_nfe(operacao)?;
+        let chave_protocolo = denegacao
+            .chave
+            .as_deref()
+            .filter(|chave| !chave.is_empty());
+        if chave_protocolo != Some(chave.as_str()) {
+            return self.marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
+        }
         let detalhe = format!("{}: {}", denegacao.codigo, denegacao.motivo);
-        let numero = denegacao.numero.as_deref();
+        let numero = denegacao
+            .numero
+            .as_deref()
+            .filter(|numero| !numero.is_empty());
         self.journal
             .marcar_denegada(id, chave.as_str(), numero, &detalhe)?;
         Ok(ResultadoNfe::Denegada {
@@ -2237,17 +2293,25 @@ fn codigo_e_motivo_evento_nfe(xml: &str) -> (u16, String) {
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn chave_da_denegacao(
-    operacao: &Operacao,
-    denegacao: &Denegacao,
-) -> Result<ChaveAcesso, ErroEmissor> {
-    let informada = denegacao.chave.as_deref();
-    let informada = informada.filter(|chave| !chave.is_empty());
-    let texto = informada.unwrap_or(operacao.chave_operacao.as_str());
-    match ChaveAcesso::parse(texto) {
-        Ok(chave) => Ok(chave),
-        Err(erro) => Err(ErroEmissor::Nfe(erro.into())),
-    }
+fn chave_da_operacao_nfe(operacao: &Operacao) -> Result<ChaveAcesso, ErroEmissor> {
+    ChaveAcesso::parse(&operacao.chave_operacao).map_err(|erro| ErroEmissor::Nfe(erro.into()))
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn dados_inf_prot_nfe(protnfe: &str) -> Result<(String, String), ErroEmissor> {
+    let documento = Documento::parse(protnfe.as_bytes())?;
+    let inf = elemento_por_local(&documento, "infProt").ok_or_else(|| {
+        ErroEmissor::Nfe(ErroNfe::Resposta("protNFe sem infProt".to_owned()))
+    })?;
+    let codigo = inf
+        .primeiro_filho("cStat")
+        .map(crate::xml::Elemento::texto)
+        .unwrap_or_default();
+    let motivo = inf
+        .primeiro_filho("xMotivo")
+        .map(crate::xml::Elemento::texto)
+        .unwrap_or_default();
+    Ok((codigo, motivo))
 }
 
 #[cfg(feature = "nfe-sha1")]

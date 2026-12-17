@@ -741,6 +741,30 @@ impl Journal {
         Ok(numero)
     }
 
+    /// Último número de DPS reservado para empresa, ambiente e série.
+    pub fn ultimo_numero_dps(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        serie: u32,
+    ) -> Result<Option<u64>, ErroEmissor> {
+        let valor: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT ultimo FROM numeracao
+                 WHERE empresa = ?1 AND ambiente = ?2 AND modelo = 'DPS' AND serie = ?3",
+                params![empresa.as_str(), ambiente_str(ambiente), i64::from(serie)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        valor
+            .map(|numero| {
+                u64::try_from(numero)
+                    .map_err(|_| ErroEmissor::Journal("numeração da DPS negativa".to_owned()))
+            })
+            .transpose()
+    }
+
     /// Registra um salto de numeração da DPS e troca a chave/XML da operação
     /// na mesma transação.
     ///

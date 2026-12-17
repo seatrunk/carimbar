@@ -249,25 +249,55 @@ fn consulta_por_chave_retorna_protocolo() {
 }
 
 #[test]
-fn consulta_com_protocolo_sem_cstat_e_erro_de_resposta() {
+fn consulta_com_protocolo_sem_cstat_devolve_resultado_lido() {
     let corpo = envelope(&format!(
         r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>100</cStat><xMotivo>Autorizado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><chNFe>{CHAVE}</chNFe><nProt>135</nProt><xMotivo>sem cStat</xMotivo></infProt></protNFe></retConsSitNFe>"#
     ));
     let executor = ExecutorFalso::com(vec![resposta(corpo)]);
     let cliente = cliente_homologacao(&executor);
-    let erro = cliente.consultar(CHAVE).expect_err("infProt sem cStat");
-    assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
+    let resultado = cliente.consultar(CHAVE).expect("consulta lida");
+    assert_eq!(resultado.codigo, "100");
+    assert_eq!(resultado.motivo, "Autorizado");
+    let protocolo = resultado.protocolo.expect("protocolo lido");
+    assert_eq!(protocolo.chave.as_str(), CHAVE);
+    assert_eq!(protocolo.numero.as_str(), "135");
 }
 
 #[test]
-fn consulta_com_protocolo_denegado_e_erro_de_resposta() {
+fn consulta_com_protocolo_denegado_devolve_resultado_lido() {
     let corpo = envelope(&format!(
         r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>100</cStat><xMotivo>Autorizado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><chNFe>{CHAVE}</chNFe><nProt>135</nProt><cStat>302</cStat><xMotivo>Uso Denegado</xMotivo></infProt></protNFe></retConsSitNFe>"#
     ));
     let executor = ExecutorFalso::com(vec![resposta(corpo)]);
     let cliente = cliente_homologacao(&executor);
-    let erro = cliente.consultar(CHAVE).expect_err("302 não autoriza");
-    assert!(matches!(erro, ErroNfe::Resposta(_)), "erro: {erro:?}");
+    let resultado = cliente.consultar(CHAVE).expect("consulta lida");
+    assert_eq!(resultado.codigo, "100");
+    assert_eq!(resultado.motivo, "Autorizado");
+    let protocolo = resultado.protocolo.expect("protocolo lido");
+    assert_eq!(protocolo.chave.as_str(), CHAVE);
+    assert!(protocolo.protnfe.contains("<cStat>302</cStat>"));
+}
+
+#[test]
+fn lote_cstat_108_109_656_999_desconhecida_e_225_rejeitada() {
+    for cstat in ["108", "109", "656", "999"] {
+        let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao(cstat, None))]);
+        let cliente = cliente_homologacao(&executor);
+        let resultado = cliente.autorizar_xml(NFE).expect("resposta");
+        let ResultadoAutorizacao::Desconhecida { codigo, motivo } = resultado else {
+            panic!("{cstat} deveria desconhecer: {resultado:?}");
+        };
+        assert_eq!(codigo, cstat);
+        assert_eq!(motivo, "Lote processado");
+    }
+    let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("225", None))]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.autorizar_xml(NFE).expect("resposta");
+    let ResultadoAutorizacao::Rejeitada { codigo, motivo } = resultado else {
+        panic!("225 deveria rejeitar: {resultado:?}");
+    };
+    assert_eq!(codigo, "225");
+    assert_eq!(motivo, "Lote processado");
 }
 
 fn ret_inut(cstat: &str) -> Vec<u8> {
