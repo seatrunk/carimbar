@@ -127,12 +127,7 @@ fn ret_consulta_recibo(cstat: &str, cstat_protocolo: Option<&str>) -> Vec<u8> {
     ))
 }
 
-fn prot_nfe_custom(
-    chave: Option<&str>,
-    numero: &str,
-    cstat: Option<&str>,
-    motivo: &str,
-) -> String {
+fn prot_nfe_custom(chave: Option<&str>, numero: &str, cstat: Option<&str>, motivo: &str) -> String {
     let chnfe = chave
         .map(|chave| format!("<chNFe>{chave}</chNFe>"))
         .unwrap_or_default();

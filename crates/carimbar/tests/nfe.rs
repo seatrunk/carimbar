@@ -360,8 +360,7 @@ fn resposta_consulta_prot_sem_inf_prot(cstat: &str) -> Resposta {
 
 fn resposta_consulta_prot_sem_cstat(cstat: &str, chave: &str, numero: &str) -> Resposta {
     let motivo = motivo_consulta(cstat);
-    let protocolo =
-        protocolo_teste_xml_com(Some(chave), None, numero, "Cancelamento da NF-e");
+    let protocolo = protocolo_teste_xml_com(Some(chave), None, numero, "Cancelamento da NF-e");
     let corpo = format!(
         r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
     );
@@ -2087,14 +2086,8 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
     let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
     let antes = snapshot_journal(&caminho);
 
-    for (
-        rotulo,
-        codigo,
-        chave_recebida,
-        estado,
-        protocolo_esperado,
-        motivo_esperado,
-    ) in expectativas
+    for (rotulo, codigo, chave_recebida, estado, protocolo_esperado, motivo_esperado) in
+        expectativas
     {
         let consulta = emissor
             .consultar_nfe(&chave)
