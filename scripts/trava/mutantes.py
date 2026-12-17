@@ -916,6 +916,7 @@ def main(argv=None):
     p_baseline = sub.add_parser("baseline")
     p_baseline.add_argument("--repo", default=".")
     p_baseline.add_argument("--log", default="")
+    p_baseline.add_argument("--base", default="")
     p_resultado = sub.add_parser("resultado-shard")
     p_resultado.add_argument("--repo", default=".")
     p_resultado.add_argument("--base", default="")
@@ -945,6 +946,12 @@ def main(argv=None):
             limite_job=args.limite_job or None,
         )
     if args.comando == "baseline":
+        if args.base:
+            tem_producao = bool(comum.arquivos_producao_alterados(args.repo, args.base))
+            alvos = None if tem_producao else alvos_mutacao_dirigida(args.repo, args.base)
+            if not tem_producao and not alvos:
+                comum.escrever_resumo(["## baseline de mutantes", "nada a mutar"])
+                return 0
         codigo, mensagem = executar_baseline_idempotente(args.repo, log_path=args.log)
         comum.escrever_resumo(["## baseline de mutantes", mensagem])
         return codigo
