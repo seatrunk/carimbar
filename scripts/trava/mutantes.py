@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from dataclasses import dataclass, field
 
@@ -36,113 +37,9 @@ class ResultadoShard:
     avisos_auditoria: list = field(default_factory=list)
 
 
-def localizar_linhas_itens_exclude_re(texto):
-    linhas = texto.splitlines()
-    inicio_chave = None
-    for i, linha in enumerate(linhas):
-        limpa = linha.lstrip()
-        if limpa.startswith("#"):
-            continue
-        if re.match(r"^\s*exclude_re\s*=", linha):
-            inicio_chave = i
-            break
-    if inicio_chave is None:
-        return []
-    base_pos = sum(len(l) + 1 for l in linhas[:inicio_chave])
-    pos = texto.find("=", base_pos)
-    if pos == -1:
-        return []
-    pos += 1
-    n = len(texto)
-    while pos < n and texto[pos].isspace():
-        pos += 1
-    if pos >= n or texto[pos] != "[":
-        return []
-    pos += 1
-    itens = []
-    while pos < n:
-        c = texto[pos]
-        if c.isspace() or c == ",":
-            pos += 1
-            continue
-        if c == "#":
-            j = texto.find("\n", pos)
-            pos = n if j == -1 else j + 1
-            continue
-        if c == "]":
-            break
-        if c in ('"', "'"):
-            linha_num = texto.count("\n", 0, pos) + 1
-            aspa = c
-            j = pos + 1
-            valor = []
-            while j < n:
-                if aspa == '"' and texto[j] == "\\" and j + 1 < n:
-                    valor.append(texto[j + 1])
-                    j += 2
-                    continue
-                if texto[j] == aspa:
-                    j += 1
-                    break
-                valor.append(texto[j])
-                j += 1
-            itens.append((linha_num, "".join(valor)))
-            pos = j
-            continue
-        pos += 1
-    return itens
-
-
 def analisar_config_mutantes(texto):
-    erros = []
-    entradas = []
-    if texto is None:
-        return ["configuração ausente: .cargo/mutants.toml"], []
-    try:
-        dados = tomllib.loads(texto)
-    except tomllib.TOMLDecodeError as erro:
-        return [f"configuração inválida em .cargo/mutants.toml: {erro}"], []
-    if not isinstance(dados, dict):
-        return ["configuração inválida em .cargo/mutants.toml"], []
-    for chave in dados:
-        if chave != "exclude_re":
-            erros.append(f"chave não permitida em .cargo/mutants.toml: {chave}")
-    if "exclude_re" not in dados:
-        erros.append("chave exclude_re ausente em .cargo/mutants.toml")
-        return erros, []
-    valor = dados.get("exclude_re")
-    if not isinstance(valor, list) or any(not isinstance(item, str) for item in valor):
-        erros.append("exclude_re deve ser uma lista de textos em .cargo/mutants.toml")
-        return erros, []
-    linhas = texto.splitlines()
-    itens_localizados = localizar_linhas_itens_exclude_re(texto)
-    if len(itens_localizados) != len(valor):
-        itens_localizados = []
-        for idx, regex in enumerate(valor):
-            itens_localizados.append((0, regex))
-    contagem_por_linha = {}
-    for linha_num, _ in itens_localizados:
-        contagem_por_linha[linha_num] = contagem_por_linha.get(linha_num, 0) + 1
-    vistos_na_linha = {}
-    for idx, regex in enumerate(valor):
-        if idx < len(itens_localizados):
-            linha_num = itens_localizados[idx][0]
-        else:
-            linha_num = 0
-        motivo = None
-        if linha_num >= 2:
-            anterior = linhas[linha_num - 2]
-            m = re.match(r"^\s*# motivo:\s*(.*?)\s*$", anterior)
-            if m and m.group(1).strip():
-                motivo = m.group(1).strip()
-        if linha_num > 0:
-            vistos_na_linha[linha_num] = vistos_na_linha.get(linha_num, 0) + 1
-            if vistos_na_linha[linha_num] > 1:
-                motivo = None
-        if motivo is None:
-            erros.append(f"entrada sem motivo em .cargo/mutants.toml: {regex}")
-        else:
-            entradas.append(EntradaMutante(motivo=motivo, regex=regex))
+    erros, entradas_brutas = comum.analisar_config_mutantes(texto)
+    entradas = [EntradaMutante(motivo=motivo, regex=regex) for motivo, regex in entradas_brutas]
     return erros, entradas
 
 
@@ -155,6 +52,18 @@ def validar_config_mutantes(texto, linhas_mutantes=None):
         entradas_para_validar = entradas
     lista = [linha for linha in (linhas_mutantes or []) if linha.strip()]
     for entrada in entradas_para_validar:
+        erro_dialeto = comum.validar_regex_comum(entrada.regex)
+        if erro_dialeto:
+            erros.append(
+                f"regex fora do dialeto comum em .cargo/mutants.toml: {entrada.regex} ({erro_dialeto})"
+            )
+            continue
+        erro_linha = comum.validar_exclusao_por_nome(entrada.regex)
+        if erro_linha:
+            erros.append(
+                f"exclusão por número de linha em .cargo/mutants.toml: {entrada.regex} ({erro_linha})"
+            )
+            continue
         try:
             padrao = re.compile(entrada.regex)
         except re.error as erro:
@@ -187,6 +96,7 @@ def listar_mutantes(repo):
         cwd=repo,
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
     )
     if resultado.returncode != 0:
@@ -245,7 +155,10 @@ def detectar_dependencia_mutants(objeto):
 
 def auditar_supressoes(repo):
     ocorrencias = []
-    resultado = comum.rodar_git(repo, ["grep", "-n", "mutants::skip", "--", "crates"])
+    resultado = comum.rodar_git(
+        repo,
+        ["grep", "-n", "-E", "mutants[[:space:]]*::[[:space:]]*skip", "--", "crates"],
+    )
     if resultado.returncode == 0:
         for linha in resultado.stdout.splitlines():
             partes = linha.split(":", 2)
@@ -364,7 +277,48 @@ def normalizar_auditoria(auditoria):
     return [str(erro) for erro in erros], [str(aviso) for aviso in avisos]
 
 
-def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None, auditoria=None):
+def segundos_duracao(valor):
+    if isinstance(valor, (int, float)):
+        return max(0.0, float(valor))
+    texto = str(valor).strip()
+    m = re.match(r"^(\d+(?:[.,]\d+)?)\s*([smh]?)$", texto, re.I)
+    if not m:
+        raise ValueError(f"duração inválida: {valor}")
+    numero = float(m.group(1).replace(",", "."))
+    unidade = (m.group(2) or "s").lower()
+    fator = {"s": 1, "m": 60, "h": 3600}[unidade]
+    return numero * fator
+
+
+def detectar_fase_timeout(log_texto):
+    texto = re.sub(r"\x1b\[[0-9;]*m", "", log_texto or "")
+    linhas = [linha.strip() for linha in texto.splitlines() if linha.strip()]
+    ultimo_baseline = None
+    ultimo_mutante = None
+    for linha in linhas:
+        if "Unmutated baseline" in linha:
+            ultimo_baseline = linha
+            ultimo_mutante = None
+        elif re.search(r"crates/\S+\.rs:\d+:\d+:", linha) or "Testing mutant" in linha:
+            ultimo_mutante = linha
+            ultimo_baseline = None
+    if ultimo_mutante is not None:
+        return "mutação"
+    if ultimo_baseline is not None:
+        cabecalho = ultimo_baseline.split("Unmutated baseline", 1)[0]
+        if re.search(r"\b(?:Build|Check|build|check)\b", cabecalho):
+            return "build"
+        return "baseline"
+    if re.search(r"(?i)\b(?:build|compiling|cargo build)\b", texto):
+        return "build"
+    return "build"
+
+
+def mensagem_timeout(teto, fase):
+    return f"timeout ({teto}) na fase de {fase}"
+
+
+def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None, auditoria=None, teto=None):
     erros_auditoria, avisos_auditoria = normalizar_auditoria(auditoria)
     if erros_auditoria:
         return ResultadoShard(
@@ -379,9 +333,11 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None, audit
     if diretorio_saida is None:
         diretorio_saida = os.path.join(repo, "mutants.out")
     if codigo == 124:
+        tempo = teto if teto else "30m"
+        fase = detectar_fase_timeout(log_texto)
         return ResultadoShard(
             passou=False,
-            mensagem="diff grande demais: quebre a tarefa",
+            mensagem=mensagem_timeout(tempo, fase),
             missed=[],
             nada_a_mutar=False,
             status="falhou",
@@ -454,7 +410,7 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None, audit
             erros.append("erro do cargo-mutants: exit code 3 sem timeout de mutante")
     else:
         if codigo == 0 and re.search(
-            r"(?i)(no mutants|0 mutants|zero mutants|found 0 mutants|nenhum mutante|diff changes no rust source files|no mutants to test)",
+            r"(?i)(no mutants|0 mutants|zero mutants|found 0 mutants|nenhum mutante|diff changes no rust source files|no mutants to test|nada a mutar)",
             texto_log,
         ):
             nada_a_mutar = True
@@ -593,6 +549,137 @@ def consolidar(repo, base_ref, diretorio_artefatos, resultado_shards, labels, co
     return todos_ok, linhas
 
 
+FUNCOES_PILOTO = {
+    "crates/carimbar/src/journal.rs": ("reivindicar_envio", "marcar_", "exigir_transicao"),
+    "crates/carimbar/src/emissor.rs": (
+        "confirmar_nfse",
+        "reconciliar_nfse",
+        "confirmar_nfe",
+        "reconciliar_nfe",
+    ),
+    "crates/carimbar/src/nfe/cliente.rs": (
+        "autorizar_xml",
+        "consultar_recibo",
+        "resultado_do_protocolo",
+    ),
+}
+
+
+def _eh_teste_ou_fixture(caminho):
+    return re.match(r"^crates/[^/]+/tests/", caminho) is not None
+
+
+def diff_so_testes_ou_config(repo, base_ref, head="HEAD"):
+    alterados = comum.arquivos_alterados(repo, base_ref, head)
+    if not alterados:
+        return False
+    if comum.arquivos_producao_alterados(repo, base_ref, head):
+        return False
+    return any(_eh_teste_ou_fixture(p) or p == ".cargo/mutants.toml" for p in alterados)
+
+
+def _nome_piloto(nome, alvos):
+    for alvo in alvos:
+        if nome == alvo or (alvo.endswith("_") and nome.startswith(alvo)):
+            return True
+    return False
+
+
+def _funcoes_teste_alteradas(repo, base_ref, head="HEAD"):
+    base = comum.merge_base(repo, base_ref, head)
+    filtro = lambda p: re.match(r"^crates/[^/]+/tests/.*\.rs$", p) is not None
+    caminhos = sorted(set(comum.git_listar(repo, base, filtro)) | set(comum.git_listar(repo, head, filtro)))
+    raizes = set()
+    for caminho in caminhos:
+        base_texto = comum.git_mostrar_texto(repo, base, caminho)
+        head_texto = comum.git_mostrar_texto(repo, head, caminho)
+        base_funcoes = (
+            {f.chave: f for f in comum.analisar_arquivo_rust(base_texto, caminho)}
+            if base_texto is not None
+            else {}
+        )
+        head_funcoes = (
+            {f.chave: f for f in comum.analisar_arquivo_rust(head_texto, caminho)}
+            if head_texto is not None
+            else {}
+        )
+        for chave, funcao in head_funcoes.items():
+            anterior = base_funcoes.get(chave)
+            if anterior is None or anterior.corpo_tokens != funcao.corpo_tokens:
+                raizes.add(chave)
+    return raizes
+
+
+def alvos_mutacao_dirigida(repo, base_ref, head="HEAD"):
+    if not diff_so_testes_ou_config(repo, base_ref, head):
+        return None
+    import prova_de_vermelho
+
+    raizes = _funcoes_teste_alteradas(repo, base_ref, head)
+    if not raizes:
+        return []
+    funcoes_por_arquivo = prova_de_vermelho.listar_funcoes_arvore(repo)
+    por_chave, arestas = prova_de_vermelho._montar_grafo(funcoes_por_arquivo)
+    chamadas = set()
+    for raiz in raizes:
+        alcancaveis = {raiz} | prova_de_vermelho._alcancaveis(raiz, arestas)
+        for alcancavel in alcancaveis:
+            funcao = por_chave.get(alcancavel)
+            if funcao is not None:
+                chamadas |= funcao.chamadas
+    por_arquivo = {}
+    for arquivo, alvos in FUNCOES_PILOTO.items():
+        encontrados = sorted(nome for nome in chamadas if _nome_piloto(nome, alvos))
+        if encontrados:
+            por_arquivo[arquivo] = encontrados
+    return sorted(por_arquivo.items())
+
+
+def regex_alvos_piloto(alvos):
+    partes = []
+    for arquivo, funcoes in alvos:
+        base = re.escape(os.path.basename(arquivo))
+        nomes = "|".join(re.escape(nome) for nome in funcoes)
+        partes.append(f"({base}.*({nomes}))")
+    return "|".join(partes)
+
+
+def _comando_base_shard(shard):
+    return [
+        "cargo",
+        "mutants",
+        "--all-features",
+        "-p",
+        "carimbar",
+        "-p",
+        "carimbar-cli",
+        "--shard",
+        f"{int(shard) - 1}/4",
+    ]
+
+
+def _montar_comando_shard(repo, diff_path, shard, base_ref=None):
+    if base_ref:
+        alvos = alvos_mutacao_dirigida(repo, base_ref)
+        if alvos is not None:
+            if not alvos:
+                return None, alvos
+            comando = _comando_base_shard(shard)
+            for arquivo, _ in alvos:
+                comando += ["--file", arquivo]
+            comando += ["--re", regex_alvos_piloto(alvos)]
+            return comando, alvos
+    comando = _comando_base_shard(shard)
+    comando[2:2] = ["--in-diff", diff_path]
+    return comando, None
+
+
+def _anexar_log(log_path, texto):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as arquivo:
+            arquivo.write(texto + "\n")
+
+
 def _rodar_com_log(comando, repo, log_path, runner=None):
     if runner is not None:
         return runner(comando, repo, log_path)
@@ -603,40 +690,145 @@ def _rodar_com_log(comando, repo, log_path, runner=None):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
         )
         for linha in processo.stdout or []:
             arquivo_log.write(linha)
             sys.stdout.write(linha)
         sys.stdout.flush()
+        if processo.stdout is not None:
+            processo.stdout.close()
         return processo.wait()
 
 
-def executar_shard(repo, diff_path, shard, teto, log_path, runner=None):
-    shard_idx = int(shard) - 1
-    comando = [
-        "timeout",
-        str(teto),
+def executar_shard(
+    repo,
+    diff_path,
+    shard,
+    teto,
+    log_path,
+    runner=None,
+    base_ref=None,
+    inicio_job=None,
+    limite_job=None,
+    relogio=None,
+):
+    relogio = relogio or time.time
+    teto_seg = segundos_duracao(teto)
+    limite_seg = segundos_duracao(limite_job) if limite_job else None
+    inicio = float(inicio_job) if inicio_job not in (None, "") else relogio()
+    comando_base, alvos = _montar_comando_shard(repo, diff_path, shard, base_ref)
+    if comando_base is None:
+        _anexar_log(log_path, "nada a mutar")
+        comum.escrever_resumo([f"## mutantes shard {shard}/4", "nada a mutar"])
+        return 0
+
+    def restante_job():
+        if limite_seg is None:
+            return None
+        decorrido = max(0.0, relogio() - inicio)
+        return limite_seg - decorrido - 60.0
+
+    def arg_timeout(segundos):
+        if abs(segundos - teto_seg) < 0.001:
+            return str(teto)
+        return f"{max(1, int(segundos))}s"
+
+    def montar_comando(segundos):
+        return ["timeout", arg_timeout(segundos)] + comando_base
+
+    restante = restante_job()
+    primeira_seg = teto_seg if restante is None else min(teto_seg, restante)
+    if primeira_seg <= 0:
+        mensagem = mensagem_timeout(teto, "build")
+        _anexar_log(log_path, mensagem)
+        return 124
+    codigo = _rodar_com_log(montar_comando(primeira_seg), repo, log_path, runner=runner)
+    if codigo == 4:
+        restante = restante_job()
+        if restante is not None and restante <= 0:
+            mensagem = f"repetição não executada: tempo restante do job insuficiente ({limite_job})"
+            _anexar_log(log_path, mensagem)
+            comum.escrever_resumo([mensagem])
+            return codigo
+        segundos = teto_seg if restante is None else min(teto_seg, restante)
+        if segundos <= 0:
+            return codigo
+        mensagem = "repetição: cargo-mutants saiu 4 (baseline falhou); repetindo uma vez"
+        _anexar_log(log_path, mensagem)
+        comum.escrever_resumo([mensagem])
+        shutil.rmtree(os.path.join(repo, "mutants.out"), ignore_errors=True)
+        codigo = _rodar_com_log(montar_comando(segundos), repo, log_path, runner=runner)
+    return codigo
+
+
+def _status_testes_cargo(saida):
+    status = {}
+    for linha in (saida or "").splitlines():
+        limpa = re.sub(r"\x1b\[[0-9;]*m", "", linha).strip()
+        m = re.match(r"^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)\b", limpa)
+        if m:
+            status[m.group(1)] = m.group(2)
+    return status
+
+
+def executar_baseline_idempotente(repo, comando=None, runner=None, log_path=None):
+    comando = comando or [
         "cargo",
-        "mutants",
-        "--in-diff",
-        diff_path,
+        "test",
+        "--locked",
         "--all-features",
         "-p",
         "carimbar",
         "-p",
         "carimbar-cli",
-        "--shard",
-        f"{shard_idx}/4",
     ]
-    codigo = _rodar_com_log(comando, repo, log_path, runner=runner)
-    if codigo == 4:
-        mensagem = "repetição: cargo-mutants saiu 4 (baseline falhou); repetindo uma vez"
-        with open(log_path, "a", encoding="utf-8") as arquivo_log:
-            arquivo_log.write(mensagem + "\n")
-        comum.escrever_resumo([mensagem])
-        shutil.rmtree(os.path.join(repo, "mutants.out"), ignore_errors=True)
-        codigo = _rodar_com_log(comando, repo, log_path, runner=runner)
-    return codigo
+    saidas = []
+    codigos = []
+    for volta in (1, 2):
+        if runner is not None:
+            resultado = runner(comando, repo, volta)
+            if isinstance(resultado, tuple):
+                codigo, saida = resultado
+            else:
+                codigo, saida = resultado, ""
+        else:
+            processo = subprocess.run(
+                comando,
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+            codigo = processo.returncode
+            saida = (processo.stdout or "") + "\n" + (processo.stderr or "")
+        saidas.append(saida or "")
+        codigos.append(codigo)
+        if log_path:
+            _anexar_log(log_path, f"## baseline volta {volta} (exit {codigo})")
+            _anexar_log(log_path, saida or "")
+    status1 = _status_testes_cargo(saidas[0])
+    status2 = _status_testes_cargo(saidas[1])
+    if codigos[0] != 0:
+        mensagem = f"baseline falhou na primeira execução (exit {codigos[0]})"
+        return 1, mensagem
+    nao_idempotentes = sorted(
+        nome
+        for nome, valor in status2.items()
+        if valor == "FAILED" and status1.get(nome) == "ok"
+    )
+    if not nao_idempotentes:
+        nao_idempotentes = sorted(
+            nome
+            for nome, valor in status1.items()
+            if valor == "ok" and status2.get(nome) != "ok"
+        )
+    if nao_idempotentes:
+        return 1, f"teste não idempotente: {', '.join(nao_idempotentes)}"
+    if codigos[1] != 0:
+        return 1, f"baseline falhou na segunda execução (exit {codigos[1]})"
+    return 0, "baseline idempotente: ok"
 
 
 def gravar_auditoria(caminho, erros, avisos):
@@ -682,20 +874,18 @@ def preparar_cli(repo, base_ref, saida_diff, auditoria_json=""):
     return 1 if erros else 0
 
 
-def resultado_shard_cli(repo, shard, log_path, codigo, saida_json, auditoria_json=""):
+def resultado_shard_cli(repo, shard, log_path, codigo, saida_json, auditoria_json="", teto=None):
     log_texto = ""
     if os.path.isfile(log_path):
         with open(log_path, "r", encoding="utf-8", errors="replace") as arquivo:
             log_texto = arquivo.read()
     auditoria = ler_auditoria(auditoria_json)
-    resultado = avaliar_resultado_shard(repo, codigo, log_texto, auditoria=auditoria)
+    resultado = avaliar_resultado_shard(repo, codigo, log_texto, auditoria=auditoria, teto=teto)
     gravar_resultado_shard(saida_json, int(shard), resultado, codigo)
     linhas = linhas_resultado_shard(int(shard), resultado)
-    if not resultado.passou and resultado.mensagem == "diff grande demais: quebre a tarefa":
-        linhas.append("diff grande demais: quebre a tarefa")
-        if log_path:
-            with open(log_path, "a", encoding="utf-8") as arquivo:
-                arquivo.write("diff grande demais: quebre a tarefa\n")
+    if codigo == 124 and log_path:
+        with open(log_path, "a", encoding="utf-8") as arquivo:
+            arquivo.write(resultado.mensagem + "\n")
     comum.escrever_resumo(linhas)
     return 0 if resultado.passou else 1
 
@@ -720,6 +910,12 @@ def main(argv=None):
     p_rodar.add_argument("--shard", required=True)
     p_rodar.add_argument("--teto", default="30m")
     p_rodar.add_argument("--log", required=True)
+    p_rodar.add_argument("--base", default="")
+    p_rodar.add_argument("--inicio-job", default="")
+    p_rodar.add_argument("--limite-job", default="")
+    p_baseline = sub.add_parser("baseline")
+    p_baseline.add_argument("--repo", default=".")
+    p_baseline.add_argument("--log", default="")
     p_resultado = sub.add_parser("resultado-shard")
     p_resultado.add_argument("--repo", default=".")
     p_resultado.add_argument("--base", default="")
@@ -728,6 +924,7 @@ def main(argv=None):
     p_resultado.add_argument("--codigo", type=int, required=True)
     p_resultado.add_argument("--saida-json", required=True)
     p_resultado.add_argument("--auditoria-json", default="")
+    p_resultado.add_argument("--teto", default=os.environ.get("TETO_MUTANTES", "30m"))
     p_consolidar = sub.add_parser("consolidar")
     p_consolidar.add_argument("--repo", default=".")
     p_consolidar.add_argument("--base", default="")
@@ -737,7 +934,20 @@ def main(argv=None):
     if args.comando == "preparar":
         return preparar_cli(args.repo, args.base, args.saida, args.auditoria_json)
     if args.comando == "rodar-shard":
-        return executar_shard(args.repo, args.diff, args.shard, args.teto, args.log)
+        return executar_shard(
+            args.repo,
+            args.diff,
+            args.shard,
+            args.teto,
+            args.log,
+            base_ref=args.base or None,
+            inicio_job=args.inicio_job or None,
+            limite_job=args.limite_job or None,
+        )
+    if args.comando == "baseline":
+        codigo, mensagem = executar_baseline_idempotente(args.repo, log_path=args.log)
+        comum.escrever_resumo(["## baseline de mutantes", mensagem])
+        return codigo
     if args.comando == "resultado-shard":
         return resultado_shard_cli(
             args.repo,
@@ -746,6 +956,7 @@ def main(argv=None):
             args.codigo,
             args.saida_json,
             args.auditoria_json,
+            teto=args.teto,
         )
     if args.comando == "consolidar":
         labels = comum.ler_labels(os.environ.get("PR_LABELS", ""))

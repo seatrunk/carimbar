@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import comum
@@ -31,42 +32,50 @@ class TestMutantes(unittest.TestCase):
         validacao2 = mutantes.validar_config_mutantes(vazio, ["a.rs:1: x"])
         self.assertTrue(any("entrada sem motivo" in e for e in validacao2.erros))
 
-    def test_auditoria_casa_nome_completo_com_linha_e_coluna(self):
+    def test_auditoria_exclusao_por_nome_casa_um_mutante(self):
         linhas = [
             "crates/carimbar/src/types/mod.rs:24:7: replace + with - in soma_zero",
-            "crates/carimbar/src/types/mod.rs:24:7: replace - with + in soma_zero",
+            "crates/carimbar/src/types/mod.rs:999:7: replace - with + in soma_zero",
         ]
         texto_um = (
             "exclude_re = [\n"
             "  # motivo: unico\n"
-            "  \"^crates/carimbar/src/types/mod[.]rs:24:7: replace [+] with - in soma_zero$\",\n"
+            "  \"^crates/carimbar/src/types/mod[.]rs:.*: replace [+] with - in soma_zero$\",\n"
             "]\n"
         )
         um = mutantes.validar_config_mutantes(texto_um, linhas[:1])
         self.assertEqual(um.erros, [])
         self.assertEqual(um.avisos, [])
-        texto_linha = (
+
+        texto_duas_linhas = (
             "exclude_re = [\n"
-            "  # motivo: por linha\n"
-            "  \"mod[.]rs:24\",\n"
+            "  # motivo: por nome\n"
+            "  \"^crates/carimbar/src/types/mod[.]rs:.*soma_zero$\",\n"
             "]\n"
         )
-        linha = mutantes.validar_config_mutantes(texto_linha, linhas[:1])
-        self.assertEqual(linha.erros, [])
-        self.assertEqual(linha.avisos, [])
-        erro_linha = mutantes.validar_config_mutantes(texto_linha, linhas)
-        self.assertEqual(erro_linha.erros, ["exclusão ampla demais: mod[.]rs:24"])
+        duas = mutantes.validar_config_mutantes(texto_duas_linhas, linhas)
+        self.assertEqual(duas.erros, ["exclusão ampla demais: ^crates/carimbar/src/types/mod[.]rs:.*soma_zero$"])
+
+        texto_linha_fixa = (
+            "exclude_re = [\n"
+            "  # motivo: por linha\n"
+            "  \"^crates/carimbar/src/types/mod[.]rs:24:7: replace [+] with - in soma_zero$\",\n"
+            "]\n"
+        )
+        linha = mutantes.validar_config_mutantes(texto_linha_fixa, linhas[:1])
+        self.assertTrue(any("número de linha" in e for e in linha.erros))
+
         texto_ausente = (
             "exclude_re = [\n"
             "  # motivo: linha ausente\n"
-            "  \"mod[.]rs:99\",\n"
+            "  \"^crates/carimbar/src/types/mod[.]rs:.*soma_inexistente$\",\n"
             "]\n"
         )
         ausente = mutantes.validar_config_mutantes(texto_ausente, linhas[:1])
         self.assertEqual(ausente.erros, [])
         self.assertEqual(
             ausente.avisos,
-            ["exclusão sem mutante correspondente: mod[.]rs:99"],
+            ["exclusão sem mutante correspondente: ^crates/carimbar/src/types/mod[.]rs:.*soma_inexistente$"],
         )
 
     def test_listar_mutantes_usa_nome_completo_do_json(self):
@@ -147,8 +156,8 @@ class TestMutantes(unittest.TestCase):
 
     def test_config_conta_zero_um_e_mais_de_um_match(self):
         linhas = [
-            "crates/a/src/lib.rs:1: replace foo with bar",
-            "crates/a/src/lib.rs:2: replace baz with qux",
+            "crates/a/src/lib.rs:1: replace foo with bar in alvo",
+            "crates/a/src/lib.rs:2: replace baz with qux in alvo",
         ]
         texto_zero = (
             "exclude_re = [\n"
@@ -162,7 +171,7 @@ class TestMutantes(unittest.TestCase):
         texto_um = (
             "exclude_re = [\n"
             "  # motivo: unico\n"
-            "  \"^crates/a/src/lib.rs:1:\",\n"
+            "  \"^crates/a/src/lib[.]rs:.*: replace foo with bar in alvo$\",\n"
             "]\n"
         )
         um = mutantes.validar_config_mutantes(texto_um, linhas)
@@ -258,13 +267,23 @@ class TestMutantes(unittest.TestCase):
             self.assertTrue(sem_rust.passou)
             self.assertEqual(sem_rust.mensagem, "nada a mutar")
 
-    def test_timeout_124_mensagem_log_e_resumo(self):
+    def test_timeout_124_mensagem_fase_tempo_sempre_reprova(self):
         with tempfile.TemporaryDirectory() as repo:
-            resultado = mutantes.avaliar_resultado_shard(repo, 124, "", os.path.join(repo, "x"))
+            resultado = mutantes.avaliar_resultado_shard(repo, 124, "", os.path.join(repo, "x"), teto="30m")
             self.assertFalse(resultado.passou)
-            self.assertEqual(resultado.mensagem, "diff grande demais: quebre a tarefa")
+            self.assertIn("build", resultado.mensagem)
+            self.assertIn("30m", resultado.mensagem)
+            for log, fase in (
+                ("Build    Unmutated baseline ... 12s", "build"),
+                ("Test     Unmutated baseline ... 8s", "baseline"),
+                ("Test     crates/carimbar/src/emissor.rs:682:17: replace x with y in f ... 3s", "mutação"),
+            ):
+                resultado_fase = mutantes.avaliar_resultado_shard(repo, 124, log, os.path.join(repo, "x"), teto="45m")
+                self.assertFalse(resultado_fase.passou)
+                self.assertIn(fase, resultado_fase.mensagem)
+                self.assertIn("45m", resultado_fase.mensagem)
             linhas = "\n".join(mutantes.linhas_resultado_shard(2, resultado))
-            self.assertIn("diff grande demais: quebre a tarefa", linhas)
+            self.assertIn(resultado.mensagem, linhas)
 
             log = os.path.join(repo, "shard.log")
             escrever(repo, "shard.log", "")
@@ -273,7 +292,7 @@ class TestMutantes(unittest.TestCase):
             antigo = os.environ.get("GITHUB_STEP_SUMMARY")
             os.environ["GITHUB_STEP_SUMMARY"] = resumo
             try:
-                codigo = mutantes.resultado_shard_cli(repo, "2", log, 124, json_saida)
+                codigo = mutantes.resultado_shard_cli(repo, "2", log, 124, json_saida, teto="30m")
             finally:
                 if antigo is None:
                     os.environ.pop("GITHUB_STEP_SUMMARY", None)
@@ -282,14 +301,14 @@ class TestMutantes(unittest.TestCase):
             self.assertEqual(codigo, 1)
             with open(resumo, "r", encoding="utf-8") as arquivo:
                 texto_resumo = arquivo.read()
-            self.assertIn("diff grande demais: quebre a tarefa", texto_resumo)
+            self.assertIn("timeout (30m)", texto_resumo)
             with open(log, "r", encoding="utf-8") as arquivo:
                 texto_log = arquivo.read()
-            self.assertIn("diff grande demais: quebre a tarefa", texto_log)
+            self.assertIn("timeout (30m)", texto_log)
             with open(json_saida, "r", encoding="utf-8") as arquivo:
                 dados = json.load(arquivo)
             self.assertFalse(dados["passou"])
-            self.assertEqual(dados["mensagem"], "diff grande demais: quebre a tarefa")
+            self.assertIn("timeout (30m)", dados["mensagem"])
 
     def test_consolidar_verifica_sucesso_lista_missed_e_valvulas(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -451,6 +470,294 @@ class TestMutantes(unittest.TestCase):
             self.assertEqual(
                 linhas.count("aviso: exclusão sem mutante correspondente: ^nao_casa$"),
                 1,
+            )
+
+    def test_regex_exclusao_aceita_subconjunto_comum(self):
+        texto = (
+            "exclude_re = [\n"
+            "  # motivo: valido\n"
+            "  \"^crates/x/src/lib[.]rs:.*: replace [a-z]+ with [a-z]+ in f$\",\n"
+            "]\n"
+        )
+        linhas = ["crates/x/src/lib.rs:10:5: replace foo with bar in f"]
+        validacao = mutantes.validar_config_mutantes(texto, linhas)
+        self.assertEqual(validacao.erros, [])
+        self.assertEqual(validacao.avisos, [])
+
+    def test_regex_exclusao_reprova_fora_do_dialeto_comum(self):
+        padroes = [
+            "(?=a)",
+            "(?!a)",
+            "(?<=a)",
+            "(?<!a)",
+            "^(a)\\1$",
+            "(?i)abc",
+            "(?P<nome>a)",
+            "\\p{L}",
+        ]
+        for padrao in padroes:
+            texto = (
+                "exclude_re = [\n"
+                "  # motivo: proibido\n"
+                f"  '{padrao}',\n"
+                "]\n"
+            )
+            validacao = mutantes.validar_config_mutantes(texto, ["a"])
+            self.assertTrue(
+                any("dialeto comum" in erro for erro in validacao.erros),
+                (padrao, validacao.erros),
+            )
+
+    def test_auditoria_supressao_tolera_espacos_positivo_e_negativo(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "Cargo.toml": "[workspace]\nmembers = [\"crates/x\"]\n",
+                "crates/x/Cargo.toml": "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+                "crates/x/src/lib.rs": (
+                    "fn a() {}\n"
+                    "#[mutants :: skip]\n"
+                    "fn b() {}\n"
+                    "#[mutants\t::\tskip]\n"
+                    "fn c() {}\n"
+                    "fn mutants_nao_skip() {}\n"
+                ),
+            }
+            criar_repo(repo, base)
+            ocorrencias, dependencias = mutantes.auditar_supressoes(repo)
+            self.assertEqual(
+                ocorrencias,
+                ["crates/x/src/lib.rs:2", "crates/x/src/lib.rs:4"],
+            )
+            self.assertEqual(dependencias, [])
+
+    def test_repeticao_shard_respeita_tempo_restante_do_job(self):
+        with tempfile.TemporaryDirectory() as repo:
+            log = os.path.join(repo, "shard.log")
+            agora = [1000.0]
+            chamadas = []
+
+            def runner(comando, cwd, log_path):
+                chamadas.append(comando)
+                agora[0] += 1200.0
+                return 4 if len(chamadas) == 1 else 0
+
+            def relogio():
+                return agora[0]
+
+            codigo = mutantes.executar_shard(
+                repo,
+                "trava.diff",
+                "1",
+                "30m",
+                log,
+                runner=runner,
+                inicio_job=1000.0,
+                limite_job="50m",
+                relogio=relogio,
+            )
+            self.assertEqual(codigo, 0)
+            self.assertEqual(len(chamadas), 2)
+            self.assertEqual(chamadas[1][1], "1740s")
+            self.assertLessEqual(mutantes.segundos_duracao(chamadas[1][1]), 30 * 60)
+            self.assertLessEqual(mutantes.segundos_duracao(chamadas[1][1]), 50 * 60 - 1200 - 60)
+
+            log2 = os.path.join(repo, "shard2.log")
+            chamadas.clear()
+            agora[0] = 1000.0
+
+            def runner_lento(comando, cwd, log_path):
+                chamadas.append(comando)
+                agora[0] += 2940.0
+                return 4
+
+            codigo2 = mutantes.executar_shard(
+                repo,
+                "trava.diff",
+                "1",
+                "30m",
+                log2,
+                runner=runner_lento,
+                inicio_job=1000.0,
+                limite_job="50m",
+                relogio=relogio,
+            )
+            self.assertEqual(codigo2, 4)
+            self.assertEqual(len(chamadas), 1)
+            with open(log2, "r", encoding="utf-8") as arquivo:
+                self.assertIn("tempo restante do job insuficiente", arquivo.read())
+
+    def test_leitura_saida_invalida_utf8_usa_replace(self):
+        with tempfile.TemporaryDirectory() as repo:
+            log = os.path.join(repo, "saida.log")
+            comando = [
+                "python3",
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'ok \\xff\\xfe fim\\n')",
+            ]
+            codigo = mutantes._rodar_com_log(comando, repo, log)
+            self.assertEqual(codigo, 0)
+            with open(log, "r", encoding="utf-8", errors="replace") as arquivo:
+                texto = arquivo.read()
+            self.assertIn("ok", texto)
+            self.assertIn("fim", texto)
+            self.assertIn("\ufffd", texto)
+
+    def test_parser_exclude_re_unico_em_comum(self):
+        self.assertTrue(hasattr(comum, "localizar_linhas_itens_exclude_re"))
+        self.assertTrue(hasattr(comum, "analisar_config_mutantes"))
+        self.assertFalse(hasattr(mutantes, "localizar_linhas_itens_exclude_re"))
+        texto = (
+            "exclude_re = [\n"
+            "  # motivo: alfa\n"
+            "  \"^a$\",\n"
+            "]\n"
+        )
+        erros, entradas = comum.analisar_config_mutantes(texto)
+        self.assertEqual(erros, [])
+        self.assertEqual(entradas, [("alfa", "^a$")])
+        erros2, entradas2 = comum.analisar_config_mutantes("exclude_re = [\n  \"^b$\",\n]\n")
+        self.assertTrue(any("sem motivo" in erro for erro in erros2))
+        self.assertEqual(entradas2, [])
+
+    def test_baseline_idempotente_roda_duas_vezes_e_reprova_flaky(self):
+        with tempfile.TemporaryDirectory() as repo:
+            chamadas = []
+
+            def runner_ok(comando, cwd, volta):
+                chamadas.append((comando, cwd, volta))
+                return 0, "running 2 tests\ntest a ... ok\ntest b ... ok\n"
+
+            codigo, mensagem = mutantes.executar_baseline_idempotente(repo, runner=runner_ok)
+            self.assertEqual(codigo, 0)
+            self.assertIn("idempotente", mensagem)
+            self.assertEqual([c[2] for c in chamadas], [1, 2])
+            self.assertEqual(chamadas[0][1], chamadas[1][1])
+
+            def runner_flaky(comando, cwd, volta):
+                if volta == 1:
+                    return 0, "running 2 tests\ntest a ... ok\ntest flaky ... ok\n"
+                return 101, "running 2 tests\ntest a ... ok\ntest flaky ... FAILED\n"
+
+            codigo2, mensagem2 = mutantes.executar_baseline_idempotente(repo, runner=runner_flaky)
+            self.assertEqual(codigo2, 1)
+            self.assertIn("não idempotente", mensagem2)
+            self.assertIn("flaky", mensagem2)
+
+    def test_mutacao_dirigida_para_pr_so_de_testes_e_config(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/emissor.rs": "pub struct Emissor;\nimpl Emissor { pub fn confirmar_nfse(&mut self) {} }\n",
+                "crates/carimbar/src/journal.rs": "pub struct Journal;\nimpl Journal { pub fn marcar_autorizada(&mut self) {} }\n",
+                "crates/carimbar/tests/emissor.rs": (
+                    "#[test]\nfn antigo() { assert!(true); }\n"
+                ),
+            }
+            head = {
+                "crates/carimbar/tests/emissor.rs": (
+                    "#[test]\nfn antigo() { assert!(true); }\n"
+                    "#[test]\nfn novo() { let mut e = Emissor; e.confirmar_nfse(); }\n"
+                ),
+                ".cargo/mutants.toml": "exclude_re = []\n",
+            }
+            sha = criar_repo(repo, base, head)
+            alvos = mutantes.alvos_mutacao_dirigida(repo, sha)
+            self.assertEqual(
+                alvos,
+                [("crates/carimbar/src/emissor.rs", ["confirmar_nfse"])],
+            )
+            log = os.path.join(repo, "shard.log")
+            chamadas = []
+
+            def runner(comando, cwd, log_path):
+                chamadas.append(comando)
+                return 0
+
+            codigo = mutantes.executar_shard(
+                repo, "trava.diff", "1", "30m", log, runner=runner, base_ref=sha
+            )
+            self.assertEqual(codigo, 0)
+            self.assertEqual(len(chamadas), 1)
+            self.assertIn("--file", chamadas[0])
+            self.assertIn("crates/carimbar/src/emissor.rs", chamadas[0])
+            self.assertIn("--re", chamadas[0])
+            self.assertIn("confirmar_nfse", " ".join(chamadas[0]))
+
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/emissor.rs": "pub fn confirmar_nfse() {}\n",
+                "crates/carimbar/tests/emissor.rs": "#[test]\nfn antigo() { assert!(true); }\n",
+            }
+            head = {
+                "crates/carimbar/tests/emissor.rs": (
+                    "#[test]\nfn antigo() { assert!(true); }\n"
+                    "#[test]\nfn novo() { funcao_fora_do_piloto(); }\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            alvos = mutantes.alvos_mutacao_dirigida(repo, sha)
+            self.assertEqual(alvos, [])
+            log = os.path.join(repo, "shard.log")
+            chamadas = []
+            codigo = mutantes.executar_shard(
+                repo,
+                "trava.diff",
+                "1",
+                "30m",
+                log,
+                runner=lambda *a: chamadas.append(a) or 0,
+                base_ref=sha,
+            )
+            self.assertEqual(codigo, 0)
+            self.assertEqual(chamadas, [])
+            with open(log, "r", encoding="utf-8") as arquivo:
+                self.assertIn("nada a mutar", arquivo.read())
+            resultado = mutantes.avaliar_resultado_shard(repo, codigo, "nada a mutar", os.path.join(repo, "x"))
+            self.assertTrue(resultado.passou)
+            self.assertTrue(resultado.nada_a_mutar)
+            self.assertEqual(resultado.mensagem, "nada a mutar")
+
+    def test_fixtures_transcricao_real_cargo_e_cargo_mutants(self):
+        raiz = Path(__file__).resolve().parent / "fixtures"
+        compilacao = (raiz / "cargo_json_compilacao.txt").read_text(encoding="utf-8")
+        self.assertIn("aborting due to", compilacao)
+        import prova_de_vermelho
+
+        erros = prova_de_vermelho.parse_erros_compilacao(compilacao)
+        self.assertEqual(len(erros), 1)
+        self.assertEqual(erros[0]["mensagem"], "mismatched types")
+        self.assertEqual(erros[0]["locais"], [("crates/carimbar/tests/foo.rs", 12)])
+
+        sucesso = (raiz / "cargo_json_sucesso.txt").read_text(encoding="utf-8")
+        self.assertEqual(prova_de_vermelho.parse_erros_compilacao(sucesso), [])
+        falha = (raiz / "cargo_test_falha.txt").read_text(encoding="utf-8")
+        self.assertEqual(prova_de_vermelho.parse_erros_compilacao(falha), [])
+        self.assertEqual(
+            prova_de_vermelho.interpretar_saida_teste(
+                101, falha, "journal::tests_numeracao::duas_conexoes_reservam_numeros_sem_colisao"
+            ),
+            {"tipo": "red"},
+        )
+
+        transcricao = (raiz / "cargo_mutants_transcricao.txt").read_text(encoding="utf-8")
+        self.assertEqual(mutantes.detectar_fase_timeout(transcricao), "baseline")
+        with tempfile.TemporaryDirectory() as repo:
+            saida = os.path.join(repo, "mutants.out")
+            os.makedirs(saida)
+            escrever(
+                repo,
+                "mutants.out/outcomes.json",
+                (raiz / "cargo_mutants_outcomes.json").read_text(encoding="utf-8"),
+            )
+            escrever(
+                repo,
+                "mutants.out/missed.txt",
+                "crates/carimbar/src/emissor.rs:700:9: replace + with - in soma\n",
+            )
+            resultado = mutantes.avaliar_resultado_shard(repo, 2, transcricao, saida)
+            self.assertFalse(resultado.passou)
+            self.assertEqual(
+                resultado.missed,
+                ["crates/carimbar/src/emissor.rs:700:9: replace + with - in soma"],
             )
 
 

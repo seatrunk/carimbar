@@ -1,0 +1,32 @@
+{
+  "outcomes": [
+    {
+      "scenario": "Baseline",
+      "summary": "Success"
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/carimbar/src/emissor.rs:682:17: delete match arm EstadoOperacao::Enviada | EstadoOperacao::Desconhecida in Emissor<'a>::confirmar_nfse"
+        }
+      },
+      "summary": "CaughtMutant"
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/carimbar/src/emissor.rs:700:9: replace + with - in soma"
+        }
+      },
+      "summary": "MissedMutant"
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/carimbar/src/journal.rs:10:5: replace return with () in f"
+        }
+      },
+      "summary": "Timeout"
+    }
+  ]
+}
