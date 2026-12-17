@@ -815,7 +815,11 @@ fn comandos_de_eventos_nfe_pela_cli() {
 
 #[test]
 fn init_cli_usa_diretorio_padrao_chaveiro_em_memoria_e_e_idempotente() {
-    let dir = diretorio("init-memoria");
+    let unico = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duracao| duracao.as_nanos())
+        .unwrap_or_default();
+    let dir = diretorio(&format!("init-memoria-{}-{unico}", std::process::id()));
     let env = AmbienteVars {
         xdg_data_home: Some(dir.join("xdg")),
         home: Some(dir.join("home")),
