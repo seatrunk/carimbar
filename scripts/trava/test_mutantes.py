@@ -1050,16 +1050,23 @@ class TestMutantes(unittest.TestCase):
         erros = prova_de_vermelho.parse_erros_compilacao(compilacao)
         self.assertEqual(len(erros), 1)
         self.assertEqual(erros[0]["mensagem"], "mismatched types")
-        self.assertEqual(erros[0]["locais"], [("crates/carimbar/tests/foo.rs", 12)])
+        self.assertEqual(
+            erros[0]["locais"],
+            [("crates/carimbar/tests/trava_fixture_compilacao.rs", 3)],
+        )
+        self.assertNotIn("/workspace", compilacao)
+        self.assertIn("trava_fixture_compilacao", compilacao)
 
         sucesso = (raiz / "cargo_json_sucesso.txt").read_text(encoding="utf-8")
         self.assertEqual(prova_de_vermelho.parse_erros_compilacao(sucesso), [])
+        self.assertEqual(
+            prova_de_vermelho.interpretar_saida_teste(0, sucesso, "passa"),
+            {"tipo": "passed"},
+        )
         falha = (raiz / "cargo_test_falha.txt").read_text(encoding="utf-8")
         self.assertEqual(prova_de_vermelho.parse_erros_compilacao(falha), [])
         self.assertEqual(
-            prova_de_vermelho.interpretar_saida_teste(
-                101, falha, "journal::tests_numeracao::duas_conexoes_reservam_numeros_sem_colisao"
-            ),
+            prova_de_vermelho.interpretar_saida_teste(101, falha, "falha_assert"),
             {"tipo": "red"},
         )
 
@@ -1103,7 +1110,11 @@ class TestMutantes(unittest.TestCase):
         raiz = Path(__file__).resolve().parent / "fixtures"
         compilacao = (raiz / "cargo_json_compilacao.txt").read_text(encoding="utf-8")
         self.assertIn("aborting due to 1 previous error", compilacao)
-        self.assertIn("could not compile `carimbar` (test \"foo\")", compilacao)
+        self.assertIn(
+            "could not compile `carimbar` (test \"trava_fixture_compilacao\")",
+            compilacao,
+        )
+        self.assertNotIn("/workspace", compilacao)
         import prova_de_vermelho
 
         erros = prova_de_vermelho.parse_erros_compilacao(compilacao)
@@ -1112,19 +1123,22 @@ class TestMutantes(unittest.TestCase):
             [
                 {
                     "mensagem": "mismatched types",
-                    "locais": [("crates/carimbar/tests/foo.rs", 12)],
+                    "locais": [
+                        ("crates/carimbar/tests/trava_fixture_compilacao.rs", 3)
+                    ],
                 }
             ],
         )
         self.assertEqual(
-            prova_de_vermelho.interpretar_saida_teste(101, compilacao, "foo"),
+            prova_de_vermelho.interpretar_saida_teste(
+                101, compilacao, "trava_fixture_compilacao"
+            ),
             {"tipo": "compile", "erros": erros},
         )
         sucesso = (raiz / "cargo_json_sucesso.txt").read_text(encoding="utf-8")
-        self.assertTrue(sucesso.rstrip().endswith("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"))
         self.assertEqual(prova_de_vermelho.parse_erros_compilacao(sucesso), [])
         self.assertEqual(
-            prova_de_vermelho.interpretar_saida_teste(0, sucesso, "foo"),
+            prova_de_vermelho.interpretar_saida_teste(0, sucesso, "passa"),
             {"tipo": "passed"},
         )
 

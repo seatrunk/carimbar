@@ -267,30 +267,20 @@ jobs:
         run: |
           sudo apt-get update || echo "aviso: apt-get update falhou; seguindo com as listas existentes"
           sudo apt-get install -y xmlsec1 libssl-dev pkg-config
-      - name: Captura saídas reais de cargo
+      - name: Captura saída real de compilação com cargo JSON
         run: |
           set -uo pipefail
+          rustup toolchain install 1.89 --profile minimal
           out="$RUNNER_TEMP/fixtures-topico14"
           mkdir -p "$out"
           printf '%s\n' '#[test]' 'fn falha() {' '    let _x: i32 = "erro";' '}' > crates/carimbar/tests/trava_fixture_compilacao.rs
           set +e
-          cargo test --locked -p carimbar --test trava_fixture_compilacao --all-features --no-run --message-format=json > "$out/comp.out" 2> "$out/comp.err"
+          cargo +1.89 test --locked -p carimbar --test trava_fixture_compilacao --all-features --no-run --message-format=json > "$out/comp.out" 2> "$out/comp.err"
           set -e
           rm -f crates/carimbar/tests/trava_fixture_compilacao.rs
           cat "$out/comp.out" > "$out/cargo_json_compilacao.txt"
           printf '\n' >> "$out/cargo_json_compilacao.txt"
           cat "$out/comp.err" >> "$out/cargo_json_compilacao.txt"
-          printf '%s\n' '#[test]' 'fn passa() {' '    assert_eq!(2 + 2, 4);' '}' > crates/carimbar/tests/trava_fixture_sucesso.rs
-          cargo test --locked -p carimbar --test trava_fixture_sucesso --all-features --message-format=json -- --exact passa > "$out/succ.out" 2> "$out/succ.err"
-          rm -f crates/carimbar/tests/trava_fixture_sucesso.rs
-          cat "$out/succ.out" > "$out/cargo_json_sucesso.txt"
-          printf '\n' >> "$out/cargo_json_sucesso.txt"
-          cat "$out/succ.err" >> "$out/cargo_json_sucesso.txt"
-          printf '%s\n' '#[test]' 'fn falha_assert() {' '    assert_eq!(1, 2);' '}' > crates/carimbar/tests/trava_fixture_falha.rs
-          set +e
-          cargo test --locked -p carimbar --test trava_fixture_falha --all-features -- --exact falha_assert > "$out/cargo_test_falha.txt" 2>&1
-          set -e
-          rm -f crates/carimbar/tests/trava_fixture_falha.rs
       - uses: actions/upload-artifact@v4
         with:
           name: fixture-topico14

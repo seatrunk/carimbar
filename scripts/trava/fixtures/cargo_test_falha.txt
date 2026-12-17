@@ -1,24 +1,36 @@
-   Compiling carimbar v0.0.4 (/workspace/crates/carimbar)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.34s
-     Running unittests src/lib.rs (target/debug/deps/carimbar-1234567890abcdef)
+[1m[92m   Compiling[0m carimbar v0.0.4 (/home/runner/work/carimbar/carimbar/crates/carimbar)
+[1m[33mwarning[0m[1m: missing documentation for the crate[0m
+ [1m[94m--> [0mcrates/carimbar/tests/trava_fixture_falha.rs:1:1
+  [1m[94m|[0m
+[1m[94m1[0m [1m[94m|[0m [1m[33m/[0m #[test]
+[1m[94m2[0m [1m[94m|[0m [1m[33m|[0m fn falha_assert() {
+[1m[94m3[0m [1m[94m|[0m [1m[33m|[0m     assert_eq!(1, 2);
+[1m[94m4[0m [1m[94m|[0m [1m[33m|[0m }
+  [1m[94m|[0m [1m[33m|_^[0m
+  [1m[94m|[0m
+  [1m[94m= [0m[1mnote[0m: requested on the command line with `-W missing-docs`
 
-running 113 tests
-test journal::tests_numeracao::duas_conexoes_reservam_numeros_sem_colisao ... FAILED
+[1m[33mwarning[0m: `carimbar` (test "trava_fixture_falha") generated 1 warning
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+[1m[92m     Running[0m tests/trava_fixture_falha.rs (target/debug/deps/trava_fixture_falha-b1e8706a71727862)
+
+running 1 test
+test falha_assert ... FAILED
 
 failures:
 
----- journal::tests_numeracao::duas_conexoes_reservam_numeros_sem_colisao stdout ----
+---- falha_assert stdout ----
 
-thread '<unnamed>' (2999) panicked at crates/carimbar/src/journal.rs:1416:30:
-número: Journal("database is locked")
+thread 'falha_assert' (16941) panicked at crates/carimbar/tests/trava_fixture_falha.rs:3:5:
+assertion `left == right` failed
+  left: 1
+ right: 2
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
-thread 'journal::tests_numeracao::duas_conexoes_reservam_numeros_sem_colisao' (2921) panicked at crates/carimbar/src/journal.rs:1432:38:
-thread A: Any { .. }
 
 failures:
-    journal::tests_numeracao::duas_conexoes_reservam_numeros_sem_colisao
+    falha_assert
 
-test result: FAILED. 112 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.36s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-error: test failed, to rerun pass `-p carimbar --lib`
+[1m[91merror[0m: test failed, to rerun pass `-p carimbar --test trava_fixture_falha`
