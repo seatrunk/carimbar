@@ -263,6 +263,18 @@ proptest! {
             "pull_request": {"body": "## O quê\nTexto\n\nSem vermelho: outro motivo\n"},
         }
         self.assertTrue(comum.edicao_relevante(corpo_editado_dentro))
+        justificativa_removida = {
+            "action": "edited",
+            "changes": {"body": {"from": corpo}},
+            "pull_request": {"body": "## O quê\nTexto\n"},
+        }
+        self.assertTrue(comum.edicao_relevante(justificativa_removida))
+        justificativa_adicionada = {
+            "action": "edited",
+            "changes": {"body": {"from": "## O quê\nTexto\n"}},
+            "pull_request": {"body": corpo},
+        }
+        self.assertTrue(comum.edicao_relevante(justificativa_adicionada))
         self.assertTrue(comum.edicao_relevante({"action": "synchronize"}))
         self.assertTrue(comum.edicao_relevante({"action": "labeled"}))
 

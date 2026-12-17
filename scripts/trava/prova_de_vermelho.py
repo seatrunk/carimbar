@@ -402,6 +402,177 @@ def listar_funcoes_arvore(worktree):
     return funcoes_por_arquivo
 
 
+def _modulo_arquivo(arquivo):
+    partes = arquivo.split("/")
+    if len(partes) >= 4 and partes[0] == "crates" and partes[2] == "src":
+        resto = partes[3:-1]
+        nome = partes[-1][:-3] if partes[-1].endswith(".rs") else partes[-1]
+        if nome not in ("lib", "main", "mod"):
+            resto = resto + [nome]
+        return resto
+    return []
+
+
+def _caminhos_funcao(funcao):
+    caminhos = set()
+    segmentos = [s for s in funcao.nome_completo.split("::") if s]
+    if segmentos:
+        caminhos.add(tuple(segmentos))
+    modulo = _modulo_arquivo(funcao.arquivo)
+    if modulo and segmentos:
+        caminhos.add(tuple(modulo + segmentos))
+    return caminhos
+
+
+def _restricoes_cfg_tokens(tokens):
+    pos = 0
+
+    def parse():
+        nonlocal pos
+        if pos >= len(tokens):
+            return None
+        v = tokens[pos]
+        if v in ("all", "any", "not"):
+            pos += 1
+            if pos < len(tokens) and tokens[pos] == "(":
+                pos += 1
+            args = []
+            while pos < len(tokens) and tokens[pos] != ")":
+                if tokens[pos] == ",":
+                    pos += 1
+                    continue
+                args.append(parse())
+            if pos < len(tokens) and tokens[pos] == ")":
+                pos += 1
+            if v == "not":
+                arg = args[0] if args else None
+                if arg is None:
+                    return None
+                return arg[1], arg[0]
+            if v == "all":
+                if any(arg is None for arg in args):
+                    return None
+                verdadeiros = frozenset().union(*(arg[0] for arg in args))
+                falsos = frozenset().union(*(arg[1] for arg in args))
+                return verdadeiros, falsos
+            return None
+        pos += 1
+        if pos < len(tokens) and tokens[pos] == "=":
+            valor = tokens[pos + 1] if pos + 1 < len(tokens) else ""
+            pos += 2
+            chave = (v, valor.strip('"'))
+        else:
+            chave = (v,)
+        return frozenset({chave}), frozenset()
+
+    return parse()
+
+
+def _restricoes_cfg(funcao):
+    verdadeiros = set()
+    falsos = set()
+    for cfg in funcao.cfgs:
+        restricao = _restricoes_cfg_tokens(cfg)
+        if restricao is None:
+            return None
+        verdadeiros |= restricao[0]
+        falsos |= restricao[1]
+    return frozenset(verdadeiros), frozenset(falsos)
+
+
+def _restricoes_incompativeis(a, b):
+    if a is None or b is None:
+        return False
+    if (a[0] & b[1]) or (a[1] & b[0]):
+        return True
+    todos = a[0] | b[0]
+    if ("unix",) in todos and ("windows",) in todos:
+        return True
+    for dominio in (
+        "target_os", "target_arch", "target_family", "target_env",
+        "target_endian", "target_pointer_width", "panic",
+    ):
+        valores = {chave[1] for chave in todos if len(chave) == 2 and chave[0] == dominio}
+        if len(valores) > 1:
+            return True
+    return False
+
+
+def _resolver_alvo(funcao, caminho, candidatos, crate):
+    partes = [p for p in caminho.split("::") if p]
+    if not partes:
+        return []
+    original = list(partes)
+    if partes[0] == "crate":
+        partes = partes[1:]
+    elif partes[0] == crate:
+        partes = partes[1:]
+    if not partes:
+        return []
+    if original[0] in ("self", "super"):
+        nome = original[-1]
+        mesmo_arquivo = [
+            c for c in candidatos if c.arquivo == funcao.arquivo and c.nome == nome
+        ]
+        if original[0] == "self" and len(original) > 2:
+            prefixo = funcao.nome_completo.split("::")[:-1]
+            esperado = tuple(prefixo + original[1:])
+            filtrados = [c for c in mesmo_arquivo if esperado in _caminhos_funcao(c)]
+            if filtrados:
+                return filtrados
+        return mesmo_arquivo
+    if len(partes) == 1:
+        nome = partes[0]
+        candidatos_nome = [c for c in candidatos if c.nome == nome]
+        if not candidatos_nome:
+            return []
+        prefixo = funcao.nome_completo.split("::")[:-1]
+        if prefixo:
+            prefixo_t = tuple(prefixo)
+            filtrados = [
+                c
+                for c in candidatos_nome
+                if any(cp[:len(prefixo_t)] == prefixo_t for cp in _caminhos_funcao(c))
+            ]
+            if filtrados:
+                candidatos_nome = filtrados
+        mesmo_arquivo = [c for c in candidatos_nome if c.arquivo == funcao.arquivo]
+        if mesmo_arquivo:
+            candidatos_nome = mesmo_arquivo
+        return candidatos_nome
+    alvo = tuple(partes)
+    casam = []
+    for candidato in candidatos:
+        for caminho_candidato in _caminhos_funcao(candidato):
+            if len(alvo) <= len(caminho_candidato) and caminho_candidato[-len(alvo):] == alvo:
+                casam.append(candidato)
+                break
+    if casam:
+        return casam
+    if partes[0][:1].isupper():
+        return [c for c in candidatos if c.nome == partes[-1]]
+    return []
+
+
+def _arestas_por_crate(por_crate):
+    arestas = {}
+    for crate, itens in por_crate.items():
+        funcoes = [funcao for _, funcao in itens]
+        restricoes = {funcao.chave: _restricoes_cfg(funcao) for funcao in funcoes}
+        for funcao in funcoes:
+            destinos = set()
+            caminhos = getattr(funcao, "caminhos_chamadas", None) or funcao.chamadas
+            for caminho in caminhos:
+                for alvo in _resolver_alvo(funcao, caminho, funcoes, crate):
+                    if alvo.eh_teste or alvo.chave == funcao.chave:
+                        continue
+                    if _restricoes_incompativeis(restricoes[funcao.chave], restricoes[alvo.chave]):
+                        continue
+                    destinos.add(alvo.chave)
+            arestas[funcao.chave] = destinos
+    return arestas
+
+
 def _montar_grafo(funcoes_por_arquivo):
     por_chave = {}
     por_crate = {}
@@ -411,21 +582,18 @@ def _montar_grafo(funcoes_por_arquivo):
         for funcao in funcoes:
             chave = funcao.chave
             por_chave[chave] = funcao
-            por_crate.setdefault(crate, []).append(funcao)
-    arestas = {}
-    for crate, funcoes in por_crate.items():
-        por_nome = {}
-        for funcao in funcoes:
-            por_nome.setdefault(funcao.nome, []).append(funcao)
-        for funcao in funcoes:
-            chave = funcao.chave
-            destinos = set()
-            for chamada in funcao.chamadas:
-                for alvo in por_nome.get(chamada, []):
-                    if not alvo.eh_teste:
-                        destinos.add(alvo.chave)
-            arestas[chave] = destinos
-    return por_chave, arestas
+            por_crate.setdefault(crate, []).append((chave, funcao))
+    return por_chave, _arestas_por_crate(por_crate)
+
+
+def montar_grafo_crate(worktree):
+    funcoes = _listar_funcoes_crate(worktree)
+    por_chave = {}
+    por_crate = {}
+    for chave, (crate, funcao) in funcoes.items():
+        por_chave[chave] = funcao
+        por_crate.setdefault(crate, []).append((chave, funcao))
+    return por_chave, _arestas_por_crate(por_crate)
 
 
 def _alcancaveis(inicio, arestas):
@@ -802,22 +970,7 @@ def _listar_funcoes_crate(worktree):
 
 
 def atribuir_funcoes_a_testes(worktree, funcoes_alteradas, selecionados):
-    funcoes = _listar_funcoes_crate(worktree)
-    por_crate = {}
-    for chave, (crate, funcao) in funcoes.items():
-        por_crate.setdefault(crate, []).append((chave, funcao))
-    arestas = {}
-    for crate, itens in por_crate.items():
-        por_nome = {}
-        for chave, funcao in itens:
-            por_nome.setdefault(funcao.nome, []).append((chave, funcao))
-        for chave, funcao in itens:
-            destinos = set()
-            for chamada in funcao.chamadas:
-                for alvo_chave, alvo in por_nome.get(chamada, []):
-                    if not alvo.eh_teste:
-                        destinos.add(alvo_chave)
-            arestas[chave] = destinos
+    _, arestas = montar_grafo_crate(worktree)
     cobertura = {funcao.chave: [] for funcao in funcoes_alteradas}
     for teste in selecionados:
         alcance = {teste.chave} | _alcancaveis(teste.chave, arestas)

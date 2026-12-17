@@ -827,6 +827,108 @@ class TestMutantes(unittest.TestCase):
             self.assertTrue(resultado.nada_a_mutar)
             self.assertEqual(resultado.mensagem, "nada a mutar")
 
+    def test_mutacao_dirigida_so_toml_usa_exclusoes_antigas_e_novas(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/emissor.rs": (
+                    "pub struct Emissor;\n"
+                    "impl Emissor { pub fn confirmar_nfse(&mut self) {} }\n"
+                ),
+                "crates/carimbar/src/journal.rs": (
+                    "pub struct Journal;\n"
+                    "impl Journal { pub fn reivindicar_envio(&mut self) {} }\n"
+                ),
+                ".cargo/mutants.toml": (
+                    "exclude_re = [\n"
+                    "  # motivo: antiga\n"
+                    "  \"^crates/carimbar/src/journal[.]rs:.*: delete match arm in "
+                    "Journal::reivindicar_envio$\",\n"
+                    "]\n"
+                ),
+            }
+            head = {
+                ".cargo/mutants.toml": (
+                    "exclude_re = [\n"
+                    "  # motivo: nova\n"
+                    "  \"^crates/carimbar/src/emissor[.]rs:.*: delete match arm in "
+                    "Emissor<'a>::confirmar_nfse$\",\n"
+                    "]\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            alvos = mutantes.alvos_mutacao_dirigida(repo, sha)
+            self.assertEqual(
+                alvos,
+                [
+                    ("crates/carimbar/src/emissor.rs", ["confirmar_nfse"]),
+                    ("crates/carimbar/src/journal.rs", ["reivindicar_envio"]),
+                ],
+            )
+            log = os.path.join(repo, "shard.log")
+            chamadas = []
+
+            def runner(comando, cwd, log_path):
+                chamadas.append(comando)
+                return 0
+
+            codigo = mutantes.executar_shard(
+                repo, "trava.diff", "1", "30m", log, runner=runner, base_ref=sha
+            )
+            self.assertEqual(codigo, 0)
+            self.assertEqual(len(chamadas), 1)
+            comando = " ".join(chamadas[0])
+            self.assertIn("--file", chamadas[0])
+            self.assertIn("crates/carimbar/src/emissor.rs", chamadas[0])
+            self.assertIn("crates/carimbar/src/journal.rs", chamadas[0])
+            self.assertIn("confirmar_nfse", comando)
+            self.assertIn("reivindicar_envio", comando)
+
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/emissor.rs": "pub fn confirmar_nfse() {}\n",
+                ".cargo/mutants.toml": "exclude_re = []\n",
+            }
+            head = {
+                ".cargo/mutants.toml": (
+                    "exclude_re = [\n"
+                    "  # motivo: ampla\n"
+                    "  \"^crates/carimbar/src/emissor[.]rs:.*: delete .*$\",\n"
+                    "]\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            alvos = mutantes.alvos_mutacao_dirigida(repo, sha)
+            self.assertEqual(
+                alvos,
+                sorted((arquivo, list(nomes)) for arquivo, nomes in mutantes.FUNCOES_PILOTO.items()),
+            )
+            self.assertTrue(all(alvos))
+
+    def test_consolidar_reprova_shard_ausente(self):
+        with tempfile.TemporaryDirectory() as repo:
+            sha = criar_repo(repo, {"README.md": "x\n"})
+            artefatos = os.path.join(repo, "artefatos")
+            os.makedirs(artefatos)
+            for shard in (1, 2, 3):
+                escrever(
+                    repo,
+                    f"artefatos/mutantes-shard-{shard}.json",
+                    json.dumps(
+                        {
+                            "shard": shard,
+                            "status": "ok",
+                            "passou": True,
+                            "mensagem": "ok",
+                            "missed": [],
+                        }
+                    ),
+                )
+            ok, linhas = mutantes.consolidar(
+                repo, sha, artefatos, "success", [], ""
+            )
+            self.assertFalse(ok)
+            self.assertIn("shard 4/4: sem resultado", "\n".join(linhas))
+
     def test_fixtures_transcricao_real_cargo_e_cargo_mutants(self):
         raiz = Path(__file__).resolve().parent / "fixtures"
         compilacao = (raiz / "cargo_json_compilacao.txt").read_text(encoding="utf-8")
@@ -874,6 +976,77 @@ class TestMutantes(unittest.TestCase):
                     "Emissor<'a>::tratar_erro_evento_nfe"
                 ],
             )
+
+    def test_fixtures_self_test_ponta_a_ponta(self):
+        raiz = Path(__file__).resolve().parent / "fixtures"
+        compilacao = (raiz / "cargo_json_compilacao.txt").read_text(encoding="utf-8")
+        self.assertIn("aborting due to 1 previous error", compilacao)
+        self.assertIn("could not compile `carimbar` (test \"foo\")", compilacao)
+        import prova_de_vermelho
+
+        erros = prova_de_vermelho.parse_erros_compilacao(compilacao)
+        self.assertEqual(
+            erros,
+            [
+                {
+                    "mensagem": "mismatched types",
+                    "locais": [("crates/carimbar/tests/foo.rs", 12)],
+                }
+            ],
+        )
+        self.assertEqual(
+            prova_de_vermelho.interpretar_saida_teste(101, compilacao, "foo"),
+            {"tipo": "compile", "erros": erros},
+        )
+        sucesso = (raiz / "cargo_json_sucesso.txt").read_text(encoding="utf-8")
+        self.assertTrue(sucesso.rstrip().endswith("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"))
+        self.assertEqual(prova_de_vermelho.parse_erros_compilacao(sucesso), [])
+        self.assertEqual(
+            prova_de_vermelho.interpretar_saida_teste(0, sucesso, "foo"),
+            {"tipo": "passed"},
+        )
+
+        transcricao = (raiz / "cargo_mutants_transcricao.txt").read_text(encoding="utf-8")
+        self.assertIn("11 mutants tested in 5m: 1 missed, 2 caught, 8 unviable", transcricao)
+        outcomes = (raiz / "cargo_mutants_outcomes.json").read_text(encoding="utf-8")
+        dados = json.loads(outcomes)
+        self.assertEqual(dados["total_mutants"], 11)
+        self.assertEqual(len(dados["outcomes"]), 12)
+        with tempfile.TemporaryDirectory() as repo:
+            log = os.path.join(repo, "shard.log")
+            escrever(repo, "shard.log", transcricao)
+            escrever(repo, "mutants.out/outcomes.json", outcomes)
+            escrever(
+                repo,
+                "mutants.out/missed.txt",
+                (raiz / "cargo_mutants_missed.txt").read_text(encoding="utf-8"),
+            )
+            json_saida = os.path.join(repo, "shard.json")
+            resumo = os.path.join(repo, "summary.md")
+            antigo = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = resumo
+            try:
+                codigo = mutantes.resultado_shard_cli(
+                    repo, "1", log, 2, json_saida, teto="30m"
+                )
+            finally:
+                if antigo is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = antigo
+            self.assertEqual(codigo, 1)
+            with open(json_saida, "r", encoding="utf-8") as arquivo:
+                dados_shard = json.load(arquivo)
+            self.assertFalse(dados_shard["passou"])
+            self.assertEqual(
+                dados_shard["missed"],
+                [
+                    "crates/carimbar/src/emissor.rs:1787:55: delete ! in "
+                    "Emissor<'a>::tratar_erro_evento_nfe"
+                ],
+            )
+            with open(resumo, "r", encoding="utf-8") as arquivo:
+                self.assertIn("mutantes missed", arquivo.read())
 
 
 if __name__ == "__main__":

@@ -672,16 +672,50 @@ def _funcoes_teste_alteradas(repo, base_ref, head="HEAD"):
     return raizes
 
 
+def _config_mutantes_em(repo, ref):
+    texto = comum.git_mostrar_texto(repo, ref, ".cargo/mutants.toml")
+    if texto is None:
+        caminho = os.path.join(repo, ".cargo", "mutants.toml")
+        if os.path.isfile(caminho):
+            with open(caminho, "r", encoding="utf-8") as arquivo:
+                texto = arquivo.read()
+    return texto
+
+
+def _alvos_config_mutantes(repo, base_ref, head="HEAD"):
+    base = comum.merge_base(repo, base_ref, head)
+    regexes = []
+    for ref in (base, head):
+        texto = _config_mutantes_em(repo, ref)
+        for _, regex in comum.ler_entradas_config_mutantes(texto):
+            if regex not in regexes:
+                regexes.append(regex)
+    resolvidos = {}
+    for regex in regexes:
+        nome = comum.funcao_da_exclusao(regex)
+        if not nome:
+            continue
+        for arquivo, alvos in FUNCOES_PILOTO.items():
+            if _nome_piloto(nome, alvos):
+                resolvidos.setdefault(arquivo, set()).add(nome)
+    if resolvidos:
+        return sorted((arquivo, sorted(nomes)) for arquivo, nomes in resolvidos.items())
+    return sorted((arquivo, list(alvos)) for arquivo, alvos in FUNCOES_PILOTO.items())
+
+
 def alvos_mutacao_dirigida(repo, base_ref, head="HEAD"):
     if not diff_so_testes_ou_config(repo, base_ref, head):
         return None
     import prova_de_vermelho
 
+    alterados = comum.arquivos_alterados(repo, base_ref, head)
+    config_alterado = ".cargo/mutants.toml" in alterados
     raizes = _funcoes_teste_alteradas(repo, base_ref, head)
     if not raizes:
+        if config_alterado:
+            return _alvos_config_mutantes(repo, base_ref, head)
         return []
-    funcoes_por_arquivo = prova_de_vermelho.listar_funcoes_arvore(repo)
-    por_chave, arestas = prova_de_vermelho._montar_grafo(funcoes_por_arquivo)
+    por_chave, arestas = prova_de_vermelho.montar_grafo_crate(repo)
     chamadas = set()
     for raiz in raizes:
         alcancaveis = {raiz} | prova_de_vermelho._alcancaveis(raiz, arestas)

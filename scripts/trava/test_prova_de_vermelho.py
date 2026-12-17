@@ -86,6 +86,19 @@ class TestProvaDeVermelho(unittest.TestCase):
             self.assertEqual(codigo_ruim, 1)
             self.assertIn("rótulo sem-vermelho exige", "\n".join(linhas_ruim))
 
+            codigo_sem_linha, linhas_sem_linha = pv.executar_cli(
+                repo,
+                sha,
+                ["sem-vermelho"],
+                "## O quê\nTexto\n",
+                executor=executor,
+            )
+            self.assertEqual(codigo_sem_linha, 1)
+            self.assertIn(
+                "rótulo sem-vermelho exige",
+                "\n".join(linhas_sem_linha),
+            )
+
     def test_nenhum_teste_prova_mudanca(self):
         with tempfile.TemporaryDirectory() as repo:
             base = {
@@ -722,6 +735,96 @@ fn igual() { assert_eq!(2, 2); }
             self.assertEqual(codigo, 1)
             self.assertIn("funções de produção sem teste selecionado", texto)
             self.assertIn("b", texto)
+
+    def test_atribuicao_liga_por_nome_qualificado_arquivo_cfg_e_chamada_indireta(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/a.rs": (
+                    "pub fn entrada() -> i32 { alvo() }\n"
+                    "pub fn alvo() -> i32 { 1 }\n"
+                ),
+                "crates/carimbar/src/b.rs": "pub fn alvo() -> i32 { 1 }\n",
+                "crates/carimbar/tests/t.rs": (
+                    "#[test]\nfn ta() { assert_eq!(carimbar::a::entrada(), 1); }\n"
+                ),
+            }
+            head = {
+                "crates/carimbar/src/a.rs": (
+                    "pub fn entrada() -> i32 { alvo() }\n"
+                    "pub fn alvo() -> i32 { 2 }\n"
+                ),
+                "crates/carimbar/src/b.rs": "pub fn alvo() -> i32 { 2 }\n",
+                "crates/carimbar/tests/t.rs": (
+                    "#[test]\nfn ta() { assert_eq!(carimbar::a::entrada(), 2); }\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            alteradas, _, _ = pv.funcoes_producao_alteradas(repo, sha)
+            selecionados = pv.selecionar_testes(repo, sha)
+            faltando, cobertura = pv.atribuir_funcoes_a_testes(
+                repo, alteradas, selecionados
+            )
+            self.assertEqual(
+                [f.arquivo for f in faltando],
+                ["crates/carimbar/src/b.rs"],
+            )
+            coberto = [
+                chave
+                for chave, testes in cobertura.items()
+                if testes and chave[0] == "crates/carimbar/src/a.rs"
+            ]
+            self.assertEqual(len(coberto), 1)
+
+            def executor(*args, **kwargs):
+                raise AssertionError("nao deve rodar cargo com funcao sem prova")
+
+            codigo, linhas = pv.executar_cli(repo, sha, [], "", executor=executor)
+            texto = "\n".join(linhas)
+            self.assertEqual(codigo, 1)
+            self.assertIn("funções de produção sem teste selecionado", texto)
+            self.assertIn("crates/carimbar/src/b.rs::alvo", texto)
+
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/a.rs": (
+                    "pub fn alvo() -> i32 { 1 }\n"
+                    "#[cfg(feature = \"x\")]\n"
+                    "pub fn variante() -> i32 { 1 }\n"
+                    "#[cfg(not(feature = \"x\"))]\n"
+                    "pub fn variante() -> i32 { 1 }\n"
+                ),
+                "crates/carimbar/tests/t.rs": (
+                    "#[cfg(feature = \"x\")]\n#[test]\n"
+                    "fn t_variante() { assert_eq!(carimbar::a::variante(), 1); }\n"
+                ),
+            }
+            head = {
+                "crates/carimbar/src/a.rs": (
+                    "pub fn alvo() -> i32 { 1 }\n"
+                    "#[cfg(feature = \"x\")]\n"
+                    "pub fn variante() -> i32 { 2 }\n"
+                    "#[cfg(not(feature = \"x\"))]\n"
+                    "pub fn variante() -> i32 { 2 }\n"
+                ),
+                "crates/carimbar/tests/t.rs": (
+                    "#[cfg(feature = \"x\")]\n#[test]\n"
+                    "fn t_variante() { assert_eq!(carimbar::a::variante(), 2); }\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            alteradas, _, _ = pv.funcoes_producao_alteradas(repo, sha)
+            self.assertEqual(len(alteradas), 2)
+            self.assertEqual(len({f.chave for f in alteradas}), 2)
+            selecionados = pv.selecionar_testes(repo, sha)
+            faltando, cobertura = pv.atribuir_funcoes_a_testes(
+                repo, alteradas, selecionados
+            )
+            self.assertEqual(len(faltando), 1)
+            self.assertIn("feature", str(faltando[0].cfgs))
+            cobertos = [
+                chave for chave, testes in cobertura.items() if testes
+            ]
+            self.assertEqual(len(cobertos), 1)
 
     def test_funcao_removida_e_helper_cfg_test_sao_isentos(self):
         with tempfile.TemporaryDirectory() as repo:

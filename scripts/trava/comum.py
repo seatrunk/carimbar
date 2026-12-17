@@ -38,6 +38,7 @@ class FuncaoRust:
     fim_corpo: int
     corpo_tokens: list
     chamadas: set
+    caminhos_chamadas: set
     linha_inicio: int
     linha_fim: int
     dentro_proptest: bool
@@ -308,17 +309,23 @@ def payload_cfg(atributo):
     return []
 
 
+PALAVRAS_RUST = {
+    "if", "while", "for", "match", "loop", "return", "let", "fn", "in",
+    "as", "where", "move", "async", "await", "unsafe", "const", "mut",
+    "pub", "impl", "trait", "struct", "enum", "mod", "use", "type",
+    "static", "else", "break", "continue", "ref", "self", "Self", "super",
+    "crate",
+}
+
+
+def _eh_identificador(valor):
+    return bool(valor) and (valor[0].isalpha() or valor[0] == "_" or ord(valor[0]) > 127)
+
+
 def extrair_chamadas(valores):
     chamadas = set()
-    palavras = {
-        "if", "while", "for", "match", "loop", "return", "let", "fn", "in",
-        "as", "where", "move", "async", "await", "unsafe", "const", "mut",
-        "pub", "impl", "trait", "struct", "enum", "mod", "use", "type",
-        "static", "else", "break", "continue", "ref", "self", "Self", "super",
-        "crate",
-    }
     for k, v in enumerate(valores):
-        if not (v[0].isalpha() or v[0] == "_") or v in palavras:
+        if not _eh_identificador(v) or v in PALAVRAS_RUST:
             continue
         if k + 1 < len(valores) and valores[k + 1] == "(":
             chamadas.add(v)
@@ -336,6 +343,38 @@ def extrair_chamadas(valores):
             if p < len(valores) and valores[p] == "(":
                 chamadas.add(v)
     return chamadas
+
+
+def extrair_caminhos_chamadas(valores):
+    caminhos = set()
+    for i, v in enumerate(valores):
+        if v != "(":
+            continue
+        j = i - 1
+        if j >= 0 and valores[j] == ">":
+            nivel = 1
+            j -= 1
+            while j >= 0 and nivel > 0:
+                if valores[j] == ">":
+                    nivel += 1
+                elif valores[j] == "<":
+                    nivel -= 1
+                j -= 1
+            if j >= 0 and valores[j] == "::" and j - 1 >= 0 and _eh_identificador(valores[j - 1]):
+                j -= 1
+        if j < 0 or not _eh_identificador(valores[j]) or valores[j] in PALAVRAS_RUST:
+            continue
+        segmentos = [valores[j]]
+        k = j
+        while (
+            k - 2 >= 0
+            and valores[k - 1] == "::"
+            and _eh_identificador(valores[k - 2])
+        ):
+            segmentos.insert(0, valores[k - 2])
+            k -= 2
+        caminhos.add("::".join(segmentos))
+    return caminhos
 
 
 def analisar_arquivo_rust(texto, arquivo):
@@ -532,6 +571,7 @@ def analisar_arquivo_rust(texto, arquivo):
                     fim_corpo=tokens[fechamento].inicio,
                     corpo_tokens=corpo_valores,
                     chamadas=extrair_chamadas(corpo_valores),
+                    caminhos_chamadas=extrair_caminhos_chamadas(corpo_valores),
                     linha_inicio=linha_em(inicio),
                     linha_fim=linha_em(fim),
                     dentro_proptest=em_proptest,
@@ -902,6 +942,23 @@ def validar_exclusao_por_nome(regex):
         if _nome_funcao_regex_valido(sufixo):
             return None
     return "exclusão deve exigir o nome da função"
+
+
+def funcao_da_exclusao(regex):
+    if not regex.endswith("$"):
+        return None
+    indice = regex.rfind(" in ")
+    if indice != -1:
+        nome = regex[indice + 4:-1]
+    elif ".*" in regex:
+        nome = regex.rsplit(".*", 1)[1][:-1]
+    else:
+        return None
+    if "::" in nome:
+        nome = nome.split("::")[-1]
+    if _nome_funcao_regex_valido(nome):
+        return nome
+    return None
 
 
 def localizar_linhas_itens_exclude_re(texto):
