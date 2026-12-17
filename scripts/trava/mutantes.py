@@ -637,7 +637,7 @@ def diff_so_testes_ou_config(repo, base_ref, head="HEAD"):
         return False
     if comum.arquivos_producao_alterados(repo, base_ref, head):
         return False
-    return any(_eh_teste_ou_fixture(p) or p == ".cargo/mutants.toml" for p in alterados)
+    return all(_eh_teste_ou_fixture(p) or p == ".cargo/mutants.toml" for p in alterados)
 
 
 def _nome_piloto(nome, alvos):

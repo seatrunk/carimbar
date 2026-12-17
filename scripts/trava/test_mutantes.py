@@ -929,6 +929,27 @@ class TestMutantes(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("shard 4/4: sem resultado", "\n".join(linhas))
 
+    def test_mutacao_dirigida_nao_trata_diff_misto_como_so_testes_ou_config(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/emissor.rs": "pub fn confirmar_nfse() {}\n",
+                "scripts/trava/a.py": "x = 1\n",
+                ".cargo/mutants.toml": "exclude_re = []\n",
+            }
+            head = {
+                "scripts/trava/a.py": "x = 2\n",
+                ".cargo/mutants.toml": (
+                    "exclude_re = [\n"
+                    "  # motivo: nova\n"
+                    "  \"^crates/carimbar/src/emissor[.]rs:.*: delete in "
+                    "Emissor<'a>::confirmar_nfse$\",\n"
+                    "]\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            self.assertFalse(mutantes.diff_so_testes_ou_config(repo, sha))
+            self.assertIsNone(mutantes.alvos_mutacao_dirigida(repo, sha))
+
     def test_fixtures_transcricao_real_cargo_e_cargo_mutants(self):
         raiz = Path(__file__).resolve().parent / "fixtures"
         compilacao = (raiz / "cargo_json_compilacao.txt").read_text(encoding="utf-8")
