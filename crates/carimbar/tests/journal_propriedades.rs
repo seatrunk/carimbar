@@ -667,12 +667,9 @@ fn executar_nfe(requisicao: &Requisicao, acao: &AcaoNfe) -> Result<Resposta, Err
                 cstat,
                 protocolo,
                 chave,
-            } => corpo_lote_nfe_com_chave(
-                requisicao,
-                cstat,
-                protocolo.as_deref(),
-                chave.as_deref(),
-            ),
+            } => {
+                corpo_lote_nfe_com_chave(requisicao, cstat, protocolo.as_deref(), chave.as_deref())
+            }
             _ => corpo_lote_nfe(requisicao, "999", None),
         }
     } else if url.contains("nferetautorizacao4") {
@@ -2235,7 +2232,11 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
     }
 
     let outra_chave = nota_nfe(999_999_999).chave().expect("chave de outra nota");
-    for chave in [None, Some(String::new()), Some(outra_chave.as_str().to_owned())] {
+    for chave in [
+        None,
+        Some(String::new()),
+        Some(outra_chave.as_str().to_owned()),
+    ] {
         for cstat in ["100", "110", "225"] {
             let (id, resultado) = preparar_e_confirmar_nfe(
                 &mut emissor,
@@ -2309,38 +2310,13 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
         criar_operacao(&mut journal, cstat, VariacaoProtocolo::Igual, false);
         criar_operacao(&mut journal, cstat, VariacaoProtocolo::Ausente, false);
     }
-    criar_operacao(
-        &mut journal,
-        "100",
-        caso.variacao_consulta.clone(),
-        false,
-    );
-    criar_operacao(
-        &mut journal,
-        "302",
-        caso.variacao_consulta.clone(),
-        false,
-    );
-    criar_operacao(
-        &mut journal,
-        "110",
-        caso.variacao_consulta.clone(),
-        false,
-    );
+    criar_operacao(&mut journal, "100", caso.variacao_consulta.clone(), false);
+    criar_operacao(&mut journal, "302", caso.variacao_consulta.clone(), false);
+    criar_operacao(&mut journal, "110", caso.variacao_consulta.clone(), false);
     for cstat in ["101", "135", "155"] {
-        criar_operacao(
-            &mut journal,
-            cstat,
-            caso.variacao_consulta.clone(),
-            false,
-        );
+        criar_operacao(&mut journal, cstat, caso.variacao_consulta.clone(), false);
     }
-    criar_operacao(
-        &mut journal,
-        "217",
-        caso.variacao_consulta.clone(),
-        false,
-    );
+    criar_operacao(&mut journal, "217", caso.variacao_consulta.clone(), false);
     criar_operacao(
         &mut journal,
         &caso.cstat_consulta,

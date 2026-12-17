@@ -364,18 +364,9 @@ fn rejeicao_interna_com_chave_divergente_resulta_desconhecida() {
             ("outra", Some(OUTRA_CHAVE)),
         ] {
             let respostas = if via_recibo {
-                vec![
-                    resposta(ret_autorizacao_com_chave("103", None)),
-                    resposta(ret_consulta_recibo_com_chave(
-                        "104",
-                        Some((chave, "225")),
-                    )),
-                ]
+                vec![resposta(ret_consulta_recibo_com_chave("104", Some((chave, "225"))))]
             } else {
-                vec![resposta(ret_autorizacao_com_chave(
-                    "104",
-                    Some((chave, "225")),
-                ))]
+                vec![resposta(ret_autorizacao_com_chave("104", Some((chave, "225"))))]
             };
             let executor = ExecutorFalso::com(respostas);
             let cliente = cliente_homologacao(&executor);

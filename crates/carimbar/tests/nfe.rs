@@ -1391,10 +1391,7 @@ fn reconciliar_nfe_exige_chave_e_grupo_do_protocolo() {
         }
         for (rotulo, protocolo) in [
             ("sem_chave", Some((None, "100", numero_protocolo))),
-            (
-                "chave_vazia",
-                Some((Some(""), "100", numero_protocolo)),
-            ),
+            ("chave_vazia", Some((Some(""), "100", numero_protocolo))),
             (
                 "chave_outra",
                 Some((Some(chave_b.as_str()), "100", numero_protocolo_b)),
@@ -1475,10 +1472,7 @@ fn reconciliar_nfe_exige_chave_e_grupo_do_protocolo() {
             Some((Some(chave.as_str()), "302", numero_protocolo)),
         ),
         ("sem_chave", Some((None, "100", numero_protocolo))),
-        (
-            "chave_vazia",
-            Some((Some(""), "100", numero_protocolo)),
-        ),
+        ("chave_vazia", Some((Some(""), "100", numero_protocolo))),
         (
             "autorizacao_b",
             Some((Some(chave_b.as_str()), "100", numero_protocolo_b)),
@@ -1573,10 +1567,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             "302",
             Some((Some(chave_b.as_str()), "302", numero_protocolo_b)),
         ),
-        resposta_consulta_com(
-            "100",
-            Some((Some(chave.as_str()), "302", numero_protocolo)),
-        ),
+        resposta_consulta_com("100", Some((Some(chave.as_str()), "302", numero_protocolo))),
         resposta_consulta_com("100", None),
         resposta_consulta_com("100", Some((None, "100", numero_protocolo))),
         resposta_consulta_com("100", Some((Some(""), "100", numero_protocolo))),
@@ -1584,49 +1575,71 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             "100",
             Some((Some(chave_b.as_str()), "100", numero_protocolo_b)),
         ),
-        resposta_consulta_com(
-            "110",
-            Some((Some(chave.as_str()), "301", numero_protocolo)),
-        ),
-        resposta_consulta_com(
-            "110",
-            Some((Some(chave.as_str()), "302", numero_protocolo)),
-        ),
-        resposta_consulta_com(
-            "135",
-            Some((Some(chave.as_str()), "135", numero_protocolo)),
-        ),
+        resposta_consulta_com("110", Some((Some(chave.as_str()), "301", numero_protocolo))),
+        resposta_consulta_com("110", Some((Some(chave.as_str()), "302", numero_protocolo))),
+        resposta_consulta_com("135", Some((Some(chave.as_str()), "135", numero_protocolo))),
         resposta_consulta_com(
             "135",
             Some((Some(chave_b.as_str()), "135", numero_protocolo_b)),
         ),
         resposta_consulta_com("217", None),
-        resposta_consulta_com(
-            "217",
-            Some((Some(chave.as_str()), "100", numero_protocolo)),
-        ),
+        resposta_consulta_com("217", Some((Some(chave.as_str()), "100", numero_protocolo))),
         resposta_consulta_com(
             "217",
             Some((Some(chave_b.as_str()), "302", numero_protocolo_b)),
         ),
-        resposta_consulta_com(
-            "100",
-            Some((Some(chave.as_str()), "150", numero_protocolo)),
-        ),
+        resposta_consulta_com("100", Some((Some(chave.as_str()), "150", numero_protocolo))),
     ];
-    let expectativas: Vec<(
-        &str,
-        &str,
-        Option<&str>,
+    type Expectativa<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
         EstadoOperacao,
-        Option<(&str, &str, &str)>,
-    )> = vec![
-        ("302 com B", "302", Some(chave_b.as_str()), EstadoOperacao::Desconhecida, None),
-        ("100 com interno 302", "100", Some(chave.as_str()), EstadoOperacao::Desconhecida, None),
-        ("100 sem protocolo", "100", None, EstadoOperacao::Desconhecida, None),
-        ("100 sem chave", "100", None, EstadoOperacao::Desconhecida, None),
-        ("100 chave vazia", "100", None, EstadoOperacao::Desconhecida, None),
-        ("100 com B", "100", Some(chave_b.as_str()), EstadoOperacao::Desconhecida, None),
+        Option<(&'a str, &'a str, &'a str)>,
+    );
+    let expectativas: Vec<Expectativa<'_>> = vec![
+        (
+            "302 com B",
+            "302",
+            Some(chave_b.as_str()),
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
+        (
+            "100 com interno 302",
+            "100",
+            Some(chave.as_str()),
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
+        (
+            "100 sem protocolo",
+            "100",
+            None,
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
+        (
+            "100 sem chave",
+            "100",
+            None,
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
+        (
+            "100 chave vazia",
+            "100",
+            None,
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
+        (
+            "100 com B",
+            "100",
+            Some(chave_b.as_str()),
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
         (
             "110 com 301",
             "110",
@@ -1648,10 +1661,34 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             EstadoOperacao::Cancelada,
             Some((chave.as_str(), numero_protocolo, "135")),
         ),
-        ("135 com B", "135", Some(chave_b.as_str()), EstadoOperacao::Desconhecida, None),
-        ("217 sem protocolo", "217", None, EstadoOperacao::NaoEncontrada, None),
-        ("217 com A", "217", Some(chave.as_str()), EstadoOperacao::Desconhecida, None),
-        ("217 com B", "217", Some(chave_b.as_str()), EstadoOperacao::Desconhecida, None),
+        (
+            "135 com B",
+            "135",
+            Some(chave_b.as_str()),
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
+        (
+            "217 sem protocolo",
+            "217",
+            None,
+            EstadoOperacao::NaoEncontrada,
+            None,
+        ),
+        (
+            "217 com A",
+            "217",
+            Some(chave.as_str()),
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
+        (
+            "217 com B",
+            "217",
+            Some(chave_b.as_str()),
+            EstadoOperacao::Desconhecida,
+            None,
+        ),
         (
             "100 com protocolo 150",
             "100",
@@ -1669,7 +1706,11 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             .consultar_nfe(&chave)
             .unwrap_or_else(|erro| panic!("{rotulo}: {erro}"));
         assert_eq!(consulta.chave_pedida, chave.as_str(), "{rotulo}");
-        assert_eq!(consulta.chave_recebida.as_deref(), chave_recebida, "{rotulo}");
+        assert_eq!(
+            consulta.chave_recebida.as_deref(),
+            chave_recebida,
+            "{rotulo}"
+        );
         assert_eq!(consulta.codigo, codigo, "{rotulo}");
         assert_eq!(consulta.motivo, motivo_consulta(codigo), "{rotulo}");
         assert_eq!(consulta.estado, estado, "{rotulo}");
@@ -1692,8 +1733,14 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             None => {
                 assert!(consulta.protocolo.is_none(), "{rotulo}");
                 let depuracao = format!("{consulta:?}");
-                assert!(!depuracao.contains(numero_protocolo_b), "{rotulo}: {depuracao}");
-                assert!(!depuracao.contains(numero_protocolo), "{rotulo}: {depuracao}");
+                assert!(
+                    !depuracao.contains(numero_protocolo_b),
+                    "{rotulo}: {depuracao}"
+                );
+                assert!(
+                    !depuracao.contains(numero_protocolo),
+                    "{rotulo}: {depuracao}"
+                );
             }
         }
     }
@@ -1886,14 +1933,15 @@ fn confirmar_depois_de_desconhecida_reconcilia_sem_novo_envio() {
 
     let executor = ExecutorFalso::com(vec![
         resposta_autorizacao_com(Some((Some(chave_b.as_str()), "100", numero_protocolo_b))),
-        resposta_consulta_com(
-            "100",
-            Some((Some(chave.as_str()), "100", numero_protocolo)),
-        ),
+        resposta_consulta_com("100", Some((Some(chave.as_str()), "100", numero_protocolo))),
     ]);
-    let mut emissor =
-        Emissor::novo(cofre, Journal::em_memoria().expect("journal"), empresa, &executor)
-            .expect("emissor");
+    let mut emissor = Emissor::novo(
+        cofre,
+        Journal::em_memoria().expect("journal"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
     let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
     let id = preparada.id();
     let resultado = emissor.confirmar_nfe(id).expect("confirma");
@@ -1929,33 +1977,32 @@ fn confirmar_depois_de_desconhecida_reconcilia_sem_novo_envio() {
         ),
         (
             "217_com_protocolo",
-            resposta_consulta_com(
-                "217",
-                Some((Some(chave.as_str()), "100", numero_protocolo)),
-            ),
+            resposta_consulta_com("217", Some((Some(chave.as_str()), "100", numero_protocolo))),
         ),
     ] {
-        let cofre =
-            Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+        let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
         let mut journal = Journal::em_memoria().expect("journal");
         let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
         let executor = ExecutorFalso::com(vec![
             primeira_consulta,
-            resposta_consulta_com(
-                "100",
-                Some((Some(chave.as_str()), "100", numero_protocolo)),
-            ),
+            resposta_consulta_com("100", Some((Some(chave.as_str()), "100", numero_protocolo))),
         ]);
         let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
         let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
-        assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }), "{rotulo}");
+        assert!(
+            matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+            "{rotulo}"
+        );
         assert_eq!(
             emissor.journal().operacao(id).expect("op").estado,
             EstadoOperacao::Desconhecida,
             "{rotulo}"
         );
         let resultado = emissor.confirmar_nfe(id).expect("reconcilia de novo");
-        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }), "{rotulo}");
+        assert!(
+            matches!(resultado, ResultadoNfe::Autorizada { .. }),
+            "{rotulo}"
+        );
         let pedidos = executor.pedidos();
         assert_eq!(pedidos.len(), 2, "{rotulo}");
         for pedido in &pedidos {

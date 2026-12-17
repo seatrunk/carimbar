@@ -1892,8 +1892,7 @@ impl<'a> Emissor<'a> {
         let consulta = cliente.consultar(&operacao.chave_operacao)?;
         let detalhe = format!("{}: {}", consulta.codigo, consulta.motivo);
         if consulta.tem_prot_nfe && consulta.protocolo.is_none() {
-            return self
-                .marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
+            return self.marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
         }
         let enviada = operacao
             .xml_enviado
