@@ -1589,6 +1589,8 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             Some((Some(chave_b.as_str()), "302", numero_protocolo_b)),
         ),
         resposta_consulta_com("100", Some((Some(chave.as_str()), "150", numero_protocolo))),
+        resposta_consulta_com("110", Some((Some(chave.as_str()), "100", numero_protocolo))),
+        resposta_consulta_com("135", None),
     ];
     type Expectativa<'a> = (
         &'a str,
@@ -1672,6 +1674,14 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             "autorizada",
             Some((chave.as_str(), numero_protocolo, "150")),
         ),
+        (
+            "110 com interno 100",
+            "110",
+            Some(chave.as_str()),
+            "desconhecida",
+            None,
+        ),
+        ("135 sem protocolo", "135", None, "cancelada", None),
     ];
     let executor = ExecutorFalso::com(respostas);
     let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");

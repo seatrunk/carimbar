@@ -460,7 +460,6 @@ fn protocolo_compativel(cstat_externo: &str, cstat_interno: &str) -> bool {
     match cstat_externo {
         "100" | "150" => matches!(cstat_interno, "100" | "150"),
         "110" | "301" | "302" => matches!(cstat_interno, "110" | "301" | "302"),
-        "101" | "135" | "155" => true,
         "217" => false,
         _ => true,
     }
@@ -471,7 +470,6 @@ fn estado_do_cstat(cstat: &str) -> SituacaoConsulta {
         "100" | "150" => SituacaoConsulta::Autorizada,
         "110" | "301" | "302" => SituacaoConsulta::Denegada,
         "101" | "135" | "155" => SituacaoConsulta::Cancelada,
-        "217" => SituacaoConsulta::NaoEncontrada,
         _ => SituacaoConsulta::Desconhecida,
     }
 }
