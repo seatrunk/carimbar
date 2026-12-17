@@ -44,6 +44,7 @@ jobs:
         run: python3 scripts/trava/evento.py
 
   prova-de-vermelho:
+    name: ${{ (github.event.action == 'edited' && needs.evento.outputs.relevante != 'true') && 'prova-de-vermelho (edição irrelevante)' || 'prova-de-vermelho' }}
     needs: [evento]
     if: github.event_name == 'pull_request' && needs.evento.outputs.relevante == 'true'
     runs-on: ubuntu-latest
@@ -70,6 +71,7 @@ jobs:
         run: python3 scripts/trava/prova_de_vermelho.py --repo . --base "$BASE_SHA"
 
   mutantes-baseline:
+    name: ${{ (github.event.action == 'edited' && needs.evento.outputs.relevante != 'true') && 'mutantes-baseline (edição irrelevante)' || 'mutantes-baseline' }}
     needs: [evento]
     if: github.event_name == 'pull_request' && needs.evento.outputs.relevante == 'true'
     runs-on: ubuntu-latest
@@ -92,6 +94,7 @@ jobs:
         run: python3 scripts/trava/mutantes.py baseline --repo . --base "$BASE_SHA" --log "$RUNNER_TEMP/mutantes-baseline.log"
 
   mutantes-shard:
+    name: ${{ (github.event.action == 'edited' && needs.evento.outputs.relevante != 'true') && 'mutantes-shard (edição irrelevante)' || 'mutantes-shard' }}
     needs: [evento, mutantes-baseline]
     if: github.event_name == 'pull_request' && needs.evento.outputs.relevante == 'true'
     runs-on: ubuntu-latest
@@ -151,6 +154,7 @@ jobs:
           overwrite: true
 
   mutantes:
+    name: ${{ (github.event.action == 'edited' && needs.evento.outputs.relevante != 'true') && 'mutantes (edição irrelevante)' || 'mutantes' }}
     if: always() && github.event_name == 'pull_request' && needs.evento.outputs.relevante == 'true'
     needs: [evento, mutantes-shard]
     runs-on: ubuntu-latest

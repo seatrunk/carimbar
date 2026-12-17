@@ -626,7 +626,7 @@ def rodar_prova_na_base(worktree, selecionados, executor=None, timeout="10m"):
         if teste.cfg_not_nfe_sha1 and teste.executavel_padrao:
             passos_aplicaveis.append("default-features")
         if not passos_aplicaveis:
-            vereditos.append((teste, f"não executável aqui: {teste.nome_completo}", True))
+            vereditos.append((teste, f"não executável aqui: {teste.nome_completo}", False))
             continue
         falhas = []
         reds = []
@@ -656,7 +656,7 @@ def rodar_prova_na_base(worktree, selecionados, executor=None, timeout="10m"):
             continue
         if any(r.get("tipo") == "timeout" for r in reds):
             vereditos.append(
-                (teste, f"teste travou na base (timeout {timeout}): {teste.nome_completo}", True)
+                (teste, f"teste travou na base (timeout {timeout}): {teste.nome_completo}", False)
             )
         elif any(r.get("tipo") == "compile" for r in reds):
             local = next((r.get("local") for r in reds if r.get("tipo") == "compile"), "")
@@ -668,15 +668,71 @@ def rodar_prova_na_base(worktree, selecionados, executor=None, timeout="10m"):
     return vereditos
 
 
-def _cfg_tem_test(funcao):
-    for cfg in funcao.cfgs:
-        if "test" in cfg:
-            return True
+def _avaliar_cfg_producao_expr(valores, posicao):
+    if posicao >= len(valores):
+        return True, posicao
+    v = valores[posicao]
+    if v in ("all", "any", "not"):
+        pos = posicao + 1
+        if pos < len(valores) and valores[pos] == "(":
+            pos += 1
+        args = []
+        while pos < len(valores) and valores[pos] != ")":
+            if valores[pos] == ",":
+                pos += 1
+                continue
+            valor, pos = _avaliar_cfg_producao_expr(valores, pos)
+            args.append(valor)
+        if pos < len(valores) and valores[pos] == ")":
+            pos += 1
+        if v == "all":
+            if any(a is False for a in args):
+                return False, pos
+            if all(a is True for a in args):
+                return True, pos
+            return None, pos
+        if v == "any":
+            if any(a is True for a in args):
+                return True, pos
+            if all(a is False for a in args):
+                return False, pos
+            return None, pos
+        arg = args[0] if args else True
+        if arg is None:
+            return None, pos
+        return not arg, pos
+    pos = posicao + 1
+    if pos < len(valores) and valores[pos] == "=":
+        pos += 2
+    if v == "test" and pos == posicao + 1:
+        return False, pos
+    return None, pos
+
+
+def cfg_exclui_producao(valores):
+    pos = 0
+    resultados = []
+    while pos < len(valores):
+        if valores[pos] == ",":
+            pos += 1
+            continue
+        valor, pos = _avaliar_cfg_producao_expr(valores, pos)
+        if pos <= 0:
+            break
+        resultados.append(valor)
+        if pos >= len(valores):
+            break
+    if any(r is False for r in resultados):
+        return True
     return False
 
 
+def _cfg_exclui_producao_funcao(funcao):
+    return any(cfg_exclui_producao(cfg) for cfg in funcao.cfgs)
+
+
 def funcao_so_de_teste(funcao):
-    return funcao.eh_teste or funcao.dentro_proptest or _cfg_tem_test(funcao)
+    return funcao.eh_teste or funcao.dentro_proptest or _cfg_exclui_producao_funcao(funcao)
 
 
 def funcoes_producao_alteradas(repo, base_ref, head="HEAD"):

@@ -839,8 +839,10 @@ def validar_regex_comum(regex):
                 continue
             if c == "[" and i + 1 < n and regex[i + 1] == ":":
                 return "classe POSIX não é comum aos dialetos"
-            if c == "&" and i + 1 < n and regex[i + 1] == "&":
-                return "interseção de classes não é comum aos dialetos"
+            if c == "[":
+                return "classe aninhada não é comum aos dialetos"
+            if c in ("&", "-", "~") and i + 1 < n and regex[i + 1] == c:
+                return "operação de classe não é comum aos dialetos"
             if c == "]":
                 em_classe = False
             i += 1
@@ -880,10 +882,26 @@ def validar_regex_comum(regex):
     return None
 
 
+def _nome_funcao_regex_valido(nome):
+    segmento = r"[A-Za-z_][A-Za-z0-9_]*(?:<[A-Za-z0-9_, '&:*]+>)?"
+    return re.fullmatch(rf"{segmento}(?:{re.escape('::')}{segmento})*", nome) is not None
+
+
 def validar_exclusao_por_nome(regex):
     if re.search(r":\d+(?::\d+)?(?::|\b)", regex):
         return "exclusão por número de linha não é permitida; use o nome da função"
-    return None
+    if not regex.endswith("$"):
+        return "exclusão deve terminar no nome da função"
+    indice = regex.rfind(" in ")
+    if indice != -1:
+        if _nome_funcao_regex_valido(regex[indice + 4:-1]):
+            return None
+        return "exclusão deve exigir o nome da função"
+    if ".*" in regex:
+        sufixo = regex.rsplit(".*", 1)[1][:-1]
+        if _nome_funcao_regex_valido(sufixo):
+            return None
+    return "exclusão deve exigir o nome da função"
 
 
 def localizar_linhas_itens_exclude_re(texto):

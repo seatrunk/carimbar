@@ -51,17 +51,22 @@ def validar_config_mutantes(texto, linhas_mutantes=None):
     else:
         entradas_para_validar = entradas
     lista = [linha for linha in (linhas_mutantes or []) if linha.strip()]
+    regex_vistas = set()
     for entrada in entradas_para_validar:
+        if entrada.regex in regex_vistas:
+            erros.append(f"exclusão duplicada em .cargo/mutants.toml: {entrada.regex}")
+            continue
+        regex_vistas.add(entrada.regex)
         erro_dialeto = comum.validar_regex_comum(entrada.regex)
         if erro_dialeto:
             erros.append(
                 f"regex fora do dialeto comum em .cargo/mutants.toml: {entrada.regex} ({erro_dialeto})"
             )
             continue
-        erro_linha = comum.validar_exclusao_por_nome(entrada.regex)
-        if erro_linha:
+        erro_nome = comum.validar_exclusao_por_nome(entrada.regex)
+        if erro_nome:
             erros.append(
-                f"exclusão por número de linha em .cargo/mutants.toml: {entrada.regex} ({erro_linha})"
+                f"exclusão inválida em .cargo/mutants.toml: {entrada.regex} ({erro_nome})"
             )
             continue
         try:
@@ -153,19 +158,58 @@ def detectar_dependencia_mutants(objeto):
     return achou
 
 
+def _arquivos_rust_crates(repo):
+    resultado = comum.rodar_git(repo, ["ls-files", "-z", "--", "crates"], text=False)
+    if resultado.returncode == 0:
+        caminhos = [
+            b.decode("utf-8", "surrogateescape")
+            for b in resultado.stdout.split(b"\0")
+            if b
+        ]
+        return sorted(p for p in caminhos if p.endswith(".rs"))
+    arquivos = []
+    base = os.path.join(repo, "crates")
+    if not os.path.isdir(base):
+        return arquivos
+    for diretorio, _, nomes in os.walk(base):
+        for nome in sorted(nomes):
+            if nome.endswith(".rs"):
+                absoluto = os.path.join(diretorio, nome)
+                arquivos.append(os.path.relpath(absoluto, repo).replace(os.sep, "/"))
+    return sorted(arquivos)
+
+
 def auditar_supressoes(repo):
     ocorrencias = []
-    resultado = comum.rodar_git(
-        repo,
-        ["grep", "-n", "-E", "mutants[[:space:]]*::[[:space:]]*skip", "--", "crates"],
-    )
-    if resultado.returncode == 0:
-        for linha in resultado.stdout.splitlines():
-            partes = linha.split(":", 2)
-            if len(partes) >= 2:
-                ocorrencias.append(f"{partes[0]}:{partes[1]}")
-    elif resultado.returncode not in (0, 1):
-        ocorrencias.append(f"git grep falhou: {resultado.stderr.strip()}")
+    for relativo in _arquivos_rust_crates(repo):
+        caminho = os.path.join(repo, relativo)
+        try:
+            with open(caminho, "r", encoding="utf-8", errors="replace") as arquivo:
+                texto = arquivo.read()
+        except OSError:
+            continue
+        tokens = comum.tokenizar_rust(texto)
+        i = 0
+        while i < len(tokens):
+            if tokens[i].valor != "#":
+                i += 1
+                continue
+            j = i + 1
+            if j < len(tokens) and tokens[j].valor == "!":
+                j += 1
+            if j >= len(tokens) or tokens[j].valor != "[":
+                i += 1
+                continue
+            fechamento = comum.achar_fechamento(tokens, j, len(tokens))
+            valores = [t.valor for t in tokens[j + 1:fechamento]]
+            for k in range(len(valores) - 3):
+                if valores[k:k + 4] == ["mutants", ":", ":", "skip"]:
+                    linha = texto.count("\n", 0, tokens[i].inicio) + 1
+                    ocorrencias.append((relativo, linha, f"{relativo}:{linha}"))
+                    break
+            i = fechamento + 1
+    ocorrencias.sort(key=lambda item: (item[0], item[1]))
+    ocorrencias = [item[2] for item in ocorrencias]
     arquivos_manifesto = []
     raiz_manifesto = os.path.join(repo, "Cargo.toml")
     if os.path.isfile(raiz_manifesto):
@@ -365,15 +409,21 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None, audit
                 erros_auditoria=erros_auditoria,
                 avisos_auditoria=avisos_auditoria,
             )
-        if isinstance(dados, dict):
-            outcomes = dados.get("outcomes", [])
-        elif isinstance(dados, list):
-            outcomes = dados
-        else:
-            outcomes = []
+        if not isinstance(dados, dict) or not isinstance(dados.get("outcomes"), list):
+            return ResultadoShard(
+                passou=False,
+                mensagem="outcomes.json inválido: campo outcomes ausente ou não é lista",
+                missed=[],
+                nada_a_mutar=False,
+                status="falhou",
+                erros_auditoria=erros_auditoria,
+                avisos_auditoria=avisos_auditoria,
+            )
+        outcomes = dados["outcomes"]
         missed_dos_outcomes = []
         for entrada in outcomes:
             if not isinstance(entrada, dict):
+                erros.append("outcomes.json inválido: veredito não é objeto")
                 continue
             nome, baseline = nome_mutante_cenario(entrada.get("scenario"))
             status = status_resumo(entrada.get("summary"))
@@ -394,13 +444,25 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None, audit
                     missed_dos_outcomes.append(nome)
                 continue
             erros.append(f"mutante sem veredito: {nome or 'desconhecido'} ({status or 'desconhecido'})")
+        anunciados = None
+        m_anunciados = re.search(
+            r"Found\s+(\d+)\s+mutants?\s+to\s+test",
+            re.sub(r"\x1b\[[0-9;]*m", "", texto_log),
+        )
+        if m_anunciados:
+            anunciados = int(m_anunciados.group(1))
+        if anunciados is not None and mutantes_encontrados != anunciados:
+            erros.append(
+                "outcomes.json inconsistente: "
+                f"{mutantes_encontrados} mutantes registrados para {anunciados} anunciados"
+            )
         arquivo_missed = os.path.join(diretorio_saida, "missed.txt")
         if os.path.isfile(arquivo_missed):
             with open(arquivo_missed, "r", encoding="utf-8") as arquivo:
                 missed = [linha.rstrip("\r\n") for linha in arquivo if linha.rstrip("\r\n")]
         if not missed:
             missed = list(dict.fromkeys(missed_dos_outcomes))
-        if mutantes_encontrados == 0 and not missed:
+        if mutantes_encontrados == 0 and not missed and (anunciados in (None, 0)):
             nada_a_mutar = True
         if codigo not in (0, 2, 3):
             erros.append(f"erro do cargo-mutants: exit code {codigo}")
@@ -772,7 +834,7 @@ def _status_testes_cargo(saida):
     return status
 
 
-def executar_baseline_idempotente(repo, comando=None, runner=None, log_path=None):
+def executar_baseline_idempotente(repo, comando=None, runner=None, log_path=None, teto="30m"):
     comando = comando or [
         "cargo",
         "test",
@@ -808,24 +870,21 @@ def executar_baseline_idempotente(repo, comando=None, runner=None, log_path=None
         if log_path:
             _anexar_log(log_path, f"## baseline volta {volta} (exit {codigo})")
             _anexar_log(log_path, saida or "")
+    if 124 in codigos:
+        return 1, mensagem_timeout(teto, "baseline")
     status1 = _status_testes_cargo(saidas[0])
     status2 = _status_testes_cargo(saidas[1])
+    nomes = sorted(set(status1) | set(status2))
+    nao_idempotentes = [
+        nome
+        for nome in nomes
+        if (status1.get(nome) == "ok") != (status2.get(nome) == "ok")
+    ]
+    if nao_idempotentes:
+        return 1, f"teste não idempotente: {', '.join(nao_idempotentes)}"
     if codigos[0] != 0:
         mensagem = f"baseline falhou na primeira execução (exit {codigos[0]})"
         return 1, mensagem
-    nao_idempotentes = sorted(
-        nome
-        for nome, valor in status2.items()
-        if valor == "FAILED" and status1.get(nome) == "ok"
-    )
-    if not nao_idempotentes:
-        nao_idempotentes = sorted(
-            nome
-            for nome, valor in status1.items()
-            if valor == "ok" and status2.get(nome) != "ok"
-        )
-    if nao_idempotentes:
-        return 1, f"teste não idempotente: {', '.join(nao_idempotentes)}"
     if codigos[1] != 0:
         return 1, f"baseline falhou na segunda execução (exit {codigos[1]})"
     return 0, "baseline idempotente: ok"
@@ -917,6 +976,7 @@ def main(argv=None):
     p_baseline.add_argument("--repo", default=".")
     p_baseline.add_argument("--log", default="")
     p_baseline.add_argument("--base", default="")
+    p_baseline.add_argument("--teto", default=os.environ.get("TETO_MUTANTES", "30m"))
     p_resultado = sub.add_parser("resultado-shard")
     p_resultado.add_argument("--repo", default=".")
     p_resultado.add_argument("--base", default="")
@@ -952,7 +1012,9 @@ def main(argv=None):
             if not tem_producao and not alvos:
                 comum.escrever_resumo(["## baseline de mutantes", "nada a mutar"])
                 return 0
-        codigo, mensagem = executar_baseline_idempotente(args.repo, log_path=args.log)
+        codigo, mensagem = executar_baseline_idempotente(
+            args.repo, log_path=args.log, teto=args.teto
+        )
         comum.escrever_resumo(["## baseline de mutantes", mensagem])
         return codigo
     if args.comando == "resultado-shard":

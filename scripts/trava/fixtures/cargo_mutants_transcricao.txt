@@ -1,4 +1,6 @@
-Found 15 mutants to test
-ok       Unmutated baseline in 164s build + 38s test
- INFO Auto-set test timeout to 192s
-15 mutants tested in 12m: 12 caught, 3 unviable
+Found 11 mutants to test
+[32mok      [0m Unmutated baseline in [36m117s[0m [2mbuild[0m + [36m27s[0m [2mtest[0m
+[32m INFO[0m Auto-set test timeout to 139s
+[31m[1mMISSED  [0m crates/carimbar/src/emissor.rs:1787:55: delete [33m![0m in [38;5;13mEmissor<'a>::tratar_erro_evento_nfe[0m in [36m19s[0m [2mbuild[0m + [36m26s[0m [2mtest[0m
+::warning file=crates/carimbar/src/emissor.rs,line=1787,col=55,endLine=1787,endCol=56,title=Missed mutant:: delete ! in Emissor<'a>::tratar_erro_evento_nfe
+11 mutants tested in 5m: 1 missed, 2 caught, 8 unviable

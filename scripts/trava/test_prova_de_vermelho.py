@@ -365,7 +365,7 @@ class TestProvaDeVermelho(unittest.TestCase):
             self.assertIn("teste travou na base", por_nome_veredito["travou"][0])
             self.assertIn("timeout 10m", por_nome_veredito["travou"][0])
             self.assertNotIn("diff grande demais", por_nome_veredito["travou"][0])
-            self.assertEqual(por_nome_veredito["travou"][1], True)
+            self.assertEqual(por_nome_veredito["travou"][1], False)
             self.assertEqual(por_nome_veredito["ignorado"][1], False)
             self.assertIn("passou na base: ignorado", por_nome_veredito["ignorado"][0])
             self.assertEqual(por_nome_veredito["ausente"][1], False)
@@ -570,7 +570,60 @@ class TestProvaDeVermelho(unittest.TestCase):
                 vereditos[0][1],
                 "não executável aqui: sempre_ignorado",
             )
-            self.assertTrue(vereditos[0][2])
+            self.assertFalse(vereditos[0][2])
+
+    def test_timeout_ou_testes_nao_executaveis_reprovam_prova_de_vermelho(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/lib.rs": "pub fn a() -> i32 { 1 }\n",
+                "crates/carimbar/tests/a.rs": (
+                    "#[test]\nfn ta() { assert_eq!(carimbar::a(), 1); }\n"
+                ),
+            }
+            head = {
+                "crates/carimbar/src/lib.rs": "pub fn a() -> i32 { 2 }\n",
+                "crates/carimbar/tests/a.rs": (
+                    "#[test]\nfn ta() { assert_eq!(carimbar::a(), 2); }\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+
+            def executor_timeout(wt, pacote, alvo, nome, todas_features):
+                return pv.ResultadoCargo(124, "")
+
+            codigo, linhas = pv.executar_cli(
+                repo, sha, [], "", executor=executor_timeout
+            )
+            texto = "\n".join(linhas)
+            self.assertEqual(codigo, 1)
+            self.assertIn("teste travou na base", texto)
+
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/lib.rs": "pub fn a() -> i32 { 1 }\n",
+                "crates/carimbar/tests/a.rs": (
+                    "#[cfg(feature = \"indisponivel\")]\n"
+                    "#[test]\nfn ta() { assert_eq!(carimbar::a(), 1); }\n"
+                ),
+            }
+            head = {
+                "crates/carimbar/src/lib.rs": "pub fn a() -> i32 { 2 }\n",
+                "crates/carimbar/tests/a.rs": (
+                    "#[cfg(feature = \"indisponivel\")]\n"
+                    "#[test]\nfn ta() { assert_eq!(carimbar::a(), 2); }\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+
+            def executor_nao_chama(*args, **kwargs):
+                raise AssertionError("teste não executável não pode rodar cargo")
+
+            codigo2, linhas2 = pv.executar_cli(
+                repo, sha, [], "", executor=executor_nao_chama
+            )
+            texto2 = "\n".join(linhas2)
+            self.assertEqual(codigo2, 1)
+            self.assertIn("não executável aqui", texto2)
 
     def test_chave_de_funcao_inclui_cfg_para_nao_colidir(self):
         base = """\
@@ -718,6 +771,60 @@ fn igual() { assert_eq!(2, 2); }
             codigo, linhas = pv.executar_cli(repo, sha, [], "")
             self.assertEqual(codigo, 0)
             self.assertIn("isento: PR não altera função de produção", "\n".join(linhas))
+
+    def test_cfg_so_isenta_quando_exclui_funcao_de_producao(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/lib.rs": (
+                    "#[cfg(not(test))]\n"
+                    "pub fn producao_not() -> i32 { 1 }\n"
+                    "#[cfg(any(test, unix))]\n"
+                    "pub fn producao_any() -> i32 { 1 }\n"
+                    "#[cfg(all(test, unix))]\n"
+                    "pub fn so_teste_all() -> i32 { 1 }\n"
+                    "#[cfg(test)]\n"
+                    "pub fn so_teste() -> i32 { 1 }\n"
+                ),
+                "crates/carimbar/tests/a.rs": (
+                    "#[test]\nfn ta() { assert!(true); }\n"
+                ),
+            }
+            head = {
+                "crates/carimbar/src/lib.rs": (
+                    "#[cfg(not(test))]\n"
+                    "pub fn producao_not() -> i32 { 2 }\n"
+                    "#[cfg(any(test, unix))]\n"
+                    "pub fn producao_any() -> i32 { 2 }\n"
+                    "#[cfg(all(test, unix))]\n"
+                    "pub fn so_teste_all() -> i32 { 2 }\n"
+                    "#[cfg(test)]\n"
+                    "pub fn so_teste() -> i32 { 2 }\n"
+                ),
+                "crates/carimbar/tests/a.rs": (
+                    "#[test]\nfn ta() { assert!(false); }\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            alteradas, removidas, exemptas = pv.funcoes_producao_alteradas(repo, sha)
+            self.assertEqual(
+                {f.nome for f in alteradas},
+                {"producao_not", "producao_any"},
+            )
+            self.assertEqual(removidas, [])
+            self.assertEqual(
+                {f.nome for f in exemptas},
+                {"so_teste_all", "so_teste"},
+            )
+
+            def executor(*args, **kwargs):
+                raise AssertionError("não deve rodar cargo sem teste novo")
+
+            codigo, linhas = pv.executar_cli(repo, sha, [], "", executor=executor)
+            texto = "\n".join(linhas)
+            self.assertEqual(codigo, 1)
+            self.assertIn("funções de produção sem teste selecionado", texto)
+            self.assertIn("producao_not", texto)
+            self.assertIn("producao_any", texto)
 
     def test_propriedade_pn_reprova_panico_de_outra_propriedade(self):
         with tempfile.TemporaryDirectory() as worktree:

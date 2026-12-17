@@ -162,7 +162,7 @@ class TestMutantes(unittest.TestCase):
         texto_zero = (
             "exclude_re = [\n"
             "  # motivo: inexistente\n"
-            "  \"^nao_casa$\",\n"
+            "  \"^crates/a/src/lib[.]rs:.*: replace foo with bar in alvo_inexistente$\",\n"
             "]\n"
         )
         zero = mutantes.validar_config_mutantes(texto_zero, linhas)
@@ -180,11 +180,14 @@ class TestMutantes(unittest.TestCase):
         texto_muitos = (
             "exclude_re = [\n"
             "  # motivo: amplo\n"
-            "  \"replace\",\n"
+            "  \"^crates/a/src/lib[.]rs:.*: replace .* in alvo$\",\n"
             "]\n"
         )
         muitos = mutantes.validar_config_mutantes(texto_muitos, linhas)
-        self.assertEqual(muitos.erros, ["exclusão ampla demais: replace"])
+        self.assertEqual(
+            muitos.erros,
+            ["exclusão ampla demais: ^crates/a/src/lib[.]rs:.*: replace .* in alvo$"],
+        )
 
     def test_auditar_supressoes_skip_e_dependencia_mutants(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -252,6 +255,28 @@ class TestMutantes(unittest.TestCase):
             self.assertTrue(vazio.passou)
             self.assertTrue(vazio.nada_a_mutar)
             self.assertEqual(vazio.mensagem, "nada a mutar")
+
+            for conteudo_invalido in (
+                {},
+                {"outcomes": {}},
+                [],
+                {"total_mutants": 0},
+            ):
+                with open(os.path.join(saida, "outcomes.json"), "w", encoding="utf-8") as arquivo:
+                    json.dump(conteudo_invalido, arquivo)
+                invalido = mutantes.avaliar_resultado_shard(repo, 0, "", saida)
+                self.assertFalse(invalido.passou, conteudo_invalido)
+                self.assertIn("outcomes.json inválido", invalido.mensagem)
+
+            escrever(repo, "mutants.out/outcomes.json", json.dumps({"outcomes": [{"scenario": "Baseline", "summary": "Success"}]}))
+            anunciado_sem_resultado = mutantes.avaliar_resultado_shard(
+                repo,
+                0,
+                "Found 25 mutants to test\n",
+                saida,
+            )
+            self.assertFalse(anunciado_sem_resultado.passou)
+            self.assertIn("25 anunciados", anunciado_sem_resultado.mensagem)
 
             sem_outcomes = os.path.join(repo, "outro")
             os.makedirs(sem_outcomes)
@@ -387,9 +412,9 @@ class TestMutantes(unittest.TestCase):
                 ".cargo/mutants.toml": (
                     "exclude_re = [\n"
                     "  # motivo: amplo\n"
-                    "  \"replace\",\n"
+                    "  \"^crates/x/src/lib[.]rs:.*: .* in alvo$\",\n"
                     "  # motivo: sem match\n"
-                    "  \"^nao_casa$\",\n"
+                    "  \"^crates/x/src/lib[.]rs:.*: replace x with y in nao_casa$\",\n"
                     "]\n"
                 ),
                 "crates/x/Cargo.toml": "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
@@ -405,21 +430,24 @@ class TestMutantes(unittest.TestCase):
             auditoria = os.path.join(repo, "auditoria.json")
             log = os.path.join(repo, "shard.log")
             linhas_mutantes = [
-                "crates/x/src/lib.rs:1: replace ok with ???",
-                "crates/x/src/lib.rs:2: replace foo with bar",
+                "crates/x/src/lib.rs:1: replace ok with ??? in alvo",
+                "crates/x/src/lib.rs:2: replace foo with bar in alvo",
             ]
             with patch.object(mutantes, "listar_mutantes", return_value=linhas_mutantes):
                 codigo_prep = mutantes.preparar_cli(repo, "", diff, auditoria)
             self.assertEqual(codigo_prep, 1)
             with open(auditoria, "r", encoding="utf-8") as arquivo:
                 dados_auditoria = json.load(arquivo)
-            self.assertIn("exclusão ampla demais: replace", dados_auditoria["erros"])
+            self.assertIn(
+                "exclusão ampla demais: ^crates/x/src/lib[.]rs:.*: .* in alvo$",
+                dados_auditoria["erros"],
+            )
             self.assertIn(
                 "supressão proibida: crates/x/src/lib.rs:2",
                 dados_auditoria["erros"],
             )
             self.assertIn(
-                "exclusão sem mutante correspondente: ^nao_casa$",
+                "exclusão sem mutante correspondente: ^crates/x/src/lib[.]rs:.*: replace x with y in nao_casa$",
                 dados_auditoria["avisos"],
             )
 
@@ -439,7 +467,10 @@ class TestMutantes(unittest.TestCase):
                 with open(saida_json, "r", encoding="utf-8") as arquivo:
                     dados_shard = json.load(arquivo)
                 self.assertFalse(dados_shard["passou"])
-                self.assertIn("exclusão ampla demais: replace", dados_shard["mensagem"])
+                self.assertIn(
+                    "exclusão ampla demais: ^crates/x/src/lib[.]rs:.*: .* in alvo$",
+                    dados_shard["mensagem"],
+                )
                 self.assertIn(
                     "supressão proibida: crates/x/src/lib.rs:2",
                     dados_shard["mensagem"],
@@ -447,7 +478,7 @@ class TestMutantes(unittest.TestCase):
                 self.assertNotIn("erro do cargo-mutants", dados_shard["mensagem"])
                 self.assertEqual(
                     dados_shard["avisos_auditoria"],
-                    ["exclusão sem mutante correspondente: ^nao_casa$"],
+                    ["exclusão sem mutante correspondente: ^crates/x/src/lib[.]rs:.*: replace x with y in nao_casa$"],
                 )
             for shard in (3, 4):
                 escrever(
@@ -465,10 +496,15 @@ class TestMutantes(unittest.TestCase):
                 )
             ok, linhas = mutantes.consolidar(repo, sha, artefatos, "failure", [], "")
             self.assertFalse(ok)
-            self.assertEqual(linhas.count("exclusão ampla demais: replace"), 1)
+            self.assertEqual(
+                linhas.count("exclusão ampla demais: ^crates/x/src/lib[.]rs:.*: .* in alvo$"),
+                1,
+            )
             self.assertEqual(linhas.count("supressão proibida: crates/x/src/lib.rs:2"), 1)
             self.assertEqual(
-                linhas.count("aviso: exclusão sem mutante correspondente: ^nao_casa$"),
+                linhas.count(
+                    "aviso: exclusão sem mutante correspondente: ^crates/x/src/lib[.]rs:.*: replace x with y in nao_casa$"
+                ),
                 1,
             )
 
@@ -494,6 +530,10 @@ class TestMutantes(unittest.TestCase):
             "(?i)abc",
             "(?P<nome>a)",
             "\\p{L}",
+            "^crates/x/src/lib[.]rs:.*: replace [a~~b] with x in f$",
+            "^crates/x/src/lib[.]rs:.*: replace [a--b] with x in f$",
+            "^crates/x/src/lib[.]rs:.*: replace [a&&b] with x in f$",
+            "^crates/x/src/lib[.]rs:.*: replace [[ab]] with x in f$",
         ]
         for padrao in padroes:
             texto = (
@@ -508,6 +548,35 @@ class TestMutantes(unittest.TestCase):
                 (padrao, validacao.erros),
             )
 
+    def test_regex_exclusao_exige_nome_de_funcao_e_unicidade(self):
+        posicao = (
+            "exclude_re = [\n"
+            "  # motivo: posicional\n"
+            "  \"^crates/x/src/lib[.]rs:.*: replace a with b$\",\n"
+            "]\n"
+        )
+        validacao = mutantes.validar_config_mutantes(
+            posicao,
+            ["crates/x/src/lib.rs:1: replace a with b in f"],
+        )
+        self.assertTrue(
+            any("nome da função" in erro for erro in validacao.erros),
+            validacao.erros,
+        )
+        entrada = (
+            "  # motivo: unico\n"
+            "  \"^crates/x/src/lib[.]rs:.*: replace a with b in f$\",\n"
+        )
+        duplicada = "exclude_re = [\n" + entrada + entrada + "]\n"
+        validacao_duplicada = mutantes.validar_config_mutantes(
+            duplicada,
+            ["crates/x/src/lib.rs:1: replace a with b in f"],
+        )
+        self.assertTrue(
+            any("duplicada" in erro for erro in validacao_duplicada.erros),
+            validacao_duplicada.erros,
+        )
+
     def test_auditoria_supressao_tolera_espacos_positivo_e_negativo(self):
         with tempfile.TemporaryDirectory() as repo:
             base = {
@@ -519,14 +588,27 @@ class TestMutantes(unittest.TestCase):
                     "fn b() {}\n"
                     "#[mutants\t::\tskip]\n"
                     "fn c() {}\n"
+                    "#[mutants\n"
+                    "    :: skip]\n"
+                    "fn d() {}\n"
+                    "#[mutants::\n"
+                    "skip]\n"
+                    "fn e() {}\n"
                     "fn mutants_nao_skip() {}\n"
+                    "#[mutants::not_skip]\n"
+                    "fn f() {}\n"
                 ),
             }
             criar_repo(repo, base)
             ocorrencias, dependencias = mutantes.auditar_supressoes(repo)
             self.assertEqual(
                 ocorrencias,
-                ["crates/x/src/lib.rs:2", "crates/x/src/lib.rs:4"],
+                [
+                    "crates/x/src/lib.rs:2",
+                    "crates/x/src/lib.rs:4",
+                    "crates/x/src/lib.rs:6",
+                    "crates/x/src/lib.rs:9",
+                ],
             )
             self.assertEqual(dependencias, [])
 
@@ -643,6 +725,35 @@ class TestMutantes(unittest.TestCase):
             self.assertIn("não idempotente", mensagem2)
             self.assertIn("flaky", mensagem2)
 
+            def runner_falha_depois_passa(comando, cwd, volta):
+                if volta == 1:
+                    return 101, "running 2 tests\ntest a ... ok\ntest flaky ... FAILED\n"
+                return 0, "running 2 tests\ntest a ... ok\ntest flaky ... ok\n"
+
+            codigo3, mensagem3 = mutantes.executar_baseline_idempotente(
+                repo, runner=runner_falha_depois_passa
+            )
+            self.assertEqual(codigo3, 1)
+            self.assertIn("não idempotente", mensagem3)
+            self.assertIn("flaky", mensagem3)
+
+            for volta_travada in (1, 2):
+                def runner_timeout(comando, cwd, volta, alvo=volta_travada):
+                    if volta == alvo:
+                        return 124, "running 2 tests\n"
+                    return 0, "running 2 tests\ntest a ... ok\n"
+
+                codigo_t, mensagem_t = mutantes.executar_baseline_idempotente(
+                    repo, runner=runner_timeout, teto="10m"
+                )
+                self.assertEqual(codigo_t, 1)
+                self.assertEqual(
+                    mensagem_t,
+                    mutantes.mensagem_timeout("10m", "baseline"),
+                )
+                self.assertIn("10m", mensagem_t)
+                self.assertIn("baseline", mensagem_t)
+
     def test_mutacao_dirigida_para_pr_so_de_testes_e_config(self):
         with tempfile.TemporaryDirectory() as repo:
             base = {
@@ -739,7 +850,8 @@ class TestMutantes(unittest.TestCase):
         )
 
         transcricao = (raiz / "cargo_mutants_transcricao.txt").read_text(encoding="utf-8")
-        self.assertEqual(mutantes.detectar_fase_timeout(transcricao), "baseline")
+        self.assertIn("Found 11 mutants to test", transcricao)
+        self.assertEqual(mutantes.detectar_fase_timeout(transcricao), "mutação")
         with tempfile.TemporaryDirectory() as repo:
             saida = os.path.join(repo, "mutants.out")
             os.makedirs(saida)
@@ -751,13 +863,16 @@ class TestMutantes(unittest.TestCase):
             escrever(
                 repo,
                 "mutants.out/missed.txt",
-                "crates/carimbar/src/emissor.rs:700:9: replace + with - in soma\n",
+                (raiz / "cargo_mutants_missed.txt").read_text(encoding="utf-8"),
             )
             resultado = mutantes.avaliar_resultado_shard(repo, 2, transcricao, saida)
             self.assertFalse(resultado.passou)
             self.assertEqual(
                 resultado.missed,
-                ["crates/carimbar/src/emissor.rs:700:9: replace + with - in soma"],
+                [
+                    "crates/carimbar/src/emissor.rs:1787:55: delete ! in "
+                    "Emissor<'a>::tratar_erro_evento_nfe"
+                ],
             )
 
 

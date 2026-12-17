@@ -1,0 +1,1 @@
+crates/carimbar/src/emissor.rs:1787:55: delete ! in Emissor<'a>::tratar_erro_evento_nfe
