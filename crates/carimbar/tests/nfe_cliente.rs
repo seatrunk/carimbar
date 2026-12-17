@@ -354,7 +354,7 @@ fn consulta_com_prot_nfe_sem_inf_prot_resulta_desconhecida() {
     assert_eq!(resultado.chave_pedida, CHAVE);
     assert_eq!(resultado.chave_recebida, None);
     assert_eq!(resultado.codigo, "100");
-    assert_eq!(resultado.motivo, "protocolo incoerente com a consulta");
+    assert_eq!(resultado.motivo, "protocolo com chave divergente da operação");
     assert_eq!(resultado.estado.as_str(), "desconhecida");
     assert!(resultado.tem_prot_nfe);
     assert!(resultado.protocolo.is_none());
@@ -379,7 +379,7 @@ fn consulta_com_protocolo_incoerente_nao_devolve_dados_de_outra_nota() {
     assert_eq!(resultado.chave_pedida, CHAVE);
     assert_eq!(resultado.chave_recebida.as_deref(), Some(OUTRA_CHAVE));
     assert_eq!(resultado.estado.as_str(), "desconhecida");
-    assert_eq!(resultado.motivo, "protocolo incoerente com a consulta");
+    assert_eq!(resultado.motivo, "protocolo com chave divergente da operação");
     assert!(!resultado.motivo.contains(OUTRA_CHAVE));
     assert!(!resultado.motivo.contains(numero_b));
     assert!(resultado.tem_prot_nfe);

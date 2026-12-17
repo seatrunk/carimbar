@@ -2546,7 +2546,6 @@ proptest! {
         ciclos in 1u8..=3,
         reabrir in any::<bool>(),
     ) {
-        assert!((1..=3).contains(&ciclos), "P4: ciclos fora da faixa");
         verificar_p4_dps(numero, reabrir);
         verificar_p4_pedido(id_seed, valor, ciclos, reabrir);
     }
@@ -2609,7 +2608,6 @@ proptest! {
         raw_primeiro in any::<bool>(),
         via_xml in any::<bool>(),
     ) {
-        assert!(k >= 1, "P7: k deve ser positivo");
         let empresa = empresa();
         let cofre_path = copiar_cofre();
         let journal_path = caminho_unico("journal-p7");

@@ -243,19 +243,14 @@ impl<'a> ClienteNfe<'a> {
         let inf = prot.and_then(|prot| prot.primeiro_filho("infProt"));
         let chave_recebida = inf.and_then(|inf| texto(inf, "chNFe"));
         let cstat_protocolo = inf.and_then(|inf| texto(inf, "cStat"));
-        let coerente = if tem_prot_nfe {
-            let chave_coerente = chave_recebida.as_deref() == Some(chave);
-            let interno_ok = matches!(codigo.as_str(), "101" | "135" | "155")
-                || cstat_protocolo
-                    .as_deref()
-                    .is_some_and(|interno| protocolo_compativel(&codigo, interno));
-            chave_coerente && interno_ok
-        } else {
-            true
-        };
-        let incoerente = tem_prot_nfe && !coerente;
-        let protocolo = match (coerente, prot, inf) {
-            (true, Some(prot), Some(inf)) => {
+        let chave_coerente = chave_recebida.as_deref() == Some(chave);
+        let interno_ok = matches!(codigo.as_str(), "101" | "135" | "155")
+            || cstat_protocolo
+                .as_deref()
+                .is_some_and(|interno| protocolo_compativel(&codigo, interno));
+        let incoerente = tem_prot_nfe && !(chave_coerente && interno_ok);
+        let protocolo = match (incoerente, prot, inf) {
+            (false, Some(prot), Some(inf)) => {
                 let numero = texto(inf, "nProt").unwrap_or_default();
                 Some(Protocolo {
                     chave: chave_recebida.clone().unwrap_or_default(),
@@ -266,10 +261,12 @@ impl<'a> ClienteNfe<'a> {
             }
             _ => None,
         };
-        let motivo = if incoerente {
-            CONSULTA_INCOERENTE.to_owned()
-        } else {
+        let motivo = if !incoerente {
             motivo_externo
+        } else if !chave_coerente {
+            PROTOCOLO_DIVERGENTE.to_owned()
+        } else {
+            CONSULTA_INCOERENTE.to_owned()
         };
         let estado = if incoerente {
             SituacaoConsulta::Desconhecida

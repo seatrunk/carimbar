@@ -1443,7 +1443,10 @@ fn consulta_nfe_com_protocolo_de_outra_nota_nao_devolve_motivo_externo() {
     assert_eq!(consulta.chave_pedida, chave.as_str());
     assert_eq!(consulta.chave_recebida.as_deref(), Some(chave_b.as_str()));
     assert_eq!(consulta.estado.as_str(), "desconhecida");
-    assert_eq!(consulta.motivo, "protocolo incoerente com a consulta");
+    assert_eq!(
+        consulta.motivo,
+        "protocolo com chave divergente da operação"
+    );
     assert!(!consulta.motivo.contains(chave_b.as_str()));
     assert!(!consulta.motivo.contains(numero_b));
     assert!(consulta.protocolo.is_none());
@@ -1896,6 +1899,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
         resposta_consulta_com("155", None),
     ];
     const INCOERENTE: &str = "protocolo incoerente com a consulta";
+    const DIVERGENTE: &str = "protocolo com chave divergente da operação";
     type Expectativa<'a> = (
         &'a str,
         &'a str,
@@ -1911,7 +1915,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             Some(chave_b.as_str()),
             "desconhecida",
             None,
-            INCOERENTE,
+            DIVERGENTE,
         ),
         (
             "100 com interno 302",
@@ -1935,7 +1939,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             None,
             "desconhecida",
             None,
-            INCOERENTE,
+            DIVERGENTE,
         ),
         (
             "100 chave vazia",
@@ -1943,7 +1947,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             None,
             "desconhecida",
             None,
-            INCOERENTE,
+            DIVERGENTE,
         ),
         (
             "100 com B",
@@ -1951,7 +1955,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             Some(chave_b.as_str()),
             "desconhecida",
             None,
-            INCOERENTE,
+            DIVERGENTE,
         ),
         (
             "110 com 301",
@@ -1983,7 +1987,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             Some(chave_b.as_str()),
             "desconhecida",
             None,
-            INCOERENTE,
+            DIVERGENTE,
         ),
         (
             "217 sem protocolo",
@@ -2007,7 +2011,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             Some(chave_b.as_str()),
             "desconhecida",
             None,
-            INCOERENTE,
+            DIVERGENTE,
         ),
         (
             "100 com protocolo 150",
@@ -2047,7 +2051,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             Some(chave_b.as_str()),
             "desconhecida",
             None,
-            INCOERENTE,
+            DIVERGENTE,
         ),
         (
             "101 sem protocolo",
@@ -2071,7 +2075,7 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
             Some(chave_b.as_str()),
             "desconhecida",
             None,
-            INCOERENTE,
+            DIVERGENTE,
         ),
         (
             "155 sem protocolo",
