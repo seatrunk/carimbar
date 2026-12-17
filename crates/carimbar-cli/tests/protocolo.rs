@@ -10,10 +10,12 @@ use carimbar::vault::{
     RegimeEspecialTributacao, ServicoPadrao,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 const KEK: &str = "0909090909090909090909090909090909090909090909090909090909090909";
@@ -22,27 +24,38 @@ const CNPJ_OUTRO: &str = "00000002000180";
 const SENHA: &str = "senha-sintetica-123";
 const ID_DPS: &str = "DPS355030810000000100013600001000000000000001";
 
+static SEQUENCIA_DIRETORIO: AtomicU64 = AtomicU64::new(0);
+
 fn diretorio() -> PathBuf {
+    let sequencia = SEQUENCIA_DIRETORIO.fetch_add(1, Ordering::Relaxed);
     let unico = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duracao| duracao.as_nanos())
         .unwrap_or_default();
-    let dir = std::env::temp_dir().join(format!("carimbar-mcp-protocolo-{unico}"));
+    let dir = std::env::temp_dir().join(format!(
+        "carimbar-mcp-protocolo-{}-{unico}-{sequencia}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("diretório");
     dir
 }
 
 fn ler_resposta(receptor: &mpsc::Receiver<String>, id: u64) -> Value {
-    for _ in 0..20 {
+    let prazo = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let restante = prazo.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !restante.is_zero(),
+            "tempo esgotado aguardando resposta para id {id}"
+        );
         let linha = receptor
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(restante)
             .expect("resposta do servidor MCP");
         let valor: Value = serde_json::from_str(&linha).expect("stdout deve ser JSON");
         if valor.get("id").and_then(Value::as_u64) == Some(id) {
             return valor;
         }
     }
-    panic!("resposta para id {id} não chegou");
 }
 
 fn openssl(args: &[&str]) {
@@ -974,12 +987,20 @@ fn caminho(caminho: &Path) -> &str {
 }
 
 fn porta_livre() -> u16 {
-    let ouvinte = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("porta livre");
-    ouvinte.local_addr().expect("endereço").port()
+    static PORTAS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let portas = PORTAS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut ocupadas = portas.lock().expect("portas de teste");
+    loop {
+        let ouvinte = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("porta livre");
+        let porta = ouvinte.local_addr().expect("endereço").port();
+        if ocupadas.insert(porta) {
+            return porta;
+        }
+    }
 }
 
 fn esperar_porta(porta: u16) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if std::net::TcpStream::connect(("127.0.0.1", porta)).is_ok() {
             return;
         }
