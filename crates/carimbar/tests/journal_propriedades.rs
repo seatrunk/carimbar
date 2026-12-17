@@ -1684,6 +1684,56 @@ fn verificar_p4_pedido(id_seed: u32, valor: &str, ciclos: u8, reabrir: bool) {
     }
 }
 
+#[test]
+fn confirmar_nfse_rejeitada_libera_id_venda_e_mantem_numeracao() {
+    let empresa = empresa();
+    let cofre_path = copiar_cofre();
+    let journal_path = caminho_unico("journal-confirmar-rejeitada");
+    let _ = std::fs::remove_file(&journal_path);
+    let executor = ExecutorFalso::novo();
+    executor.enfileirar(vec![Acao::Nfse(AcaoNfse::OutraRejeicao)]);
+    let mut emissor = criar_emissor(&executor, &cofre_path, &journal_path, empresa);
+    let id_venda = "venda-confirmar-rejeitada";
+    let json = pedido_json(id_venda, "10.00");
+    let preparada = emissor.preparar_pedido(&json).expect("prepara pedido");
+    let id = preparada.id();
+    assert_eq!(
+        emissor
+            .journal()
+            .contar_operacoes_ativas_por_id_venda(&empresa, TpAmb::Homologacao, id_venda)
+            .expect("conta ativas"),
+        1
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .ultimo_numero_dps(&empresa, TpAmb::Homologacao, 1)
+            .expect("último DPS"),
+        Some(1)
+    );
+    let resultado = emissor
+        .confirmar_nfse(id)
+        .expect("confirma pedido rejeitado");
+    assert!(
+        matches!(resultado, ResultadoNfse::Rejeitada { .. }),
+        "esperava rejeição: {resultado:?}"
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .contar_operacoes_ativas_por_id_venda(&empresa, TpAmb::Homologacao, id_venda)
+            .expect("conta ativas"),
+        0
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .ultimo_numero_dps(&empresa, TpAmb::Homologacao, 1)
+            .expect("último DPS"),
+        Some(1)
+    );
+}
+
 #[cfg(feature = "nfe-sha1")]
 fn endereco_nfe() -> Endereco {
     Endereco {
