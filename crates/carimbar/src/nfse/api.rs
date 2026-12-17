@@ -340,13 +340,12 @@ impl<'a> ClienteSefin<'a> {
             });
         }
         if !resposta.sucesso() {
-            let fiscal = if (400..500).contains(&resposta.status)
-                && !status_operacional(resposta.status)
-            {
-                rejeicao_fiscal(resposta).ok()
-            } else {
-                None
-            };
+            let fiscal =
+                if (400..500).contains(&resposta.status) && !status_operacional(resposta.status) {
+                    rejeicao_fiscal(resposta).ok()
+                } else {
+                    None
+                };
             if let Some(rejeitada) = fiscal {
                 return Ok(ResultadoEmissao::Rejeitada(rejeitada));
             }

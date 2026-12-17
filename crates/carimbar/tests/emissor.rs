@@ -9,8 +9,8 @@ use carimbar::diagnostico::{
 use carimbar::nfse::{
     ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroNfse, EventoCancelamento,
     Executor, IbsCbs, InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps, Prestador,
-    RegimeTributario, SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn, TotalTributos,
-    TribIssqn, TributoMunicipal, Valores,
+    RegimeTributario, SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn,
+    TributoMunicipal, Valores,
 };
 use carimbar::transport::{
     ErroEnvio, ErroTransporte, Requisicao, Resposta, ResultadoSonda, SondaMtls,
@@ -18,8 +18,8 @@ use carimbar::transport::{
 use carimbar::types::{Cnpj, ConfirmacaoProducao, Dinheiro, TpAmb};
 use carimbar::vault::{
     ChaveMestra, Cofre, OpSimplesNacional as OpSimplesVault, PerfilEmpresa,
-    RegimeApuracaoSimples as RegimeApuracaoVault,
-    RegimeEspecialTributacao as RegimeEspecialVault, ServicoPadrao,
+    RegimeApuracaoSimples as RegimeApuracaoVault, RegimeEspecialTributacao as RegimeEspecialVault,
+    ServicoPadrao,
 };
 use carimbar::{
     Emissor, ErroEmissor, EstadoOperacao, Journal, KillSwitch, KillSwitchAmbiente, KillSwitchFixo,
@@ -1329,6 +1329,9 @@ enum EsperadoNfse {
     Autorizada,
 }
 
+type RespostasFalsas = Vec<Result<Resposta, ErroEnvio>>;
+type CasoNfse = (&'static str, RespostasFalsas, EsperadoNfse, EstadoOperacao);
+
 fn conferir_resultado_nfse(
     nome: &str,
     resultado: Result<ResultadoNfse, ErroEmissor>,
@@ -1354,9 +1357,7 @@ fn conferir_resultado_nfse(
         (EsperadoNfse::Autorizada, Ok(ResultadoNfse::Autorizada { .. })) => {}
         (
             EsperadoNfse::Http(status),
-            Err(ErroEmissor::Nfse(ErroNfse::Http {
-                status: obtido, ..
-            })),
+            Err(ErroEmissor::Nfse(ErroNfse::Http { status: obtido, .. })),
         ) => assert_eq!(obtido, status, "{nome}"),
         (_, outro) => panic!("{nome}: resultado inesperado: {outro:?}"),
     }
@@ -2451,6 +2452,33 @@ fn http_404_com_erro_string_deixa_operacao_desconhecida() {
         .expect("operacao")
         .estado;
     assert_eq!(estado, EstadoOperacao::Desconhecida);
+
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        400,
+        corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+    ))]);
+    let cofre = cofre_com_certificado(&empresa, &pki);
+    let journal = Journal::em_memoria().expect("journal");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let operacao = emissor
+        .preparar_nfse(&dps(TpAmb::Homologacao))
+        .expect("prepara")
+        .id();
+    let erro = emissor
+        .confirmar_nfse(operacao)
+        .expect_err("400 com code numerico");
+    match erro {
+        ErroEmissor::Nfse(ErroNfse::Http { status, .. }) => assert_eq!(status, 400),
+        outro => panic!("esperava erro HTTP 400: {outro:?}"),
+    }
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(operacao)
+            .expect("operacao")
+            .estado,
+        EstadoOperacao::Desconhecida
+    );
 }
 
 #[test]
@@ -2492,6 +2520,36 @@ fn pedido_invalido_e_mei_com_percentual_falham_antes_do_journal_e_da_rede() {
         .operacao(preparada.id())
         .expect("operacao");
     assert!(operacao.xml_preparado.contains("<nDPS>1</nDPS>"));
+
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        409,
+        corpo_erros(serde_json::json!([{
+            "codigo": "   ",
+            "descricao": "sem codigo valido"
+        }])),
+    ))]);
+    let journal = Journal::em_memoria().expect("journal");
+    let mut emissor =
+        Emissor::novo(cofre_com_perfil_mei(&empresa, &pki), journal, empresa, &executor)
+            .expect("emissor");
+    let preparada = emissor
+        .preparar_pedido(r#"{"id_venda":"venda-r5","valor":"10.00"}"#)
+        .expect("pedido valido");
+    let erro = emissor
+        .confirmar_nfse(preparada.id())
+        .expect_err("409 sem codigo valido");
+    assert!(matches!(
+        erro,
+        ErroEmissor::Nfse(ErroNfse::Http { status: 409, .. })
+    ));
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(preparada.id())
+            .expect("operacao")
+            .estado,
+        EstadoOperacao::Desconhecida
+    );
 }
 
 #[test]
@@ -2499,12 +2557,7 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
     let empresa = empresa();
     let pki = pki("r5-r6-xml");
     let xml = dps(TpAmb::Homologacao).para_xml().expect("xml");
-    let casos: Vec<(
-        &'static str,
-        Vec<Result<Resposta, ErroEnvio>>,
-        EsperadoNfse,
-        EstadoOperacao,
-    )> = vec![
+    let casos: Vec<CasoNfse> = vec![
         (
             "409 fiscal",
             vec![
@@ -2622,7 +2675,11 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
         conferir_resultado_nfse(nome, resultado, esperado, &emissor, operacao, estado);
         if nome == "400 e0014" {
             assert!(
-                emissor.journal().saltos_dps(operacao).expect("saltos").is_empty(),
+                emissor
+                    .journal()
+                    .saltos_dps(operacao)
+                    .expect("saltos")
+                    .is_empty(),
                 "{nome}: XML cru não deve renumerar"
             );
         }
@@ -2634,12 +2691,7 @@ fn r5_r6_emissao_por_pedido_classifica_e_estado_no_journal() {
     let empresa = empresa();
     let pki = pki("r5-r6-pedido");
     let json = pedido_json("venda-r5-r6").to_string();
-    let casos: Vec<(
-        &'static str,
-        Vec<Result<Resposta, ErroEnvio>>,
-        EsperadoNfse,
-        EstadoOperacao,
-    )> = vec![
+    let casos: Vec<CasoNfse> = vec![
         (
             "409 fiscal",
             vec![
@@ -2770,7 +2822,11 @@ fn r5_r6_emissao_por_pedido_classifica_e_estado_no_journal() {
             let atual = emissor.journal().operacao(operacao).expect("operação");
             assert_eq!(numero_da_dps(&atual.xml_preparado), 2, "{nome}");
             assert_eq!(
-                emissor.journal().saltos_dps(operacao).expect("saltos").len(),
+                emissor
+                    .journal()
+                    .saltos_dps(operacao)
+                    .expect("saltos")
+                    .len(),
                 1,
                 "{nome}"
             );
@@ -2783,12 +2839,7 @@ fn r5_r6_evento_classifica_e_estado_no_journal() {
     let empresa = empresa();
     let pki = pki("r5-r6-evento");
     let pedido = evento();
-    let casos: Vec<(
-        &'static str,
-        Vec<Result<Resposta, ErroEnvio>>,
-        EsperadoNfse,
-        EstadoOperacao,
-    )> = vec![
+    let casos: Vec<CasoNfse> = vec![
         (
             "409 fiscal",
             vec![Ok(resposta(409, corpo_rejeicao()))],
@@ -2898,7 +2949,10 @@ fn r5_r6_evento_classifica_e_estado_no_journal() {
         let cofre = cofre_com_certificado(&empresa, &pki);
         let journal = Journal::em_memoria().expect("journal");
         let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
-        let operacao = emissor.preparar_cancelamento(&pedido).expect("prepara").id();
+        let operacao = emissor
+            .preparar_cancelamento(&pedido)
+            .expect("prepara")
+            .id();
         let resultado = emissor.confirmar_cancelamento(operacao);
         conferir_resultado_nfse(nome, resultado, esperado, &emissor, operacao, estado);
     }

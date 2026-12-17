@@ -906,19 +906,32 @@ fn classificacao_4xx_e_r6_da_emissao_em_tabela() {
             ClassificacaoEmissao::Duplicidade,
             "E0014",
         ),
+        (
+            "400 string 404 passa",
+            400,
+            corpo_erros(serde_json::json!([{"codigo": "404", "descricao": "Not Found"}])),
+            ClassificacaoEmissao::Rejeitada,
+            "404",
+        ),
+        (
+            "400 string Not Found passa",
+            400,
+            corpo_erros(serde_json::json!([{"code": "Not Found", "descricao": "texto livre"}])),
+            ClassificacaoEmissao::Rejeitada,
+            "Not Found",
+        ),
     ];
     for (nome, status, corpo, esperado, codigo) in casos {
         let executor = ExecutorFalso::com(vec![Ok(resposta(status, corpo.clone()))]);
         let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
         let resultado = cliente.emitir_xml("<DPS/>");
         match (esperado, resultado) {
-            (
-                ClassificacaoEmissao::Duplicidade,
-                Ok(ResultadoEmissao::Duplicidade(rejeicao)),
-            )
+            (ClassificacaoEmissao::Duplicidade, Ok(ResultadoEmissao::Duplicidade(rejeicao)))
             | (ClassificacaoEmissao::Rejeitada, Ok(ResultadoEmissao::Rejeitada(rejeicao))) => {
                 assert!(rejeicao.contem_codigo(codigo), "{nome}: {rejeicao:?}");
-                assert!(!rejeicao.contem_codigo("404"), "{nome}: {rejeicao:?}");
+                if codigo != "404" {
+                    assert!(!rejeicao.contem_codigo("404"), "{nome}: {rejeicao:?}");
+                }
                 if nome == "400 codigo e code conflitantes" {
                     assert!(!rejeicao.contem_codigo("E9999"), "{nome}: {rejeicao:?}");
                 }
@@ -946,33 +959,6 @@ fn classificacao_4xx_e_r6_da_emissao_em_tabela() {
             }) => assert_eq!(lido.as_bytes(), corpo.as_slice(), "{nome}"),
             outro => panic!("{nome}: esperava HTTP 400: {outro:?}"),
         }
-    }
-}
-
-#[test]
-fn r6_codigo_fiscal_como_string_livre_passa() {
-    let casos = [
-        (
-            "404",
-            corpo_erros(
-                serde_json::json!([{"codigo": "404", "descricao": "Not Found"}]),
-            ),
-        ),
-        (
-            "Not Found",
-            corpo_erros(
-                serde_json::json!([{"code": "Not Found", "descricao": "texto livre"}]),
-            ),
-        ),
-    ];
-    for (codigo, corpo) in casos {
-        let executor = ExecutorFalso::com(vec![Ok(resposta(400, corpo))]);
-        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
-        let resultado = cliente.emitir_xml("<DPS/>").expect("rejeição fiscal");
-        let ResultadoEmissao::Rejeitada(rejeicao) = resultado else {
-            panic!("{codigo}: esperava rejeição: {resultado:?}");
-        };
-        assert!(rejeicao.contem_codigo(codigo), "{codigo}: {rejeicao:?}");
     }
 }
 
@@ -1387,4 +1373,3 @@ fn pedido_recusa_competencia_inexistente_e_serie_fora_do_intervalo() {
     local["local_prestacao"] = serde_json::json!("355030");
     assert!(Pedido::parse_json(&local.to_string()).is_err());
 }
-
