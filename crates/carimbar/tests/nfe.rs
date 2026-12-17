@@ -1443,10 +1443,7 @@ fn consulta_nfe_com_protocolo_de_outra_nota_nao_devolve_motivo_externo() {
     assert_eq!(consulta.chave_pedida, chave.as_str());
     assert_eq!(consulta.chave_recebida.as_deref(), Some(chave_b.as_str()));
     assert_eq!(consulta.estado.as_str(), "desconhecida");
-    assert_eq!(
-        consulta.motivo,
-        "protocolo com chave divergente da operação"
-    );
+    assert_eq!(consulta.motivo, "protocolo com chave divergente da operação");
     assert!(!consulta.motivo.contains(chave_b.as_str()));
     assert!(!consulta.motivo.contains(numero_b));
     assert!(consulta.protocolo.is_none());
