@@ -1697,20 +1697,8 @@ fn confirmar_nfse_rejeitada_libera_id_venda_e_mantem_numeracao() {
     let json = pedido_json(id_venda, "10.00");
     let preparada = emissor.preparar_pedido(&json).expect("prepara pedido");
     let id = preparada.id();
-    assert_eq!(
-        emissor
-            .journal()
-            .contar_operacoes_ativas_por_id_venda(&empresa, TpAmb::Homologacao, id_venda)
-            .expect("conta ativas"),
-        1
-    );
-    assert_eq!(
-        emissor
-            .journal()
-            .ultimo_numero_dps(&empresa, TpAmb::Homologacao, 1)
-            .expect("último DPS"),
-        Some(1)
-    );
+    assert_eq!(contar_ativas(&journal_path, id_venda), 1);
+    assert_eq!(ultimo_dps(&journal_path), Some(1));
     let resultado = emissor
         .confirmar_nfse(id)
         .expect("confirma pedido rejeitado");
@@ -1718,20 +1706,8 @@ fn confirmar_nfse_rejeitada_libera_id_venda_e_mantem_numeracao() {
         matches!(resultado, ResultadoNfse::Rejeitada { .. }),
         "esperava rejeição: {resultado:?}"
     );
-    assert_eq!(
-        emissor
-            .journal()
-            .contar_operacoes_ativas_por_id_venda(&empresa, TpAmb::Homologacao, id_venda)
-            .expect("conta ativas"),
-        0
-    );
-    assert_eq!(
-        emissor
-            .journal()
-            .ultimo_numero_dps(&empresa, TpAmb::Homologacao, 1)
-            .expect("último DPS"),
-        Some(1)
-    );
+    assert_eq!(contar_ativas(&journal_path, id_venda), 0);
+    assert_eq!(ultimo_dps(&journal_path), Some(1));
 }
 
 #[cfg(feature = "nfe-sha1")]
