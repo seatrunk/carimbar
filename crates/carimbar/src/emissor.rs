@@ -1253,17 +1253,20 @@ impl<'a> Emissor<'a> {
                         })
                     }
                     Err(erro) => {
+                        let retorna_recibo = matches!(
+                            &erro,
+                            crate::nfe::ErroNfe::AntesDoEnvio(_)
+                                | crate::nfe::ErroNfe::ResultadoDesconhecido(_)
+                        );
                         let detalhe = format!("recibo {recibo}: {erro}");
                         self.journal.marcar_desconhecida(id, &detalhe)?;
-                        match erro {
-                            crate::nfe::ErroNfe::AntesDoEnvio(_)
-                            | crate::nfe::ErroNfe::ResultadoDesconhecido(_) => {
-                                Ok(ResultadoNfe::Recibo {
-                                    operacao: id,
-                                    recibo,
-                                })
-                            }
-                            outro => Err(ErroEmissor::Nfe(outro)),
+                        if retorna_recibo {
+                            Ok(ResultadoNfe::Recibo {
+                                operacao: id,
+                                recibo,
+                            })
+                        } else {
+                            Err(ErroEmissor::Nfe(erro))
                         }
                     }
                 }
@@ -1781,25 +1784,24 @@ impl<'a> Emissor<'a> {
         erro: ErroNfe,
         reconciliacao: bool,
     ) -> Result<ResultadoNfe, ErroEmissor> {
-        match erro {
-            ErroNfe::AntesDoEnvio(erro) if !reconciliacao => {
-                let detalhe = erro.to_string();
-                self.journal.marcar_falha_antes_envio(id, &detalhe)?;
-                Err(ErroEmissor::Nfe(ErroNfe::AntesDoEnvio(erro)))
-            }
-            erro => {
-                let detalhe = erro.to_string();
-                self.journal.marcar_desconhecida(id, &detalhe)?;
-                match erro {
-                    ErroNfe::ResultadoDesconhecido(_) | ErroNfe::Resposta(_) => {
-                        Ok(ResultadoNfe::Desconhecida {
-                            operacao: id,
-                            detalhe,
-                        })
-                    }
-                    outro => Err(ErroEmissor::Nfe(outro)),
-                }
-            }
+        if let ErroNfe::AntesDoEnvio(erro) = &erro && !reconciliacao {
+            let detalhe = erro.to_string();
+            self.journal.marcar_falha_antes_envio(id, &detalhe)?;
+            return Err(ErroEmissor::Nfe(ErroNfe::AntesDoEnvio(erro.clone())));
+        }
+        let desconhecida = matches!(
+            &erro,
+            ErroNfe::ResultadoDesconhecido(_) | ErroNfe::Resposta(_)
+        );
+        let detalhe = erro.to_string();
+        self.journal.marcar_desconhecida(id, &detalhe)?;
+        if desconhecida {
+            Ok(ResultadoNfe::Desconhecida {
+                operacao: id,
+                detalhe,
+            })
+        } else {
+            Err(ErroEmissor::Nfe(erro))
         }
     }
 
@@ -1824,9 +1826,9 @@ impl<'a> Emissor<'a> {
                     xml,
                 })
             }
-            TipoOperacao::EmitirNfse
-            | TipoOperacao::CancelarNfse
-            | TipoOperacao::EmitirNfe => Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id)),
+            TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse | TipoOperacao::EmitirNfe => {
+                Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id))
+            }
         }
     }
 
@@ -1933,15 +1935,13 @@ impl<'a> Emissor<'a> {
                     return self
                         .marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
                 }
-                let (codigo_protocolo, motivo_protocolo) =
-                    dados_inf_prot_nfe(&protocolo.protnfe)?;
+                let (codigo_protocolo, motivo_protocolo) = dados_inf_prot_nfe(&protocolo.protnfe)?;
                 if !matches!(codigo_protocolo.as_str(), "110" | "301" | "302") {
                     return self.marcar_desconhecida_nfe(id, &detalhe);
                 }
                 let denegacao = Denegacao {
                     chave: Some(chave.as_str().to_owned()),
-                    numero: Some(protocolo.numero.clone())
-                        .filter(|numero| !numero.is_empty()),
+                    numero: Some(protocolo.numero.clone()).filter(|numero| !numero.is_empty()),
                     codigo: codigo_protocolo,
                     motivo: motivo_protocolo,
                 };
@@ -2070,10 +2070,7 @@ impl<'a> Emissor<'a> {
         denegacao: &Denegacao,
     ) -> Result<ResultadoNfe, ErroEmissor> {
         let chave = chave_da_operacao_nfe(operacao)?;
-        let chave_protocolo = denegacao
-            .chave
-            .as_deref()
-            .filter(|chave| !chave.is_empty());
+        let chave_protocolo = denegacao.chave.as_deref().filter(|chave| !chave.is_empty());
         if chave_protocolo != Some(chave.as_str()) {
             return self.marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
         }
@@ -2300,9 +2297,8 @@ fn chave_da_operacao_nfe(operacao: &Operacao) -> Result<ChaveAcesso, ErroEmissor
 #[cfg(feature = "nfe-sha1")]
 fn dados_inf_prot_nfe(protnfe: &str) -> Result<(String, String), ErroEmissor> {
     let documento = Documento::parse(protnfe.as_bytes())?;
-    let inf = elemento_por_local(&documento, "infProt").ok_or_else(|| {
-        ErroEmissor::Nfe(ErroNfe::Resposta("protNFe sem infProt".to_owned()))
-    })?;
+    let inf = elemento_por_local(&documento, "infProt")
+        .ok_or_else(|| ErroEmissor::Nfe(ErroNfe::Resposta("protNFe sem infProt".to_owned())))?;
     let codigo = inf
         .primeiro_filho("cStat")
         .map(crate::xml::Elemento::texto)
