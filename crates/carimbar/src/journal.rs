@@ -459,6 +459,24 @@ impl Journal {
         linha.transpose()
     }
 
+    /// Conta as operações ativas de um pedido pelo `id_venda`.
+    ///
+    /// Operações rejeitadas ficam no histórico e não entram na contagem.
+    pub fn contar_operacoes_ativas_por_id_venda(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        id_venda: &str,
+    ) -> Result<i64, ErroEmissor> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND id_venda = ?3
+               AND estado != 'rejeitada'",
+            params![empresa.as_str(), ambiente_str(ambiente), id_venda],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Cria a operação de um pedido ou devolve a ativa com a mesma identidade.
     ///
     /// O índice único parcial de `id_venda` impede duas operações ativas com
@@ -1660,6 +1678,12 @@ mod tests_pedido {
                 .expect("total"),
             1
         );
+        assert_eq!(
+            journal
+                .contar_operacoes_ativas_por_id_venda(&empresa, TpAmb::Homologacao, "venda-1")
+                .expect("conta ativa"),
+            1
+        );
         assert!(
             journal
                 .reivindicar_envio(primeira.id, "<assinada/>")
@@ -1668,6 +1692,12 @@ mod tests_pedido {
         journal
             .marcar_rejeitada(primeira.id, "E0001: rejeitada")
             .expect("rejeita");
+        assert_eq!(
+            journal
+                .contar_operacoes_ativas_por_id_venda(&empresa, TpAmb::Homologacao, "venda-1")
+                .expect("conta após rejeição"),
+            0
+        );
         let (segunda, nova) = journal
             .criar_pedido(
                 &empresa,

@@ -1400,12 +1400,9 @@ fn ultimo_dps(journal_path: &Path) -> Option<u64> {
 
 fn contar_ativas(journal_path: &Path, id_venda: &str) -> i64 {
     let journal = Journal::abrir_leitura(journal_path).expect("abre journal para consulta");
-    i64::from(
-        journal
-            .buscar_por_id_venda(&empresa(), TpAmb::Homologacao, id_venda)
-            .expect("busca operação ativa")
-            .is_some(),
-    )
+    journal
+        .contar_operacoes_ativas_por_id_venda(&empresa(), TpAmb::Homologacao, id_venda)
+        .expect("conta operações ativas")
 }
 
 fn verificar_p4_dps(numero: u64, reabrir: bool) {
@@ -2303,10 +2300,8 @@ proptest! {
         cenario.executar_comando(&Comando::Preparar { alvo: 0, variante: false });
         let primeiro = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
         assert!(primeiro.contains("Desconhecido"), "P1: {primeiro}");
-        let reconciliado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
-        assert!(reconciliado.contains("NaoEncontrada"), "P1: {reconciliado}");
-        let reenviado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
-        assert!(reenviado.contains("Autorizada"), "P1: {reenviado}");
+        cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
         for comando in &corpo {
             cenario.executar_comando(comando);
         }

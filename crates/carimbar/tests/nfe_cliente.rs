@@ -153,7 +153,7 @@ fn lote_104_com_protocolo_rejeitado_nao_autoriza() {
     let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("104", Some("539")))]);
     let cliente = cliente_homologacao(&executor);
     let resultado = cliente.autorizar_xml(NFE).expect("resposta");
-    let ResultadoAutorizacao::Rejeitada { codigo, motivo } = resultado else {
+    let ResultadoAutorizacao::Rejeitada { codigo, motivo, .. } = resultado else {
         panic!("lote 104 rejeitado não autoriza: {resultado:?}");
     };
     assert_eq!(codigo, "539");
@@ -279,6 +279,19 @@ fn consulta_com_protocolo_denegado_devolve_resultado_lido() {
 }
 
 #[test]
+fn consulta_com_prot_nfe_sem_inf_prot_devolve_resultado_sem_protocolo() {
+    let corpo = envelope(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>100</cStat><xMotivo>Autorizado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"/></retConsSitNFe>"#,
+    );
+    let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+    let cliente = cliente_homologacao(&executor);
+    let resultado = cliente.consultar(CHAVE).expect("consulta lida");
+    assert_eq!(resultado.codigo, "100");
+    assert_eq!(resultado.motivo, "Autorizado");
+    assert!(resultado.protocolo.is_none());
+}
+
+#[test]
 fn lote_cstat_108_109_656_999_desconhecida_e_225_rejeitada() {
     for cstat in ["108", "109", "656", "999"] {
         let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao(cstat, None))]);
@@ -293,7 +306,7 @@ fn lote_cstat_108_109_656_999_desconhecida_e_225_rejeitada() {
     let executor = ExecutorFalso::com(vec![resposta(ret_autorizacao("225", None))]);
     let cliente = cliente_homologacao(&executor);
     let resultado = cliente.autorizar_xml(NFE).expect("resposta");
-    let ResultadoAutorizacao::Rejeitada { codigo, motivo } = resultado else {
+    let ResultadoAutorizacao::Rejeitada { codigo, motivo, .. } = resultado else {
         panic!("225 deveria rejeitar: {resultado:?}");
     };
     assert_eq!(codigo, "225");

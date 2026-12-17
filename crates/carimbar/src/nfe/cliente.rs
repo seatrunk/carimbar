@@ -79,6 +79,8 @@ pub enum ResultadoAutorizacao {
     Rejeitada {
         /// Código SEFAZ.
         codigo: String,
+        /// Chave do `infProt`; `None` quando a rejeição veio sem protocolo.
+        chave: Option<String>,
         /// Motivo.
         motivo: String,
     },
@@ -145,7 +147,11 @@ impl<'a> ClienteNfe<'a> {
             "108" | "109" | "656" | "999" => {
                 Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo })
             }
-            _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
+            _ => Ok(ResultadoAutorizacao::Rejeitada {
+                codigo,
+                motivo,
+                chave: None,
+            }),
         }
     }
 
@@ -356,7 +362,11 @@ fn resultado_do_protocolo(
             codigo,
             motivo,
         })),
-        _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
+        _ => Ok(ResultadoAutorizacao::Rejeitada {
+            codigo,
+            motivo,
+            chave: Some(chave),
+        }),
     }
 }
 
@@ -365,7 +375,7 @@ fn montar_protocolo(ret: &Elemento) -> Result<Option<Protocolo>, ErroNfe> {
         return Ok(None);
     };
     let Some(inf) = prot.primeiro_filho("infProt") else {
-        return Err(ErroNfe::Resposta("protNFe sem infProt".to_owned()));
+        return Ok(None);
     };
     Ok(Some(Protocolo {
         chave: texto(inf, "chNFe").unwrap_or_default(),
