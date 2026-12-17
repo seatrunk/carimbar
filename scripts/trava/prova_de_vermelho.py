@@ -31,7 +31,7 @@ class TesteSelecionado:
 
     @property
     def chave(self):
-        return (self.arquivo, self.funcao.nome_completo)
+        return self.funcao.chave
 
 
 @dataclass
@@ -84,14 +84,14 @@ def selecionar_testes_de_mapas(base_map, head_map):
     for arquivo, texto in base_map.items():
         for funcao in comum.analisar_arquivo_rust(texto, arquivo):
             if funcao.eh_teste:
-                base_funcoes[(arquivo, funcao.nome_completo)] = funcao
+                base_funcoes[funcao.chave] = funcao
     selecionados = []
     for arquivo in sorted(head_map):
         texto = head_map[arquivo]
         for funcao in comum.analisar_arquivo_rust(texto, arquivo):
             if not funcao.eh_teste:
                 continue
-            chave = (arquivo, funcao.nome_completo)
+            chave = funcao.chave
             base = base_funcoes.get(chave)
             if base is None or base.corpo_tokens != funcao.corpo_tokens:
                 selecionados.append((arquivo, funcao))
@@ -145,7 +145,7 @@ def testes_removidos(repo, base_ref, head="HEAD"):
             continue
         for funcao in comum.analisar_arquivo_rust(texto, caminho):
             if funcao.eh_teste:
-                base_funcoes.add((caminho, funcao.nome_completo))
+                base_funcoes.add(funcao.chave)
     head_funcoes = set()
     for caminho in caminhos_head:
         texto = comum.git_mostrar_texto(repo, head, caminho)
@@ -153,9 +153,11 @@ def testes_removidos(repo, base_ref, head="HEAD"):
             continue
         for funcao in comum.analisar_arquivo_rust(texto, caminho):
             if funcao.eh_teste:
-                head_funcoes.add((caminho, funcao.nome_completo))
-    removidos = sorted(base_funcoes - head_funcoes)
-    return [f"{arquivo}::{nome}" for arquivo, nome in removidos]
+                head_funcoes.add(funcao.chave)
+    removidos = sorted(
+        {f"{arquivo}::{nome}" for arquivo, nome, _ in (base_funcoes - head_funcoes)}
+    )
+    return removidos
 
 
 def preparar_arvore_base(repo, base_commit, selecionados):
@@ -266,6 +268,34 @@ def parse_erros_compilacao(saida):
     return erros
 
 
+def _prefixos_panico_propriedade(saida, nome_teste):
+    texto = limpar_ansi(saida or "")
+    bloco = texto
+    m = re.search(
+        rf"----\s+.*{re.escape(nome_teste)}\s+stdout\s+----\n(.*?)(?=\n---- |\nfailures:|\Z)",
+        texto,
+        re.S,
+    )
+    if m:
+        bloco = m.group(1)
+    return sorted({int(x) for x in re.findall(r"(?:^|[^A-Za-z0-9_])P(\d+):", bloco)})
+
+
+def _resultado_vermelho(saida, nome_teste):
+    ultimo = nome_teste.split("::")[-1]
+    m = re.match(r"^p(\d+)_", ultimo)
+    if m:
+        esperado = int(m.group(1))
+        for encontrado in _prefixos_panico_propriedade(saida, nome_teste):
+            if encontrado != esperado:
+                return {
+                    "tipo": "red_outra_propriedade",
+                    "esperado": esperado,
+                    "encontrado": encontrado,
+                }
+    return {"tipo": "red"}
+
+
 def interpretar_saida_teste(codigo, saida, nome_teste):
     if codigo == 124:
         return {"tipo": "timeout"}
@@ -282,16 +312,16 @@ def interpretar_saida_teste(codigo, saida, nome_teste):
     if status_encontrado == "ok":
         if codigo == 0:
             return {"tipo": "passed"}
-        return {"tipo": "red"}
+        return _resultado_vermelho(texto, nome_teste)
     if status_encontrado == "FAILED":
-        return {"tipo": "red"}
+        return _resultado_vermelho(texto, nome_teste)
     if status_encontrado == "ignored":
         if codigo == 0:
             return {"tipo": "ignored"}
-        return {"tipo": "red"}
+        return _resultado_vermelho(texto, nome_teste)
     if codigo == 0:
         return {"tipo": "absent"}
-    return {"tipo": "red"}
+    return _resultado_vermelho(texto, nome_teste)
 
 
 def executar_cargo_na_base(worktree, pacote, alvo, nome, todas_features, timeout="10m"):
@@ -317,6 +347,7 @@ def executar_cargo_na_base(worktree, pacote, alvo, nome, todas_features, timeout
         cwd=worktree,
         capture_output=True,
         text=True,
+        errors="replace",
         env=ambiente,
         check=False,
     )
@@ -371,6 +402,177 @@ def listar_funcoes_arvore(worktree):
     return funcoes_por_arquivo
 
 
+def _modulo_arquivo(arquivo):
+    partes = arquivo.split("/")
+    if len(partes) >= 4 and partes[0] == "crates" and partes[2] == "src":
+        resto = partes[3:-1]
+        nome = partes[-1][:-3] if partes[-1].endswith(".rs") else partes[-1]
+        if nome not in ("lib", "main", "mod"):
+            resto = resto + [nome]
+        return resto
+    return []
+
+
+def _caminhos_funcao(funcao):
+    caminhos = set()
+    segmentos = [s for s in funcao.nome_completo.split("::") if s]
+    if segmentos:
+        caminhos.add(tuple(segmentos))
+    modulo = _modulo_arquivo(funcao.arquivo)
+    if modulo and segmentos:
+        caminhos.add(tuple(modulo + segmentos))
+    return caminhos
+
+
+def _restricoes_cfg_tokens(tokens):
+    pos = 0
+
+    def parse():
+        nonlocal pos
+        if pos >= len(tokens):
+            return None
+        v = tokens[pos]
+        if v in ("all", "any", "not"):
+            pos += 1
+            if pos < len(tokens) and tokens[pos] == "(":
+                pos += 1
+            args = []
+            while pos < len(tokens) and tokens[pos] != ")":
+                if tokens[pos] == ",":
+                    pos += 1
+                    continue
+                args.append(parse())
+            if pos < len(tokens) and tokens[pos] == ")":
+                pos += 1
+            if v == "not":
+                arg = args[0] if args else None
+                if arg is None:
+                    return None
+                return arg[1], arg[0]
+            if v == "all":
+                if any(arg is None for arg in args):
+                    return None
+                verdadeiros = frozenset().union(*(arg[0] for arg in args))
+                falsos = frozenset().union(*(arg[1] for arg in args))
+                return verdadeiros, falsos
+            return None
+        pos += 1
+        if pos < len(tokens) and tokens[pos] == "=":
+            valor = tokens[pos + 1] if pos + 1 < len(tokens) else ""
+            pos += 2
+            chave = (v, valor.strip('"'))
+        else:
+            chave = (v,)
+        return frozenset({chave}), frozenset()
+
+    return parse()
+
+
+def _restricoes_cfg(funcao):
+    verdadeiros = set()
+    falsos = set()
+    for cfg in funcao.cfgs:
+        restricao = _restricoes_cfg_tokens(cfg)
+        if restricao is None:
+            return None
+        verdadeiros |= restricao[0]
+        falsos |= restricao[1]
+    return frozenset(verdadeiros), frozenset(falsos)
+
+
+def _restricoes_incompativeis(a, b):
+    if a is None or b is None:
+        return False
+    if (a[0] & b[1]) or (a[1] & b[0]):
+        return True
+    todos = a[0] | b[0]
+    if ("unix",) in todos and ("windows",) in todos:
+        return True
+    for dominio in (
+        "target_os", "target_arch", "target_family", "target_env",
+        "target_endian", "target_pointer_width", "panic",
+    ):
+        valores = {chave[1] for chave in todos if len(chave) == 2 and chave[0] == dominio}
+        if len(valores) > 1:
+            return True
+    return False
+
+
+def _resolver_alvo(funcao, caminho, candidatos, crate):
+    partes = [p for p in caminho.split("::") if p]
+    if not partes:
+        return []
+    original = list(partes)
+    if partes[0] == "crate":
+        partes = partes[1:]
+    elif partes[0] == crate:
+        partes = partes[1:]
+    if not partes:
+        return []
+    if original[0] in ("self", "super"):
+        nome = original[-1]
+        mesmo_arquivo = [
+            c for c in candidatos if c.arquivo == funcao.arquivo and c.nome == nome
+        ]
+        if original[0] == "self" and len(original) > 2:
+            prefixo = funcao.nome_completo.split("::")[:-1]
+            esperado = tuple(prefixo + original[1:])
+            filtrados = [c for c in mesmo_arquivo if esperado in _caminhos_funcao(c)]
+            if filtrados:
+                return filtrados
+        return mesmo_arquivo
+    if len(partes) == 1:
+        nome = partes[0]
+        candidatos_nome = [c for c in candidatos if c.nome == nome]
+        if not candidatos_nome:
+            return []
+        prefixo = funcao.nome_completo.split("::")[:-1]
+        if prefixo:
+            prefixo_t = tuple(prefixo)
+            filtrados = [
+                c
+                for c in candidatos_nome
+                if any(cp[:len(prefixo_t)] == prefixo_t for cp in _caminhos_funcao(c))
+            ]
+            if filtrados:
+                candidatos_nome = filtrados
+        mesmo_arquivo = [c for c in candidatos_nome if c.arquivo == funcao.arquivo]
+        if mesmo_arquivo:
+            candidatos_nome = mesmo_arquivo
+        return candidatos_nome
+    alvo = tuple(partes)
+    casam = []
+    for candidato in candidatos:
+        for caminho_candidato in _caminhos_funcao(candidato):
+            if len(alvo) <= len(caminho_candidato) and caminho_candidato[-len(alvo):] == alvo:
+                casam.append(candidato)
+                break
+    if casam:
+        return casam
+    if partes[0][:1].isupper():
+        return [c for c in candidatos if c.nome == partes[-1]]
+    return []
+
+
+def _arestas_por_crate(por_crate):
+    arestas = {}
+    for crate, itens in por_crate.items():
+        funcoes = [funcao for _, funcao in itens]
+        restricoes = {funcao.chave: _restricoes_cfg(funcao) for funcao in funcoes}
+        for funcao in funcoes:
+            destinos = set()
+            caminhos = getattr(funcao, "caminhos_chamadas", None) or funcao.chamadas
+            for caminho in caminhos:
+                for alvo in _resolver_alvo(funcao, caminho, funcoes, crate):
+                    if alvo.eh_teste or alvo.chave == funcao.chave:
+                        continue
+                    if _restricoes_incompativeis(restricoes[funcao.chave], restricoes[alvo.chave]):
+                        continue
+                    destinos.add(alvo.chave)
+            arestas[funcao.chave] = destinos
+    return arestas
+
+
 def _montar_grafo(funcoes_por_arquivo):
     por_chave = {}
     por_crate = {}
@@ -378,23 +580,20 @@ def _montar_grafo(funcoes_por_arquivo):
         partes = arquivo.split("/")
         crate = partes[1] if len(partes) > 1 else ""
         for funcao in funcoes:
-            chave = (funcao.arquivo, funcao.nome_completo)
+            chave = funcao.chave
             por_chave[chave] = funcao
-            por_crate.setdefault(crate, []).append(funcao)
-    arestas = {}
-    for crate, funcoes in por_crate.items():
-        por_nome = {}
-        for funcao in funcoes:
-            por_nome.setdefault(funcao.nome, []).append(funcao)
-        for funcao in funcoes:
-            chave = (funcao.arquivo, funcao.nome_completo)
-            destinos = set()
-            for chamada in funcao.chamadas:
-                for alvo in por_nome.get(chamada, []):
-                    if not alvo.eh_teste:
-                        destinos.add((alvo.arquivo, alvo.nome_completo))
-            arestas[chave] = destinos
-    return por_chave, arestas
+            por_crate.setdefault(crate, []).append((chave, funcao))
+    return por_chave, _arestas_por_crate(por_crate)
+
+
+def montar_grafo_crate(worktree):
+    funcoes = _listar_funcoes_crate(worktree)
+    por_chave = {}
+    por_crate = {}
+    for chave, (crate, funcao) in funcoes.items():
+        por_chave[chave] = funcao
+        por_crate.setdefault(crate, []).append((chave, funcao))
+    return por_chave, _arestas_por_crate(por_crate)
 
 
 def _alcancaveis(inicio, arestas):
@@ -439,11 +638,11 @@ def atribuir_erros_compilacao(worktree, erros, selecionados):
             contendo.sort(key=lambda f: (f.fim - f.inicio))
             funcao = contendo[0]
             if funcao.eh_teste:
-                chave = (funcao.arquivo, funcao.nome_completo)
+                chave = funcao.chave
                 if any(t.chave == chave for t in selecionados):
                     atribuicao_erro.setdefault(chave, []).append(local)
             else:
-                chave_helper = (funcao.arquivo, funcao.nome_completo)
+                chave_helper = funcao.chave
                 partes = relativo.split("/")
                 crate = partes[1] if len(partes) > 1 else ""
                 for teste in selecionadas_por_crate.get(crate, []):
@@ -458,7 +657,7 @@ def atribuir_erros_compilacao(worktree, erros, selecionados):
 
 
 def remover_funcoes_da_arvore(worktree, chaves):
-    arquivos = sorted({arquivo for arquivo, _ in chaves})
+    arquivos = sorted({chave[0] for chave in chaves})
     for relativo in arquivos:
         caminho = os.path.join(worktree, relativo)
         if not os.path.isfile(caminho):
@@ -468,7 +667,7 @@ def remover_funcoes_da_arvore(worktree, chaves):
         funcoes = comum.analisar_arquivo_rust(texto, relativo)
         spans = []
         for funcao in funcoes:
-            if (funcao.arquivo, funcao.nome_completo) in chaves:
+            if funcao.chave in chaves:
                 spans.append((funcao.inicio, funcao.fim))
         if not spans:
             continue
@@ -595,7 +794,7 @@ def rodar_prova_na_base(worktree, selecionados, executor=None, timeout="10m"):
         if teste.cfg_not_nfe_sha1 and teste.executavel_padrao:
             passos_aplicaveis.append("default-features")
         if not passos_aplicaveis:
-            vereditos.append((teste, f"não executável aqui: {teste.nome_completo}", True))
+            vereditos.append((teste, f"não executável aqui: {teste.nome_completo}", False))
             continue
         falhas = []
         reds = []
@@ -607,6 +806,11 @@ def rodar_prova_na_base(worktree, selecionados, executor=None, timeout="10m"):
             tipo = res.get("tipo")
             if tipo in ("red", "compile", "timeout"):
                 reds.append(res)
+            elif tipo == "red_outra_propriedade":
+                falhas.append(
+                    "vermelho de outra propriedade: "
+                    f"{teste.nome_completo} (P{res.get('encontrado')} != P{res.get('esperado')})"
+                )
             elif tipo == "passed":
                 falhas.append(f"passou na base: {teste.nome_completo}")
             elif tipo in ("ignored", "absent"):
@@ -619,7 +823,9 @@ def rodar_prova_na_base(worktree, selecionados, executor=None, timeout="10m"):
             vereditos.append((teste, "; ".join(dict.fromkeys(falhas)), False))
             continue
         if any(r.get("tipo") == "timeout" for r in reds):
-            vereditos.append((teste, f"teste travou na base: {teste.nome_completo}", True))
+            vereditos.append(
+                (teste, f"teste travou na base (timeout {timeout}): {teste.nome_completo}", False)
+            )
         elif any(r.get("tipo") == "compile" for r in reds):
             local = next((r.get("local") for r in reds if r.get("tipo") == "compile"), "")
             vereditos.append(
@@ -630,9 +836,215 @@ def rodar_prova_na_base(worktree, selecionados, executor=None, timeout="10m"):
     return vereditos
 
 
+def _avaliar_cfg_producao_expr(valores, posicao):
+    if posicao >= len(valores):
+        return True, posicao
+    v = valores[posicao]
+    if v in ("all", "any", "not"):
+        pos = posicao + 1
+        if pos < len(valores) and valores[pos] == "(":
+            pos += 1
+        args = []
+        while pos < len(valores) and valores[pos] != ")":
+            if valores[pos] == ",":
+                pos += 1
+                continue
+            valor, pos = _avaliar_cfg_producao_expr(valores, pos)
+            args.append(valor)
+        if pos < len(valores) and valores[pos] == ")":
+            pos += 1
+        if v == "all":
+            if any(a is False for a in args):
+                return False, pos
+            if all(a is True for a in args):
+                return True, pos
+            return None, pos
+        if v == "any":
+            if any(a is True for a in args):
+                return True, pos
+            if all(a is False for a in args):
+                return False, pos
+            return None, pos
+        arg = args[0] if args else True
+        if arg is None:
+            return None, pos
+        return not arg, pos
+    pos = posicao + 1
+    if pos < len(valores) and valores[pos] == "=":
+        pos += 2
+    if v == "test" and pos == posicao + 1:
+        return False, pos
+    return None, pos
+
+
+def cfg_exclui_producao(valores):
+    pos = 0
+    resultados = []
+    while pos < len(valores):
+        if valores[pos] == ",":
+            pos += 1
+            continue
+        valor, pos = _avaliar_cfg_producao_expr(valores, pos)
+        if pos <= 0:
+            break
+        resultados.append(valor)
+        if pos >= len(valores):
+            break
+    if any(r is False for r in resultados):
+        return True
+    return False
+
+
+def _cfg_exclui_producao_funcao(funcao):
+    return any(cfg_exclui_producao(cfg) for cfg in funcao.cfgs)
+
+
+def funcao_so_de_teste(funcao):
+    return funcao.eh_teste or funcao.dentro_proptest or _cfg_exclui_producao_funcao(funcao)
+
+
+def funcoes_producao_alteradas(repo, base_ref, head="HEAD"):
+    base = comum.merge_base(repo, base_ref, head)
+    producao = comum.arquivos_producao_alterados(repo, base_ref, head)
+    alteradas = []
+    removidas = []
+    exemptas = []
+    for caminho in producao:
+        if not caminho.endswith(".rs"):
+            continue
+        base_texto = comum.git_mostrar_texto(repo, base, caminho)
+        head_texto = comum.git_mostrar_texto(repo, head, caminho)
+        base_funcs = (
+            {f.chave: f for f in comum.analisar_arquivo_rust(base_texto, caminho)}
+            if base_texto is not None
+            else {}
+        )
+        head_funcs = (
+            {f.chave: f for f in comum.analisar_arquivo_rust(head_texto, caminho)}
+            if head_texto is not None
+            else {}
+        )
+        for chave, funcao in head_funcs.items():
+            base_funcao = base_funcs.get(chave)
+            if base_funcao is not None and base_funcao.corpo_tokens == funcao.corpo_tokens:
+                continue
+            if funcao_so_de_teste(funcao):
+                exemptas.append(funcao)
+            else:
+                alteradas.append(funcao)
+        for chave, funcao in base_funcs.items():
+            if funcao_so_de_teste(funcao):
+                continue
+            if chave not in head_funcs:
+                removidas.append(funcao)
+    return alteradas, removidas, exemptas
+
+
+def _inicio_item_funcao(texto, inicio):
+    prefixo = texto[:inicio]
+    m = re.search(
+        r'(?:(?:pub(?:\s*\([^()]*\))?|async|unsafe|const|default|extern(?:\s+"[^"]*")?)\b\s*)+$',
+        prefixo,
+    )
+    if m:
+        return m.start()
+    return inicio
+
+
+def _remover_intervalo_funcao(texto, inicio, fim):
+    inicio = _inicio_item_funcao(texto, inicio)
+    linha_inicio = texto.rfind("\n", 0, inicio) + 1
+    linha_fim = texto.find("\n", fim)
+    if linha_fim == -1:
+        linha_fim = len(texto)
+    antes = texto[linha_inicio:inicio]
+    depois = texto[fim:linha_fim]
+    if not antes.strip() and not depois.strip():
+        fim_total = linha_fim + 1 if linha_fim < len(texto) else linha_fim
+        return texto[:linha_inicio] + texto[fim_total:]
+    return texto[:inicio] + texto[fim:]
+
+
+def _texto_sem_funcoes(texto, funcoes):
+    intervalos = sorted((f.inicio, f.fim) for f in funcoes)
+    resultado = texto
+    for inicio, fim in reversed(intervalos):
+        resultado = _remover_intervalo_funcao(resultado, inicio, fim)
+    return resultado
+
+
+def _isencao_so_remove_funcoes(repo, base, producao, exemptas):
+    if any(not caminho.endswith(".rs") for caminho in producao):
+        return False
+    encontrou_remocao = False
+    for caminho in producao:
+        base_texto = comum.git_mostrar_texto(repo, base, caminho)
+        head_texto = comum.git_mostrar_texto(repo, "HEAD", caminho)
+        if base_texto is None and head_texto is None:
+            continue
+        base_texto = base_texto or ""
+        head_texto = head_texto or ""
+        base_funcs = comum.analisar_arquivo_rust(base_texto, caminho)
+        head_funcs = comum.analisar_arquivo_rust(head_texto, caminho)
+        chaves_head = {f.chave for f in head_funcs}
+        chaves_exemptas = {f.chave for f in exemptas if f.arquivo == caminho}
+        removidas_base = [f for f in base_funcs if f.chave not in chaves_head]
+        isentas_head = [f for f in head_funcs if f.chave in chaves_exemptas]
+        isentas_base = [f for f in base_funcs if f.chave in chaves_exemptas]
+        if removidas_base or isentas_head:
+            encontrou_remocao = True
+        base_sem = _texto_sem_funcoes(base_texto, removidas_base + isentas_base)
+        head_sem = _texto_sem_funcoes(head_texto, isentas_head)
+        if base_sem != head_sem:
+            return False
+    return encontrou_remocao
+
+
+def _listar_funcoes_crate(worktree):
+    funcoes = {}
+    raiz = os.path.join(worktree, "crates")
+    if not os.path.isdir(raiz):
+        return funcoes
+    for crate in sorted(os.listdir(raiz)):
+        base_crate = os.path.join(raiz, crate)
+        if not os.path.isdir(base_crate):
+            continue
+        for sub in ("src", "tests"):
+            base_sub = os.path.join(base_crate, sub)
+            if not os.path.isdir(base_sub):
+                continue
+            for diretorio, _, arquivos in os.walk(base_sub):
+                for nome_arquivo in sorted(arquivos):
+                    if not nome_arquivo.endswith(".rs"):
+                        continue
+                    absoluto = os.path.join(diretorio, nome_arquivo)
+                    relativo = os.path.relpath(absoluto, worktree).replace(os.sep, "/")
+                    try:
+                        with open(absoluto, "r", encoding="utf-8") as arquivo:
+                            texto = arquivo.read()
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    for funcao in comum.analisar_arquivo_rust(texto, relativo):
+                        funcoes[funcao.chave] = (crate, funcao)
+    return funcoes
+
+
+def atribuir_funcoes_a_testes(worktree, funcoes_alteradas, selecionados):
+    _, arestas = montar_grafo_crate(worktree)
+    cobertura = {funcao.chave: [] for funcao in funcoes_alteradas}
+    for teste in selecionados:
+        alcance = {teste.chave} | _alcancaveis(teste.chave, arestas)
+        for chave in alcance:
+            if chave in cobertura:
+                cobertura[chave].append(teste)
+    faltando = [funcao for funcao in funcoes_alteradas if not cobertura.get(funcao.chave)]
+    return faltando, cobertura
+
+
 def executar_cli(repo, base_ref, labels, corpo, executor=None):
     base = comum.merge_base(repo, base_ref)
     producao = comum.arquivos_producao_alterados(repo, base)
+    alteradas, removidas_funcoes, exemptas = funcoes_producao_alteradas(repo, base)
     isencao_ok, erro_isencao, isento_b, motivo = comum.avaliar_isencao(labels, corpo)
     removidos = testes_removidos(repo, base)
     isento_a = len(producao) == 0
@@ -663,11 +1075,25 @@ def executar_cli(repo, base_ref, labels, corpo, executor=None):
         linhas.append(f"isento: rótulo sem-vermelho: {motivo}")
         linhas.extend(comum.criar_bloco_valvulas(valvulas))
         return 0, linhas
+    if not alteradas and _isencao_so_remove_funcoes(
+        repo, base, producao, exemptas
+    ):
+        linhas.append("isento: PR não altera função de produção")
+        linhas.extend(comum.criar_bloco_valvulas(valvulas))
+        return 0, linhas
     selecionados = selecionar_testes(repo, base)
     if not selecionados:
         linhas.append("nenhum teste prova a mudança")
         linhas.extend(comum.criar_bloco_valvulas(valvulas))
         return 1, linhas
+    if alteradas:
+        faltando, _ = atribuir_funcoes_a_testes(repo, alteradas, selecionados)
+        if faltando:
+            linhas.append("funções de produção sem teste selecionado:")
+            for funcao in faltando:
+                linhas.append(f"- {funcao.arquivo}::{funcao.nome_completo}")
+            linhas.extend(comum.criar_bloco_valvulas(valvulas))
+            return 1, linhas
     worktree = preparar_arvore_base(repo, base, selecionados)
     try:
         vereditos = rodar_prova_na_base(worktree, selecionados, executor=executor)

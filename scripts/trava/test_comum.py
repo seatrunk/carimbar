@@ -4,7 +4,7 @@ import unittest
 
 import comum
 import prova_de_vermelho
-from util_teste import criar_repo, escrever
+from util_teste import criar_repo, escrever, git
 
 
 class TestComum(unittest.TestCase):
@@ -214,6 +214,100 @@ proptest! {
             self.assertIn("^b$", texto)
             self.assertNotIn("(motivo: )", texto)
             self.assertNotIn("(motivo:", texto)
+
+    def test_base_e_primeiro_pai_do_merge_commit(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "teste@example.com")
+            git(repo, "config", "user.name", "Teste")
+            escrever(repo, "base.txt", "base\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "base")
+            ramo_base = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+            base_sha = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "checkout", "-q", "-b", "feature")
+            escrever(repo, "feature.txt", "feature\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "feature")
+            feature_sha = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "checkout", "-q", ramo_base)
+            escrever(repo, "main.txt", "main\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "main")
+            main_sha = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "merge", "-q", "--no-ff", "feature", "-m", "merge")
+            self.assertEqual(comum.primeiro_pai_merge(repo), main_sha)
+            self.assertNotEqual(comum.primeiro_pai_merge(repo), feature_sha)
+            self.assertNotEqual(comum.primeiro_pai_merge(repo), base_sha)
+            git(repo, "checkout", "-q", feature_sha)
+            with self.assertRaises(RuntimeError):
+                comum.primeiro_pai_merge(repo)
+
+    def test_edicao_relevante_so_nas_secoes_lidas(self):
+        corpo = "## O quê\nTexto\n\nSem vermelho: refatoracao\n"
+        titulo_editado = {
+            "action": "edited",
+            "changes": {"title": {"from": "Antigo"}},
+            "pull_request": {"title": "Novo", "body": corpo},
+        }
+        self.assertFalse(comum.edicao_relevante(titulo_editado))
+        corpo_editado_fora = {
+            "action": "edited",
+            "changes": {"body": {"from": "## O quê\nOutro texto\n\nSem vermelho: refatoracao\n"}},
+            "pull_request": {"body": corpo},
+        }
+        self.assertFalse(comum.edicao_relevante(corpo_editado_fora))
+        corpo_editado_dentro = {
+            "action": "edited",
+            "changes": {"body": {"from": corpo}},
+            "pull_request": {"body": "## O quê\nTexto\n\nSem vermelho: outro motivo\n"},
+        }
+        self.assertTrue(comum.edicao_relevante(corpo_editado_dentro))
+        justificativa_removida = {
+            "action": "edited",
+            "changes": {"body": {"from": corpo}},
+            "pull_request": {"body": "## O quê\nTexto\n"},
+        }
+        self.assertTrue(comum.edicao_relevante(justificativa_removida))
+        justificativa_adicionada = {
+            "action": "edited",
+            "changes": {"body": {"from": "## O quê\nTexto\n"}},
+            "pull_request": {"body": corpo},
+        }
+        self.assertTrue(comum.edicao_relevante(justificativa_adicionada))
+        self.assertTrue(comum.edicao_relevante({"action": "synchronize"}))
+        self.assertTrue(comum.edicao_relevante({"action": "labeled"}))
+        mudanca_base = {
+            "action": "edited",
+            "changes": {"base": {"ref": "main", "sha": "abc"}},
+            "pull_request": {"body": corpo},
+        }
+        self.assertTrue(comum.edicao_relevante(mudanca_base))
+        mudanca_base_e_corpo_irrelevante = {
+            "action": "edited",
+            "changes": {
+                "base": {"ref": "main", "sha": "def"},
+                "body": {"from": "## O quê\nOutro texto\n\nSem vermelho: refatoracao\n"},
+            },
+            "pull_request": {"body": corpo},
+        }
+        self.assertTrue(comum.edicao_relevante(mudanca_base_e_corpo_irrelevante))
+
+    def test_rodar_git_decodifica_saida_invalida_com_replace(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "teste@example.com")
+            git(repo, "config", "user.name", "Teste")
+            caminho = os.path.join(repo, "binario.bin")
+            with open(caminho, "wb") as arquivo:
+                arquivo.write(b"antes \xff\xfe depois\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "binario")
+            resultado = comum.rodar_git(repo, ["show", "HEAD:binario.bin"])
+            self.assertEqual(resultado.returncode, 0)
+            self.assertIn("antes", resultado.stdout)
+            self.assertIn("depois", resultado.stdout)
+            self.assertIn("\ufffd", resultado.stdout)
 
 
 if __name__ == "__main__":
