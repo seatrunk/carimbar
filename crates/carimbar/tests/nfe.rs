@@ -211,6 +211,7 @@ impl Executor for ExecutorFalso {
 fn motivo_protocolo(cstat: &str) -> &'static str {
     match cstat {
         "100" => "Autorizado o uso da NF-e",
+        "150" => "Autorizado o uso da NF-e fora de prazo",
         "110" => "Uso Denegado",
         "301" => "Uso Denegado: irregularidade fiscal do emitente",
         "302" => "Uso Denegado: irregularidade fiscal do destinatario",
@@ -218,10 +219,94 @@ fn motivo_protocolo(cstat: &str) -> &'static str {
     }
 }
 
-fn resposta_autorizacao(chave: &str, cstat_protocolo: &str) -> Resposta {
-    let motivo = motivo_protocolo(cstat_protocolo);
+fn protocolo_teste_xml_com(
+    chave: Option<&str>,
+    cstat: Option<&str>,
+    numero: &str,
+    motivo: &str,
+) -> String {
+    let chnfe = match chave {
+        Some(chave) => format!("<chNFe>{chave}</chNFe>"),
+        None => String::new(),
+    };
+    let cstat = match cstat {
+        Some(cstat) => format!("<cStat>{cstat}</cStat>"),
+        None => String::new(),
+    };
+    format!(
+        r#"<protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic>{chnfe}<dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>{numero}</nProt><digVal>AAAA</digVal>{cstat}<xMotivo>{motivo}</xMotivo></infProt></protNFe>"#
+    )
+}
+
+fn protocolo_teste_xml(protocolo: (Option<&str>, &str, &str)) -> String {
+    let (chave, cstat, numero) = protocolo;
+    protocolo_teste_xml_com(chave, Some(cstat), numero, motivo_protocolo(cstat))
+}
+
+fn resposta_lote_com_protocolo(
+    cstat_externo: &str,
+    motivo_externo: &str,
+    protocolo: &str,
+) -> Resposta {
     let corpo = format!(
-        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{chave}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>{cstat_protocolo}</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe></retEnviNFe>"#
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat_externo}</cStat><xMotivo>{motivo_externo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retEnviNFe>"#
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_recibo_com_protocolo(
+    cstat_externo: &str,
+    motivo_externo: &str,
+    protocolo: &str,
+) -> Resposta {
+    let corpo = format!(
+        r#"<retConsReciNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><nRec>{RECIBO}</nRec><cStat>{cstat_externo}</cStat><xMotivo>{motivo_externo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsReciNFe>"#
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_consulta_com_protocolo(
+    cstat_externo: &str,
+    motivo_externo: &str,
+    protocolo: &str,
+) -> Resposta {
+    let corpo = format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat_externo}</cStat><xMotivo>{motivo_externo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_autorizacao_com(protocolo: Option<(Option<&str>, &str, &str)>) -> Resposta {
+    let protocolo = protocolo.map(protocolo_teste_xml).unwrap_or_default();
+    let corpo = format!(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retEnviNFe>"#
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_autorizacao(chave: &str, cstat_protocolo: &str) -> Resposta {
+    resposta_autorizacao_com(Some((Some(chave), cstat_protocolo, "135260000000001")))
+}
+
+fn resposta_lote_cstat(cstat: &str, motivo: &str) -> Resposta {
+    let corpo = format!(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto></retEnviNFe>"#
     );
     Resposta {
         status: 200,
@@ -234,23 +319,48 @@ fn motivo_consulta(cstat: &str) -> &'static str {
     match cstat {
         "100" => "Autorizado o uso da NF-e",
         "108" => "Servico Paralisado Momentaneamente",
+        "110" => "Uso Denegado",
         "217" => "NF-e nao consta na base de dados da SEFAZ",
         "302" => "Uso Denegado: irregularidade fiscal do destinatario",
         _ => "Situacao da NF-e consultada",
     }
 }
 
-fn resposta_consulta(cstat: &str, chave: &str, cstat_protocolo: Option<&str>) -> Resposta {
-    let protocolo = match cstat_protocolo {
-        Some(cstat_protocolo) => {
-            let motivo = motivo_protocolo(cstat_protocolo);
-            format!(
-                r#"<protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>135260000000001</nProt><cStat>{cstat_protocolo}</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe>"#
-            )
-        }
-        None => String::new(),
-    };
+fn resposta_consulta_com(cstat: &str, protocolo: Option<(Option<&str>, &str, &str)>) -> Resposta {
+    let protocolo = protocolo.map(protocolo_teste_xml).unwrap_or_default();
     let motivo = motivo_consulta(cstat);
+    let corpo = format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_consulta(cstat: &str, chave: &str, cstat_protocolo: Option<&str>) -> Resposta {
+    resposta_consulta_com(
+        cstat,
+        cstat_protocolo.map(|cstat_protocolo| (Some(chave), cstat_protocolo, "135260000000001")),
+    )
+}
+
+fn resposta_consulta_prot_sem_inf_prot(cstat: &str) -> Resposta {
+    let motivo = motivo_consulta(cstat);
+    let corpo = format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"/></retConsSitNFe>"#
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_consulta_prot_sem_cstat(cstat: &str, chave: &str, numero: &str) -> Resposta {
+    let motivo = motivo_consulta(cstat);
+    let protocolo = protocolo_teste_xml_com(Some(chave), None, numero, "Cancelamento da NF-e");
     let corpo = format!(
         r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
     );
@@ -285,16 +395,20 @@ fn resposta_consulta_recibo(cstat: &str) -> Resposta {
     }
 }
 
-fn resposta_recibo_autorizado(chave: &str) -> Resposta {
-    let motivo = motivo_protocolo("100");
+fn resposta_recibo_com(protocolo: Option<(Option<&str>, &str, &str)>) -> Resposta {
+    let protocolo = protocolo.map(protocolo_teste_xml).unwrap_or_default();
     let corpo = format!(
-        r#"<retConsReciNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><nRec>{RECIBO}</nRec><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>teste</verAplic><chNFe>{chave}</chNFe><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto><nProt>135260000000001</nProt><digVal>AAAA</digVal><cStat>100</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe></retConsReciNFe>"#
+        r#"<retConsReciNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><nRec>{RECIBO}</nRec><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsReciNFe>"#
     );
     Resposta {
         status: 200,
         cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
         corpo: corpo.into_bytes(),
     }
+}
+
+fn resposta_recibo_autorizado(chave: &str) -> Resposta {
+    resposta_recibo_com(Some((Some(chave), "100", "135260000000001")))
 }
 
 fn operacao_enviada(journal: &mut Journal, chave: &str, xml: &str) -> i64 {
@@ -791,8 +905,11 @@ fn consulta_302_devolve_denegada() {
     let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
 
     let consulta = emissor.consultar_nfe(&chave).expect("consulta devolve Ok");
+    assert_eq!(consulta.chave_pedida, chave.as_str());
+    assert_eq!(consulta.chave_recebida.as_deref(), Some(chave.as_str()));
     assert_eq!(consulta.codigo, "302");
     assert_eq!(consulta.motivo, motivo_protocolo("302"));
+    assert_eq!(consulta.estado.as_str(), "denegada");
     let protocolo = consulta.protocolo.expect("protocolo da denegação");
     assert_eq!(protocolo.chave, chave.as_str());
     assert_eq!(protocolo.numero, "135260000000001");
@@ -954,7 +1071,1245 @@ fn confirmar_nfe_recupera_estado_apos_corrida_na_reivindicacao() {
 }
 
 #[test]
-fn reconciliar_nfe_denegada_usa_chave_do_protocolo() {
+fn lote_e_recibo_104_exigem_identidade_de_chave_e_seguem_tabela_do_protocolo() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let original = nota();
+    let chave = original.chave().expect("chave");
+    let xml = original.para_xml().expect("XML");
+    let mut outra = nota();
+    outra.numero = 2;
+    let chave_b = outra.chave().expect("chave B");
+    let numero_protocolo = "135260000000001";
+    let numero_protocolo_b = "999999999999999";
+    for via_recibo in [false, true] {
+        for (cstat_protocolo, esperado) in [
+            ("100", EstadoOperacao::Autorizada),
+            ("150", EstadoOperacao::Autorizada),
+            ("110", EstadoOperacao::Denegada),
+            ("301", EstadoOperacao::Denegada),
+            ("302", EstadoOperacao::Denegada),
+            ("225", EstadoOperacao::Rejeitada),
+        ] {
+            let mut cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            cofre
+                .importar(&empresa, "a1", &pfx_bytes, SENHA)
+                .expect("A1");
+            let journal = Journal::em_memoria().expect("journal");
+            let nota = nota();
+            let chave = nota.chave().expect("chave");
+            let xml = nota.para_xml().expect("XML");
+            let protocolo = Some((Some(chave.as_str()), cstat_protocolo, numero_protocolo));
+            let respostas = if via_recibo {
+                vec![resposta_lote_recibo(), resposta_recibo_com(protocolo)]
+            } else {
+                vec![resposta_autorizacao_com(protocolo)]
+            };
+            let executor = ExecutorFalso::com(respostas);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
+            let id = preparada.id();
+            let resultado = emissor.confirmar_nfe(id).expect("confirma");
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado, esperado,
+                "via_recibo={via_recibo} cStat={cstat_protocolo}"
+            );
+            match esperado {
+                EstadoOperacao::Autorizada => {
+                    let ResultadoNfe::Autorizada {
+                        chave: retorno,
+                        xml: retorno_xml,
+                        ..
+                    } = resultado
+                    else {
+                        panic!("esperava autorização: {resultado:?}");
+                    };
+                    assert_eq!(retorno.as_str(), chave.as_str());
+                    assert!(retorno_xml.contains(numero_protocolo));
+                    assert_eq!(operacao.chave_nfse.as_deref(), Some(chave.as_str()));
+                    assert_eq!(operacao.protocolo.as_deref(), Some(numero_protocolo));
+                }
+                EstadoOperacao::Denegada => {
+                    let ResultadoNfe::Denegada {
+                        chave: retorno,
+                        codigo,
+                        motivo,
+                        ..
+                    } = resultado
+                    else {
+                        panic!("esperava denegação: {resultado:?}");
+                    };
+                    assert_eq!(retorno.as_str(), chave.as_str());
+                    assert_eq!(codigo, cstat_protocolo);
+                    assert_eq!(motivo, motivo_protocolo(cstat_protocolo));
+                    assert_eq!(operacao.chave_nfse.as_deref(), Some(chave.as_str()));
+                    assert_eq!(operacao.protocolo.as_deref(), Some(numero_protocolo));
+                }
+                EstadoOperacao::Rejeitada => {
+                    let ResultadoNfe::Rejeitada { codigo, motivo, .. } = resultado else {
+                        panic!("esperava rejeição: {resultado:?}");
+                    };
+                    assert_eq!(codigo, cstat_protocolo);
+                    assert_eq!(motivo, motivo_protocolo(cstat_protocolo));
+                }
+                outro => panic!("estado inesperado: {outro:?}"),
+            }
+        }
+    }
+    for via_recibo in [false, true] {
+        for (rotulo, protocolo) in [
+            ("sem_protocolo", None),
+            ("sem_chave", Some((None, "100", numero_protocolo))),
+            ("chave_vazia", Some((Some(""), "100", numero_protocolo))),
+            (
+                "chave_outra_autorizacao",
+                Some((Some(chave_b.as_str()), "100", numero_protocolo_b)),
+            ),
+            ("sem_chave_denegacao", Some((None, "302", numero_protocolo))),
+            (
+                "chave_vazia_denegacao",
+                Some((Some(""), "302", numero_protocolo)),
+            ),
+            (
+                "chave_outra_denegacao",
+                Some((Some(chave_b.as_str()), "302", numero_protocolo_b)),
+            ),
+            ("sem_chave_rejeicao", Some((None, "225", numero_protocolo))),
+            (
+                "chave_vazia_rejeicao",
+                Some((Some(""), "225", numero_protocolo)),
+            ),
+            (
+                "chave_outra_rejeicao",
+                Some((Some(chave_b.as_str()), "225", numero_protocolo_b)),
+            ),
+        ] {
+            let mut cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            cofre
+                .importar(&empresa, "a1", &pfx_bytes, SENHA)
+                .expect("A1");
+            let journal = Journal::em_memoria().expect("journal");
+            let respostas = if via_recibo {
+                vec![resposta_lote_recibo(), resposta_recibo_com(protocolo)]
+            } else {
+                vec![resposta_autorizacao_com(protocolo)]
+            };
+            let executor = ExecutorFalso::com(respostas);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
+            let id = preparada.id();
+            let resultado = emissor.confirmar_nfe(id);
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado,
+                EstadoOperacao::Desconhecida,
+                "via_recibo={via_recibo} {rotulo}"
+            );
+            if protocolo.is_none() {
+                assert!(
+                    resultado.is_err(),
+                    "via_recibo={via_recibo} {rotulo} deveria falhar"
+                );
+            } else {
+                assert!(
+                    matches!(resultado, Ok(ResultadoNfe::Desconhecida { .. })),
+                    "via_recibo={via_recibo} {rotulo}: {resultado:?}"
+                );
+            }
+            assert_eq!(operacao.chave_operacao.as_str(), chave.as_str());
+            assert!(operacao.chave_nfse.is_none());
+            assert!(operacao.protocolo.is_none());
+            assert!(operacao.xml_retorno.is_none());
+            let colunas = [
+                operacao.chave_operacao.as_str(),
+                operacao.xml_preparado.as_str(),
+                operacao.xml_enviado.as_deref().unwrap_or_default(),
+                operacao.xml_retorno.as_deref().unwrap_or_default(),
+                operacao.chave_nfse.as_deref().unwrap_or_default(),
+                operacao.protocolo.as_deref().unwrap_or_default(),
+                operacao.erro.as_deref().unwrap_or_default(),
+            ];
+            for coluna in colunas {
+                assert!(
+                    !coluna.contains(chave_b.as_str()),
+                    "via_recibo={via_recibo} {rotulo}: coluna contém chave B"
+                );
+                assert!(
+                    !coluna.contains(numero_protocolo),
+                    "via_recibo={via_recibo} {rotulo}: coluna contém protocolo B"
+                );
+                assert!(
+                    !coluna.contains(numero_protocolo_b),
+                    "via_recibo={via_recibo} {rotulo}: coluna contém protocolo B"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lote_e_recibo_com_225_externo_e_protocolo_de_outra_nota_gravam_desconhecida() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let original = nota();
+    let xml = original.para_xml().expect("XML");
+    let mut outra = nota();
+    outra.numero = 2;
+    let chave_b = outra.chave().expect("chave B");
+    let numero_b = "999999999999999";
+    let motivo_b = format!("Protocolo {numero_b} da NF-e {chave_b}");
+    for via_recibo in [false, true] {
+        for (rotulo, chave_protocolo) in [
+            ("ausente", None),
+            ("vazia", Some("")),
+            ("outra", Some(chave_b.as_str())),
+        ] {
+            let mut cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            cofre
+                .importar(&empresa, "a1", &pfx_bytes, SENHA)
+                .expect("A1");
+            let journal = Journal::em_memoria().expect("journal");
+            let protocolo =
+                protocolo_teste_xml_com(chave_protocolo, Some("100"), numero_b, &motivo_b);
+            let respostas = if via_recibo {
+                vec![
+                    resposta_lote_recibo(),
+                    resposta_recibo_com_protocolo("225", "Lote rejeitado", &protocolo),
+                ]
+            } else {
+                vec![resposta_lote_com_protocolo(
+                    "225",
+                    "Lote rejeitado",
+                    &protocolo,
+                )]
+            };
+            let executor = ExecutorFalso::com(respostas);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
+            let id = preparada.id();
+            let resultado = emissor.confirmar_nfe(id).expect("confirma");
+            let ResultadoNfe::Desconhecida { detalhe, .. } = &resultado else {
+                panic!("via_recibo={via_recibo} {rotulo}: {resultado:?}");
+            };
+            assert_eq!(
+                detalhe, "225: protocolo com chave divergente da operação",
+                "via_recibo={via_recibo} {rotulo}"
+            );
+            assert!(!detalhe.contains(chave_b.as_str()));
+            assert!(!detalhe.contains(numero_b));
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado,
+                EstadoOperacao::Desconhecida,
+                "via_recibo={via_recibo} {rotulo}"
+            );
+            assert!(operacao.chave_nfse.is_none());
+            assert!(operacao.protocolo.is_none());
+            assert!(operacao.xml_retorno.is_none());
+            for coluna in [
+                operacao.chave_operacao.as_str(),
+                operacao.xml_preparado.as_str(),
+                operacao.xml_enviado.as_deref().unwrap_or_default(),
+                operacao.xml_retorno.as_deref().unwrap_or_default(),
+                operacao.chave_nfse.as_deref().unwrap_or_default(),
+                operacao.protocolo.as_deref().unwrap_or_default(),
+                operacao.erro.as_deref().unwrap_or_default(),
+            ] {
+                assert!(
+                    !coluna.contains(chave_b.as_str()),
+                    "via_recibo={via_recibo} {rotulo}: coluna contém chave B"
+                );
+                assert!(
+                    !coluna.contains(numero_b),
+                    "via_recibo={via_recibo} {rotulo}: coluna contém protocolo B"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lote_e_recibo_104_com_protocolo_de_outra_nota_nao_vazam_dados_no_journal() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let original = nota();
+    let xml = original.para_xml().expect("XML");
+    let mut outra = nota();
+    outra.numero = 2;
+    let chave_b = outra.chave().expect("chave B");
+    let numero_b = "999999999999999";
+    let motivo_b = format!("Protocolo {numero_b} da NF-e {chave_b}");
+    for via_recibo in [false, true] {
+        let mut cofre =
+            Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+        cofre
+            .importar(&empresa, "a1", &pfx_bytes, SENHA)
+            .expect("A1");
+        let journal = Journal::em_memoria().expect("journal");
+        let protocolo =
+            protocolo_teste_xml_com(Some(chave_b.as_str()), Some("100"), numero_b, &motivo_b);
+        let respostas = if via_recibo {
+            vec![
+                resposta_lote_recibo(),
+                resposta_recibo_com_protocolo("104", "Lote processado", &protocolo),
+            ]
+        } else {
+            vec![resposta_lote_com_protocolo(
+                "104",
+                "Lote processado",
+                &protocolo,
+            )]
+        };
+        let executor = ExecutorFalso::com(respostas);
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
+        let id = preparada.id();
+        let resultado = emissor.confirmar_nfe(id).expect("confirma");
+        let ResultadoNfe::Desconhecida { detalhe, .. } = &resultado else {
+            panic!("via_recibo={via_recibo}: {resultado:?}");
+        };
+        assert_eq!(
+            detalhe, "104: protocolo com chave divergente da operação",
+            "via_recibo={via_recibo}"
+        );
+        let depuracao = format!("{resultado:?}");
+        assert!(!detalhe.contains(chave_b.as_str()));
+        assert!(!detalhe.contains(numero_b));
+        assert!(!detalhe.contains(motivo_b.as_str()));
+        assert!(!depuracao.contains(chave_b.as_str()));
+        assert!(!depuracao.contains(numero_b));
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+        assert!(operacao.chave_nfse.is_none());
+        assert!(operacao.protocolo.is_none());
+        assert!(operacao.xml_retorno.is_none());
+        for coluna in [
+            operacao.chave_operacao.as_str(),
+            operacao.xml_preparado.as_str(),
+            operacao.xml_enviado.as_deref().unwrap_or_default(),
+            operacao.xml_retorno.as_deref().unwrap_or_default(),
+            operacao.chave_nfse.as_deref().unwrap_or_default(),
+            operacao.protocolo.as_deref().unwrap_or_default(),
+            operacao.erro.as_deref().unwrap_or_default(),
+        ] {
+            assert!(
+                !coluna.contains(chave_b.as_str()),
+                "via_recibo={via_recibo}: coluna contém chave B"
+            );
+            assert!(
+                !coluna.contains(numero_b),
+                "via_recibo={via_recibo}: coluna contém protocolo B"
+            );
+            assert!(
+                !coluna.contains(motivo_b.as_str()),
+                "via_recibo={via_recibo}: coluna contém motivo B"
+            );
+        }
+    }
+}
+
+#[test]
+fn consulta_nfe_com_protocolo_de_outra_nota_nao_devolve_motivo_externo() {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let journal = Journal::em_memoria().expect("journal");
+    let original = nota();
+    let chave = original.chave().expect("chave");
+    let mut outra = nota();
+    outra.numero = 2;
+    let chave_b = outra.chave().expect("chave B");
+    let numero_b = "999999999999999";
+    let motivo_externo = format!("Situacao da NF-e {chave_b} protocolo {numero_b}");
+    let protocolo = protocolo_teste_xml_com(
+        Some(chave_b.as_str()),
+        Some("100"),
+        numero_b,
+        "Autorizado o uso da NF-e",
+    );
+    let executor = ExecutorFalso::com(vec![resposta_consulta_com_protocolo(
+        "100",
+        &motivo_externo,
+        &protocolo,
+    )]);
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let consulta = emissor.consultar_nfe(&chave).expect("consulta");
+    assert_eq!(consulta.chave_pedida, chave.as_str());
+    assert_eq!(consulta.chave_recebida.as_deref(), Some(chave_b.as_str()));
+    assert_eq!(consulta.estado.as_str(), "desconhecida");
+    assert_eq!(
+        consulta.motivo,
+        "protocolo com chave divergente da operação"
+    );
+    assert!(!consulta.motivo.contains(chave_b.as_str()));
+    assert!(!consulta.motivo.contains(numero_b));
+    assert!(consulta.protocolo.is_none());
+}
+
+#[test]
+fn reconciliar_nfe_exige_chave_e_grupo_do_protocolo() {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let original = nota();
+    let chave = original.chave().expect("chave");
+    let xml = original.para_xml().expect("XML");
+    let mut outra = nota();
+    outra.numero = 2;
+    let chave_b = outra.chave().expect("chave B");
+    let numero_protocolo = "135260000000001";
+    let numero_protocolo_b = "999999999999999";
+
+    for externo in ["100", "150"] {
+        for interno in ["100", "150"] {
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            let cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            let executor = ExecutorFalso::com(vec![resposta_consulta_com(
+                externo,
+                Some((Some(chave.as_str()), interno, numero_protocolo)),
+            )]);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            let ResultadoNfe::Autorizada {
+                chave: retorno,
+                xml: retorno_xml,
+                ..
+            } = resultado
+            else {
+                panic!("{externo}/{interno} deveria autorizar: {resultado:?}");
+            };
+            assert_eq!(retorno.as_str(), chave.as_str());
+            assert!(retorno_xml.contains("<nfeProc"));
+            assert!(retorno_xml.contains(numero_protocolo));
+            let cstat_interno = format!("<cStat>{interno}</cStat>");
+            assert!(retorno_xml.contains(cstat_interno.as_str()));
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
+            assert_eq!(operacao.chave_nfse.as_deref(), Some(chave.as_str()));
+            assert_eq!(operacao.protocolo.as_deref(), Some(numero_protocolo));
+        }
+    }
+
+    for externo in ["110", "301", "302"] {
+        for interno in ["110", "301", "302"] {
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            let cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            let executor = ExecutorFalso::com(vec![resposta_consulta_com(
+                externo,
+                Some((Some(chave.as_str()), interno, numero_protocolo)),
+            )]);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            let ResultadoNfe::Denegada {
+                chave: retorno,
+                codigo,
+                motivo,
+                ..
+            } = resultado
+            else {
+                panic!("{externo}/{interno} deveria denegar: {resultado:?}");
+            };
+            assert_eq!(retorno.as_str(), chave.as_str());
+            assert_eq!(codigo, interno);
+            assert_eq!(motivo, motivo_protocolo(interno));
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(operacao.estado, EstadoOperacao::Denegada);
+            assert_eq!(operacao.chave_nfse.as_deref(), Some(chave.as_str()));
+            assert_eq!(operacao.protocolo.as_deref(), Some(numero_protocolo));
+            let detalhe = format!("{interno}: {}", motivo_protocolo(interno));
+            assert_eq!(operacao.erro.as_deref(), Some(detalhe.as_str()));
+            assert!(operacao.xml_retorno.is_none());
+        }
+    }
+
+    for externo in ["100", "150", "110", "301", "302"] {
+        let interno_valido = if matches!(externo, "100" | "150") {
+            "100"
+        } else {
+            "302"
+        };
+        let interno_fora = if matches!(externo, "100" | "150") {
+            "302"
+        } else {
+            "100"
+        };
+        for (rotulo, protocolo) in [
+            ("sem_protocolo", None),
+            ("sem_chave", Some((None, interno_valido, numero_protocolo))),
+            (
+                "chave_vazia",
+                Some((Some(""), interno_valido, numero_protocolo)),
+            ),
+            (
+                "chave_outra",
+                Some((Some(chave_b.as_str()), interno_valido, numero_protocolo_b)),
+            ),
+            (
+                "grupo_divergente",
+                Some((Some(chave.as_str()), interno_fora, numero_protocolo)),
+            ),
+        ] {
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            let cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            let executor = ExecutorFalso::com(vec![resposta_consulta_com(externo, protocolo)]);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            assert!(
+                matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+                "{externo} {rotulo}: {resultado:?}"
+            );
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado,
+                EstadoOperacao::Desconhecida,
+                "{externo} {rotulo}"
+            );
+            assert_eq!(operacao.chave_operacao.as_str(), chave.as_str());
+            assert!(operacao.chave_nfse.is_none());
+            assert!(operacao.protocolo.is_none());
+            assert!(operacao.xml_retorno.is_none());
+            let colunas = [
+                operacao.chave_operacao.as_str(),
+                operacao.xml_preparado.as_str(),
+                operacao.xml_enviado.as_deref().unwrap_or_default(),
+                operacao.xml_retorno.as_deref().unwrap_or_default(),
+                operacao.chave_nfse.as_deref().unwrap_or_default(),
+                operacao.protocolo.as_deref().unwrap_or_default(),
+                operacao.erro.as_deref().unwrap_or_default(),
+            ];
+            for coluna in colunas {
+                assert!(
+                    !coluna.contains(chave_b.as_str()),
+                    "{externo} {rotulo}: coluna contém chave B"
+                );
+                assert!(
+                    !coluna.contains(numero_protocolo),
+                    "{externo} {rotulo}: coluna contém protocolo"
+                );
+                assert!(
+                    !coluna.contains(numero_protocolo_b),
+                    "{externo} {rotulo}: coluna contém protocolo B"
+                );
+            }
+        }
+    }
+
+    for externo in ["100", "150"] {
+        for (rotulo, iniciar_desconhecida) in [("enviada", false), ("desconhecida", true)] {
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            if iniciar_desconhecida {
+                journal
+                    .marcar_desconhecida(id, "resultado incerto")
+                    .expect("marca desconhecida");
+            }
+            let cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            let executor = ExecutorFalso::com(vec![resposta_consulta_com(externo, None)]);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            assert!(
+                matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+                "{externo} partindo de {rotulo}: {resultado:?}"
+            );
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado,
+                EstadoOperacao::Desconhecida,
+                "{externo} partindo de {rotulo}"
+            );
+            assert!(operacao.chave_nfse.is_none());
+            assert!(operacao.protocolo.is_none());
+            assert!(operacao.xml_retorno.is_none());
+        }
+    }
+
+    for externo in ["101", "135", "155"] {
+        for (rotulo, protocolo) in [
+            ("sem_protocolo", None),
+            (
+                "protocolo_a",
+                Some((Some(chave.as_str()), "100", numero_protocolo)),
+            ),
+        ] {
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            let cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            let executor = ExecutorFalso::com(vec![resposta_consulta_com(externo, protocolo)]);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            assert!(
+                matches!(resultado, ResultadoNfe::Cancelada { .. }),
+                "{externo} {rotulo}: {resultado:?}"
+            );
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado,
+                EstadoOperacao::Cancelada,
+                "{externo} {rotulo}"
+            );
+        }
+        {
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            let cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            let executor = ExecutorFalso::com(vec![resposta_consulta_prot_sem_cstat(
+                externo,
+                chave.as_str(),
+                numero_protocolo,
+            )]);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            assert!(
+                matches!(resultado, ResultadoNfe::Cancelada { .. }),
+                "{externo} protocolo_a_sem_cstat: {resultado:?}"
+            );
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado,
+                EstadoOperacao::Cancelada,
+                "{externo} protocolo_a_sem_cstat"
+            );
+        }
+        for (rotulo, protocolo) in [
+            ("sem_chave", Some((None, "100", numero_protocolo))),
+            ("chave_vazia", Some((Some(""), "100", numero_protocolo))),
+            (
+                "chave_outra",
+                Some((Some(chave_b.as_str()), "100", numero_protocolo_b)),
+            ),
+        ] {
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            let cofre =
+                Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+            let executor = ExecutorFalso::com(vec![resposta_consulta_com(externo, protocolo)]);
+            let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            assert!(
+                matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+                "{externo} {rotulo}: {resultado:?}"
+            );
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado,
+                EstadoOperacao::Desconhecida,
+                "{externo} {rotulo}"
+            );
+            for coluna in [
+                operacao.chave_operacao.as_str(),
+                operacao.xml_preparado.as_str(),
+                operacao.xml_enviado.as_deref().unwrap_or_default(),
+                operacao.xml_retorno.as_deref().unwrap_or_default(),
+                operacao.chave_nfse.as_deref().unwrap_or_default(),
+                operacao.protocolo.as_deref().unwrap_or_default(),
+                operacao.erro.as_deref().unwrap_or_default(),
+            ] {
+                assert!(!coluna.contains(chave_b.as_str()));
+                assert!(!coluna.contains(numero_protocolo_b));
+            }
+        }
+    }
+
+    for externo in ["100", "150", "110", "301", "302"] {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+        let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+        let executor = ExecutorFalso::com(vec![resposta_consulta_prot_sem_inf_prot(externo)]);
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+        assert!(
+            matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+            "{externo} sem infProt: {resultado:?}"
+        );
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(
+            operacao.estado,
+            EstadoOperacao::Desconhecida,
+            "{externo} sem infProt"
+        );
+        assert!(operacao.chave_nfse.is_none());
+        assert!(operacao.protocolo.is_none());
+        assert!(operacao.xml_retorno.is_none());
+        assert_eq!(operacao.chave_operacao.as_str(), chave.as_str());
+    }
+
+    let mut journal = Journal::em_memoria().expect("journal");
+    let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let executor = ExecutorFalso::com(vec![resposta_consulta_com("217", None)]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+    assert!(matches!(resultado, ResultadoNfe::NaoEncontrada { .. }));
+    let operacao = emissor.journal().operacao(id).expect("op");
+    assert_eq!(operacao.estado, EstadoOperacao::NaoEncontrada);
+
+    for (rotulo, protocolo) in [
+        (
+            "autorizacao_a",
+            Some((Some(chave.as_str()), "100", numero_protocolo)),
+        ),
+        (
+            "denegacao_a",
+            Some((Some(chave.as_str()), "302", numero_protocolo)),
+        ),
+        ("sem_chave", Some((None, "100", numero_protocolo))),
+        ("chave_vazia", Some((Some(""), "100", numero_protocolo))),
+        (
+            "autorizacao_b",
+            Some((Some(chave_b.as_str()), "100", numero_protocolo_b)),
+        ),
+        (
+            "denegacao_b",
+            Some((Some(chave_b.as_str()), "302", numero_protocolo_b)),
+        ),
+    ] {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+        let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+        let executor = ExecutorFalso::com(vec![resposta_consulta_com("217", protocolo)]);
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+        assert!(
+            matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+            "217 {rotulo}: {resultado:?}"
+        );
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(
+            operacao.estado,
+            EstadoOperacao::Desconhecida,
+            "217 {rotulo}"
+        );
+        assert!(operacao.chave_nfse.is_none());
+        assert!(operacao.protocolo.is_none());
+        assert!(operacao.xml_retorno.is_none());
+        for coluna in [
+            operacao.chave_operacao.as_str(),
+            operacao.xml_preparado.as_str(),
+            operacao.xml_enviado.as_deref().unwrap_or_default(),
+            operacao.xml_retorno.as_deref().unwrap_or_default(),
+            operacao.chave_nfse.as_deref().unwrap_or_default(),
+            operacao.protocolo.as_deref().unwrap_or_default(),
+            operacao.erro.as_deref().unwrap_or_default(),
+        ] {
+            assert!(!coluna.contains(chave_b.as_str()));
+            assert!(!coluna.contains(numero_protocolo_b));
+        }
+    }
+
+    let dir = diretorio();
+    let cofre = cofre_com_a1(&dir, &empresa);
+    let mut journal = Journal::em_memoria().expect("journal");
+    let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+    let executor = ExecutorFalso::com(vec![
+        resposta_consulta_com("217", None),
+        resposta_autorizacao_com(Some((Some(chave.as_str()), "100", numero_protocolo))),
+    ]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+    assert!(matches!(resultado, ResultadoNfe::NaoEncontrada { .. }));
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::NaoEncontrada
+    );
+    let resultado = emissor.confirmar_nfe(id).expect("reenvia");
+    assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 2);
+    assert!(
+        pedidos[1]
+            .url
+            .to_ascii_lowercase()
+            .contains("nfeautorizacao4")
+    );
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::Autorizada
+    );
+}
+
+#[test]
+fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
+    let dir = diretorio();
+    let caminho = dir.join("journal-consulta.db");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let original = nota();
+    let chave = original.chave().expect("chave");
+    let xml = original.para_xml().expect("XML");
+    let mut outra = nota();
+    outra.numero = 2;
+    let chave_b = outra.chave().expect("chave B");
+    let numero_protocolo = "135260000000001";
+    let numero_protocolo_b = "999999999999999";
+    let mut journal = Journal::abrir(&caminho).expect("journal");
+    let _id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let respostas = vec![
+        resposta_consulta_com(
+            "302",
+            Some((Some(chave_b.as_str()), "302", numero_protocolo_b)),
+        ),
+        resposta_consulta_com("100", Some((Some(chave.as_str()), "302", numero_protocolo))),
+        resposta_consulta_com("100", None),
+        resposta_consulta_com("100", Some((None, "100", numero_protocolo))),
+        resposta_consulta_com("100", Some((Some(""), "100", numero_protocolo))),
+        resposta_consulta_com(
+            "100",
+            Some((Some(chave_b.as_str()), "100", numero_protocolo_b)),
+        ),
+        resposta_consulta_com("110", Some((Some(chave.as_str()), "301", numero_protocolo))),
+        resposta_consulta_com("110", Some((Some(chave.as_str()), "302", numero_protocolo))),
+        resposta_consulta_com("135", Some((Some(chave.as_str()), "135", numero_protocolo))),
+        resposta_consulta_com(
+            "135",
+            Some((Some(chave_b.as_str()), "135", numero_protocolo_b)),
+        ),
+        resposta_consulta_com("217", None),
+        resposta_consulta_com("217", Some((Some(chave.as_str()), "100", numero_protocolo))),
+        resposta_consulta_com(
+            "217",
+            Some((Some(chave_b.as_str()), "302", numero_protocolo_b)),
+        ),
+        resposta_consulta_com("100", Some((Some(chave.as_str()), "150", numero_protocolo))),
+        resposta_consulta_com("110", Some((Some(chave.as_str()), "100", numero_protocolo))),
+        resposta_consulta_com("135", None),
+        resposta_consulta_com("101", Some((Some(chave.as_str()), "101", numero_protocolo))),
+        resposta_consulta_com(
+            "101",
+            Some((Some(chave_b.as_str()), "101", numero_protocolo_b)),
+        ),
+        resposta_consulta_com("101", None),
+        resposta_consulta_com("155", Some((Some(chave.as_str()), "155", numero_protocolo))),
+        resposta_consulta_com(
+            "155",
+            Some((Some(chave_b.as_str()), "155", numero_protocolo_b)),
+        ),
+        resposta_consulta_com("155", None),
+    ];
+    const INCOERENTE: &str = "protocolo incoerente com a consulta";
+    const DIVERGENTE: &str = "protocolo com chave divergente da operação";
+    type Expectativa<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        Option<(&'a str, &'a str, &'a str)>,
+        &'a str,
+    );
+    let expectativas: Vec<Expectativa<'_>> = vec![
+        (
+            "302 com B",
+            "302",
+            Some(chave_b.as_str()),
+            "desconhecida",
+            None,
+            DIVERGENTE,
+        ),
+        (
+            "100 com interno 302",
+            "100",
+            Some(chave.as_str()),
+            "desconhecida",
+            None,
+            INCOERENTE,
+        ),
+        (
+            "100 sem protocolo",
+            "100",
+            None,
+            "desconhecida",
+            None,
+            motivo_consulta("100"),
+        ),
+        (
+            "100 sem chave",
+            "100",
+            None,
+            "desconhecida",
+            None,
+            DIVERGENTE,
+        ),
+        (
+            "100 chave vazia",
+            "100",
+            None,
+            "desconhecida",
+            None,
+            DIVERGENTE,
+        ),
+        (
+            "100 com B",
+            "100",
+            Some(chave_b.as_str()),
+            "desconhecida",
+            None,
+            DIVERGENTE,
+        ),
+        (
+            "110 com 301",
+            "110",
+            Some(chave.as_str()),
+            "denegada",
+            Some((chave.as_str(), numero_protocolo, "301")),
+            motivo_consulta("110"),
+        ),
+        (
+            "110 com 302",
+            "110",
+            Some(chave.as_str()),
+            "denegada",
+            Some((chave.as_str(), numero_protocolo, "302")),
+            motivo_consulta("110"),
+        ),
+        (
+            "135 com protocolo A",
+            "135",
+            Some(chave.as_str()),
+            "cancelada",
+            Some((chave.as_str(), numero_protocolo, "135")),
+            motivo_consulta("135"),
+        ),
+        (
+            "135 com B",
+            "135",
+            Some(chave_b.as_str()),
+            "desconhecida",
+            None,
+            DIVERGENTE,
+        ),
+        (
+            "217 sem protocolo",
+            "217",
+            None,
+            "nao_encontrada",
+            None,
+            motivo_consulta("217"),
+        ),
+        (
+            "217 com A",
+            "217",
+            Some(chave.as_str()),
+            "desconhecida",
+            None,
+            INCOERENTE,
+        ),
+        (
+            "217 com B",
+            "217",
+            Some(chave_b.as_str()),
+            "desconhecida",
+            None,
+            DIVERGENTE,
+        ),
+        (
+            "100 com protocolo 150",
+            "100",
+            Some(chave.as_str()),
+            "autorizada",
+            Some((chave.as_str(), numero_protocolo, "150")),
+            motivo_consulta("100"),
+        ),
+        (
+            "110 com interno 100",
+            "110",
+            Some(chave.as_str()),
+            "desconhecida",
+            None,
+            INCOERENTE,
+        ),
+        (
+            "135 sem protocolo",
+            "135",
+            None,
+            "cancelada",
+            None,
+            motivo_consulta("135"),
+        ),
+        (
+            "101 com protocolo A",
+            "101",
+            Some(chave.as_str()),
+            "cancelada",
+            Some((chave.as_str(), numero_protocolo, "101")),
+            motivo_consulta("101"),
+        ),
+        (
+            "101 com B",
+            "101",
+            Some(chave_b.as_str()),
+            "desconhecida",
+            None,
+            DIVERGENTE,
+        ),
+        (
+            "101 sem protocolo",
+            "101",
+            None,
+            "cancelada",
+            None,
+            motivo_consulta("101"),
+        ),
+        (
+            "155 com protocolo A",
+            "155",
+            Some(chave.as_str()),
+            "cancelada",
+            Some((chave.as_str(), numero_protocolo, "155")),
+            motivo_consulta("155"),
+        ),
+        (
+            "155 com B",
+            "155",
+            Some(chave_b.as_str()),
+            "desconhecida",
+            None,
+            DIVERGENTE,
+        ),
+        (
+            "155 sem protocolo",
+            "155",
+            None,
+            "cancelada",
+            None,
+            motivo_consulta("155"),
+        ),
+    ];
+    let executor = ExecutorFalso::com(respostas);
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let antes = snapshot_journal(&caminho);
+
+    for (rotulo, codigo, chave_recebida, estado, protocolo_esperado, motivo_esperado) in
+        expectativas
+    {
+        let consulta = emissor
+            .consultar_nfe(&chave)
+            .unwrap_or_else(|erro| panic!("{rotulo}: {erro}"));
+        assert_eq!(consulta.chave_pedida, chave.as_str(), "{rotulo}");
+        assert_eq!(
+            consulta.chave_recebida.as_deref(),
+            chave_recebida,
+            "{rotulo}"
+        );
+        assert_eq!(consulta.codigo, codigo, "{rotulo}");
+        assert_eq!(consulta.motivo, motivo_esperado, "{rotulo}");
+        assert_eq!(consulta.estado.as_str(), estado, "{rotulo}");
+        match protocolo_esperado {
+            Some((chave_esperada, numero_esperado, cstat_interno)) => {
+                assert!(consulta.tem_prot_nfe, "{rotulo}");
+                let protocolo = consulta
+                    .protocolo
+                    .unwrap_or_else(|| panic!("{rotulo}: protocolo ausente"));
+                assert_eq!(protocolo.chave.as_str(), chave_esperada, "{rotulo}");
+                assert_eq!(protocolo.numero.as_str(), numero_esperado, "{rotulo}");
+                assert!(
+                    protocolo
+                        .protnfe
+                        .contains(&format!("<cStat>{cstat_interno}</cStat>")),
+                    "{rotulo}: {}",
+                    protocolo.protnfe
+                );
+            }
+            None => {
+                assert!(consulta.protocolo.is_none(), "{rotulo}");
+                let depuracao = format!("{consulta:?}");
+                assert!(
+                    !depuracao.contains(numero_protocolo_b),
+                    "{rotulo}: {depuracao}"
+                );
+                assert!(
+                    !depuracao.contains(numero_protocolo),
+                    "{rotulo}: {depuracao}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        snapshot_journal(&caminho),
+        antes,
+        "consulta avulsa alterou o journal"
+    );
+}
+
+fn snapshot_journal(caminho: &Path) -> (i64, String) {
+    let conn = rusqlite::Connection::open(caminho).expect("sqlite");
+    let mut stmt = conn
+        .prepare(
+            "SELECT quote(id) || '|' || quote(empresa) || '|' || quote(ambiente)
+                    || '|' || quote(tipo) || '|' || quote(chave_operacao)
+                    || '|' || quote(hash_conteudo) || '|' || quote(estado)
+                    || '|' || quote(xml_preparado) || '|' || quote(xml_enviado)
+                    || '|' || quote(xml_retorno) || '|' || quote(chave_nfse)
+                    || '|' || quote(protocolo) || '|' || quote(erro)
+                    || '|' || quote(criado_em) || '|' || quote(atualizado_em)
+                    || '|' || quote(id_venda) || '|' || quote(identidade_pedido)
+             FROM operacoes ORDER BY id",
+        )
+        .expect("prepara consulta");
+    let linhas: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("consulta linhas")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("lê linhas");
+    let quantidade = i64::try_from(linhas.len()).expect("quantidade");
+    (quantidade, carimbar::hash_conteudo(&linhas.join("\n")))
+}
+
+#[test]
+fn lote_cstat_108_109_656_999_grava_desconhecida_sem_reenvio() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    for cstat in ["108", "109", "656", "999"] {
+        let mut cofre =
+            Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+        cofre
+            .importar(&empresa, "a1", &pfx_bytes, SENHA)
+            .expect("A1");
+        let journal = Journal::em_memoria().expect("journal");
+        let nota = nota();
+        let chave = nota.chave().expect("chave");
+        let xml = nota.para_xml().expect("XML");
+        let motivo = format!("Lote {cstat}");
+        let executor = ExecutorFalso::com(vec![
+            resposta_lote_cstat(cstat, &motivo),
+            resposta_consulta("108", chave.as_str(), None),
+        ]);
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
+        let id = preparada.id();
+        let resultado = emissor.confirmar_nfe(id).expect("confirma");
+        let detalhe_esperado = format!("{cstat}: {motivo}");
+        match &resultado {
+            ResultadoNfe::Desconhecida { operacao, detalhe } => {
+                assert_eq!(*operacao, id);
+                assert_eq!(detalhe, &detalhe_esperado);
+            }
+            outro => panic!("{cstat} deveria desconhecer: {outro:?}"),
+        }
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+        assert_eq!(operacao.erro.as_deref(), Some(detalhe_esperado.as_str()));
+        assert!(operacao.xml_retorno.is_none());
+
+        let resultado = emissor.confirmar_nfe(id).expect("confirma de novo");
+        assert!(
+            matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+            "{cstat}: {resultado:?}"
+        );
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 2);
+        assert!(
+            pedidos[0]
+                .url
+                .to_ascii_lowercase()
+                .contains("nfeautorizacao4")
+        );
+        assert!(
+            pedidos[1]
+                .url
+                .to_ascii_lowercase()
+                .contains("nfeconsultaprotocolo4")
+        );
+    }
+
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar(&empresa, "a1", &pfx_bytes, SENHA)
+        .expect("A1");
+    let journal = Journal::em_memoria().expect("journal");
+    let nota = nota();
+    let xml = nota.para_xml().expect("XML");
+    let executor = ExecutorFalso::com(vec![resposta_lote_cstat("225", "Lote 225")]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
+    let id = preparada.id();
+    let resultado = emissor.confirmar_nfe(id).expect("confirma");
+    let ResultadoNfe::Rejeitada { codigo, motivo, .. } = resultado else {
+        panic!("225 deveria rejeitar: {resultado:?}");
+    };
+    assert_eq!(codigo, "225");
+    assert_eq!(motivo, "Lote 225");
+    let operacao = emissor.journal().operacao(id).expect("op");
+    assert_eq!(operacao.estado, EstadoOperacao::Rejeitada);
+    assert_eq!(operacao.erro.as_deref(), Some("225: Lote 225"));
+}
+
+#[test]
+fn evento_nfe_com_falha_antes_do_envio_preserva_detalhe_do_transporte() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let cofre = cofre_com_a1(&dir, &empresa);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com_resultados(vec![Err(ErroEnvio::AntesDoEnvio(
+        ErroTransporte::Timeout("escrita"),
+    ))]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let preparada = emissor
+        .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+        .expect("prepara cancelamento");
+    let erro = emissor
+        .confirmar_cancelamento_nfe(preparada.id())
+        .expect_err("falha antes do envio");
+    assert!(matches!(
+        erro,
+        carimbar::ErroEmissor::Nfe(carimbar::nfe::ErroNfe::AntesDoEnvio(_))
+    ));
+    let operacao = emissor.journal().operacao(preparada.id()).expect("op");
+    assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
+    assert_eq!(
+        operacao.erro.as_deref(),
+        Some("tempo limite esgotado em escrita")
+    );
+
+    let dir = diretorio();
+    let cofre = cofre_com_a1(&dir, &empresa);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com_resultados(vec![
+        Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+            "leitura",
+        ))),
+        Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Timeout(
+            "reconciliacao",
+        ))),
+    ]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let preparada = emissor
+        .preparar_cancelamento_nfe(&evento_cancelamento_nf(2))
+        .expect("prepara cancelamento");
+    let inicial = emissor
+        .confirmar_cancelamento_nfe(preparada.id())
+        .expect("resultado desconhecido");
+    assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+    let erro = emissor
+        .reconciliar_cancelamento_nfe(preparada.id())
+        .expect_err("falha antes do envio na reconciliação");
+    assert!(matches!(
+        erro,
+        carimbar::ErroEmissor::Nfe(carimbar::nfe::ErroNfe::AntesDoEnvio(_))
+    ));
+    let operacao = emissor.journal().operacao(preparada.id()).expect("op");
+    assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+    assert_eq!(
+        operacao.erro.as_deref(),
+        Some("tempo limite esgotado em reconciliacao")
+    );
+}
+
+#[test]
+fn confirmar_depois_de_desconhecida_reconcilia_sem_novo_envio() {
     let dir = diretorio();
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     let cofre = cofre_com_a1(&dir, &empresa);
@@ -963,25 +2318,130 @@ fn reconciliar_nfe_denegada_usa_chave_do_protocolo() {
     let xml = original.para_xml().expect("XML");
     let mut outra = nota();
     outra.numero = 2;
+    let chave_b = outra.chave().expect("chave B");
+    let numero_protocolo = "135260000000001";
+    let numero_protocolo_b = "999999999999999";
+
+    let executor = ExecutorFalso::com(vec![
+        resposta_autorizacao_com(Some((Some(chave_b.as_str()), "100", numero_protocolo_b))),
+        resposta_consulta_com("100", Some((Some(chave.as_str()), "100", numero_protocolo))),
+    ]);
+    let mut emissor = Emissor::novo(
+        cofre,
+        Journal::em_memoria().expect("journal"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
+    let id = preparada.id();
+    let resultado = emissor.confirmar_nfe(id).expect("confirma");
+    assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }));
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::Desconhecida
+    );
+    let resultado = emissor.confirmar_nfe(id).expect("reconcilia");
+    assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 2);
+    assert!(
+        pedidos[0]
+            .url
+            .to_ascii_lowercase()
+            .contains("nfeautorizacao4")
+    );
+    assert!(
+        pedidos[1]
+            .url
+            .to_ascii_lowercase()
+            .contains("nfeconsultaprotocolo4")
+    );
+
+    for (rotulo, primeira_consulta) in [
+        (
+            "reconciliacao_b",
+            resposta_consulta_com(
+                "100",
+                Some((Some(chave_b.as_str()), "100", numero_protocolo_b)),
+            ),
+        ),
+        (
+            "217_com_protocolo",
+            resposta_consulta_com("217", Some((Some(chave.as_str()), "100", numero_protocolo))),
+        ),
+    ] {
+        let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+        let executor = ExecutorFalso::com(vec![
+            primeira_consulta,
+            resposta_consulta_com("100", Some((Some(chave.as_str()), "100", numero_protocolo))),
+        ]);
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+        assert!(
+            matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+            "{rotulo}"
+        );
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida,
+            "{rotulo}"
+        );
+        let resultado = emissor.confirmar_nfe(id).expect("reconcilia de novo");
+        assert!(
+            matches!(resultado, ResultadoNfe::Autorizada { .. }),
+            "{rotulo}"
+        );
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 2, "{rotulo}");
+        for pedido in &pedidos {
+            let url = pedido.url.to_ascii_lowercase();
+            assert!(url.contains("nfeconsultaprotocolo4"), "{rotulo}: {url}");
+            assert!(!url.contains("nfeautorizacao4"), "{rotulo}: {url}");
+        }
+    }
+}
+
+#[test]
+fn reconciliar_nfe_denegada_com_chave_de_outra_nota_nao_grava() {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let original = nota();
+    let chave = original.chave().expect("chave");
+    let xml = original.para_xml().expect("XML");
+    let mut outra = nota();
+    outra.numero = 2;
     let chave_protocolo = outra.chave().expect("outra chave");
+    let numero_protocolo_b = "999999999999999";
     let mut journal = Journal::em_memoria().expect("journal");
     let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
-    let executor = ExecutorFalso::com(vec![resposta_consulta(
+    let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    let executor = ExecutorFalso::com(vec![resposta_consulta_com(
         "302",
-        chave_protocolo.as_str(),
-        Some("302"),
+        Some((Some(chave_protocolo.as_str()), "302", numero_protocolo_b)),
     )]);
     let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
     let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
-    let (retorno, codigo) = match &resultado {
-        ResultadoNfe::Denegada { chave, codigo, .. } => (chave, codigo),
-        outro => panic!("302 denega: {outro:?}"),
-    };
-    assert_eq!(retorno.as_str(), chave_protocolo.as_str());
-    assert_eq!(codigo, "302");
+    assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }));
     let estado = emissor.journal().operacao(id).expect("op");
-    assert_eq!(estado.estado, EstadoOperacao::Denegada);
-    assert_eq!(estado.chave_nfse.as_deref(), Some(chave_protocolo.as_str()));
+    assert_eq!(estado.estado, EstadoOperacao::Desconhecida);
+    assert_eq!(estado.chave_operacao.as_str(), chave.as_str());
+    assert!(estado.chave_nfse.is_none());
+    assert!(estado.protocolo.is_none());
+    assert!(estado.xml_retorno.is_none());
+    for coluna in [
+        estado.chave_operacao.as_str(),
+        estado.xml_preparado.as_str(),
+        estado.xml_enviado.as_deref().unwrap_or_default(),
+        estado.xml_retorno.as_deref().unwrap_or_default(),
+        estado.chave_nfse.as_deref().unwrap_or_default(),
+        estado.protocolo.as_deref().unwrap_or_default(),
+        estado.erro.as_deref().unwrap_or_default(),
+    ] {
+        assert!(!coluna.contains(chave_protocolo.as_str()));
+        assert!(!coluna.contains(numero_protocolo_b));
+    }
 }
 
 struct AssinanteFalso;

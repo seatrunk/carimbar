@@ -1,5 +1,7 @@
 //! Cliente SOAP 1.2 da NF-e: autorização, recibo e consulta.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use crate::endpoints::{ConsultaNfe, ServicoNfe, Uf, resolver_nfe};
 use crate::nfe::erro::ErroNfe;
 use crate::nfe::evento::{
@@ -11,6 +13,9 @@ use crate::xml::{Documento, Elemento, No, Nome};
 
 /// Executor de uma requisição HTTP.
 pub use crate::nfse::Executor;
+
+const PROTOCOLO_DIVERGENTE: &str = "protocolo com chave divergente da operação";
+const CONSULTA_INCOERENTE: &str = "protocolo incoerente com a consulta";
 
 /// Contingência da NF-e.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,15 +87,51 @@ pub enum ResultadoAutorizacao {
     },
 }
 
+/// Situação devolvida pela consulta avulsa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SituacaoConsulta {
+    /// Autorização confirmada pelo protocolo.
+    Autorizada,
+    /// Denegação confirmada pelo protocolo.
+    Denegada,
+    /// Cancelamento confirmado.
+    Cancelada,
+    /// NF-e não encontrada.
+    NaoEncontrada,
+    /// Sem resultado conclusivo ou protocolo incoerente.
+    Desconhecida,
+}
+
+impl SituacaoConsulta {
+    /// Texto estável da situação.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Autorizada => "autorizada",
+            Self::Denegada => "denegada",
+            Self::Cancelada => "cancelada",
+            Self::NaoEncontrada => "nao_encontrada",
+            Self::Desconhecida => "desconhecida",
+        }
+    }
+}
+
 /// Resultado da consulta.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultadoConsulta {
-    /// Código.
+    /// Chave consultada.
+    pub chave_pedida: String,
+    /// Chave devolvida pelo `infProt`, quando presente e não vazia.
+    pub chave_recebida: Option<String>,
+    /// Código cStat lido.
     pub codigo: String,
     /// Motivo.
     pub motivo: String,
-    /// Protocolo, quando houver.
+    /// Protocolo somente quando coerente com a chave pedida e o cStat externo.
     pub protocolo: Option<Protocolo>,
+    /// Situação resultante da leitura.
+    pub estado: SituacaoConsulta,
+    /// Indica se a resposta trouxe `protNFe`, mesmo incoerente.
+    pub tem_prot_nfe: bool,
 }
 
 /// Cliente SOAP da NF-e.
@@ -131,6 +172,12 @@ impl<'a> ClienteNfe<'a> {
             .ok_or_else(|| ErroNfe::Resposta("retEnviNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
+        if codigo == "104" {
+            return resultado_do_protocolo(ret, xml_assinado, &codigo);
+        }
+        if let Some(resultado) = protocolo_incoerente_do_lote(ret, xml_assinado, &codigo)? {
+            return Ok(resultado);
+        }
         match codigo.as_str() {
             "103" => {
                 let recibo = ret
@@ -139,7 +186,9 @@ impl<'a> ClienteNfe<'a> {
                     .unwrap_or_default();
                 Ok(ResultadoAutorizacao::Recibo(recibo))
             }
-            "104" => resultado_do_protocolo(ret, xml_assinado),
+            "108" | "109" | "656" | "999" => {
+                Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo })
+            }
             _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
         }
     }
@@ -165,7 +214,10 @@ impl<'a> ClienteNfe<'a> {
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo = texto(ret, "xMotivo").unwrap_or_default();
         if codigo == "104" {
-            return resultado_do_protocolo(ret, xml_assinado);
+            return resultado_do_protocolo(ret, xml_assinado, &codigo);
+        }
+        if let Some(resultado) = protocolo_incoerente_do_lote(ret, xml_assinado, &codigo)? {
+            return Ok(resultado);
         }
         if matches!(codigo.as_str(), "105" | "106") {
             return Ok(ResultadoAutorizacao::Recibo(recibo.to_owned()));
@@ -185,12 +237,52 @@ impl<'a> ClienteNfe<'a> {
         let ret = procurar(&documento, "retConsSitNFe")
             .ok_or_else(|| ErroNfe::Resposta("retConsSitNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
-        let motivo = texto(ret, "xMotivo").unwrap_or_default();
-        let protocolo = montar_protocolo(ret, &codigo)?;
+        let motivo_externo = texto(ret, "xMotivo").unwrap_or_default();
+        let prot = ret.primeiro_filho("protNFe");
+        let tem_prot_nfe = prot.is_some();
+        let inf = prot.and_then(|prot| prot.primeiro_filho("infProt"));
+        let chave_recebida = inf.and_then(|inf| texto(inf, "chNFe"));
+        let cstat_protocolo = inf.and_then(|inf| texto(inf, "cStat"));
+        let chave_coerente = chave_recebida.as_deref() == Some(chave);
+        let interno_ok = matches!(codigo.as_str(), "101" | "135" | "155")
+            || cstat_protocolo
+                .as_deref()
+                .is_some_and(|interno| protocolo_compativel(&codigo, interno));
+        let incoerente = tem_prot_nfe && !(chave_coerente && interno_ok);
+        let protocolo = match (incoerente, prot, inf) {
+            (false, Some(prot), Some(inf)) => {
+                let numero = texto(inf, "nProt").unwrap_or_default();
+                Some(Protocolo {
+                    chave: chave_recebida.clone().unwrap_or_default(),
+                    numero,
+                    xml: String::new(),
+                    protnfe: Documento::new(prot.clone()).to_xml()?,
+                })
+            }
+            _ => None,
+        };
+        let motivo = if !incoerente {
+            motivo_externo
+        } else if !chave_coerente {
+            PROTOCOLO_DIVERGENTE.to_owned()
+        } else {
+            CONSULTA_INCOERENTE.to_owned()
+        };
+        let estado = if incoerente {
+            SituacaoConsulta::Desconhecida
+        } else if tem_prot_nfe {
+            estado_do_cstat(&codigo)
+        } else {
+            estado_sem_protocolo(&codigo)
+        };
         Ok(ResultadoConsulta {
+            chave_pedida: chave.to_owned(),
+            chave_recebida,
             codigo,
             motivo,
             protocolo,
+            estado,
+            tem_prot_nfe,
         })
     }
 
@@ -276,15 +368,26 @@ fn acao(servico: ServicoNfe) -> (&'static str, &'static str) {
             "http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4/nfeConsultaNF",
             "http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4",
         ),
-        ServicoNfe::RecepcaoEvento => (
-            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento",
-            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4",
+        ServicoNfe::StatusServico => (
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4/nfeStatusServicoNF",
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4",
         ),
         ServicoNfe::Inutilizacao => (
             "http://www.portalfiscal.inf.br/nfe/wsdl/NFeInutilizacao4/nfeInutilizacaoNF",
             "http://www.portalfiscal.inf.br/nfe/wsdl/NFeInutilizacao4",
         ),
-        _ => ("", ""),
+        ServicoNfe::RecepcaoEvento => (
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento",
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4",
+        ),
+        ServicoNfe::ConsultaCadastro => (
+            "http://www.portalfiscal.inf.br/nfe/wsdl/CadConsultaCadastro4/consultaCadastro",
+            "http://www.portalfiscal.inf.br/nfe/wsdl/CadConsultaCadastro4",
+        ),
+        ServicoNfe::DistribuicaoDfe => (
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistribuicaoDFe",
+            "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe",
+        ),
     }
 }
 
@@ -302,29 +405,68 @@ fn texto(elemento: &Elemento, local: &str) -> Option<String> {
         .filter(|valor| !valor.is_empty())
 }
 
+fn protocolo_incoerente_do_lote(
+    ret: &Elemento,
+    xml_assinado: &str,
+    codigo_externo: &str,
+) -> Result<Option<ResultadoAutorizacao>, ErroNfe> {
+    let Some(prot) = ret.primeiro_filho("protNFe") else {
+        return Ok(None);
+    };
+    let Some(inf) = prot.primeiro_filho("infProt") else {
+        return Ok(Some(ResultadoAutorizacao::Desconhecida {
+            codigo: codigo_externo.to_owned(),
+            motivo: "protNFe sem infProt".to_owned(),
+        }));
+    };
+    let chave = texto(inf, "chNFe").unwrap_or_default();
+    let chave_xml = chave_do_xml_assinado(xml_assinado)?;
+    if chave != chave_xml {
+        return Ok(Some(ResultadoAutorizacao::Desconhecida {
+            codigo: codigo_externo.to_owned(),
+            motivo: PROTOCOLO_DIVERGENTE.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+
 fn resultado_do_protocolo(
     ret: &Elemento,
     xml_assinado: &str,
+    codigo_externo: &str,
 ) -> Result<ResultadoAutorizacao, ErroNfe> {
     let Some(prot) = ret.primeiro_filho("protNFe") else {
         return Err(ErroNfe::Resposta("protNFe ausente".to_owned()));
     };
     let Some(inf) = prot.primeiro_filho("infProt") else {
-        return Err(ErroNfe::Resposta("protNFe sem infProt".to_owned()));
+        return Ok(ResultadoAutorizacao::Desconhecida {
+            codigo: codigo_externo.to_owned(),
+            motivo: "protNFe sem infProt".to_owned(),
+        });
     };
+    let chave = texto(inf, "chNFe").unwrap_or_default();
+    if xml_assinado.trim().is_empty() {
+        let codigo = texto(inf, "cStat");
+        if matches!(codigo.as_deref(), Some("100" | "150")) {
+            return Err(ErroNfe::Resposta(
+                "NF-e autorizada sem XML assinado".to_owned(),
+            ));
+        }
+    }
+    let chave_xml = chave_do_xml_assinado(xml_assinado)?;
+    if chave != chave_xml {
+        return Ok(ResultadoAutorizacao::Desconhecida {
+            codigo: codigo_externo.to_owned(),
+            motivo: PROTOCOLO_DIVERGENTE.to_owned(),
+        });
+    }
     let Some(codigo) = texto(inf, "cStat") else {
         return Err(ErroNfe::Resposta("infProt sem cStat".to_owned()));
     };
     let motivo = texto(inf, "xMotivo").unwrap_or_default();
-    let chave = texto(inf, "chNFe").unwrap_or_default();
     let numero = texto(inf, "nProt").unwrap_or_default();
     match codigo.as_str() {
         "100" | "150" => {
-            if xml_assinado.trim().is_empty() {
-                return Err(ErroNfe::Resposta(
-                    "NF-e autorizada sem XML assinado".to_owned(),
-                ));
-            }
             let xml = montar_nfe_proc(xml_assinado, prot)?;
             let protnfe = Documento::new(prot.clone()).to_xml()?;
             Ok(ResultadoAutorizacao::Autorizada(Protocolo {
@@ -344,30 +486,40 @@ fn resultado_do_protocolo(
     }
 }
 
-fn montar_protocolo(ret: &Elemento, codigo: &str) -> Result<Option<Protocolo>, ErroNfe> {
-    let Some(prot) = ret.primeiro_filho("protNFe") else {
-        return Ok(None);
-    };
-    let Some(inf) = prot.primeiro_filho("infProt") else {
-        return Err(ErroNfe::Resposta("protNFe sem infProt".to_owned()));
-    };
-    if matches!(codigo, "100" | "150") {
-        match texto(inf, "cStat").as_deref() {
-            Some("100") | Some("150") => {}
-            Some(_) => {
-                return Err(ErroNfe::Resposta(
-                    "protNFe sem cStat de autorização".to_owned(),
-                ));
-            }
-            None => return Err(ErroNfe::Resposta("infProt sem cStat".to_owned())),
-        }
+fn chave_do_xml_assinado(xml_assinado: &str) -> Result<String, ErroNfe> {
+    let documento = Documento::parse(xml_assinado.as_bytes())?;
+    let inf = procurar(&documento, "infNFe")
+        .ok_or_else(|| ErroNfe::Resposta("infNFe ausente".to_owned()))?;
+    let id = inf
+        .atributo("Id")
+        .ok_or_else(|| ErroNfe::Resposta("infNFe sem Id".to_owned()))?;
+    Ok(id.strip_prefix("NFe").unwrap_or(id).to_owned())
+}
+
+fn protocolo_compativel(cstat_externo: &str, cstat_interno: &str) -> bool {
+    match cstat_externo {
+        "100" | "150" => matches!(cstat_interno, "100" | "150"),
+        "110" | "301" | "302" => matches!(cstat_interno, "110" | "301" | "302"),
+        "217" => false,
+        _ => true,
     }
-    Ok(Some(Protocolo {
-        chave: texto(inf, "chNFe").unwrap_or_default(),
-        numero: texto(inf, "nProt").unwrap_or_default(),
-        xml: String::new(),
-        protnfe: Documento::new(prot.clone()).to_xml()?,
-    }))
+}
+
+fn estado_do_cstat(cstat: &str) -> SituacaoConsulta {
+    match cstat {
+        "100" | "150" => SituacaoConsulta::Autorizada,
+        "110" | "301" | "302" => SituacaoConsulta::Denegada,
+        "101" | "135" | "155" => SituacaoConsulta::Cancelada,
+        _ => SituacaoConsulta::Desconhecida,
+    }
+}
+
+fn estado_sem_protocolo(cstat: &str) -> SituacaoConsulta {
+    match cstat {
+        "101" | "135" | "155" => SituacaoConsulta::Cancelada,
+        "217" => SituacaoConsulta::NaoEncontrada,
+        _ => SituacaoConsulta::Desconhecida,
+    }
 }
 
 fn montar_nfe_proc(xml_assinado: &str, prot: &Elemento) -> Result<String, ErroNfe> {
@@ -378,4 +530,59 @@ fn montar_nfe_proc(xml_assinado: &str, prot: &Elemento) -> Result<String, ErroNf
         .com_filho(No::Elemento(original.raiz().clone()))
         .com_filho(No::Elemento(prot.clone()));
     Ok(Documento::new(raiz).to_xml()?)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn acao_definida_para_os_oito_servicos() {
+        for (servico, acao_esperada, namespace_esperado) in [
+            (
+                ServicoNfe::Autorizacao,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeAutorizacao4/nfeAutorizacaoLote",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeAutorizacao4",
+            ),
+            (
+                ServicoNfe::RetAutorizacao,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRetAutorizacao4/nfeRetAutorizacaoLote",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRetAutorizacao4",
+            ),
+            (
+                ServicoNfe::ConsultaProtocolo,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4/nfeConsultaNF",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4",
+            ),
+            (
+                ServicoNfe::StatusServico,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4/nfeStatusServicoNF",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeStatusServico4",
+            ),
+            (
+                ServicoNfe::Inutilizacao,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeInutilizacao4/nfeInutilizacaoNF",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeInutilizacao4",
+            ),
+            (
+                ServicoNfe::RecepcaoEvento,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4",
+            ),
+            (
+                ServicoNfe::ConsultaCadastro,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/CadConsultaCadastro4/consultaCadastro",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/CadConsultaCadastro4",
+            ),
+            (
+                ServicoNfe::DistribuicaoDfe,
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistribuicaoDFe",
+                "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe",
+            ),
+        ] {
+            let (acao, namespace) = acao(servico);
+            assert_eq!(acao, acao_esperada, "{servico:?}");
+            assert_eq!(namespace, namespace_esperado, "{servico:?}");
+        }
+    }
 }

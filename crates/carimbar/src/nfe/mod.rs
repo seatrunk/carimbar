@@ -11,7 +11,7 @@ mod modelo;
 
 pub use cliente::{
     ClienteNfe, Contingencia, Denegacao, Executor, Protocolo, ResultadoAutorizacao,
-    ResultadoConsulta,
+    ResultadoConsulta, SituacaoConsulta,
 };
 pub use erro::ErroNfe;
 #[cfg(all(feature = "nfe-sha1", feature = "fachada"))]

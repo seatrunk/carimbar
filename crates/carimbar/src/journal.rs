@@ -459,6 +459,24 @@ impl Journal {
         linha.transpose()
     }
 
+    /// Conta as operações ativas de um pedido pelo `id_venda`.
+    ///
+    /// Operações rejeitadas ficam no histórico e não entram na contagem.
+    pub fn contar_operacoes_ativas_por_id_venda(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        id_venda: &str,
+    ) -> Result<i64, ErroEmissor> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND id_venda = ?3
+               AND estado != 'rejeitada'",
+            params![empresa.as_str(), ambiente_str(ambiente), id_venda],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Cria a operação de um pedido ou devolve a ativa com a mesma identidade.
     ///
     /// O índice único parcial de `id_venda` impede duas operações ativas com
@@ -739,6 +757,30 @@ impl Journal {
             ));
         }
         Ok(numero)
+    }
+
+    /// Último número de DPS reservado para empresa, ambiente e série.
+    pub fn ultimo_numero_dps(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        serie: u32,
+    ) -> Result<Option<u64>, ErroEmissor> {
+        let valor: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT ultimo FROM numeracao
+                 WHERE empresa = ?1 AND ambiente = ?2 AND modelo = 'DPS' AND serie = ?3",
+                params![empresa.as_str(), ambiente_str(ambiente), i64::from(serie)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        valor
+            .map(|numero| {
+                u64::try_from(numero)
+                    .map_err(|_| ErroEmissor::Journal("numeração da DPS negativa".to_owned()))
+            })
+            .transpose()
     }
 
     /// Registra um salto de numeração da DPS e troca a chave/XML da operação
@@ -1636,6 +1678,12 @@ mod tests_pedido {
                 .expect("total"),
             1
         );
+        assert_eq!(
+            journal
+                .contar_operacoes_ativas_por_id_venda(&empresa, TpAmb::Homologacao, "venda-1")
+                .expect("conta ativa"),
+            1
+        );
         assert!(
             journal
                 .reivindicar_envio(primeira.id, "<assinada/>")
@@ -1644,6 +1692,12 @@ mod tests_pedido {
         journal
             .marcar_rejeitada(primeira.id, "E0001: rejeitada")
             .expect("rejeita");
+        assert_eq!(
+            journal
+                .contar_operacoes_ativas_por_id_venda(&empresa, TpAmb::Homologacao, "venda-1")
+                .expect("conta após rejeição"),
+            0
+        );
         let (segunda, nova) = journal
             .criar_pedido(
                 &empresa,
