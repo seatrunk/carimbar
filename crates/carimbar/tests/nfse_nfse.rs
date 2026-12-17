@@ -732,12 +732,14 @@ enum ClassificacaoEmissao {
     Duplicidade,
     Rejeitada,
     Http,
+    Json,
 }
 
 #[derive(Clone, Copy)]
 enum ClassificacaoEvento {
     Rejeitado,
     Http,
+    Json,
 }
 
 fn erro_fiscal(codigo: &str, descricao: &str) -> ErroFiscal {
@@ -781,22 +783,6 @@ fn corpos_com_codigo_invalido() -> Vec<(&'static str, Vec<u8>)> {
         (
             "codigo espacos",
             corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "x"}])),
-        ),
-        (
-            "codigo espacos com code valido",
-            corpo_com_erro(serde_json::json!({
-                "codigo": " ",
-                "code": "E0014",
-                "descricao": "x"
-            })),
-        ),
-        (
-            "codigo numero com code valido",
-            corpo_com_erro(serde_json::json!({
-                "codigo": 404,
-                "code": "E0014",
-                "descricao": "x"
-            })),
         ),
         (
             "code numero",
@@ -932,6 +918,39 @@ fn classificacao_4xx_e_r6_da_emissao_em_tabela() {
             vec![erro_fiscal("E0500", "erro unico")],
         ),
         (
+            "400 code valido com codigo espacos",
+            400,
+            corpo_com_erro(serde_json::json!({
+                "codigo": " ",
+                "code": "E0014",
+                "descricao": "duplicada"
+            })),
+            ClassificacaoEmissao::Rejeitada,
+            vec![erro_fiscal("E0014", "duplicada")],
+        ),
+        (
+            "400 code valido com codigo numero",
+            400,
+            corpo_com_erro(serde_json::json!({
+                "codigo": 404,
+                "code": "E0014",
+                "descricao": "duplicada"
+            })),
+            ClassificacaoEmissao::Rejeitada,
+            vec![erro_fiscal("E0014", "duplicada")],
+        ),
+        (
+            "400 code valido com codigo null",
+            400,
+            corpo_com_erro(serde_json::json!({
+                "codigo": null,
+                "code": "E0014",
+                "descricao": "duplicada"
+            })),
+            ClassificacaoEmissao::Rejeitada,
+            vec![erro_fiscal("E0014", "duplicada")],
+        ),
+        (
             "400 e0014",
             400,
             corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
@@ -966,6 +985,36 @@ fn classificacao_4xx_e_r6_da_emissao_em_tabela() {
             ClassificacaoEmissao::Rejeitada,
             vec![erro_fiscal("Not Found", "texto livre")],
         ),
+        (
+            "200 sem XML com erro fiscal",
+            200,
+            corpo_rejeicao(),
+            ClassificacaoEmissao::Rejeitada,
+            erros_rejeicao_padrao(),
+        ),
+        (
+            "200 sem XML code numero",
+            200,
+            corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ClassificacaoEmissao::Rejeitada,
+            vec![erro_fiscal("404", "Not Found")],
+        ),
+        (
+            "200 sem XML erro string",
+            200,
+            serde_json::json!({"erro": "Not Found"})
+                .to_string()
+                .into_bytes(),
+            ClassificacaoEmissao::Rejeitada,
+            vec![erro_fiscal("", "Not Found")],
+        ),
+        (
+            "200 sem XML sem erros",
+            200,
+            b"{}".to_vec(),
+            ClassificacaoEmissao::Json,
+            Vec::new(),
+        ),
     ];
     for (nome, status, corpo, esperado, erros_esperados) in casos {
         let executor = ExecutorFalso::com(vec![Ok(resposta(status, corpo.clone()))]);
@@ -986,6 +1035,7 @@ fn classificacao_4xx_e_r6_da_emissao_em_tabela() {
                 assert_eq!(obtido, status, "{nome}");
                 assert_eq!(lido.as_bytes(), corpo.as_slice(), "{nome}");
             }
+            (ClassificacaoEmissao::Json, Err(ErroNfse::Json(_))) => {}
             (_, outro) => panic!("{nome}: resultado inesperado: {outro:?}"),
         }
     }
@@ -1128,6 +1178,39 @@ fn classificacao_4xx_e_r6_do_evento_em_tabela() {
             vec![erro_fiscal("E0500", "erro unico")],
         ),
         (
+            "400 code valido com codigo espacos",
+            400,
+            corpo_com_erro(serde_json::json!({
+                "codigo": " ",
+                "code": "E0014",
+                "descricao": "duplicada"
+            })),
+            ClassificacaoEvento::Rejeitado,
+            vec![erro_fiscal("E0014", "duplicada")],
+        ),
+        (
+            "400 code valido com codigo numero",
+            400,
+            corpo_com_erro(serde_json::json!({
+                "codigo": 404,
+                "code": "E0014",
+                "descricao": "duplicada"
+            })),
+            ClassificacaoEvento::Rejeitado,
+            vec![erro_fiscal("E0014", "duplicada")],
+        ),
+        (
+            "400 code valido com codigo null",
+            400,
+            corpo_com_erro(serde_json::json!({
+                "codigo": null,
+                "code": "E0014",
+                "descricao": "duplicada"
+            })),
+            ClassificacaoEvento::Rejeitado,
+            vec![erro_fiscal("E0014", "duplicada")],
+        ),
+        (
             "400 e0014",
             400,
             corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
@@ -1155,6 +1238,36 @@ fn classificacao_4xx_e_r6_do_evento_em_tabela() {
             ClassificacaoEvento::Rejeitado,
             vec![erro_fiscal("Not Found", "texto livre")],
         ),
+        (
+            "200 sem XML com erro fiscal",
+            200,
+            corpo_rejeicao(),
+            ClassificacaoEvento::Rejeitado,
+            erros_rejeicao_padrao(),
+        ),
+        (
+            "200 sem XML code numero",
+            200,
+            corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ClassificacaoEvento::Rejeitado,
+            vec![erro_fiscal("404", "Not Found")],
+        ),
+        (
+            "200 sem XML erro string",
+            200,
+            serde_json::json!({"erro": "Not Found"})
+                .to_string()
+                .into_bytes(),
+            ClassificacaoEvento::Rejeitado,
+            vec![erro_fiscal("", "Not Found")],
+        ),
+        (
+            "200 sem XML sem erros",
+            200,
+            b"{}".to_vec(),
+            ClassificacaoEvento::Json,
+            Vec::new(),
+        ),
     ];
     for (nome, status, corpo, esperado, erros_esperados) in casos {
         let executor = ExecutorFalso::com(vec![Ok(resposta(status, corpo.clone()))]);
@@ -1174,6 +1287,7 @@ fn classificacao_4xx_e_r6_do_evento_em_tabela() {
                 assert_eq!(obtido, status, "{nome}");
                 assert_eq!(lido.as_bytes(), corpo.as_slice(), "{nome}");
             }
+            (ClassificacaoEvento::Json, Err(ErroNfse::Json(_))) => {}
             (_, outro) => panic!("{nome}: resultado inesperado: {outro:?}"),
         }
     }
@@ -1187,61 +1301,6 @@ fn classificacao_4xx_e_r6_do_evento_em_tabela() {
             }) => assert_eq!(lido.as_bytes(), corpo.as_slice(), "{nome}"),
             outro => panic!("{nome}: esperava HTTP 400: {outro:?}"),
         }
-    }
-}
-
-#[test]
-fn emissao_200_com_erro_fiscal_exige_codigo_valido() {
-    let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_rejeicao()))]);
-    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
-    let resultado = cliente
-        .emitir(&dps(TpAmb::Homologacao), &AssinanteFalso)
-        .expect("resposta");
-    let ResultadoEmissao::Rejeitada(rejeicao) = resultado else {
-        panic!("esperava rejeição: {resultado:?}");
-    };
-    assert_eq!(rejeicao.erros, erros_rejeicao_padrao());
-
-    let corpos = [
-        corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
-        corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "DPS invalida"}])),
-    ];
-    for corpo in corpos {
-        let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo))]);
-        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
-        let resultado = cliente.emitir(&dps(TpAmb::Homologacao), &AssinanteFalso);
-        assert!(
-            matches!(resultado, Err(ErroNfse::Json(_))),
-            "esperava resposta JSON inválida: {resultado:?}"
-        );
-    }
-}
-
-#[test]
-fn evento_200_com_erro_fiscal_exige_codigo_valido() {
-    let pedido = evento(TpAmb::Homologacao)
-        .para_xml_assinado(&AssinanteFalso)
-        .expect("evento assinado");
-    let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_rejeicao()))]);
-    let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
-    let resultado = cliente.registrar_evento_xml(&pedido).expect("resposta");
-    let ResultadoEvento::Rejeitado(rejeicao) = resultado else {
-        panic!("esperava rejeição: {resultado:?}");
-    };
-    assert_eq!(rejeicao.erros, erros_rejeicao_padrao());
-
-    let corpos = [
-        corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
-        corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "DPS invalida"}])),
-    ];
-    for corpo in corpos {
-        let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo))]);
-        let cliente = ClienteSefin::new(TpAmb::Homologacao, &executor);
-        let resultado = cliente.registrar_evento_xml(&pedido);
-        assert!(
-            matches!(resultado, Err(ErroNfse::Json(_))),
-            "esperava resposta JSON inválida: {resultado:?}"
-        );
     }
 }
 

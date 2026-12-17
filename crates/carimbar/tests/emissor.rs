@@ -2643,7 +2643,7 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
             EstadoOperacao::Desconhecida,
         ),
         (
-            "400 codigo presente invalido com code valido",
+            "400 code valido com codigo invalido",
             vec![Ok(resposta(
                 400,
                 corpo_com_erro(serde_json::json!({
@@ -2652,8 +2652,8 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
                     "descricao": "duplicada"
                 })),
             ))],
-            EsperadoNfse::Http(400),
-            EstadoOperacao::Desconhecida,
+            EsperadoNfse::Rejeitada(erro_simples("E0014", "duplicada")),
+            EstadoOperacao::Rejeitada,
         ),
         (
             "400 codigo e code conflitantes",
@@ -2696,11 +2696,17 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
             EstadoOperacao::Rejeitada,
         ),
         (
-            "200 erro sem codigo valido",
+            "200 sem XML code numero",
             vec![Ok(resposta(
                 200,
                 corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
             ))],
+            EsperadoNfse::Rejeitada(erro_simples("404", "Not Found")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML sem erros",
+            vec![Ok(resposta(200, b"{}".to_vec()))],
             EsperadoNfse::Json,
             EstadoOperacao::Desconhecida,
         ),
@@ -2713,10 +2719,7 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
         let operacao = emissor.preparar_nfse_xml(&xml).expect("prepara").id();
         let resultado = emissor.confirmar_nfse(operacao);
         conferir_resultado_nfse(nome, resultado, esperado, &emissor, operacao, estado);
-        if matches!(
-            nome,
-            "400 e0014" | "400 codigo presente invalido com code valido"
-        ) {
+        if matches!(nome, "400 e0014" | "400 code valido com codigo invalido") {
             assert!(
                 emissor
                     .journal()
@@ -2808,17 +2811,20 @@ fn r5_r6_emissao_por_pedido_classifica_e_estado_no_journal() {
             EstadoOperacao::Desconhecida,
         ),
         (
-            "400 codigo presente invalido com code valido",
-            vec![Ok(resposta(
-                400,
-                corpo_com_erro(serde_json::json!({
-                    "codigo": " ",
-                    "code": "E0014",
-                    "descricao": "duplicada"
-                })),
-            ))],
-            EsperadoNfse::Http(400),
-            EstadoOperacao::Desconhecida,
+            "400 code valido com codigo invalido e0014",
+            vec![
+                Ok(resposta(
+                    400,
+                    corpo_com_erro(serde_json::json!({
+                        "codigo": " ",
+                        "code": "E0014",
+                        "descricao": "duplicada"
+                    })),
+                )),
+                Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+            ],
+            EsperadoNfse::Autorizada,
+            EstadoOperacao::Autorizada,
         ),
         (
             "400 codigo e code conflitantes",
@@ -2864,17 +2870,51 @@ fn r5_r6_emissao_por_pedido_classifica_e_estado_no_journal() {
             EstadoOperacao::Autorizada,
         ),
         (
+            "400 codigo com espacos e0014",
+            vec![
+                Ok(resposta(
+                    400,
+                    corpo_erros(
+                        serde_json::json!([{"codigo": " E0014 ", "descricao": "duplicada"}]),
+                    ),
+                )),
+                Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+            ],
+            EsperadoNfse::Autorizada,
+            EstadoOperacao::Autorizada,
+        ),
+        (
+            "409 codigo com espacos e0014",
+            vec![
+                Ok(resposta(
+                    409,
+                    corpo_erros(
+                        serde_json::json!([{"codigo": " E0014 ", "descricao": "duplicada"}]),
+                    ),
+                )),
+                Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+            ],
+            EsperadoNfse::Autorizada,
+            EstadoOperacao::Autorizada,
+        ),
+        (
             "422 fiscal",
             vec![Ok(resposta(422, corpo_rejeicao()))],
             EsperadoNfse::Rejeitada(erros_corpo_rejeicao()),
             EstadoOperacao::Rejeitada,
         ),
         (
-            "200 erro sem codigo valido",
+            "200 sem XML code numero",
             vec![Ok(resposta(
                 200,
                 corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
             ))],
+            EsperadoNfse::Rejeitada(erro_simples("404", "Not Found")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML sem erros",
+            vec![Ok(resposta(200, b"{}".to_vec()))],
             EsperadoNfse::Json,
             EstadoOperacao::Desconhecida,
         ),
@@ -2901,17 +2941,7 @@ fn r5_r6_emissao_por_pedido_classifica_e_estado_no_journal() {
                 1,
                 "{nome}"
             );
-        }
-        if nome == "400 codigo presente invalido com code valido" {
-            assert_eq!(executor.pedidos().len(), 1, "{nome}");
-            assert!(
-                emissor
-                    .journal()
-                    .saltos_dps(operacao)
-                    .expect("saltos")
-                    .is_empty(),
-                "{nome}: não deve renumerar"
-            );
+            assert_eq!(executor.pedidos().len(), 2, "{nome}");
         }
     }
 }
@@ -2992,7 +3022,7 @@ fn r5_r6_evento_classifica_e_estado_no_journal() {
             EstadoOperacao::Desconhecida,
         ),
         (
-            "400 codigo presente invalido com code valido",
+            "400 code valido com codigo invalido",
             vec![Ok(resposta(
                 400,
                 corpo_com_erro(serde_json::json!({
@@ -3001,8 +3031,8 @@ fn r5_r6_evento_classifica_e_estado_no_journal() {
                     "descricao": "duplicada"
                 })),
             ))],
-            EsperadoNfse::Http(400),
-            EstadoOperacao::Desconhecida,
+            EsperadoNfse::Rejeitada(erro_simples("E0014", "duplicada")),
+            EstadoOperacao::Rejeitada,
         ),
         (
             "400 codigo e code conflitantes",
@@ -3084,11 +3114,17 @@ fn r5_r6_evento_classifica_e_estado_no_journal() {
             EstadoOperacao::Rejeitada,
         ),
         (
-            "200 erro sem codigo valido",
+            "200 sem XML code numero",
             vec![Ok(resposta(
                 200,
                 corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
             ))],
+            EsperadoNfse::Rejeitada(erro_simples("404", "Not Found")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML sem erros",
+            vec![Ok(resposta(200, b"{}".to_vec()))],
             EsperadoNfse::Json,
             EstadoOperacao::Desconhecida,
         ),

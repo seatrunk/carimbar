@@ -369,12 +369,11 @@ impl<'a> ClienteSefin<'a> {
                 versao_aplicativo: texto(&objeto, "versaoAplicativo"),
             }));
         }
-        let rejeicao = rejeicao_do_objeto(&objeto);
-        if tem_codigo(&rejeicao) {
-            return Ok(ResultadoEmissao::Rejeitada(rejeicao));
+        if tem_erros(&objeto) {
+            return Ok(ResultadoEmissao::Rejeitada(rejeicao_do_objeto(&objeto)));
         }
         Err(ErroNfse::Json(
-            "resposta de emissão sem nfseXmlGZipB64 nem código fiscal válido".to_owned(),
+            "resposta de emissão sem nfseXmlGZipB64 nem erros".to_owned(),
         ))
     }
 
@@ -410,12 +409,11 @@ impl<'a> ClienteSefin<'a> {
                 xml_evento: descomprimir_b64(&xml)?,
             }));
         }
-        let rejeicao = rejeicao_do_objeto(&objeto);
-        if tem_codigo(&rejeicao) {
-            return Ok(ResultadoEvento::Rejeitado(rejeicao));
+        if tem_erros(&objeto) {
+            return Ok(ResultadoEvento::Rejeitado(rejeicao_do_objeto(&objeto)));
         }
         Err(ErroNfse::Json(
-            "resposta de evento sem eventoXmlGZipB64 nem código fiscal válido".to_owned(),
+            "resposta de evento sem eventoXmlGZipB64 nem erros".to_owned(),
         ))
     }
 }
@@ -452,7 +450,7 @@ fn status_operacional(status: u16) -> bool {
 
 fn rejeicao_fiscal(resposta: &Resposta) -> Result<Rejeicao, ErroNfse> {
     let objeto = objeto(resposta).map_err(|_| erro_http(resposta))?;
-    let rejeicao = rejeicao_do_objeto(&objeto);
+    let rejeicao = rejeicao_do_objeto_fiscal(&objeto);
     if !tem_codigo(&rejeicao) {
         return Err(erro_http(resposta));
     }
@@ -499,6 +497,11 @@ fn erros_do_objeto(objeto: &Map<String, Value>) -> Vec<ErroFiscal> {
                     adicionar(erro);
                 }
             }
+            Value::String(mensagem) => adicionar(ErroFiscal {
+                codigo: String::new(),
+                descricao: mensagem.clone(),
+                complemento: None,
+            }),
             _ => {}
         }
     }
@@ -506,6 +509,68 @@ fn erros_do_objeto(objeto: &Map<String, Value>) -> Vec<ErroFiscal> {
 }
 
 fn erro_fiscal(valor: &Value) -> Option<ErroFiscal> {
+    let objeto = valor.as_object()?;
+    let codigo = texto(objeto, "codigo")
+        .or_else(|| texto(objeto, "code"))
+        .unwrap_or_default();
+    let descricao = texto(objeto, "descricao")
+        .or_else(|| texto(objeto, "mensagem"))
+        .or_else(|| texto(objeto, "message"))
+        .unwrap_or_default();
+    if codigo.is_empty() && descricao.is_empty() {
+        return None;
+    }
+    Some(ErroFiscal {
+        codigo,
+        descricao,
+        complemento: texto(objeto, "complemento"),
+    })
+}
+
+fn tem_erros(objeto: &Map<String, Value>) -> bool {
+    !erros_do_objeto(objeto).is_empty()
+}
+
+fn rejeicao_do_objeto_fiscal(objeto: &Map<String, Value>) -> Rejeicao {
+    Rejeicao {
+        id_dps: texto(objeto, "idDps"),
+        erros: erros_do_objeto_fiscais(objeto),
+    }
+}
+
+fn erros_do_objeto_fiscais(objeto: &Map<String, Value>) -> Vec<ErroFiscal> {
+    let mut vistos = BTreeSet::new();
+    let mut erros = Vec::new();
+    for campo in ["erros", "erro"] {
+        let Some(valor) = objeto.get(campo) else {
+            continue;
+        };
+        let mut adicionar = |erro: ErroFiscal| {
+            let chave = (erro.codigo.clone(), erro.descricao.clone());
+            if vistos.insert(chave) {
+                erros.push(erro);
+            }
+        };
+        match valor {
+            Value::Array(lista) => {
+                for item in lista {
+                    if let Some(erro) = erro_fiscal_valido(item) {
+                        adicionar(erro);
+                    }
+                }
+            }
+            Value::Object(_) => {
+                if let Some(erro) = erro_fiscal_valido(valor) {
+                    adicionar(erro);
+                }
+            }
+            _ => {}
+        }
+    }
+    erros
+}
+
+fn erro_fiscal_valido(valor: &Value) -> Option<ErroFiscal> {
     let objeto = valor.as_object()?;
     let codigo = codigo_valido(objeto)?;
     let descricao = texto(objeto, "descricao")
@@ -520,17 +585,14 @@ fn erro_fiscal(valor: &Value) -> Option<ErroFiscal> {
 }
 
 fn codigo_valido(objeto: &Map<String, Value>) -> Option<String> {
-    let campo = if objeto.contains_key("codigo") {
-        "codigo"
-    } else {
-        "code"
-    };
-    objeto
-        .get(campo)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|codigo| !codigo.is_empty())
-        .map(str::to_owned)
+    ["codigo", "code"].iter().find_map(|campo| {
+        objeto
+            .get(*campo)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|codigo| !codigo.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 fn tem_codigo(rejeicao: &Rejeicao) -> bool {
