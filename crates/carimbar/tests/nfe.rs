@@ -3711,6 +3711,76 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
     }
 
     {
+        let caminho = dir.join("journal-falha-antes-do-envio.db");
+        let _ = std::fs::remove_file(&caminho);
+        let (id_a, chave_a) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let executor = ExecutorFalso::com_resultados(vec![
+            Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Timeout("escrita"))),
+            Ok(resposta_autorizacao(&chave_a, "100")),
+        ]);
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let erro = emissor
+            .confirmar_nfe(id_a)
+            .expect_err("falha antes do envio");
+        assert!(matches!(erro, ErroEmissor::Nfe(_)));
+        assert_eq!(
+            emissor.journal().operacao(id_a).expect("op A").estado,
+            EstadoOperacao::FalhaAntesDoEnvio
+        );
+        let resultado = emissor
+            .confirmar_nfe(id_a)
+            .expect("mesma operação retoma a própria reserva");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+
+    {
+        let caminho = dir.join("journal-aborta-reserva.db");
+        let _ = std::fs::remove_file(&caminho);
+        let pfx_outro = pfx_para(&dir, CNPJ);
+        let certificado_outro =
+            CertificadoA1::abrir(&pfx_outro, SENHA, &empresa).expect("certificado outro");
+        let xml_assinado = nota_a
+            .para_xml_assinado(&certificado_outro)
+            .expect("XML assinado por outro certificado");
+        let chave_a = nota_a.chave().expect("chave A");
+        let (id_b, chave_b) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let id_a = {
+            let mut journal = Journal::abrir(&caminho).expect("journal de preparação");
+            journal.garantir_empresa(&empresa).expect("empresa");
+            let (operacao, nova) = journal
+                .criar(
+                    &empresa,
+                    TpAmb::Homologacao,
+                    carimbar::TipoOperacao::EmitirNfe,
+                    chave_a.as_str(),
+                    &carimbar::hash_conteudo(&xml_assinado),
+                    &xml_assinado,
+                )
+                .expect("cria operação A");
+            assert!(nova);
+            operacao.id
+        };
+        let executor = ExecutorFalso::com(vec![resposta_autorizacao(&chave_b, "100")]);
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let erro = emissor
+            .confirmar_nfe(id_a)
+            .expect_err("assinatura de outro certificado");
+        assert!(matches!(erro, ErroEmissor::CertificadoDeOutraEmpresa));
+        assert_eq!(
+            emissor.journal().operacao(id_a).expect("op A").estado,
+            EstadoOperacao::Preparada
+        );
+        let resultado = emissor
+            .confirmar_nfe(id_b)
+            .expect("B passa após A abortar a reserva");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(executor.pedidos().len(), 1);
+    }
+
+    {
         let caminho = dir.join("journal-outra-serie.db");
         let _ = std::fs::remove_file(&caminho);
         let mut nota_outra_serie = nota_a.clone();

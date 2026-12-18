@@ -792,4 +792,18 @@ fn migra_journal_1_sem_reservas_nfe_preservando_registros() {
             .expect("total"),
         1
     );
+    drop(journal);
+    let leitor = Connection::open(&caminho).expect("abre leitor");
+    leitor
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM operacoes;")
+        .expect("mantém leitor ativo");
+    let reaberto = Journal::abrir(&caminho).expect("abre journal completo com leitor ativo");
+    assert_eq!(user_version(&caminho), 1);
+    drop(leitor);
+    assert_eq!(
+        reaberto
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        1
+    );
 }
