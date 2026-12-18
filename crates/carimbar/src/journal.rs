@@ -686,10 +686,10 @@ impl Journal {
             });
         }
         tx.execute(
-            "INSERT INTO reservas_nfe (empresa, ambiente, serie, numero, operacao)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO reservas_nfe (empresa, ambiente, serie, numero, operacao, em_voo)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)
              ON CONFLICT(empresa, ambiente, serie, numero)
-             DO UPDATE SET operacao = excluded.operacao",
+             DO UPDATE SET operacao = excluded.operacao, em_voo = 1",
             params![
                 empresa.as_str(),
                 ambiente_str(ambiente),
@@ -748,6 +748,16 @@ impl Journal {
         Err(ErroEmissor::ConflitoIdempotencia {
             chave: format!("{serie:03}:{numero:09}"),
         })
+    }
+
+    /// Indica se há uma reivindicação de envio de NF-e em andamento.
+    pub fn envio_nfe_em_voo(&self, id: i64) -> Result<bool, ErroEmissor> {
+        let em_voo: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM reservas_nfe WHERE operacao = ?1 AND em_voo != 0",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(em_voo != 0)
     }
 
     /// Desfaz uma reivindicação de NF-e que falhou antes do envio.
@@ -1284,6 +1294,7 @@ fn criar_schema(conn: &Connection) -> Result<(), ErroEmissor> {
              serie INTEGER NOT NULL,
              numero INTEGER NOT NULL,
              operacao INTEGER NOT NULL,
+             em_voo INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (empresa, ambiente, serie, numero)
          );",
     )?;
@@ -1320,6 +1331,7 @@ fn garantir_schema_pedido(conn: &Connection) -> Result<(), ErroEmissor> {
              serie INTEGER NOT NULL,
              numero INTEGER NOT NULL,
              operacao INTEGER NOT NULL,
+             em_voo INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (empresa, ambiente, serie, numero)
          );",
     )?;

@@ -1181,9 +1181,13 @@ impl<'a> Emissor<'a> {
             EstadoOperacao::Autorizada => return self.resultado_autorizada_nfe(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada_nfe(&operacao)),
             EstadoOperacao::Denegada => return self.resultado_denegada_nfe(&operacao),
-            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
+            EstadoOperacao::Enviada => {
+                if self.journal.envio_nfe_em_voo(id)? {
+                    return Err(ErroEmissor::EmAndamento(id));
+                }
                 return self.reconciliar_nfe(id);
             }
+            EstadoOperacao::Desconhecida => return self.reconciliar_nfe(id),
             EstadoOperacao::Preparada
             | EstadoOperacao::FalhaAntesDoEnvio
             | EstadoOperacao::NaoEncontrada => {}
