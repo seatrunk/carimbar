@@ -1672,11 +1672,12 @@ mod tests_concorrencia {
 mod tests_numeracao {
     use super::*;
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQUENCIA: AtomicU64 = AtomicU64::new(0);
 
     fn caminho() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQUENCIA: AtomicU64 = AtomicU64::new(0);
+
         let sequencia = SEQUENCIA.fetch_add(1, Ordering::Relaxed);
         let unico = SystemTime::now()
             .duration_since(UNIX_EPOCH)
