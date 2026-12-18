@@ -2568,6 +2568,40 @@ fn pedido_invalido_e_mei_com_percentual_falham_antes_do_journal_e_da_rede() {
         .operacao(preparada.id())
         .expect("operacao");
     assert!(operacao.xml_preparado.contains("<nDPS>1</nDPS>"));
+
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        422,
+        corpo_erros(serde_json::json!([{
+            "codigo": "   ",
+            "descricao": "sem codigo valido"
+        }])),
+    ))]);
+    let journal = Journal::em_memoria().expect("journal");
+    let mut emissor = Emissor::novo(
+        cofre_com_perfil_mei(&empresa, &pki),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let preparada = emissor
+        .preparar_pedido(r#"{"id_venda":"venda-r5","valor":"10.00"}"#)
+        .expect("pedido valido");
+    let erro = emissor
+        .confirmar_nfse(preparada.id())
+        .expect_err("422 sem codigo valido");
+    assert!(matches!(
+        erro,
+        ErroEmissor::Nfse(ErroNfse::Http { status: 422, .. })
+    ));
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(preparada.id())
+            .expect("operacao")
+            .estado,
+        EstadoOperacao::Desconhecida
+    );
 }
 
 #[test]
