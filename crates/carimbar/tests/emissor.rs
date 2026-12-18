@@ -7,9 +7,10 @@ use carimbar::diagnostico::{
     CHAVE_SEFIN, StatusVerificacao, avaliar_certificado,
 };
 use carimbar::nfse::{
-    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroNfse, Executor, IbsCbs,
-    InscricaoFederal, LocalPrestacao, NumeroDps, Prestador, RegimeTributario, SerieDps, Servico,
-    TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
+    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroFiscal, ErroNfse,
+    EventoCancelamento, Executor, IbsCbs, InscricaoFederal, LocalPrestacao, MotivoCancelamento,
+    NumeroDps, Prestador, RegimeTributario, SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn,
+    TotalTributos, TribIssqn, TributoMunicipal, Valores,
 };
 use carimbar::transport::{
     ErroEnvio, ErroTransporte, Requisicao, Resposta, ResultadoSonda, SondaMtls,
@@ -18,6 +19,7 @@ use carimbar::types::{Cnpj, ConfirmacaoProducao, Dinheiro, TpAmb};
 use carimbar::vault::{
     ChaveMestra, Cofre, OpSimplesNacional as OpSimplesVault, PerfilEmpresa,
     RegimeApuracaoSimples as RegimeApuracaoVault, RegimeEspecialTributacao as RegimeEspecialVault,
+    ServicoPadrao,
 };
 use carimbar::{
     Emissor, ErroEmissor, EstadoOperacao, Journal, KillSwitch, KillSwitchAmbiente, KillSwitchFixo,
@@ -1258,6 +1260,119 @@ fn corpo_e0014(id_dps: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+fn corpo_erros(erros: serde_json::Value) -> Vec<u8> {
+    serde_json::json!({
+        "tipoAmbiente": 2,
+        "versaoAplicativo": "SefinNac_1.0.0",
+        "dataHoraProcessamento": "2026-11-08T10:00:01-03:00",
+        "idDps": "DPS-velho",
+        "erros": erros
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn corpo_com_erro(erro: serde_json::Value) -> Vec<u8> {
+    serde_json::json!({
+        "tipoAmbiente": 2,
+        "versaoAplicativo": "SefinNac_1.0.0",
+        "dataHoraProcessamento": "2026-11-08T10:00:01-03:00",
+        "erro": erro
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn evento() -> EventoCancelamento {
+    EventoCancelamento {
+        ambiente: TpAmb::Homologacao,
+        chave: chave_sintetica(TpAmb::Homologacao),
+        autor: InscricaoFederal::parse(CNPJ).expect("CNPJ"),
+        ver_aplic: "carimbar-0.0.2".to_owned(),
+        dh_evento: DataHoraFiscal::parse("2026-11-08T11:00:00-03:00").expect("dhEvento"),
+        motivo: MotivoCancelamento::ErroEmissao,
+        descricao: "Erro na emissao da nota sintetica".to_owned(),
+    }
+}
+
+fn perfil_empresa_mei() -> PerfilEmpresa {
+    PerfilEmpresa {
+        razao_social: "Empresa Sintetica MEI".to_owned(),
+        inscricao_municipal: None,
+        email: None,
+        municipio: MUNICIPIO.to_owned(),
+        op_simp_nac: OpSimplesVault::Mei,
+        reg_ap_trib_sn: None,
+        reg_esp_trib: RegimeEspecialVault::Nenhum,
+        p_tot_trib_sn: None,
+        serie_padrao: 1,
+        servico_padrao: Some(ServicoPadrao {
+            codigo: "010101".to_owned(),
+            descricao: "Servico padrao sintetico".to_owned(),
+        }),
+    }
+}
+
+fn cofre_com_perfil_mei(empresa: &Cnpj, pki: &Pki) -> Cofre {
+    let mut cofre = cofre_com_certificado(empresa, pki);
+    cofre
+        .configurar_empresa(empresa, &perfil_empresa_mei())
+        .expect("configura perfil");
+    cofre
+}
+
+enum EsperadoNfse {
+    Rejeitada(Vec<ErroFiscal>),
+    Http(u16),
+    Json,
+    NaoEncontrada,
+    Autorizada,
+}
+
+type RespostasFalsas = Vec<Result<Resposta, ErroEnvio>>;
+type CasoNfse = (&'static str, RespostasFalsas, EsperadoNfse, EstadoOperacao);
+
+fn erro_simples(codigo: &str, descricao: &str) -> Vec<ErroFiscal> {
+    vec![ErroFiscal {
+        codigo: codigo.to_owned(),
+        descricao: descricao.to_owned(),
+        complemento: None,
+    }]
+}
+
+fn erros_corpo_rejeicao() -> Vec<ErroFiscal> {
+    vec![ErroFiscal {
+        codigo: "E0001".to_owned(),
+        descricao: "DPS invalida".to_owned(),
+        complemento: Some("campo X".to_owned()),
+    }]
+}
+
+fn conferir_resultado_nfse(
+    nome: &str,
+    resultado: Result<ResultadoNfse, ErroEmissor>,
+    esperado: EsperadoNfse,
+    emissor: &Emissor<'_>,
+    operacao: i64,
+    estado: EstadoOperacao,
+) {
+    match (esperado, resultado) {
+        (EsperadoNfse::Rejeitada(esperados), Ok(ResultadoNfse::Rejeitada { erros, .. })) => {
+            assert_eq!(erros, esperados, "{nome}")
+        }
+        (EsperadoNfse::NaoEncontrada, Ok(ResultadoNfse::NaoEncontrada { .. })) => {}
+        (EsperadoNfse::Autorizada, Ok(ResultadoNfse::Autorizada { .. })) => {}
+        (EsperadoNfse::Json, Err(ErroEmissor::Nfse(ErroNfse::Json(_)))) => {}
+        (
+            EsperadoNfse::Http(status),
+            Err(ErroEmissor::Nfse(ErroNfse::Http { status: obtido, .. })),
+        ) => assert_eq!(obtido, status, "{nome}"),
+        (_, outro) => panic!("{nome}: resultado inesperado: {outro:?}"),
+    }
+    let atual = emissor.journal().operacao(operacao).expect("operação");
+    assert_eq!(atual.estado, estado, "{nome}");
+}
+
 fn xml_enviado(requisicao: &Requisicao) -> String {
     let corpo: serde_json::Value =
         serde_json::from_slice(&requisicao.corpo).expect("JSON do pedido");
@@ -1314,6 +1429,46 @@ fn e0014_em_400_e_409_salta_numero_registra_salto_e_autoriza() {
             1
         );
     }
+}
+
+#[test]
+fn e0014_em_422_rejeita_sem_renumerar_nem_reenviar() {
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(422, corpo_e0014("DPS-velho"))),
+        Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+    ]);
+    let (mut emissor, empresa) = emissor_pedido("e0014-422", &executor);
+    let resultado = emissor
+        .emitir_pedido(&pedido_json("venda-e0014-422").to_string())
+        .expect("emissão");
+    let ResultadoNfse::Rejeitada {
+        operacao,
+        erros,
+        detalhe,
+    } = resultado
+    else {
+        panic!("esperava rejeição final em HTTP 422: {resultado:?}");
+    };
+    assert!(detalhe.contains("E0014"), "{detalhe}");
+    assert!(erros.iter().any(|erro| erro.codigo == "E0014"));
+    let atual = emissor.journal().operacao(operacao).expect("operação");
+    assert_eq!(atual.estado, EstadoOperacao::Rejeitada);
+    assert_eq!(numero_da_dps(&atual.xml_preparado), 1);
+    let enviado = atual.xml_enviado.as_deref().expect("xml enviado");
+    assert_eq!(numero_da_dps(enviado), 1);
+    assert!(atual.chave_operacao.ends_with("000000000000001"));
+    let saltos = emissor.journal().saltos_dps(operacao).expect("saltos");
+    assert!(saltos.is_empty());
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 1);
+    assert_eq!(numero_da_dps(&xml_enviado(&pedidos[0])), 1);
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        1
+    );
 }
 
 fn dps_id_do_xml(xml: &str) -> String {
@@ -2314,4 +2469,716 @@ fn diagnostico_sem_sonda_reporta_motivo_sem_esconder_as_outras() {
     assert!(relatorio.falhou(CHAVE_ADN));
     assert!(relatorio.passou(CHAVE_AMBIENTE));
     assert!(relatorio.passou(CHAVE_CONVENIO));
+}
+
+#[test]
+fn http_404_com_erro_string_deixa_operacao_desconhecida() {
+    let empresa = empresa();
+    let pki = pki("http-404-desconhecida");
+    let cofre = cofre_com_certificado(&empresa, &pki);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(404, "{\"erro\":\"Not Found\"}"))]);
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let operacao = emissor
+        .preparar_nfse(&dps(TpAmb::Homologacao))
+        .expect("prepara")
+        .id();
+
+    let erro = emissor
+        .confirmar_nfse(operacao)
+        .expect_err("404 operacional");
+    match erro {
+        ErroEmissor::Nfse(ErroNfse::Http { status, corpo }) => {
+            assert_eq!(status, 404);
+            assert!(corpo.contains("Not Found"), "corpo: {corpo:?}");
+        }
+        outro => panic!("esperava erro HTTP 404: {outro:?}"),
+    }
+    let estado = emissor
+        .journal()
+        .operacao(operacao)
+        .expect("operacao")
+        .estado;
+    assert_eq!(estado, EstadoOperacao::Desconhecida);
+
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        400,
+        corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+    ))]);
+    let cofre = cofre_com_certificado(&empresa, &pki);
+    let journal = Journal::em_memoria().expect("journal");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let operacao = emissor
+        .preparar_nfse(&dps(TpAmb::Homologacao))
+        .expect("prepara")
+        .id();
+    let erro = emissor
+        .confirmar_nfse(operacao)
+        .expect_err("400 com code numerico");
+    match erro {
+        ErroEmissor::Nfse(ErroNfse::Http { status, .. }) => assert_eq!(status, 400),
+        outro => panic!("esperava erro HTTP 400: {outro:?}"),
+    }
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(operacao)
+            .expect("operacao")
+            .estado,
+        EstadoOperacao::Desconhecida
+    );
+}
+
+#[test]
+fn pedido_invalido_e_mei_com_percentual_falham_antes_do_journal_e_da_rede() {
+    let empresa = empresa();
+    let pki = pki("pedido-invalido");
+    let cofre = cofre_com_perfil_mei(&empresa, &pki);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::default();
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let invalidos = [
+        r#"{"id_venda":"venda-1","valor":"10.00","desconhecido":true}"#.to_owned(),
+        r#"{"id_venda":"com espaco","valor":"10.00"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"12.345"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"1e2"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"1,5"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"0"}"#.to_owned(),
+        r#"{"id_venda":"venda-1","valor":"10.00","percentual_tributos_sn":"2.00"}"#.to_owned(),
+    ];
+    for (indice, texto) in invalidos.iter().enumerate() {
+        let erro = emissor.emitir_pedido(texto).expect_err("pedido invalido");
+        if indice == invalidos.len() - 1 {
+            assert!(erro.to_string().contains("E0710"), "{erro}");
+        }
+    }
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        0
+    );
+    assert!(executor.pedidos().is_empty());
+    let preparada = emissor
+        .preparar_pedido(r#"{"id_venda":"venda-ok","valor":"10.00"}"#)
+        .expect("pedido valido");
+    let operacao = emissor
+        .journal()
+        .operacao(preparada.id())
+        .expect("operacao");
+    assert!(operacao.xml_preparado.contains("<nDPS>1</nDPS>"));
+
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        422,
+        corpo_erros(serde_json::json!([{
+            "codigo": "   ",
+            "descricao": "sem codigo valido"
+        }])),
+    ))]);
+    let journal = Journal::em_memoria().expect("journal");
+    let mut emissor = Emissor::novo(
+        cofre_com_perfil_mei(&empresa, &pki),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let preparada = emissor
+        .preparar_pedido(r#"{"id_venda":"venda-r5","valor":"10.00"}"#)
+        .expect("pedido valido");
+    let erro = emissor
+        .confirmar_nfse(preparada.id())
+        .expect_err("422 sem codigo valido");
+    assert!(matches!(
+        erro,
+        ErroEmissor::Nfse(ErroNfse::Http { status: 422, .. })
+    ));
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(preparada.id())
+            .expect("operacao")
+            .estado,
+        EstadoOperacao::Desconhecida
+    );
+}
+
+#[test]
+fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
+    let empresa = empresa();
+    let pki = pki("r5-r6-xml");
+    let xml = dps(TpAmb::Homologacao).para_xml().expect("xml");
+    let casos: Vec<CasoNfse> = vec![
+        (
+            "409 fiscal",
+            vec![
+                Ok(resposta(409, corpo_rejeicao())),
+                Ok(resposta(404, b"{}".to_vec())),
+            ],
+            EsperadoNfse::NaoEncontrada,
+            EstadoOperacao::NaoEncontrada,
+        ),
+        (
+            "409 corpo indecodificavel",
+            vec![Ok(resposta(409, b"<html>409</html>".to_vec()))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "409 corpo vazio",
+            vec![Ok(resposta(409, Vec::new()))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "409 sem codigo valido",
+            vec![Ok(resposta(
+                409,
+                corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "x"}])),
+            ))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "401 com corpo fiscal",
+            vec![Ok(resposta(401, corpo_rejeicao()))],
+            EsperadoNfse::Http(401),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "403 com corpo fiscal",
+            vec![Ok(resposta(403, corpo_rejeicao()))],
+            EsperadoNfse::Http(403),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "408 com corpo fiscal",
+            vec![Ok(resposta(408, corpo_rejeicao()))],
+            EsperadoNfse::Http(408),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "429 com corpo fiscal",
+            vec![Ok(resposta(429, corpo_rejeicao()))],
+            EsperadoNfse::Http(429),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 code numero",
+            vec![Ok(resposta(
+                400,
+                corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ))],
+            EsperadoNfse::Http(400),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 codigo so espacos",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "DPS invalida"}])),
+            ))],
+            EsperadoNfse::Http(400),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 code valido com codigo invalido",
+            vec![Ok(resposta(
+                400,
+                corpo_com_erro(serde_json::json!({
+                    "codigo": " ",
+                    "code": "E0014",
+                    "descricao": "duplicada"
+                })),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0014", "duplicada")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 codigo e code conflitantes",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{
+                    "codigo": "E0001",
+                    "code": "E9999",
+                    "descricao": "DPS invalida"
+                }])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0001", "DPS invalida")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 colecao mista",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([
+                    {"codigo": 404, "descricao": "numero nao conta"},
+                    {"codigo": "E0002", "descricao": "codigo valido"}
+                ])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0002", "codigo valido")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 e0014",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0014", "duplicada")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "422 fiscal",
+            vec![Ok(resposta(422, corpo_rejeicao()))],
+            EsperadoNfse::Rejeitada(erros_corpo_rejeicao()),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML code numero",
+            vec![Ok(resposta(
+                200,
+                corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("404", "Not Found")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML sem erros",
+            vec![Ok(resposta(200, b"{}".to_vec()))],
+            EsperadoNfse::Json,
+            EstadoOperacao::Desconhecida,
+        ),
+    ];
+    for (nome, respostas, esperado, estado) in casos {
+        let executor = ExecutorFalso::com(respostas);
+        let cofre = cofre_com_certificado(&empresa, &pki);
+        let journal = Journal::em_memoria().expect("journal");
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let operacao = emissor.preparar_nfse_xml(&xml).expect("prepara").id();
+        let resultado = emissor.confirmar_nfse(operacao);
+        conferir_resultado_nfse(nome, resultado, esperado, &emissor, operacao, estado);
+        if matches!(nome, "400 e0014" | "400 code valido com codigo invalido") {
+            assert!(
+                emissor
+                    .journal()
+                    .saltos_dps(operacao)
+                    .expect("saltos")
+                    .is_empty(),
+                "{nome}: XML cru não deve renumerar"
+            );
+        }
+    }
+}
+
+#[test]
+fn r5_r6_emissao_por_pedido_classifica_e_estado_no_journal() {
+    let empresa = empresa();
+    let pki = pki("r5-r6-pedido");
+    let json = pedido_json("venda-r5-r6").to_string();
+    let casos: Vec<CasoNfse> = vec![
+        (
+            "409 fiscal",
+            vec![
+                Ok(resposta(409, corpo_rejeicao())),
+                Ok(resposta(404, b"{}".to_vec())),
+            ],
+            EsperadoNfse::NaoEncontrada,
+            EstadoOperacao::NaoEncontrada,
+        ),
+        (
+            "409 corpo indecodificavel",
+            vec![Ok(resposta(409, b"<html>409</html>".to_vec()))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "409 corpo vazio",
+            vec![Ok(resposta(409, Vec::new()))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "409 sem codigo valido",
+            vec![Ok(resposta(
+                409,
+                corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "x"}])),
+            ))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "401 com corpo fiscal",
+            vec![Ok(resposta(401, corpo_rejeicao()))],
+            EsperadoNfse::Http(401),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "403 com corpo fiscal",
+            vec![Ok(resposta(403, corpo_rejeicao()))],
+            EsperadoNfse::Http(403),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "408 com corpo fiscal",
+            vec![Ok(resposta(408, corpo_rejeicao()))],
+            EsperadoNfse::Http(408),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "429 com corpo fiscal",
+            vec![Ok(resposta(429, corpo_rejeicao()))],
+            EsperadoNfse::Http(429),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 code numero",
+            vec![Ok(resposta(
+                400,
+                corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ))],
+            EsperadoNfse::Http(400),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 codigo so espacos",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "DPS invalida"}])),
+            ))],
+            EsperadoNfse::Http(400),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 code valido com codigo invalido e0014",
+            vec![
+                Ok(resposta(
+                    400,
+                    corpo_com_erro(serde_json::json!({
+                        "codigo": " ",
+                        "code": "E0014",
+                        "descricao": "duplicada"
+                    })),
+                )),
+                Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+            ],
+            EsperadoNfse::Autorizada,
+            EstadoOperacao::Autorizada,
+        ),
+        (
+            "400 codigo e code conflitantes",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{
+                    "codigo": "E0001",
+                    "code": "E9999",
+                    "descricao": "DPS invalida"
+                }])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0001", "DPS invalida")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 colecao mista",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([
+                    {"codigo": 404, "descricao": "numero nao conta"},
+                    {"codigo": "E0002", "descricao": "codigo valido"}
+                ])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0002", "codigo valido")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 e0014",
+            vec![
+                Ok(resposta(400, corpo_e0014("DPS-velho"))),
+                Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+            ],
+            EsperadoNfse::Autorizada,
+            EstadoOperacao::Autorizada,
+        ),
+        (
+            "409 e0014",
+            vec![
+                Ok(resposta(409, corpo_e0014("DPS-velho"))),
+                Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+            ],
+            EsperadoNfse::Autorizada,
+            EstadoOperacao::Autorizada,
+        ),
+        (
+            "400 codigo com espacos e0014",
+            vec![
+                Ok(resposta(
+                    400,
+                    corpo_erros(
+                        serde_json::json!([{"codigo": " E0014 ", "descricao": "duplicada"}]),
+                    ),
+                )),
+                Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+            ],
+            EsperadoNfse::Autorizada,
+            EstadoOperacao::Autorizada,
+        ),
+        (
+            "409 codigo com espacos e0014",
+            vec![
+                Ok(resposta(
+                    409,
+                    corpo_erros(
+                        serde_json::json!([{"codigo": " E0014 ", "descricao": "duplicada"}]),
+                    ),
+                )),
+                Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+            ],
+            EsperadoNfse::Autorizada,
+            EstadoOperacao::Autorizada,
+        ),
+        (
+            "422 fiscal",
+            vec![Ok(resposta(422, corpo_rejeicao()))],
+            EsperadoNfse::Rejeitada(erros_corpo_rejeicao()),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML code numero",
+            vec![Ok(resposta(
+                200,
+                corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("404", "Not Found")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML sem erros",
+            vec![Ok(resposta(200, b"{}".to_vec()))],
+            EsperadoNfse::Json,
+            EstadoOperacao::Desconhecida,
+        ),
+    ];
+    for (nome, respostas, esperado, estado) in casos {
+        let executor = ExecutorFalso::com(respostas);
+        let cofre = cofre_com_perfil(&empresa, &pki);
+        let journal = Journal::em_memoria().expect("journal");
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor)
+            .expect("emissor")
+            .com_relogio(relogio_pedido());
+        let operacao = emissor.preparar_pedido(&json).expect("prepara").id();
+        let resultado = emissor.confirmar_nfse(operacao);
+        conferir_resultado_nfse(nome, resultado, esperado, &emissor, operacao, estado);
+        if nome.ends_with("e0014") {
+            let atual = emissor.journal().operacao(operacao).expect("operação");
+            assert_eq!(numero_da_dps(&atual.xml_preparado), 2, "{nome}");
+            assert_eq!(
+                emissor
+                    .journal()
+                    .saltos_dps(operacao)
+                    .expect("saltos")
+                    .len(),
+                1,
+                "{nome}"
+            );
+            assert_eq!(executor.pedidos().len(), 2, "{nome}");
+        }
+    }
+}
+
+#[test]
+fn r5_r6_evento_classifica_e_estado_no_journal() {
+    let empresa = empresa();
+    let pki = pki("r5-r6-evento");
+    let pedido = evento();
+    let casos: Vec<CasoNfse> = vec![
+        (
+            "409 fiscal",
+            vec![Ok(resposta(409, corpo_rejeicao()))],
+            EsperadoNfse::Rejeitada(erros_corpo_rejeicao()),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "409 corpo indecodificavel",
+            vec![Ok(resposta(409, b"<html>409</html>".to_vec()))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "409 corpo vazio",
+            vec![Ok(resposta(409, Vec::new()))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "409 sem codigo valido",
+            vec![Ok(resposta(
+                409,
+                corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "x"}])),
+            ))],
+            EsperadoNfse::Http(409),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "401 com corpo fiscal",
+            vec![Ok(resposta(401, corpo_rejeicao()))],
+            EsperadoNfse::Http(401),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "403 com corpo fiscal",
+            vec![Ok(resposta(403, corpo_rejeicao()))],
+            EsperadoNfse::Http(403),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "408 com corpo fiscal",
+            vec![Ok(resposta(408, corpo_rejeicao()))],
+            EsperadoNfse::Http(408),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "429 com corpo fiscal",
+            vec![Ok(resposta(429, corpo_rejeicao()))],
+            EsperadoNfse::Http(429),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 code numero",
+            vec![Ok(resposta(
+                400,
+                corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ))],
+            EsperadoNfse::Http(400),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 codigo so espacos",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{"codigo": "   ", "descricao": "DPS invalida"}])),
+            ))],
+            EsperadoNfse::Http(400),
+            EstadoOperacao::Desconhecida,
+        ),
+        (
+            "400 code valido com codigo invalido",
+            vec![Ok(resposta(
+                400,
+                corpo_com_erro(serde_json::json!({
+                    "codigo": " ",
+                    "code": "E0014",
+                    "descricao": "duplicada"
+                })),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0014", "duplicada")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 codigo e code conflitantes",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{
+                    "codigo": "E0001",
+                    "code": "E9999",
+                    "descricao": "DPS invalida"
+                }])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0001", "DPS invalida")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 colecao mista",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([
+                    {"codigo": 404, "descricao": "numero nao conta"},
+                    {"codigo": "E0002", "descricao": "codigo valido"}
+                ])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0002", "codigo valido")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 alias code valido",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{"code": "E0003", "descricao": "alias"}])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0003", "alias")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 codigo com espacos nas pontas",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{"codigo": " E0004 ", "descricao": "recortado"}])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0004", "recortado")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 e0014",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("E0014", "duplicada")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "422 fiscal",
+            vec![Ok(resposta(422, corpo_rejeicao()))],
+            EsperadoNfse::Rejeitada(erros_corpo_rejeicao()),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 string 404 passa",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{"codigo": "404", "descricao": "Not Found"}])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("404", "Not Found")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "400 string Not Found passa",
+            vec![Ok(resposta(
+                400,
+                corpo_erros(serde_json::json!([{
+                    "code": "Not Found",
+                    "descricao": "texto livre"
+                }])),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("Not Found", "texto livre")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML code numero",
+            vec![Ok(resposta(
+                200,
+                corpo_com_erro(serde_json::json!({"code": 404, "message": "Not Found"})),
+            ))],
+            EsperadoNfse::Rejeitada(erro_simples("404", "Not Found")),
+            EstadoOperacao::Rejeitada,
+        ),
+        (
+            "200 sem XML sem erros",
+            vec![Ok(resposta(200, b"{}".to_vec()))],
+            EsperadoNfse::Json,
+            EstadoOperacao::Desconhecida,
+        ),
+    ];
+    for (nome, respostas, esperado, estado) in casos {
+        let executor = ExecutorFalso::com(respostas);
+        let cofre = cofre_com_certificado(&empresa, &pki);
+        let journal = Journal::em_memoria().expect("journal");
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+        let operacao = emissor
+            .preparar_cancelamento(&pedido)
+            .expect("prepara")
+            .id();
+        let resultado = emissor.confirmar_cancelamento(operacao);
+        conferir_resultado_nfse(nome, resultado, esperado, &emissor, operacao, estado);
+    }
 }

@@ -27,15 +27,36 @@ dado e repetir a operação é seguro: nenhuma operação foi criada.
 
 ### Rejeição da Sefin e retry automático de `E0014`
 
-O envio de emissão da NFS-e não repete uma requisição às cegas. Uma resposta
-HTTP 400 (exceto 401, 403, 408 e 429) com corpo de rejeição fiscal que traz
-código é tratada como rejeição; HTTP 409 é tratado como duplicidade; HTTP 5xx
-ou falha de transporte depois da escrita vira resultado desconhecido e exige
-reconciliação.
+A classificação das respostas HTTP da Sefin segue a precedência abaixo, tanto
+na emissão (XML cru ou pedido) quanto nos eventos, como o cancelamento:
+
+1. **HTTP 409:** com corpo JSON de erro que traga ao menos um código fiscal
+   válido, é duplicidade na emissão (`Duplicidade`) ou rejeição no evento
+   (`Rejeitado`). Sem corpo decodificável ou sem código válido, vira erro HTTP
+   (`ErroNfse::Http`) e a operação fica `desconhecida`. Na emissão por pedido
+   com `E0014`, o 409 segue a renumeração automática descrita abaixo.
+2. **HTTP 401, 403, 408 e 429:** sempre erro HTTP, seja qual for o corpo, e a
+   operação fica `desconhecida`.
+3. **Demais HTTP 4xx:** com ao menos um código fiscal válido, é rejeição
+   (`Rejeitada` na emissão, `Rejeitado` no evento). Sem código válido, vira
+   erro HTTP e a operação fica `desconhecida`. HTTP 5xx ou falha de transporte
+   depois da escrita vira resultado desconhecido e exige reconciliação.
+
+O código fiscal só é aceito quando o campo `codigo`, ou o alias `code` quando
+`codigo` não traz um valor válido, é uma string JSON não vazia depois de
+retirar os espaços das pontas; número, `null`, booleano, objeto, lista e string
+só com espaços não contam. Se os dois campos tiverem valores válidos, vale
+`codigo`. Numa coleção de erros, só contam as entradas com código válido, e as
+entradas sem código válido são descartadas. A Sefin não publica um formato
+fixo para o código, então qualquer string não vazia passa — por exemplo `"404"`
+ou `"Not Found"` contam como código válido, mesmo fora do padrão fiscal `E...`
+(limite aceito por não haver formato publicado). Esse filtro de código válido
+vale só para respostas 4xx: respostas 2xx sem XML mantêm o contrato anterior,
+inclusive quando o código está ausente ou inválido.
 
 | Código | Causa | Como o carimbar reage | O que fazer |
 |--------|-------|-----------------------|-------------|
-| `E0014` | Número da DPS já utilizado / duplicidade de numeração na Sefin. | **Somente na emissão por pedido** (`id_venda` presente, via `emitir --pedido` ou `Emissor.emitir_pedido`). Em rejeição HTTP 400 ou duplicidade HTTP 409 cujos erros contenham `E0014`, o carimbar gera uma nova DPS com o próximo número (novo `nDPS` e nova assinatura) e reenvia, até **5 saltos automáticos**. Se a 6ª tentativa também retornar `E0014`, a operação é marcada como `rejeitada` e devolvida como rejeição fiscal. Na emissão de XML cru (`--dps` / `Emissor.emitir`), não há retry: a rejeição é devolvida ao chamador. Um 409 sem `E0014` (ou sem operação de pedido) é marcado como desconhecido e reconciliado pela consulta da DPS, sem reenvio cego. | Deixe o retry automático esgotar. Se a operação continuar rejeitada após os 5 saltos, consulte o journal/numeração da série e a situação das DPS na Sefin antes de tentar de novo; não crie laços manuais de reenvio. |
+| `E0014` | Número da DPS já utilizado / duplicidade de numeração na Sefin. | **Somente na emissão por pedido** (`id_venda` presente, via `emitir --pedido` ou `Emissor.emitir_pedido`). Em rejeição HTTP 400 ou duplicidade HTTP 409 cujos erros contenham `E0014`, o carimbar gera uma nova DPS com o próximo número (novo `nDPS` e nova assinatura) e reenvia, até **5 saltos automáticos**. Se a 6ª tentativa também retornar `E0014`, a operação é marcada como `rejeitada` e devolvida como rejeição fiscal. Na emissão de XML cru (`--dps` / `Emissor.emitir`), não há retry: a rejeição é devolvida ao chamador. Um 409 sem `E0014` (ou sem operação de pedido) é marcado como desconhecido e reconciliado pela consulta da DPS, sem reenvio cego. Em HTTP 422, `E0014` não renumera: a operação é marcada como `rejeitada` final com um único envio. | Deixe o retry automático esgotar. Se a operação continuar rejeitada após os 5 saltos, consulte o journal/numeração da série e a situação das DPS na Sefin antes de tentar de novo; não crie laços manuais de reenvio. |
 
 Os demais erros fiscais devolvidos pela Sefin (sem `E0014`) marcam a operação
 como `rejeitada` e preservam os erros na resposta; corrija o documento antes de
