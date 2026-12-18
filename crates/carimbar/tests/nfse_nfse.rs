@@ -4,12 +4,12 @@
 use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::nfse::{
     ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Destinatario, Dps,
-    EnderecoNacional, ErroFiscal, ErroNfse, EventoCancelamento, Executor, IbsCbs,
-    InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps, OpSimplesNacional, Pedido,
-    PerfilFiscalPedido, Pessoa, Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao,
-    RegimeTributario, ResultadoEmissao, ResultadoEvento, SerieDps, Servico, ServicoPadraoPedido,
-    TipoEmitente, TipoRetencaoIssqn, TotalTributos, TotalTributosPercentual, TotalTributosValor,
-    TribIssqn, TributoMunicipal, VERSAO_APLIC, Valores, comprimir_b64, descomprimir_b64,
+    EnderecoNacional, ErroFiscal, ErroNfse, EventoCancelamento, Executor, IbsCbs, InscricaoFederal,
+    LocalPrestacao, MotivoCancelamento, NumeroDps, OpSimplesNacional, Pedido, PerfilFiscalPedido,
+    Pessoa, Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao, RegimeTributario,
+    ResultadoEmissao, ResultadoEvento, SerieDps, Servico, ServicoPadraoPedido, TipoEmitente,
+    TipoRetencaoIssqn, TotalTributos, TotalTributosPercentual, TotalTributosValor, TribIssqn,
+    TributoMunicipal, VERSAO_APLIC, Valores, comprimir_b64, descomprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, Decimal, Dinheiro, TpAmb};
@@ -1659,9 +1659,7 @@ mod dps_xml_pela_fachada {
         let executor = ExecutorFalso::default();
         let mut emissor = emissor(&executor);
         let xml = include_str!("fixtures/dps_ibscbs_restrita_gibscbs_cnaonif.xml");
-        let preparada = emissor
-            .preparar_nfse_xml(xml)
-            .expect("dest/cNaoNIF aceito");
+        let preparada = emissor.preparar_nfse_xml(xml).expect("dest/cNaoNIF aceito");
         assert!(preparada.nova);
     }
 }

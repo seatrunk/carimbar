@@ -208,8 +208,7 @@ fn dps_com_ibs_cbs_passa_no_xsd_do_proprio_ambiente() {
             !xml.contains("<IBSCBS><finNFSe>"),
             "finNFSe fica em infDPS na produção restrita: {xml}"
         );
-        carimbar::xml::xsd::validar(xml.as_bytes(), &restrito)
-            .expect("DPS restrita com IBS/CBS");
+        carimbar::xml::xsd::validar(xml.as_bytes(), &restrito).expect("DPS restrita com IBS/CBS");
     }
 
     let xml = dps_com_ibs_cbs(TpAmb::Producao, Some("100301"))
@@ -225,8 +224,7 @@ fn dps_com_ibs_cbs_passa_no_xsd_do_proprio_ambiente() {
         ),
         "CST e cClassTrib ficam em gIBSCBS na produção: {xml}"
     );
-    carimbar::xml::xsd::validar(xml.as_bytes(), &producao)
-        .expect("DPS de produção com IBS/CBS");
+    carimbar::xml::xsd::validar(xml.as_bytes(), &producao).expect("DPS de produção com IBS/CBS");
 
     let fixtures = [
         ("nfse_v1.01_20260209", "dps_ibscbs_producao.xml"),

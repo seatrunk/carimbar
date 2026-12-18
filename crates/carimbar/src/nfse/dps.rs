@@ -583,7 +583,7 @@ impl Dps {
     /// `vTotTrib` e `pTotTrib`. O grupo IBS/CBS exige `<dest>` quando
     /// `indDest = 1`, com o mesmo erro de campo de [`Dps::validar`]; `dest` sem
     /// `CNPJ`, `CPF`, `NIF` ou `cNaoNIF` é recusado.
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
+    #[cfg_attr(not(feature = "fachada"), allow(dead_code))]
     pub(crate) fn ler(documento: &Documento) -> Result<Self, ErroNfse> {
         let inf = documento
             .raiz()
@@ -1318,9 +1318,7 @@ fn ler_ibs_cbs(raiz: &Elemento, ambiente: TpAmb) -> Result<IbsCbs, ErroNfse> {
     let trib = filho(filho(raiz, "valores")?, "trib")?;
     let tributos = if ambiente == TpAmb::Producao {
         filho(trib, "gIBSCBS")?
-    } else if trib.primeiro_filho("CST").is_some()
-        || trib.primeiro_filho("cClassTrib").is_some()
-    {
+    } else if trib.primeiro_filho("CST").is_some() || trib.primeiro_filho("cClassTrib").is_some() {
         trib
     } else {
         trib.primeiro_filho("gIBSCBS").unwrap_or(trib)
@@ -1870,16 +1868,19 @@ mod tests {
         assert_eq!(ibs.cst, "000");
         assert_eq!(ibs.c_class_trib, "000001");
         assert_eq!(
-            ibs.destinatario
-                .expect("destinatário")
-                .inscricao
-                .as_str(),
+            ibs.destinatario.expect("destinatário").inscricao.as_str(),
             "12345678000195"
         );
 
         let producao_cnaonif =
             ler_fixture("dps_ibscbs_producao_cnaonif.xml").expect("produção sem NIF");
-        assert!(producao_cnaonif.ibs_cbs.expect("IBS/CBS").destinatario.is_none());
+        assert!(
+            producao_cnaonif
+                .ibs_cbs
+                .expect("IBS/CBS")
+                .destinatario
+                .is_none()
+        );
 
         let restrita = ler_fixture("dps_ibscbs_restrita.xml").expect("restrita");
         assert_eq!(restrita.ambiente, TpAmb::Homologacao);
