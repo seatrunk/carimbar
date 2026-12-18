@@ -253,6 +253,7 @@ pub struct Emissor<'a> {
     relogio: Option<SystemTime>,
     sonda: Option<&'a dyn SondaMtls>,
     urls_sonda: UrlsSonda,
+    assinante: Option<&'a dyn crate::dsig::Signer>,
 }
 
 impl std::fmt::Debug for Emissor<'_> {
@@ -261,6 +262,7 @@ impl std::fmt::Debug for Emissor<'_> {
             .field("empresa", &self.empresa)
             .field("ambiente", &self.ambiente())
             .field("certificado_id", &self.certificado_id)
+            .field("assinante", &self.assinante.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -302,12 +304,19 @@ impl<'a> Emissor<'a> {
             relogio: None,
             sonda: None,
             urls_sonda: UrlsSonda::default(),
+            assinante: None,
         })
     }
 
     /// Fixa o relógio usado nos pedidos (para testes determinísticos).
     pub fn com_relogio(mut self, instante: SystemTime) -> Self {
         self.relogio = Some(instante);
+        self
+    }
+
+    /// Usa o assinante informado para assinar os documentos da fachada.
+    pub fn com_assinante(mut self, assinante: &'a dyn crate::dsig::Signer) -> Self {
+        self.assinante = Some(assinante);
         self
     }
 
@@ -1125,6 +1134,7 @@ impl<'a> Emissor<'a> {
                 campo: "modelo da NF-e",
             });
         }
+        validar_serie_numero_nfe(&documento, &chave)?;
         let ambiente = self.ambiente().tp_amb();
         let tp_amb = inf
             .primeiro_filho("ide")
@@ -1183,36 +1193,79 @@ impl<'a> Emissor<'a> {
             }
         }
         self.exigir_producao_permitida()?;
-        let certificado = self.certificado_atual()?;
         let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
-        let xml = if documento.caminhos_por_local("Signature").is_empty() {
-            crate::nfe::assinar_xml(&operacao.xml_preparado, &certificado)?
-        } else {
-            let verificacao = crate::nfe::verificar_xml(&operacao.xml_preparado)?;
-            if verificacao.certificado_der() != certificado.certificado_der() {
-                return Err(ErroEmissor::CertificadoDeOutraEmpresa);
-            }
-            operacao.xml_preparado.clone()
-        };
-        let uf = uf_da_nfe(&operacao.xml_preparado)?;
-        let contingencia = contingencia_da_nfe(&operacao.xml_preparado);
-        if !self.journal.reivindicar_envio(id, &xml)? {
-            return match self.journal.operacao(id)?.estado {
-                EstadoOperacao::Autorizada => {
-                    self.resultado_autorizada_nfe(&self.journal.operacao(id)?)
-                }
-                EstadoOperacao::Rejeitada => {
-                    Ok(self.resultado_rejeitada_nfe(&self.journal.operacao(id)?))
-                }
+        let chave = ChaveAcesso::parse(&operacao.chave_operacao)
+            .map_err(|erro| ErroEmissor::Nfe(erro.into()))?;
+        let (serie, numero) = validar_serie_numero_nfe(&documento, &chave)?;
+        let estado_anterior = operacao.estado;
+        if !self.journal.reivindicar_nfe(
+            id,
+            &self.empresa,
+            operacao.ambiente,
+            serie,
+            numero,
+        )? {
+            let atual = self.journal.operacao(id)?;
+            return match atual.estado {
+                EstadoOperacao::Autorizada => self.resultado_autorizada_nfe(&atual),
+                EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada_nfe(&atual)),
+                EstadoOperacao::Denegada => self.resultado_denegada_nfe(&atual),
+                EstadoOperacao::Cancelada => Ok(ResultadoNfe::Cancelada {
+                    operacao: id,
+                    protocolo: atual.protocolo,
+                }),
                 EstadoOperacao::Preparada
                 | EstadoOperacao::Enviada
-                | EstadoOperacao::Desconhecida
                 | EstadoOperacao::FalhaAntesDoEnvio
-                | EstadoOperacao::Denegada
-                | EstadoOperacao::NaoEncontrada
-                | EstadoOperacao::Cancelada => Err(ErroEmissor::EmAndamento(id)),
+                | EstadoOperacao::Desconhecida
+                | EstadoOperacao::NaoEncontrada => Err(ErroEmissor::EmAndamento(id)),
             };
         }
+        let preparo = (|| -> Result<String, ErroEmissor> {
+            let certificado = self.certificado_atual()?;
+            let assinante: &dyn crate::dsig::Signer = self.assinante.unwrap_or(&certificado);
+            if documento.caminhos_por_local("Signature").is_empty() {
+                Ok(crate::nfe::assinar_xml(
+                    &operacao.xml_preparado,
+                    assinante,
+                )?)
+            } else {
+                let verificacao = crate::nfe::verificar_xml(&operacao.xml_preparado)?;
+                if verificacao.certificado_der() != certificado.certificado_der() {
+                    return Err(ErroEmissor::CertificadoDeOutraEmpresa);
+                }
+                Ok(operacao.xml_preparado.clone())
+            }
+        })();
+        let xml = match preparo {
+            Ok(xml) => xml,
+            Err(erro) => {
+                let _ = self
+                    .journal
+                    .abortar_reivindicacao_nfe(id, estado_anterior);
+                return Err(erro);
+            }
+        };
+        if let Err(erro) = self.journal.registrar_xml_enviado_nfe(id, &xml) {
+            let _ = self
+                .journal
+                .abortar_reivindicacao_nfe(id, estado_anterior);
+            return Err(erro);
+        }
+        if let Err(erro) = self.journal.conferir_reserva_nfe(
+            id,
+            &self.empresa,
+            operacao.ambiente,
+            serie,
+            numero,
+        ) {
+            let _ = self
+                .journal
+                .abortar_reivindicacao_nfe(id, estado_anterior);
+            return Err(erro);
+        }
+        let uf = uf_da_nfe(&operacao.xml_preparado)?;
+        let contingencia = contingencia_da_nfe(&operacao.xml_preparado);
         let cliente = ClienteNfe::novo(operacao.ambiente, uf, contingencia, self.executor);
         match cliente.autorizar_xml(&xml) {
             Ok(ResultadoAutorizacao::Autorizada(protocolo)) => {
@@ -2350,6 +2403,57 @@ fn contingencia_da_nfe(xml: &str) -> Contingencia {
         "7" => Contingencia::SvcRs,
         _ => Contingencia::Normal,
     }
+}
+
+fn serie_numero_do_xml_nfe(documento: &Documento) -> Result<(u32, u64), ErroEmissor> {
+    let ide = documento
+        .raiz()
+        .primeiro_filho("infNFe")
+        .and_then(|inf| inf.primeiro_filho("ide"))
+        .ok_or(ErroEmissor::Divergencia { campo: "infNFe/ide" })?;
+    let serie = ide
+        .primeiro_filho("serie")
+        .map(crate::xml::Elemento::texto)
+        .unwrap_or_default();
+    let serie = serie
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| ErroEmissor::Divergencia { campo: "ide/serie" })?;
+    let numero = ide
+        .primeiro_filho("nNF")
+        .map(crate::xml::Elemento::texto)
+        .unwrap_or_default();
+    let numero = numero
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| ErroEmissor::Divergencia { campo: "ide/nNF" })?;
+    Ok((serie, numero))
+}
+
+fn validar_serie_numero_nfe(
+    documento: &Documento,
+    chave: &ChaveAcesso,
+) -> Result<(u32, u64), ErroEmissor> {
+    let (serie, numero) = serie_numero_do_xml_nfe(documento)?;
+    let serie_chave = chave
+        .serie()
+        .parse::<u32>()
+        .map_err(|_| ErroEmissor::Divergencia {
+            campo: "chave/serie",
+        })?;
+    let numero_chave = chave
+        .numero()
+        .parse::<u64>()
+        .map_err(|_| ErroEmissor::Divergencia {
+            campo: "chave/nNF",
+        })?;
+    if serie != serie_chave {
+        return Err(ErroEmissor::Divergencia { campo: "ide/serie" });
+    }
+    if numero != numero_chave {
+        return Err(ErroEmissor::Divergencia { campo: "ide/nNF" });
+    }
+    Ok((serie_chave, numero_chave))
 }
 
 fn validar_lote(lote: &LoteDistribuicao) -> Result<(), ErroEmissor> {
