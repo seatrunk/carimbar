@@ -409,7 +409,7 @@ fn consulta_de_cancelamento_com_chave_propria_aceita_inf_prot_sem_cstat() {
         let protocolo = resultado.protocolo.expect("protocolo da chave");
         assert_eq!(protocolo.chave, CHAVE);
         assert_eq!(protocolo.numero, "135");
-        assert!(!protocolo.protnfe.contains("<cStat>"));
+        assert!(!protocolo.protnfe().contains("<cStat>"));
     }
 }
 
@@ -429,7 +429,7 @@ fn consulta_com_protocolo_denegado_coerente_devolve_protocolo() {
     let protocolo = resultado.protocolo.expect("protocolo coerente");
     assert_eq!(protocolo.chave.as_str(), CHAVE);
     assert_eq!(protocolo.numero.as_str(), "135");
-    assert!(protocolo.protnfe.contains("<cStat>301</cStat>"));
+    assert!(protocolo.protnfe().contains("<cStat>301</cStat>"));
 }
 
 #[test]

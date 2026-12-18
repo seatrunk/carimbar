@@ -1074,8 +1074,27 @@ fn executar_fiscal(
                 ResultadoNfe::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
                     "NF-e não encontrada: {detalhe}"
                 ))),
-                ResultadoNfe::Denegada { codigo, motivo, .. } => {
-                    Err(ErroCli::fiscal(format!("NF-e denegada: {codigo} {motivo}")))
+                ResultadoNfe::Denegada {
+                    operacao,
+                    chave,
+                    protocolo,
+                    codigo,
+                    motivo,
+                } => {
+                    let mensagem = format!("NF-e denegada: {codigo} {motivo}");
+                    imprimir(
+                        cli.json,
+                        &json!({
+                            "estado": "denegada",
+                            "operacao": operacao,
+                            "chave": chave.as_str(),
+                            "protocolo": protocolo,
+                            "codigo": codigo,
+                            "motivo": motivo,
+                        }),
+                        &mensagem,
+                    );
+                    Err(ErroCli::fiscal(mensagem))
                 }
                 ResultadoNfe::Cancelada { protocolo, .. } => Err(ErroCli::fiscal(format!(
                     "NF-e cancelada: {}",
@@ -1111,6 +1130,11 @@ fn executar_fiscal(
                 .as_ref()
                 .map(|protocolo| protocolo.xml.clone())
                 .unwrap_or_default();
+            let protocolo = consulta
+                .protocolo
+                .as_ref()
+                .map(|protocolo| protocolo.numero.clone())
+                .filter(|numero| !numero.is_empty());
             if let Some(caminho) = &saida {
                 fs::write(caminho, &xml).map_err(|erro| {
                     ErroCli::operacional(format!(
@@ -1122,10 +1146,12 @@ fn executar_fiscal(
             imprimir(
                 cli.json,
                 &json!({
-                    "chave": chave.as_str(),
+                    "estado": consulta.estado.as_str(),
+                    "chave_pedida": consulta.chave_pedida,
+                    "chave_recebida": consulta.chave_recebida,
+                    "protocolo": protocolo,
                     "codigo": consulta.codigo,
                     "motivo": consulta.motivo,
-                    "protocolo": consulta.protocolo.map(|p| p.numero),
                     "xml": xml,
                 }),
                 &format!("NF-e {}: {} {}", chave, consulta.codigo, consulta.motivo),
@@ -1589,8 +1615,27 @@ fn imprimir_resultado_nfe_evento(
         ResultadoNfe::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
             "NF-e não encontrada: {detalhe}"
         ))),
-        ResultadoNfe::Denegada { codigo, motivo, .. } => {
-            Err(ErroCli::fiscal(format!("NF-e denegada: {codigo} {motivo}")))
+        ResultadoNfe::Denegada {
+            operacao,
+            chave,
+            protocolo,
+            codigo,
+            motivo,
+        } => {
+            let mensagem = format!("NF-e denegada: {codigo} {motivo}");
+            imprimir(
+                json_modo,
+                &json!({
+                    "estado": "denegada",
+                    "operacao": operacao,
+                    "chave": chave.as_str(),
+                    "protocolo": protocolo,
+                    "codigo": codigo,
+                    "motivo": motivo,
+                }),
+                &mensagem,
+            );
+            Err(ErroCli::fiscal(mensagem))
         }
     }
 }

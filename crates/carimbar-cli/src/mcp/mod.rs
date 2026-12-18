@@ -1022,11 +1022,18 @@ impl ServidorCarimbar {
         let empresa = parse_empresa(&req.empresa)?;
         let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
         let consulta = self.com_emissor(empresa, |emissor| emissor.consultar_nfe(&chave))?;
+        let protocolo = consulta
+            .protocolo
+            .as_ref()
+            .map(|protocolo| protocolo.numero.clone())
+            .filter(|numero| !numero.is_empty());
         Ok(Json(json!({
-            "chave": chave.as_str(),
+            "estado": consulta.estado.as_str(),
+            "chave_pedida": consulta.chave_pedida,
+            "chave_recebida": consulta.chave_recebida,
+            "protocolo": protocolo,
             "codigo": consulta.codigo,
             "motivo": consulta.motivo,
-            "protocolo": consulta.protocolo.map(|p| p.numero),
         })))
     }
 
@@ -1388,12 +1395,14 @@ fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
         ResultadoNfe::Denegada {
             operacao,
             chave,
+            protocolo,
             codigo,
             motivo,
         } => json!({
             "estado": "denegada",
             "operacao": operacao,
             "chave": chave.as_str(),
+            "protocolo": protocolo,
             "codigo": codigo,
             "motivo": motivo,
         }),

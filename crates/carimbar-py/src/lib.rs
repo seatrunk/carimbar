@@ -350,6 +350,12 @@ struct CofrePy {
     cofre: Mutex<Cofre>,
 }
 
+fn travar_cofre<'a>(cofre: &'a Mutex<Cofre>) -> PyResult<std::sync::MutexGuard<'a, Cofre>> {
+    cofre
+        .lock()
+        .map_err(|_| ErroCofre::new_err("mutex do cofre envenenado"))
+}
+
 #[pymethods]
 impl CofrePy {
     #[new]
@@ -373,10 +379,8 @@ impl CofrePy {
         senha: &str,
     ) -> PyResult<Py<PyDict>> {
         let empresa = cnpj(empresa)?;
-        let meta = self
-            .cofre
-            .lock()
-            .expect("cofre")
+        let cofre = travar_cofre(&self.cofre)?;
+        let meta = cofre
             .importar(&empresa, id, pfx, senha)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
         meta_dict(py, &meta)
@@ -391,10 +395,8 @@ impl CofrePy {
         senha: &str,
     ) -> PyResult<Py<PyDict>> {
         let empresa = cnpj(empresa)?;
-        let meta = self
-            .cofre
-            .lock()
-            .expect("cofre")
+        let cofre = travar_cofre(&self.cofre)?;
+        let meta = cofre
             .importar_para_diagnostico(&empresa, id, pfx, senha)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
         meta_dict(py, &meta)
@@ -402,10 +404,8 @@ impl CofrePy {
 
     fn listar(&self, py: Python<'_>, empresa: &str) -> PyResult<Vec<Py<PyDict>>> {
         let empresa = cnpj(empresa)?;
-        let metas = self
-            .cofre
-            .lock()
-            .expect("cofre")
+        let cofre = travar_cofre(&self.cofre)?;
+        let metas = cofre
             .listar(&empresa)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
         metas.iter().map(|meta| meta_dict(py, meta)).collect()
@@ -414,19 +414,16 @@ impl CofrePy {
     fn configurar_empresa(&mut self, empresa: &str, perfil: &Bound<'_, PyDict>) -> PyResult<()> {
         let empresa = cnpj(empresa)?;
         let perfil = perfil_de_dict(perfil)?;
-        self.cofre
-            .lock()
-            .expect("cofre")
+        let cofre = travar_cofre(&self.cofre)?;
+        cofre
             .configurar_empresa(&empresa, &perfil)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
     }
 
     fn perfil(&self, py: Python<'_>, empresa: &str) -> PyResult<Option<Py<PyDict>>> {
         let empresa = cnpj(empresa)?;
-        let perfil = self
-            .cofre
-            .lock()
-            .expect("cofre")
+        let cofre = travar_cofre(&self.cofre)?;
+        let perfil = cofre
             .perfil(&empresa)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
         perfil
@@ -437,39 +434,45 @@ impl CofrePy {
 
     fn remover(&mut self, empresa: &str, id: &str) -> PyResult<()> {
         let empresa = cnpj(empresa)?;
-        self.cofre
-            .lock()
-            .expect("cofre")
+        let cofre = travar_cofre(&self.cofre)?;
+        cofre
             .remover(&empresa, id)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
     }
 
     fn rotacionar_dek(&mut self, empresa: &str) -> PyResult<u32> {
         let empresa = cnpj(empresa)?;
-        self.cofre
-            .lock()
-            .expect("cofre")
+        let cofre = travar_cofre(&self.cofre)?;
+        cofre
             .rotacionar_dek(&empresa)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
     }
 
     fn rotacionar_kek(&mut self, nova_kek_hex: &str) -> PyResult<()> {
-        self.cofre
-            .lock()
-            .expect("cofre")
-            .rotacionar_kek(Box::new(ChaveMestra::de_bytes(kek(nova_kek_hex)?)))
+        let cofre = travar_cofre(&self.cofre)?;
+        let chave = kek(nova_kek_hex)?;
+        cofre
+            .rotacionar_kek(Box::new(ChaveMestra::de_bytes(chave)))
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
     }
 
     fn verificar_auditoria(&self) -> PyResult<()> {
-        self.cofre
-            .lock()
-            .expect("cofre")
+        let cofre = travar_cofre(&self.cofre)?;
+        cofre
             .verificar_auditoria()
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
     }
-}
 
+    fn _envenenar_mutex(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guarda = match self.cofre.lock() {
+                Ok(guarda) => guarda,
+                Err(erro) => erro.into_inner(),
+            };
+            panic!("mutex do cofre envenenado para teste");
+        }));
+    }
+}
 #[derive(Clone)]
 struct ConfigPy {
     cofre: PathBuf,
@@ -1284,13 +1287,18 @@ impl EmissorPy {
         let consulta = py
             .detach(move || executar_com_config(&config, |emissor| emissor.consultar_nfe(&chave)))
             .map_err(erro_py)?;
+        let protocolo = consulta
+            .protocolo
+            .as_ref()
+            .map(|protocolo| protocolo.numero.clone())
+            .filter(|numero| !numero.is_empty());
         let dict = PyDict::new(py);
+        dict.set_item("estado", consulta.estado.as_str())?;
+        dict.set_item("chave_pedida", consulta.chave_pedida)?;
+        dict.set_item("chave_recebida", consulta.chave_recebida)?;
+        dict.set_item("protocolo", protocolo)?;
         dict.set_item("codigo", consulta.codigo)?;
         dict.set_item("motivo", consulta.motivo)?;
-        dict.set_item(
-            "protocolo",
-            consulta.protocolo.map(|protocolo| protocolo.numero),
-        )?;
         Ok(dict.unbind())
     }
 
@@ -1428,12 +1436,14 @@ fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>
         ResultadoNfe::Denegada {
             operacao,
             chave,
+            protocolo,
             codigo,
             motivo,
         } => {
             dict.set_item("estado", "denegada")?;
             dict.set_item("operacao", operacao)?;
             dict.set_item("chave", chave.as_str())?;
+            dict.set_item("protocolo", protocolo)?;
             dict.set_item("codigo", codigo)?;
             dict.set_item("motivo", motivo)?;
             Ok(dict.unbind())

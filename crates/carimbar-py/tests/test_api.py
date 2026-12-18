@@ -1228,3 +1228,302 @@ def test_diagnostico_nao_modifica_journal_existente(tmp_path, monkeypatch):
 
     assert len(verificacoes(relatorio)) == 7
     assert journal.read_bytes() == antes
+
+
+CHAVE_NFE_OUTRA = "35261100000001000136550010000000021123456785"
+
+
+def protocolo_nfe_xml(chave=None, nprot=None, cstat="110", motivo="Uso Denegado"):
+    chave_xml = f"<chNFe>{chave}</chNFe>" if chave is not None else ""
+    nprot_xml = f"<nProt>{nprot}</nProt>" if nprot is not None else ""
+    return (
+        f'<protNFe versao="4.00"><infProt>{chave_xml}{nprot_xml}'
+        f'<cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe>'
+    )
+
+
+def replay_nfe_confirmacao_denegada(diretorio: Path, nprot="135260000000001"):
+    protocolo = protocolo_nfe_xml(CHAVE_NFE, nprot, "110", "Uso Denegado")
+    corpo = (
+        '<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">'
+        f'<cStat>104</cStat><xMotivo>Lote processado</xMotivo>{protocolo}</retEnviNFe>'
+    )
+    caminho = diretorio / "replay-confirmacao.json"
+    caminho.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {"url_contem": "nfeautorizacao4", "status": 200, "corpo": corpo}
+                ]
+            }
+        )
+    )
+    return caminho
+
+
+def replay_nfe_desconhecida(diretorio: Path):
+    corpo = (
+        '<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">'
+        '<cStat>108</cStat><xMotivo>Servico Paralisado Momentaneamente</xMotivo></retEnviNFe>'
+    )
+    caminho = diretorio / "replay-desconhecida.json"
+    caminho.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {"url_contem": "nfeautorizacao4", "status": 200, "corpo": corpo}
+                ]
+            }
+        )
+    )
+    return caminho
+
+
+def replay_nfe_consulta(
+    diretorio: Path,
+    chave_recebida=None,
+    nprot=None,
+    codigo_externo="302",
+    motivo_externo="Uso Denegado: irregularidade fiscal do destinatario",
+    codigo_interno="302",
+    motivo_interno="Uso Denegado: irregularidade fiscal do destinatario",
+):
+    protocolo = ""
+    if chave_recebida is not None or nprot is not None:
+        protocolo = protocolo_nfe_xml(
+            chave_recebida, nprot, codigo_interno, motivo_interno
+        )
+    corpo = (
+        '<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">'
+        f"<cStat>{codigo_externo}</cStat><xMotivo>{motivo_externo}</xMotivo>"
+        f"{protocolo}</retConsSitNFe>"
+    )
+    caminho = diretorio / "replay-consulta.json"
+    caminho.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {"url_contem": "nfeconsultaprotocolo4", "status": 200, "corpo": corpo}
+                ]
+            }
+        )
+    )
+    return caminho
+
+
+def emissor_nfe_replay(diretorio: Path, replay: Path) -> carimbar.Emissor:
+    return carimbar.Emissor.com_replay(
+        str(diretorio / "cofre.db"),
+        str(diretorio / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay),
+    )
+
+
+def conferir_denegada_py(resultado, operacao, chave, protocolo, codigo, motivo):
+    assert isinstance(resultado, dict)
+    assert set(resultado.keys()) == {
+        "estado",
+        "operacao",
+        "chave",
+        "protocolo",
+        "codigo",
+        "motivo",
+    }
+    assert resultado["estado"] == "denegada"
+    assert isinstance(resultado["estado"], str)
+    assert resultado["operacao"] == operacao
+    assert isinstance(resultado["operacao"], int)
+    assert resultado["chave"] == chave
+    assert isinstance(resultado["chave"], str)
+    if protocolo is None:
+        assert resultado["protocolo"] is None
+    else:
+        assert resultado["protocolo"] == protocolo
+        assert isinstance(resultado["protocolo"], str)
+    assert resultado["codigo"] == codigo
+    assert isinstance(resultado["codigo"], str)
+    assert resultado["motivo"] == motivo
+    assert isinstance(resultado["motivo"], str)
+    assert "erro" not in resultado
+
+
+@pytest.mark.replay
+def test_nfe_denegada_confirmacao_python(tmp_path, monkeypatch):
+    for rotulo, nprot in (
+        ("com-nprot", "135260000000001"),
+        ("sem-nprot", None),
+    ):
+        diretorio = tmp_path / rotulo
+        diretorio.mkdir()
+        criar_cofre(diretorio, monkeypatch)
+        replay = replay_nfe_confirmacao_denegada(diretorio, nprot=nprot)
+        emissor = emissor_nfe_replay(diretorio, replay)
+        resultado = emissor.emitir_nfe(nfe_xml())
+        conferir_denegada_py(
+            resultado, 1, CHAVE_NFE, nprot, "110", "Uso Denegado"
+        )
+
+
+@pytest.mark.replay
+def test_nfe_denegada_leitura_terminal_python(tmp_path, monkeypatch):
+    for rotulo, nprot in (
+        ("com-nprot", "135260000000001"),
+        ("sem-nprot", None),
+    ):
+        diretorio = tmp_path / rotulo
+        diretorio.mkdir()
+        criar_cofre(diretorio, monkeypatch)
+        replay = replay_nfe_confirmacao_denegada(diretorio, nprot=nprot)
+        emissor = emissor_nfe_replay(diretorio, replay)
+        primeira = emissor.emitir_nfe(nfe_xml())
+        assert primeira["estado"] == "denegada"
+        resultado = emissor.reconciliar_nfe(primeira["operacao"])
+        conferir_denegada_py(
+            resultado,
+            primeira["operacao"],
+            CHAVE_NFE,
+            nprot,
+            "110",
+            "Uso Denegado",
+        )
+
+
+@pytest.mark.replay
+def test_nfe_denegada_reconciliacao_python(tmp_path, monkeypatch):
+    for rotulo, nprot in (
+        ("com-nprot", "135260000000001"),
+        ("sem-nprot", None),
+    ):
+        diretorio = tmp_path / rotulo
+        diretorio.mkdir()
+        criar_cofre(diretorio, monkeypatch)
+        emissor = emissor_nfe_replay(diretorio, replay_nfe_desconhecida(diretorio))
+        with pytest.raises(carimbar.ErroTransporteCarimbar):
+            emissor.emitir_nfe(nfe_xml())
+        assert emissor.estado_operacao(1)["estado"] == "desconhecida"
+        replay = replay_nfe_consulta(
+            diretorio,
+            chave_recebida=CHAVE_NFE,
+            nprot=nprot,
+            codigo_externo="302",
+            codigo_interno="302",
+        )
+        resultado = emissor_nfe_replay(diretorio, replay).reconciliar_nfe(1)
+        conferir_denegada_py(
+            resultado,
+            1,
+            CHAVE_NFE,
+            nprot,
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+        )
+
+
+@pytest.mark.replay
+def test_nfe_consulta_avulsa_python_separa_chaves_e_nao_altera_journal(
+    tmp_path, monkeypatch
+):
+    for rotulo, nprot in (
+        ("com-nprot", "135260000000001"),
+        ("sem-nprot", None),
+    ):
+        diretorio = tmp_path / rotulo
+        diretorio.mkdir()
+        criar_cofre(diretorio, monkeypatch)
+        journal_path = diretorio / "journal.db"
+        linhas_antes = operacoes_no_journal(diretorio)
+        bytes_antes = journal_path.read_bytes()
+        replay = replay_nfe_consulta(diretorio, CHAVE_NFE, nprot)
+        resultado = emissor_nfe_replay(diretorio, replay).consultar_nfe(CHAVE_NFE)
+        assert set(resultado.keys()) == {
+            "estado",
+            "chave_pedida",
+            "chave_recebida",
+            "protocolo",
+            "codigo",
+            "motivo",
+        }
+        assert resultado["estado"] == "denegada"
+        assert isinstance(resultado["estado"], str)
+        assert resultado["chave_pedida"] == CHAVE_NFE
+        assert isinstance(resultado["chave_pedida"], str)
+        assert resultado["chave_recebida"] == CHAVE_NFE
+        assert isinstance(resultado["chave_recebida"], str)
+        if nprot is None:
+            assert resultado["protocolo"] is None
+        else:
+            assert resultado["protocolo"] == nprot
+            assert isinstance(resultado["protocolo"], str)
+        assert resultado["codigo"] == "302"
+        assert isinstance(resultado["codigo"], str)
+        assert resultado["motivo"] == "Uso Denegado: irregularidade fiscal do destinatario"
+        assert isinstance(resultado["motivo"], str)
+        assert "erro" not in resultado
+        assert operacoes_no_journal(diretorio) == linhas_antes
+        assert journal_path.read_bytes() == bytes_antes
+
+
+@pytest.mark.replay
+def test_nfe_consulta_avulsa_python_nao_combina_chave_com_outra_nota(
+    tmp_path, monkeypatch
+):
+    criar_cofre(tmp_path, monkeypatch)
+    journal_path = tmp_path / "journal.db"
+    linhas_antes = operacoes_no_journal(tmp_path)
+    bytes_antes = journal_path.read_bytes()
+    numero_outra = "999999999999999"
+    motivo_externo = (
+        f"Situacao da NF-e {CHAVE_NFE_OUTRA} protocolo {numero_outra}"
+    )
+    replay = replay_nfe_consulta(
+        tmp_path,
+        chave_recebida=CHAVE_NFE_OUTRA,
+        nprot=numero_outra,
+        codigo_externo="100",
+        motivo_externo=motivo_externo,
+        codigo_interno="100",
+        motivo_interno="Autorizado o uso da NF-e",
+    )
+    resultado = emissor_nfe_replay(tmp_path, replay).consultar_nfe(CHAVE_NFE)
+    assert resultado["estado"] == "desconhecida"
+    assert resultado["chave_pedida"] == CHAVE_NFE
+    assert resultado["chave_recebida"] == CHAVE_NFE_OUTRA
+    assert resultado["protocolo"] is None
+    assert resultado["codigo"] == "100"
+    assert resultado["motivo"] == "protocolo com chave divergente da operação"
+    assert CHAVE_NFE_OUTRA not in resultado["motivo"]
+    assert numero_outra not in resultado["motivo"]
+    assert "chave" not in resultado
+    assert "erro" not in resultado
+    assert operacoes_no_journal(tmp_path) == linhas_antes
+    assert journal_path.read_bytes() == bytes_antes
+
+
+def test_cofre_com_mutex_envenenado_retorna_erro_cofre(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    cofre._envenenar_mutex()
+    perfil = {
+        "razao_social": "Empresa Sintetica Python",
+        "municipio": "3550308",
+        "op_simp_nac": 2,
+        "serie_padrao": 1,
+    }
+    chamadas = [
+        lambda: cofre.importar(CNPJ, "a1", pfx(tmp_path, "outro").read_bytes(), SENHA),
+        lambda: cofre._importar_para_diagnostico(
+            CNPJ, "a1", pfx(tmp_path, "diag").read_bytes(), SENHA
+        ),
+        lambda: cofre.listar(CNPJ),
+        lambda: cofre.configurar_empresa(CNPJ, perfil),
+        lambda: cofre.perfil(CNPJ),
+        lambda: cofre.remover(CNPJ, "a1"),
+        lambda: cofre.rotacionar_dek(CNPJ),
+        lambda: cofre.rotacionar_kek("08" * 32),
+        lambda: cofre.verificar_auditoria(),
+    ]
+    for chamada in chamadas:
+        with pytest.raises(carimbar.ErroCofre) as erro:
+            chamada()
+        assert "envenenado" in str(erro.value)

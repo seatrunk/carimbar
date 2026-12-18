@@ -2594,3 +2594,418 @@ fn diagnostico_sem_empresa_tem_codigo_de_uso() {
         String::from_utf8_lossy(&saida.stderr)
     );
 }
+
+#[cfg(feature = "nfe-sha1")]
+fn chave_nfe_cli() -> String {
+    carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000001112345678")
+        .expect("chave")
+        .as_str()
+        .to_owned()
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn nfe_xml_cli(chave: &str) -> String {
+    format!(
+        r#"<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><serie>1</serie><nNF>1</nNF><tpAmb>2</tpAmb></ide><emit><CNPJ>{CNPJ}</CNPJ></emit></infNFe></NFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn escrever_replay_cli(dir: &Path, respostas: serde_json::Value) {
+    std::fs::write(dir.join("replay.json"), respostas.to_string()).expect("replay");
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn protocolo_nfe_xml(
+    chave: Option<&str>,
+    nprot: Option<&str>,
+    codigo: &str,
+    motivo: &str,
+) -> String {
+    let chave = chave
+        .map(|chave| format!("<chNFe>{chave}</chNFe>"))
+        .unwrap_or_default();
+    let nprot = nprot
+        .map(|nprot| format!("<nProt>{nprot}</nProt>"))
+        .unwrap_or_default();
+    format!(
+        r#"<protNFe versao="4.00"><infProt>{chave}{nprot}<cStat>{codigo}</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn replay_confirmacao_denegada_cli(dir: &Path, chave: &str, nprot: Option<&str>) {
+    let protocolo = protocolo_nfe_xml(Some(chave), nprot, "110", "Uso Denegado");
+    let corpo = format!(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>104</cStat><xMotivo>Lote processado</xMotivo>{protocolo}</retEnviNFe>"#
+    );
+    escrever_replay_cli(
+        dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": corpo}]}),
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn replay_consulta_denegada_cli(
+    dir: &Path,
+    _chave_pedida: &str,
+    chave_recebida: Option<&str>,
+    nprot: Option<&str>,
+    codigo_externo: &str,
+    motivo_externo: &str,
+    codigo_interno: &str,
+    motivo_interno: &str,
+) {
+    let protocolo = if chave_recebida.is_some() || nprot.is_some() {
+        protocolo_nfe_xml(chave_recebida, nprot, codigo_interno, motivo_interno)
+    } else {
+        String::new()
+    };
+    let corpo = format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>{codigo_externo}</cStat><xMotivo>{motivo_externo}</xMotivo>{protocolo}</retConsSitNFe>"#
+    );
+    escrever_replay_cli(
+        dir,
+        json!({"respostas": [{"url_contem": "nfeconsultaprotocolo4", "status": 200, "corpo": corpo}]}),
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn conferir_denegada_cli(
+    valor: &serde_json::Value,
+    operacao: i64,
+    chave: &str,
+    protocolo: Option<&str>,
+    codigo: &str,
+    motivo: &str,
+    rotulo: &str,
+) {
+    let objeto = valor.as_object().unwrap_or_else(|| panic!("{rotulo}: {valor}"));
+    assert_eq!(objeto.len(), 6, "{rotulo}: {valor}");
+    assert_eq!(valor["estado"], "denegada", "{rotulo}: {valor}");
+    assert_eq!(valor["operacao"], operacao, "{rotulo}: {valor}");
+    assert_eq!(valor["chave"], chave, "{rotulo}: {valor}");
+    match protocolo {
+        Some(protocolo) => assert_eq!(valor["protocolo"], protocolo, "{rotulo}: {valor}"),
+        None => assert!(valor["protocolo"].is_null(), "{rotulo}: {valor}"),
+    }
+    assert!(valor["protocolo"].is_string() || valor["protocolo"].is_null(), "{rotulo}");
+    assert_eq!(valor["codigo"], codigo, "{rotulo}: {valor}");
+    assert_eq!(valor["motivo"], motivo, "{rotulo}: {valor}");
+    assert!(valor["codigo"].is_string(), "{rotulo}");
+    assert!(valor["motivo"].is_string(), "{rotulo}");
+    assert!(!objeto.contains_key("erro"), "{rotulo}: {valor}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_denegada_confirmacao_cli_json_com_e_sem_nprot() {
+    let chave = chave_nfe_cli();
+    for (rotulo, nprot) in [
+        ("com-nprot", Some("135260000000001")),
+        ("sem-nprot", None),
+    ] {
+        let dir = diretorio(&format!("nfe-denegada-confirmacao-{rotulo}"));
+        preparar_empresa(&dir);
+        std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave)).expect("nfe");
+        replay_confirmacao_denegada_cli(&dir, &chave, nprot);
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "emitir-nfe",
+                "--nfe",
+                "nfe.xml",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stdout = String::from_utf8_lossy(&saida.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert_eq!(
+            saida.status.code(),
+            Some(3),
+            "{rotulo}: stderr={stderr} stdout={stdout}"
+        );
+        let valor: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+        conferir_denegada_cli(
+            &valor,
+            1,
+            &chave,
+            nprot,
+            "110",
+            "Uso Denegado",
+            rotulo,
+        );
+        assert!(!stderr.contains("panicked"), "{rotulo}: {stderr}");
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_denegada_leitura_terminal_cli_json_com_e_sem_nprot() {
+    let chave = chave_nfe_cli();
+    for (rotulo, nprot) in [
+        ("com-nprot", Some("135260000000001")),
+        ("sem-nprot", None),
+    ] {
+        let dir = diretorio(&format!("nfe-denegada-terminal-{rotulo}"));
+        preparar_empresa(&dir);
+        std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave)).expect("nfe");
+        replay_confirmacao_denegada_cli(&dir, &chave, nprot);
+        let primeira = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "emitir-nfe",
+                "--nfe",
+                "nfe.xml",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        assert_eq!(
+            primeira.status.code(),
+            Some(3),
+            "{rotulo}: {}",
+            String::from_utf8_lossy(&primeira.stderr)
+        );
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                "1",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stdout = String::from_utf8_lossy(&saida.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert_eq!(
+            saida.status.code(),
+            Some(3),
+            "{rotulo}: stderr={stderr} stdout={stdout}"
+        );
+        let valor: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+        conferir_denegada_cli(
+            &valor,
+            1,
+            &chave,
+            nprot,
+            "110",
+            "Uso Denegado",
+            rotulo,
+        );
+        let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        assert_eq!(
+            journal.operacao(1).expect("operação").estado,
+            carimbar::EstadoOperacao::Denegada
+        );
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_denegada_reconciliacao_cli_json_com_e_sem_nprot() {
+    let chave = chave_nfe_cli();
+    for (rotulo, nprot) in [
+        ("com-nprot", Some("135260000000001")),
+        ("sem-nprot", None),
+    ] {
+        let dir = diretorio(&format!("nfe-denegada-reconciliacao-{rotulo}"));
+        preparar_empresa(&dir);
+        std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave)).expect("nfe");
+        let desconhecida = r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>108</cStat><xMotivo>Servico Paralisado Momentaneamente</xMotivo></retEnviNFe>"#;
+        escrever_replay_cli(
+            &dir,
+            json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": desconhecida}]}),
+        );
+        let pendente = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "emitir-nfe",
+                "--nfe",
+                "nfe.xml",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        assert_eq!(
+            pendente.status.code(),
+            Some(4),
+            "{rotulo}: {}",
+            String::from_utf8_lossy(&pendente.stderr)
+        );
+        replay_consulta_denegada_cli(
+            &dir,
+            &chave,
+            Some(&chave),
+            nprot,
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+        );
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                "1",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stdout = String::from_utf8_lossy(&saida.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert_eq!(
+            saida.status.code(),
+            Some(3),
+            "{rotulo}: stderr={stderr} stdout={stdout}"
+        );
+        let valor: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+        conferir_denegada_cli(
+            &valor,
+            1,
+            &chave,
+            nprot,
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+            rotulo,
+        );
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_consulta_avulsa_cli_json_com_e_sem_nprot_nao_altera_journal() {
+    let chave = chave_nfe_cli();
+    for (rotulo, nprot) in [
+        ("com-nprot", Some("135260000000001")),
+        ("sem-nprot", None),
+    ] {
+        let dir = diretorio(&format!("nfe-consulta-avulsa-{rotulo}"));
+        preparar_empresa(&dir);
+        let journal_path = dir.join("journal.db");
+        let antes = std::fs::read(&journal_path).expect("journal antes");
+        replay_consulta_denegada_cli(
+            &dir,
+            &chave,
+            Some(&chave),
+            nprot,
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+        );
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "consultar-nfe",
+                "--chave",
+                &chave,
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stdout = String::from_utf8_lossy(&saida.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert_eq!(
+            saida.status.code(),
+            Some(0),
+            "{rotulo}: stderr={stderr} stdout={stdout}"
+        );
+        let valor: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+        assert_eq!(valor["estado"], "denegada", "{rotulo}: {valor}");
+        assert_eq!(valor["chave_pedida"], chave, "{rotulo}: {valor}");
+        assert_eq!(valor["chave_recebida"], chave, "{rotulo}: {valor}");
+        match nprot {
+            Some(protocolo) => assert_eq!(valor["protocolo"], protocolo, "{rotulo}: {valor}"),
+            None => assert!(valor["protocolo"].is_null(), "{rotulo}: {valor}"),
+        }
+        assert_eq!(valor["codigo"], "302", "{rotulo}: {valor}");
+        assert_eq!(
+            valor["motivo"],
+            "Uso Denegado: irregularidade fiscal do destinatario",
+            "{rotulo}: {valor}"
+        );
+        assert!(valor.get("erro").is_none(), "{rotulo}: {valor}");
+        let depois = std::fs::read(&journal_path).expect("journal depois");
+        assert_eq!(antes, depois, "{rotulo}: journal alterado");
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_consulta_avulsa_cli_json_separa_chave_de_outra_nota() {
+    let chave = chave_nfe_cli();
+    let outra_chave =
+        carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000002112345678")
+            .expect("outra chave")
+            .as_str()
+            .to_owned();
+    let numero_outra = "999999999999999";
+    let dir = diretorio("nfe-consulta-outra-nota");
+    preparar_empresa(&dir);
+    let journal_path = dir.join("journal.db");
+    let antes = std::fs::read(&journal_path).expect("journal antes");
+    let motivo_externo = format!("Situacao da NF-e {outra_chave} protocolo {numero_outra}");
+    replay_consulta_denegada_cli(
+        &dir,
+        &chave,
+        Some(&outra_chave),
+        Some(numero_outra),
+        "100",
+        &motivo_externo,
+        "100",
+        "Autorizado o uso da NF-e",
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "consultar-nfe",
+            "--chave",
+            &chave,
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stdout = String::from_utf8_lossy(&saida.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "stderr={stderr} stdout={stdout}");
+    let valor: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(valor["estado"], "desconhecida", "{valor}");
+    assert_eq!(valor["chave_pedida"], chave, "{valor}");
+    assert_eq!(valor["chave_recebida"], outra_chave, "{valor}");
+    assert!(valor["protocolo"].is_null(), "{valor}");
+    assert_eq!(valor["codigo"], "100", "{valor}");
+    assert_eq!(
+        valor["motivo"],
+        "protocolo com chave divergente da operação",
+        "{valor}"
+    );
+    let motivo = valor["motivo"].as_str().expect("motivo");
+    assert!(!motivo.contains(&outra_chave), "{valor}");
+    assert!(!motivo.contains(numero_outra), "{valor}");
+    assert_eq!(std::fs::read(&journal_path).expect("journal depois"), antes);
+}

@@ -38,12 +38,18 @@ pub struct Protocolo {
     /// XML autorizado (`nfeProc`).
     pub xml: String,
     /// XML do `protNFe` recebido.
-    pub protnfe: String,
+    protnfe: String,
 }
 
 impl Protocolo {
+    /// XML do `protNFe` recebido.
+    #[must_use]
+    pub fn protnfe(&self) -> &str {
+        &self.protnfe
+    }
+
     /// Monta o `nfeProc` com o XML assinado que foi enviado.
-    pub fn nfe_proc(&self, xml_assinado: &str) -> Result<String, ErroNfe> {
+    pub(crate) fn nfe_proc(&self, xml_assinado: &str) -> Result<String, ErroNfe> {
         let documento = Documento::parse(self.protnfe.as_bytes())?;
         montar_nfe_proc(xml_assinado, documento.raiz())
     }

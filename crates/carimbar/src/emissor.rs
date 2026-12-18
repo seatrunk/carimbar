@@ -216,6 +216,8 @@ pub enum ResultadoNfe {
         operacao: i64,
         /// Chave.
         chave: ChaveAcesso,
+        /// Protocolo de autorização, quando houver.
+        protocolo: Option<String>,
         /// Código do protocolo.
         codigo: String,
         /// Motivo do protocolo.
@@ -1969,7 +1971,7 @@ impl<'a> Emissor<'a> {
                     return self
                         .marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
                 }
-                let (cstat_protocolo, _) = dados_inf_prot_nfe(&protocolo.protnfe)?;
+                let (cstat_protocolo, _) = dados_inf_prot_nfe(protocolo.protnfe())?;
                 if !matches!(cstat_protocolo.as_str(), "100" | "150") {
                     return self.marcar_desconhecida_nfe(id, &detalhe);
                 }
@@ -2003,7 +2005,7 @@ impl<'a> Emissor<'a> {
                     return self
                         .marcar_desconhecida_nfe(id, "protocolo com chave divergente da operação");
                 }
-                let (codigo_protocolo, motivo_protocolo) = dados_inf_prot_nfe(&protocolo.protnfe)?;
+                let (codigo_protocolo, motivo_protocolo) = dados_inf_prot_nfe(protocolo.protnfe())?;
                 if !matches!(codigo_protocolo.as_str(), "110" | "301" | "302") {
                     return self.marcar_desconhecida_nfe(id, &detalhe);
                 }
@@ -2091,6 +2093,10 @@ impl<'a> Emissor<'a> {
         Ok(ResultadoNfe::Denegada {
             operacao: operacao.id,
             chave,
+            protocolo: operacao
+                .protocolo
+                .clone()
+                .filter(|protocolo| !protocolo.is_empty()),
             codigo,
             motivo,
         })
@@ -2155,6 +2161,7 @@ impl<'a> Emissor<'a> {
         Ok(ResultadoNfe::Denegada {
             operacao: id,
             chave,
+            protocolo: numero.map(str::to_owned),
             codigo: denegacao.codigo.clone(),
             motivo: denegacao.motivo.clone(),
         })

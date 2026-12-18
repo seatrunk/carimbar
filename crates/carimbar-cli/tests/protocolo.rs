@@ -1665,3 +1665,407 @@ fn mcp_diagnostico_certificado_vencido_real_e_segue_verificando() {
     assert!(!dir.join("journal.db").exists());
     encerrar_mcp(filho, entrada, recebido);
 }
+
+#[cfg(feature = "nfe-sha1")]
+fn chave_nfe_mcp() -> String {
+    carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000001112345678")
+        .expect("chave")
+        .as_str()
+        .to_owned()
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn nfe_xml_mcp(chave: &str) -> String {
+    format!(
+        r#"<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><serie>1</serie><nNF>1</nNF><tpAmb>2</tpAmb></ide><emit><CNPJ>{CNPJ}</CNPJ></emit></infNFe></NFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn protocolo_nfe_mcp(
+    chave: Option<&str>,
+    nprot: Option<&str>,
+    codigo: &str,
+    motivo: &str,
+) -> String {
+    let chave = chave
+        .map(|chave| format!("<chNFe>{chave}</chNFe>"))
+        .unwrap_or_default();
+    let nprot = nprot
+        .map(|nprot| format!("<nProt>{nprot}</nProt>"))
+        .unwrap_or_default();
+    format!(
+        r#"<protNFe versao="4.00"><infProt>{chave}{nprot}<cStat>{codigo}</cStat><xMotivo>{motivo}</xMotivo></infProt></protNFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn preparar_cofre_nfe_mcp(dir: &Path) -> (PathBuf, PathBuf) {
+    let cofre_path = dir.join("cofre.db");
+    let journal_path = dir.join("journal.db");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    {
+        let mut cofre = Cofre::criar(&cofre_path, Box::new(ChaveMestra::de_bytes([9; 32])))
+            .expect("cria cofre");
+        cofre
+            .importar(&empresa, "a1", &pfx(dir, "a1"), SENHA)
+            .expect("importa certificado");
+    }
+    Journal::abrir(&journal_path)
+        .expect("journal")
+        .garantir_empresa(&empresa)
+        .expect("empresa no journal");
+    (cofre_path, journal_path)
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn replay_nfe_confirmacao_mcp(dir: &Path, chave: &str, nprot: Option<&str>) -> PathBuf {
+    let protocolo = protocolo_nfe_mcp(Some(chave), nprot, "110", "Uso Denegado");
+    let corpo = format!(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>104</cStat><xMotivo>Lote processado</xMotivo>{protocolo}</retEnviNFe>"#
+    );
+    let caminho = dir.join("replay.json");
+    std::fs::write(
+        &caminho,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": corpo}]})
+            .to_string(),
+    )
+    .expect("replay");
+    caminho
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn replay_nfe_reconciliacao_mcp(dir: &Path, chave: &str, nprot: Option<&str>) -> PathBuf {
+    let desconhecida = r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>108</cStat><xMotivo>Servico Paralisado Momentaneamente</xMotivo></retEnviNFe>"#;
+    let protocolo = protocolo_nfe_mcp(
+        Some(chave),
+        nprot,
+        "302",
+        "Uso Denegado: irregularidade fiscal do destinatario",
+    );
+    let consulta = format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>302</cStat><xMotivo>Uso Denegado: irregularidade fiscal do destinatario</xMotivo>{protocolo}</retConsSitNFe>"#
+    );
+    let caminho = dir.join("replay.json");
+    std::fs::write(
+        &caminho,
+        json!({"respostas": [
+            {"url_contem": "nfeautorizacao4", "status": 200, "corpo": desconhecida},
+            {"url_contem": "nfeconsultaprotocolo4", "status": 200, "corpo": consulta}
+        ]})
+        .to_string(),
+    )
+    .expect("replay");
+    caminho
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn replay_nfe_consulta_mcp(
+    dir: &Path,
+    chave_recebida: Option<&str>,
+    nprot: Option<&str>,
+    codigo_externo: &str,
+    motivo_externo: &str,
+    codigo_interno: &str,
+    motivo_interno: &str,
+) -> PathBuf {
+    let protocolo = if chave_recebida.is_some() || nprot.is_some() {
+        protocolo_nfe_mcp(chave_recebida, nprot, codigo_interno, motivo_interno)
+    } else {
+        String::new()
+    };
+    let corpo = format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>{codigo_externo}</cStat><xMotivo>{motivo_externo}</xMotivo>{protocolo}</retConsSitNFe>"#
+    );
+    let caminho = dir.join("replay.json");
+    std::fs::write(
+        &caminho,
+        json!({"respostas": [{"url_contem": "nfeconsultaprotocolo4", "status": 200, "corpo": corpo}]})
+            .to_string(),
+    )
+    .expect("replay");
+    caminho
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn conferir_denegada_mcp(
+    valor: &Value,
+    operacao: i64,
+    chave: &str,
+    protocolo: Option<&str>,
+    codigo: &str,
+    motivo: &str,
+    rotulo: &str,
+) {
+    let objeto = valor
+        .as_object()
+        .unwrap_or_else(|| panic!("{rotulo}: {valor}"));
+    assert_eq!(objeto.len(), 6, "{rotulo}: {valor}");
+    assert_eq!(valor["estado"], "denegada", "{rotulo}: {valor}");
+    assert_eq!(valor["operacao"], operacao, "{rotulo}: {valor}");
+    assert_eq!(valor["chave"], chave, "{rotulo}: {valor}");
+    match protocolo {
+        Some(protocolo) => assert_eq!(valor["protocolo"], protocolo, "{rotulo}: {valor}"),
+        None => assert!(valor["protocolo"].is_null(), "{rotulo}: {valor}"),
+    }
+    assert!(
+        valor["protocolo"].is_string() || valor["protocolo"].is_null(),
+        "{rotulo}"
+    );
+    assert_eq!(valor["codigo"], codigo, "{rotulo}: {valor}");
+    assert_eq!(valor["motivo"], motivo, "{rotulo}: {valor}");
+    assert!(valor["codigo"].is_string(), "{rotulo}");
+    assert!(valor["motivo"].is_string(), "{rotulo}");
+    assert!(!objeto.contains_key("erro"), "{rotulo}: {valor}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn preparar_emissao_nfe_mcp(
+    entrada: &mut ChildStdin,
+    recebido: &mpsc::Receiver<String>,
+    id: u64,
+    nfe: &str,
+) -> (Value, String) {
+    let preparada = conteudo_json(&chamar_ferramenta(
+        entrada,
+        recebido,
+        id,
+        "preparar_emissao_nfe",
+        json!({"empresa": CNPJ, "nfe_xml": nfe}),
+    ));
+    let token = preparada["token"].as_str().expect("token").to_owned();
+    (preparada, token)
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_nfe_denegada_confirmacao_json_com_e_sem_nprot() {
+    let chave = chave_nfe_mcp();
+    for (rotulo, nprot) in [
+        ("com-nprot", Some("135260000000001")),
+        ("sem-nprot", None),
+    ] {
+        let dir = diretorio();
+        let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+        let replay = replay_nfe_confirmacao_mcp(&dir, &chave, nprot);
+        let (filho, recebido, mut entrada) =
+            iniciar_com(&cofre, &journal, None, Some(&replay));
+        abrir_sessao(&mut entrada, &recebido);
+        let (preparada, token) =
+            preparar_emissao_nfe_mcp(&mut entrada, &recebido, 2, &nfe_xml_mcp(&chave));
+        let operacao = preparada["operacao"].as_i64().expect("operação");
+        let resultado = conteudo_json(&chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            3,
+            "confirmar_emissao_nfe",
+            json!({"token": token}),
+        ));
+        conferir_denegada_mcp(
+            &resultado,
+            operacao,
+            &chave,
+            nprot,
+            "110",
+            "Uso Denegado",
+            rotulo,
+        );
+        encerrar(filho, entrada, recebido);
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_nfe_denegada_leitura_terminal_json_com_e_sem_nprot() {
+    let chave = chave_nfe_mcp();
+    for (rotulo, nprot) in [
+        ("com-nprot", Some("135260000000001")),
+        ("sem-nprot", None),
+    ] {
+        let dir = diretorio();
+        let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+        let replay = replay_nfe_confirmacao_mcp(&dir, &chave, nprot);
+        let (filho, recebido, mut entrada) =
+            iniciar_com(&cofre, &journal, None, Some(&replay));
+        abrir_sessao(&mut entrada, &recebido);
+        let (preparada, token) =
+            preparar_emissao_nfe_mcp(&mut entrada, &recebido, 2, &nfe_xml_mcp(&chave));
+        let operacao = preparada["operacao"].as_i64().expect("operação");
+        let primeira = conteudo_json(&chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            3,
+            "confirmar_emissao_nfe",
+            json!({"token": token}),
+        ));
+        assert_eq!(primeira["estado"], "denegada", "{rotulo}: {primeira}");
+        let resultado = conteudo_json(&chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            4,
+            "reconciliar_nfe",
+            json!({"empresa": CNPJ, "operacao": operacao}),
+        ));
+        conferir_denegada_mcp(
+            &resultado,
+            operacao,
+            &chave,
+            nprot,
+            "110",
+            "Uso Denegado",
+            rotulo,
+        );
+        encerrar(filho, entrada, recebido);
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_nfe_denegada_reconciliacao_json_com_e_sem_nprot() {
+    let chave = chave_nfe_mcp();
+    for (rotulo, nprot) in [
+        ("com-nprot", Some("135260000000001")),
+        ("sem-nprot", None),
+    ] {
+        let dir = diretorio();
+        let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+        let replay = replay_nfe_reconciliacao_mcp(&dir, &chave, nprot);
+        let (filho, recebido, mut entrada) =
+            iniciar_com(&cofre, &journal, None, Some(&replay));
+        abrir_sessao(&mut entrada, &recebido);
+        let (preparada, token) =
+            preparar_emissao_nfe_mcp(&mut entrada, &recebido, 2, &nfe_xml_mcp(&chave));
+        let operacao = preparada["operacao"].as_i64().expect("operação");
+        let pendente = conteudo_json(&chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            3,
+            "confirmar_emissao_nfe",
+            json!({"token": token}),
+        ));
+        assert_eq!(pendente["estado"], "desconhecida", "{rotulo}: {pendente}");
+        let resultado = conteudo_json(&chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            4,
+            "reconciliar_nfe",
+            json!({"empresa": CNPJ, "operacao": operacao}),
+        ));
+        conferir_denegada_mcp(
+            &resultado,
+            operacao,
+            &chave,
+            nprot,
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+            rotulo,
+        );
+        encerrar(filho, entrada, recebido);
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_nfe_consulta_avulsa_json_separa_chaves_nao_altera_journal() {
+    let chave = chave_nfe_mcp();
+    for (rotulo, nprot) in [
+        ("com-nprot", Some("135260000000001")),
+        ("sem-nprot", None),
+    ] {
+        let dir = diretorio();
+        let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+        let antes = std::fs::read(&journal).expect("journal antes");
+        let replay = replay_nfe_consulta_mcp(
+            &dir,
+            Some(&chave),
+            nprot,
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+            "302",
+            "Uso Denegado: irregularidade fiscal do destinatario",
+        );
+        let (filho, recebido, mut entrada) =
+            iniciar_com(&cofre, &journal, None, Some(&replay));
+        abrir_sessao(&mut entrada, &recebido);
+        let valor = conteudo_json(&chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            2,
+            "consultar_nfe",
+            json!({"empresa": CNPJ, "chave": chave}),
+        ));
+        let objeto = valor
+            .as_object()
+            .unwrap_or_else(|| panic!("{rotulo}: {valor}"));
+        assert_eq!(objeto.len(), 6, "{rotulo}: {valor}");
+        assert_eq!(valor["estado"], "denegada", "{rotulo}: {valor}");
+        assert_eq!(valor["chave_pedida"], chave, "{rotulo}: {valor}");
+        assert_eq!(valor["chave_recebida"], chave, "{rotulo}: {valor}");
+        match nprot {
+            Some(protocolo) => assert_eq!(valor["protocolo"], protocolo, "{rotulo}: {valor}"),
+            None => assert!(valor["protocolo"].is_null(), "{rotulo}: {valor}"),
+        }
+        assert_eq!(valor["codigo"], "302", "{rotulo}: {valor}");
+        assert_eq!(
+            valor["motivo"],
+            "Uso Denegado: irregularidade fiscal do destinatario",
+            "{rotulo}: {valor}"
+        );
+        assert!(!objeto.contains_key("chave"), "{rotulo}: {valor}");
+        assert!(!objeto.contains_key("erro"), "{rotulo}: {valor}");
+        let depois = std::fs::read(&journal).expect("journal depois");
+        assert_eq!(antes, depois, "{rotulo}: journal alterado");
+        encerrar(filho, entrada, recebido);
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_nfe_consulta_avulsa_json_nao_combina_chave_pedida_com_protocolo_recebido() {
+    let chave = chave_nfe_mcp();
+    let outra_chave =
+        carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000002112345678")
+            .expect("outra chave")
+            .as_str()
+            .to_owned();
+    let numero_outra = "999999999999999";
+    let dir = diretorio();
+    let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let motivo_externo = format!("Situacao da NF-e {outra_chave} protocolo {numero_outra}");
+    let replay = replay_nfe_consulta_mcp(
+        &dir,
+        Some(&outra_chave),
+        Some(numero_outra),
+        "100",
+        &motivo_externo,
+        "100",
+        "Autorizado o uso da NF-e",
+    );
+    let (filho, recebido, mut entrada) =
+        iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let valor = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "consultar_nfe",
+        json!({"empresa": CNPJ, "chave": chave}),
+    ));
+    assert_eq!(valor["estado"], "desconhecida", "{valor}");
+    assert_eq!(valor["chave_pedida"], chave, "{valor}");
+    assert_eq!(valor["chave_recebida"], outra_chave, "{valor}");
+    assert!(valor["protocolo"].is_null(), "{valor}");
+    assert_eq!(valor["codigo"], "100", "{valor}");
+    assert_eq!(
+        valor["motivo"],
+        "protocolo com chave divergente da operação",
+        "{valor}"
+    );
+    let motivo = valor["motivo"].as_str().expect("motivo");
+    assert!(!motivo.contains(&outra_chave), "{valor}");
+    assert!(!motivo.contains(numero_outra), "{valor}");
+    assert!(valor.get("chave").is_none(), "{valor}");
+    assert_eq!(std::fs::read(&journal).expect("journal depois"), antes);
+    encerrar(filho, entrada, recebido);
+}
