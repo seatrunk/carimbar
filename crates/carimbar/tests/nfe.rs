@@ -14,12 +14,13 @@ use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, Dinheiro, TpAmb};
 use carimbar::vault::{ChaveMestra, Cofre};
 use carimbar::xml::Documento;
-use carimbar::{Emissor, EstadoOperacao, Journal, KillSwitchFixo, ResultadoNfe};
+use carimbar::{Emissor, ErroEmissor, EstadoOperacao, Journal, KillSwitchFixo, ResultadoNfe};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 
 const CNPJ: &str = "00000001000136";
 const CHAVE_EVENTO: &str = "35261100000001000136550010000000001123456780";
@@ -28,11 +29,16 @@ const SENHA: &str = "senha-sintetica-123";
 const KEK: [u8; 32] = [5; 32];
 
 fn diretorio() -> PathBuf {
+    static SEQUENCIA: AtomicUsize = AtomicUsize::new(0);
     let unico = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duracao| duracao.as_nanos())
         .unwrap_or_default();
-    let dir = std::env::temp_dir().join(format!("carimbar-nfe-{unico}"));
+    let sequencia = SEQUENCIA.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "carimbar-nfe-{}-{sequencia}-{unico}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("diretório");
     dir
 }
@@ -3072,4 +3078,1336 @@ fn eventos_validam_entrada_e_kill_switch_antes_de_criar_operacao() {
             .expect("total"),
         0
     );
+}
+
+fn pfx_para(dir: &Path, cnpj: &str) -> Vec<u8> {
+    let dir = dir.join(format!("pki-{cnpj}"));
+    std::fs::create_dir_all(&dir).expect("diretório da PKI");
+    let chave = dir.join("chave.pem");
+    let cert = dir.join("cert.pem");
+    let pfx = dir.join("a1.p12");
+    openssl(&[
+        "req",
+        "-x509",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "3650",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        chave.to_str().expect("utf8"),
+        "-out",
+        cert.to_str().expect("utf8"),
+        "-subj",
+        "/CN=EMPRESA SINTETICA NFE",
+        "-addext",
+        &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{cnpj}"),
+    ]);
+    openssl(&[
+        "pkcs12",
+        "-export",
+        "-in",
+        cert.to_str().expect("utf8"),
+        "-inkey",
+        chave.to_str().expect("utf8"),
+        "-out",
+        pfx.to_str().expect("utf8"),
+        "-passout",
+        "env:CARIMBAR_SENHA_TESTE",
+    ]);
+    std::fs::read(pfx).expect("pfx")
+}
+
+fn cofre_para(pfx_bytes: &[u8], empresa: &Cnpj) -> Cofre {
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre.importar(empresa, "a1", pfx_bytes, SENHA).expect("A1");
+    cofre
+}
+
+fn abrir_emissor<'a>(
+    caminho: &Path,
+    pfx_bytes: &[u8],
+    empresa: &Cnpj,
+    executor: &'a dyn Executor,
+) -> Emissor<'a> {
+    let cofre = cofre_para(pfx_bytes, empresa);
+    let journal = Journal::abrir(caminho).expect("conexão do journal");
+    Emissor::novo(cofre, journal, *empresa, executor).expect("emissor")
+}
+
+fn abrir_emissor_com_assinante<'a>(
+    caminho: &Path,
+    pfx_bytes: &[u8],
+    empresa: &Cnpj,
+    executor: &'a dyn Executor,
+    assinante: &'a dyn Signer,
+) -> Emissor<'a> {
+    let cofre = cofre_para(pfx_bytes, empresa);
+    let journal = Journal::abrir(caminho).expect("conexão do journal");
+    Emissor::novo(cofre, journal, *empresa, executor)
+        .expect("emissor")
+        .com_assinante(assinante)
+        .expect("assinante")
+}
+
+fn preparar_operacao_arquivo(
+    caminho: &Path,
+    empresa: &Cnpj,
+    ambiente: TpAmb,
+    nota: &NotaFiscal,
+) -> (i64, String) {
+    let mut journal = Journal::abrir(caminho).expect("journal de preparação");
+    journal.garantir_empresa(empresa).expect("empresa");
+    let xml = nota.para_xml().expect("XML da NF-e");
+    let chave = nota.chave().expect("chave da NF-e");
+    let (operacao, nova) = journal
+        .criar(
+            empresa,
+            ambiente,
+            carimbar::TipoOperacao::EmitirNfe,
+            chave.as_str(),
+            &carimbar::hash_conteudo(&xml),
+            &xml,
+        )
+        .expect("cria operação NF-e");
+    assert!(nova);
+    (operacao.id, chave.as_str().to_owned())
+}
+
+struct AssinanteEspiao {
+    certificado: CertificadoA1,
+    assinaturas: Arc<AtomicUsize>,
+}
+
+impl AssinanteEspiao {
+    fn novo(pfx_bytes: &[u8], empresa: &Cnpj, assinaturas: Arc<AtomicUsize>) -> Self {
+        Self {
+            certificado: CertificadoA1::abrir(pfx_bytes, SENHA, empresa)
+                .expect("certificado do assinante"),
+            assinaturas,
+        }
+    }
+}
+
+impl Signer for AssinanteEspiao {
+    fn certificado_der(&self) -> &[u8] {
+        self.certificado.certificado_der()
+    }
+
+    fn assinar_rsa_sha256(&self, dados: &[u8]) -> Result<Vec<u8>, ErroDsig> {
+        self.assinaturas.fetch_add(1, Ordering::SeqCst);
+        self.certificado
+            .assinar_rsa_sha256(dados)
+            .map_err(|erro| ErroDsig::Assinante(erro.to_string()))
+    }
+
+    fn assinar_rsa_sha1_nfe(&self, dados: &[u8]) -> Result<Vec<u8>, ErroDsig> {
+        self.assinaturas.fetch_add(1, Ordering::SeqCst);
+        self.certificado
+            .assinar_rsa_sha1_nfe(dados)
+            .map_err(|erro| ErroDsig::Assinante(erro.to_string()))
+    }
+}
+
+struct EstadoBloqueio {
+    bloquear: bool,
+    entrou: bool,
+    liberado: bool,
+}
+
+struct ExecutorBloqueante {
+    respostas: Mutex<VecDeque<Result<Resposta, ErroEnvio>>>,
+    pedidos: Mutex<Vec<Requisicao>>,
+    estado: Mutex<EstadoBloqueio>,
+    condicao: Condvar,
+}
+
+impl ExecutorBloqueante {
+    fn com_respostas(respostas: Vec<Resposta>) -> Self {
+        Self {
+            respostas: Mutex::new(respostas.into_iter().map(Ok).collect()),
+            pedidos: Mutex::new(Vec::new()),
+            estado: Mutex::new(EstadoBloqueio {
+                bloquear: true,
+                entrou: false,
+                liberado: false,
+            }),
+            condicao: Condvar::new(),
+        }
+    }
+
+    fn esperar_entrada(&self) -> bool {
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut estado = self.estado.lock().expect("estado do bloqueio");
+        while !estado.entrou {
+            let restante = limite.saturating_duration_since(std::time::Instant::now());
+            if restante.is_zero() {
+                return false;
+            }
+            let (novo, _) = self
+                .condicao
+                .wait_timeout(estado, restante)
+                .expect("espera do bloqueio");
+            estado = novo;
+        }
+        true
+    }
+
+    fn liberar(&self) {
+        let mut estado = self.estado.lock().expect("estado do bloqueio");
+        estado.liberado = true;
+        self.condicao.notify_all();
+    }
+
+    fn pedidos(&self) -> usize {
+        self.pedidos.lock().expect("pedidos").len()
+    }
+}
+
+impl Executor for ExecutorBloqueante {
+    fn executar(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
+        self.pedidos
+            .lock()
+            .expect("pedidos")
+            .push(requisicao.clone());
+        let mut estado = self.estado.lock().expect("estado do bloqueio");
+        if estado.bloquear {
+            estado.bloquear = false;
+            estado.entrou = true;
+            self.condicao.notify_all();
+            while !estado.liberado {
+                estado = self.condicao.wait(estado).expect("espera da liberação");
+            }
+        }
+        drop(estado);
+        self.respostas
+            .lock()
+            .expect("respostas")
+            .pop_front()
+            .expect("resposta")
+    }
+}
+
+struct LiberarNoDrop<'a>(&'a ExecutorBloqueante);
+
+impl Drop for LiberarNoDrop<'_> {
+    fn drop(&mut self) {
+        self.0.liberar();
+    }
+}
+
+fn cenario_conflito_terminal(
+    dir: &Path,
+    pfx_bytes: &[u8],
+    nome: &str,
+    empresa: &Cnpj,
+    cstat_setup: &str,
+    cancelar: bool,
+) {
+    let caminho = dir.join(format!("journal-{nome}.db"));
+    let _ = std::fs::remove_file(&caminho);
+    let nota_a = nota();
+    let mut nota_b = nota();
+    nota_b.c_nf = "87654321".to_owned();
+    let (id_a, chave_a) = preparar_operacao_arquivo(&caminho, empresa, TpAmb::Homologacao, &nota_a);
+    let (id_b, chave_b) = preparar_operacao_arquivo(&caminho, empresa, TpAmb::Homologacao, &nota_b);
+    let executor = ExecutorFalso::com(vec![
+        resposta_autorizacao(&chave_a, cstat_setup),
+        resposta_autorizacao(&chave_b, "100"),
+    ]);
+    {
+        let mut emissor = abrir_emissor(&caminho, pfx_bytes, empresa, &executor);
+        let resultado = emissor.confirmar_nfe(id_a).expect("confirma A terminal");
+        assert!(
+            matches!(
+                resultado,
+                ResultadoNfe::Autorizada { .. }
+                    | ResultadoNfe::Denegada { .. }
+                    | ResultadoNfe::Rejeitada { .. }
+            ),
+            "{nome}: resultado de A inesperado: {resultado:?}"
+        );
+        if cancelar {
+            let mut aux = Journal::abrir(&caminho).expect("journal auxiliar");
+            assert!(
+                aux.cancelar_emissao_nfe(empresa, TpAmb::Homologacao, &chave_a)
+                    .expect("cancelar A")
+            );
+        }
+        let esperado = if cancelar {
+            EstadoOperacao::Cancelada
+        } else if cstat_setup == "110" {
+            EstadoOperacao::Denegada
+        } else {
+            EstadoOperacao::Autorizada
+        };
+        assert_eq!(
+            emissor.journal().operacao(id_a).expect("op A").estado,
+            esperado,
+            "{nome}"
+        );
+    }
+    let pedidos_antes = executor.pedidos().len();
+    let barreira = Barrier::new(2);
+    let abertura = Mutex::new(());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|escopo| {
+        for papel in 0..2_usize {
+            let caminho = &caminho;
+            let empresa = *empresa;
+            let executor = &executor;
+            let barreira = &barreira;
+            let abertura = &abertura;
+            let tx = tx.clone();
+            let id = if papel == 0 { id_a } else { id_b };
+            escopo.spawn(move || {
+                let contador = Arc::new(AtomicUsize::new(0));
+                let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
+                let mut emissor = {
+                    let _abertura = abertura.lock().expect("serializa abertura");
+                    abrir_emissor_com_assinante(caminho, pfx_bytes, &empresa, executor, &assinante)
+                };
+                barreira.wait();
+                let resultado = emissor.confirmar_nfe(id);
+                tx.send((papel, resultado, contador.load(Ordering::SeqCst)))
+                    .expect("envia resultado");
+            });
+        }
+        drop(tx);
+        let mut resultados: Vec<Option<(Result<ResultadoNfe, ErroEmissor>, usize)>> =
+            vec![None, None];
+        for _ in 0..2 {
+            let (papel, resultado, assinaturas) = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("resultado do cenário");
+            resultados[papel] = Some((resultado, assinaturas));
+        }
+        let (resultado_a, assinaturas_a) = resultados[0].take().expect("resultado A");
+        let (resultado_b, assinaturas_b) = resultados[1].take().expect("resultado B");
+        assert_eq!(assinaturas_a, 0, "{nome}: A terminal não pode assinar");
+        assert_eq!(assinaturas_b, 0, "{nome}: B em conflito não pode assinar");
+        assert!(
+            resultado_a.is_ok(),
+            "{nome}: A terminal deve devolver resultado salvo: {resultado_a:?}"
+        );
+        assert!(
+            matches!(resultado_b, Err(ErroEmissor::ConflitoIdempotencia { .. })),
+            "{nome}: B deve receber conflito: {resultado_b:?}"
+        );
+        assert_eq!(
+            executor.pedidos().len(),
+            pedidos_antes,
+            "{nome}: conflito não pode gerar pedido"
+        );
+    });
+}
+
+#[test]
+fn r2a_mesma_operacao_confirmada_duas_vezes() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let nota = nota();
+    let xml = nota.para_xml().expect("XML");
+    let chave = nota.chave().expect("chave");
+
+    let caminho = dir.join("journal-r2a-denegada.db");
+    let _ = std::fs::remove_file(&caminho);
+    {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::EmitirNfe,
+                chave.as_str(),
+                &carimbar::hash_conteudo(&xml),
+                &xml,
+            )
+            .expect("cria operação");
+        let id = operacao.id;
+        drop(journal);
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER corrida_denegada BEFORE UPDATE OF estado ON operacoes
+             WHEN NEW.estado = 'enviada'
+             BEGIN
+               UPDATE operacoes
+                  SET estado = 'denegada', chave_nfse = '{chave}',
+                      protocolo = '135260000000001', erro = '110: Uso Denegado'
+                WHERE id = OLD.id;
+               SELECT RAISE(IGNORE);
+             END;"
+        ))
+        .expect("trigger de corrida");
+        let executor = ExecutorFalso::com(vec![]);
+        let barreira = Barrier::new(2);
+        let abertura = Mutex::new(());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|escopo| {
+            for _ in 0..2 {
+                let caminho = &caminho;
+                let pfx_bytes = &pfx_bytes;
+                let executor = &executor;
+                let barreira = &barreira;
+                let abertura = &abertura;
+                let tx = tx.clone();
+                escopo.spawn(move || {
+                    let cofre = cofre_para(pfx_bytes, &empresa);
+                    let journal = Journal::abrir(caminho).expect("conexão");
+                    let contador = Arc::new(AtomicUsize::new(0));
+                    let assinante =
+                        AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
+                    let mut emissor = {
+                        let _abertura = abertura.lock().expect("serializa abertura");
+                        Emissor::novo(cofre, journal, empresa, executor)
+                            .expect("emissor")
+                            .com_assinante(&assinante)
+                            .expect("assinante")
+                    };
+                    barreira.wait();
+                    let resultado = emissor.confirmar_nfe(id);
+                    tx.send((resultado, contador.load(Ordering::SeqCst)))
+                        .expect("envia resultado");
+                });
+            }
+            drop(tx);
+            for _ in 0..2 {
+                let (resultado, assinaturas) = rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("resultado da corrida denegada");
+                assert_eq!(assinaturas, 0, "perdedor não pode assinar");
+                match resultado {
+                    Ok(ResultadoNfe::Denegada {
+                        operacao,
+                        chave: retorno,
+                        codigo,
+                        motivo,
+                    }) => {
+                        assert_eq!(operacao, id);
+                        assert_eq!(retorno.as_str(), chave.as_str());
+                        assert_eq!(codigo, "110");
+                        assert_eq!(motivo, "Uso Denegado");
+                    }
+                    outro => panic!("esperava denegada salva: {outro:?}"),
+                }
+            }
+        });
+        assert!(executor.pedidos().is_empty());
+        let journal = Journal::abrir(&caminho).expect("journal final");
+        assert_eq!(
+            journal.operacao(id).expect("op").estado,
+            EstadoOperacao::Denegada
+        );
+    }
+
+    let caminho = dir.join("journal-r2a-em-voo.db");
+    let _ = std::fs::remove_file(&caminho);
+    let (id, chave_txt) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    let executor = ExecutorBloqueante::com_respostas(vec![
+        resposta_autorizacao(&chave_txt, "100"),
+        resposta_autorizacao(&chave_txt, "100"),
+    ]);
+    let barreira = Barrier::new(2);
+    let abertura = Mutex::new(());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|escopo| {
+        let liberar = LiberarNoDrop(&executor);
+        {
+            let caminho = &caminho;
+            let pfx_bytes = &pfx_bytes;
+            let executor = &executor;
+            let barreira = &barreira;
+            let abertura = &abertura;
+            let tx = tx.clone();
+            escopo.spawn(move || {
+                let cofre = cofre_para(pfx_bytes, &empresa);
+                let journal = Journal::abrir(caminho).expect("conexão");
+                let contador = Arc::new(AtomicUsize::new(0));
+                let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
+                let mut emissor = {
+                    let _abertura = abertura.lock().expect("serializa abertura");
+                    Emissor::novo(cofre, journal, empresa, executor)
+                        .expect("emissor")
+                        .com_assinante(&assinante)
+                        .expect("assinante")
+                };
+                barreira.wait();
+                let resultado = emissor.confirmar_nfe(id);
+                tx.send((0_usize, resultado, contador.load(Ordering::SeqCst)))
+                    .expect("envia resultado vencedor");
+            });
+        }
+        {
+            let caminho = &caminho;
+            let pfx_bytes = &pfx_bytes;
+            let executor = &executor;
+            let barreira = &barreira;
+            let abertura = &abertura;
+            let tx = tx.clone();
+            escopo.spawn(move || {
+                let cofre = cofre_para(pfx_bytes, &empresa);
+                let journal = Journal::abrir(caminho).expect("conexão");
+                let contador = Arc::new(AtomicUsize::new(0));
+                let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
+                let mut emissor = {
+                    let _abertura = abertura.lock().expect("serializa abertura");
+                    Emissor::novo(cofre, journal, empresa, executor)
+                        .expect("emissor")
+                        .com_assinante(&assinante)
+                        .expect("assinante")
+                };
+                barreira.wait();
+                assert!(
+                    executor.esperar_entrada(),
+                    "vencedor deveria estar em voo no transporte"
+                );
+                let resultado = emissor.confirmar_nfe(id);
+                tx.send((1_usize, resultado, contador.load(Ordering::SeqCst)))
+                    .expect("envia resultado perdedor");
+            });
+        }
+        drop(tx);
+        let (papel_perdedor, perdedor, assinaturas_perdedor) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("resultado do perdedor em voo");
+        let pedidos_em_voo = executor.pedidos();
+        liberar.0.liberar();
+        let (papel_vencedor, vencedor, assinaturas_vencedor) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("resultado do vencedor");
+        assert_eq!(papel_perdedor, 1);
+        assert_eq!(papel_vencedor, 0);
+        assert_eq!(assinaturas_perdedor, 0, "perdedor em voo não pode assinar");
+        assert!(
+            matches!(perdedor, Err(ErroEmissor::EmAndamento(_))),
+            "perdedor em voo deveria receber EmAndamento: {perdedor:?}"
+        );
+        assert_eq!(pedidos_em_voo, 1);
+        assert_eq!(assinaturas_vencedor, 1);
+        assert!(
+            matches!(vencedor, Ok(ResultadoNfe::Autorizada { .. })),
+            "vencedor deveria autorizar: {vencedor:?}"
+        );
+    });
+    assert_eq!(executor.pedidos(), 1);
+
+    let caminho = dir.join("journal-r2a-enviada-sem-reserva.db");
+    let _ = std::fs::remove_file(&caminho);
+    let (id, chave_txt) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        let xml = nota.para_xml().expect("XML");
+        assert!(
+            journal
+                .reivindicar_envio(id, &xml)
+                .expect("marca enviada sem reserva em voo")
+        );
+    }
+    let executor = ExecutorFalso::com(vec![resposta_consulta("100", &chave_txt, Some("100"))]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let resultado = emissor
+        .confirmar_nfe(id)
+        .expect("Enviada sem reserva em voo deve reconciliar");
+    assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
+}
+
+#[test]
+fn r2b_reivindicacao_vencida_reconcilia() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let nota = nota();
+    let chave = nota.chave().expect("chave").as_str().to_owned();
+    let caminho = dir.join("journal-reivindicacao-vencida.db");
+    let _ = std::fs::remove_file(&caminho);
+    let (id, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    let xml = nota.para_xml().expect("XML");
+    {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        assert!(journal.reivindicar_envio(id, &xml).expect("marca enviada"));
+    }
+    let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reservas_nfe (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             serie INTEGER NOT NULL,
+             numero INTEGER NOT NULL,
+             operacao INTEGER NOT NULL,
+             em_voo INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (empresa, ambiente, serie, numero)
+         );",
+    )
+    .expect("tabela de reservas");
+    conn.execute(
+        "INSERT INTO reservas_nfe (empresa, ambiente, serie, numero, operacao, em_voo)
+         VALUES (?1, 'homologacao', 1, 1, ?2, ?3)",
+        rusqlite::params![empresa.as_str(), id, i64::MAX],
+    )
+    .expect("reserva ativa");
+    let executor = ExecutorFalso::com(vec![resposta_consulta("100", &chave, Some("100"))]);
+    let contador = Arc::new(AtomicUsize::new(0));
+    let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
+    let mut emissor =
+        abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
+    let ativa = emissor
+        .confirmar_nfe(id)
+        .expect_err("reivindicação ativa deve devolver EmAndamento");
+    assert!(matches!(ativa, ErroEmissor::EmAndamento(outro) if outro == id));
+    assert!(executor.pedidos().is_empty());
+    assert_eq!(contador.load(Ordering::SeqCst), 0);
+    conn.execute(
+        "UPDATE reservas_nfe SET em_voo = 1 WHERE operacao = ?1",
+        [id],
+    )
+    .expect("vence a reivindicação");
+    let resultado = emissor
+        .confirmar_nfe(id)
+        .expect("reivindicação vencida deve reconciliar");
+    assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
+    assert_eq!(contador.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn r2b_prazo_da_reivindicacao_excede_timeout_do_transporte() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let caminho = dir.join("journal-prazo-reivindicacao.db");
+    let _ = std::fs::remove_file(&caminho);
+    let (id, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    let agora = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio")
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX);
+    let mut journal = Journal::abrir(&caminho).expect("journal");
+    assert!(
+        journal
+            .reivindicar_nfe(id, &empresa, TpAmb::Homologacao, 1, 1)
+            .expect("reivindica")
+    );
+    drop(journal);
+    let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+    let prazo: i64 = conn
+        .query_row(
+            "SELECT em_voo FROM reservas_nfe WHERE operacao = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .expect("prazo");
+    assert!(
+        prazo > agora + 30,
+        "prazo {prazo} deve exceder o timeout padrão do transporte"
+    );
+}
+
+#[test]
+fn com_assinante_recusa_certificado_de_outra_empresa() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let outra = Cnpj::parse("00000002000180").expect("CNPJ outro");
+    let pfx_bytes = pfx(&dir);
+    let pfx_outro = pfx_para(&dir, "00000002000180");
+    let executor = ExecutorFalso::com(vec![]);
+    let assinante_outro = AssinanteEspiao::novo(&pfx_outro, &outra, Arc::new(AtomicUsize::new(0)));
+    let cofre = cofre_para(&pfx_bytes, &empresa);
+    let journal = Journal::em_memoria().expect("journal");
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let erro = emissor
+        .com_assinante(&assinante_outro)
+        .expect_err("assinante de outra empresa deve ser recusado");
+    assert!(matches!(erro, ErroEmissor::CertificadoDeOutraEmpresa));
+    let cofre = cofre_para(&pfx_bytes, &empresa);
+    let journal = Journal::em_memoria().expect("journal");
+    let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::new(AtomicUsize::new(0)));
+    emissor
+        .com_assinante(&assinante)
+        .expect("assinante da própria empresa deve ser aceito");
+}
+
+#[test]
+fn r2b_operacao_antiga_em_voo_sem_reserva_bloqueia_outra() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let nota_a = nota();
+    let mut nota_b = nota();
+    nota_b.c_nf = "87654321".to_owned();
+    let chave_b = nota_b.chave().expect("chave B").as_str().to_owned();
+    let caminho = dir.join("journal-operacao-antiga-em-voo.db");
+    let _ = std::fs::remove_file(&caminho);
+    let (id_a, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+    let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+    let xml_a = nota_a.para_xml().expect("XML A");
+    {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        assert!(
+            journal
+                .reivindicar_envio(id_a, &xml_a)
+                .expect("marca operação antiga em voo")
+        );
+    }
+    let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+    let reservas: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM reservas_nfe WHERE operacao = ?1",
+            [id_a],
+            |row| row.get(0),
+        )
+        .expect("reservas");
+    assert_eq!(reservas, 0);
+    drop(conn);
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(&chave_b, "100")]);
+    let contador = Arc::new(AtomicUsize::new(0));
+    let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
+    let mut emissor =
+        abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
+    let erro = emissor
+        .confirmar_nfe(id_b)
+        .expect_err("operação antiga em voo sem reserva deve bloquear a mesma série e número");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert_eq!(contador.load(Ordering::SeqCst), 0);
+    assert_eq!(executor.pedidos().len(), 0);
+    assert_eq!(
+        emissor.journal().operacao(id_b).expect("op B").estado,
+        EstadoOperacao::Preparada
+    );
+}
+
+#[test]
+fn r2b_operacoes_diferentes_mesma_serie_numero() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let nota_a = nota();
+    let mut nota_b = nota();
+    nota_b.c_nf = "87654321".to_owned();
+    let chave_b = nota_b.chave().expect("chave B").as_str().to_owned();
+
+    cenario_conflito_terminal(&dir, &pfx_bytes, "denegada", &empresa, "110", false);
+    cenario_conflito_terminal(&dir, &pfx_bytes, "autorizada", &empresa, "100", false);
+    cenario_conflito_terminal(&dir, &pfx_bytes, "cancelada", &empresa, "100", true);
+
+    {
+        let caminho = dir.join("journal-em-voo-conflito.db");
+        let _ = std::fs::remove_file(&caminho);
+        let (id_a, chave_a) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let executor = ExecutorBloqueante::com_respostas(vec![
+            resposta_autorizacao(&chave_a, "100"),
+            resposta_autorizacao(&chave_b, "100"),
+        ]);
+        let barreira = Barrier::new(2);
+        let abertura = Mutex::new(());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|escopo| {
+            let liberar = LiberarNoDrop(&executor);
+            {
+                let caminho = &caminho;
+                let pfx_bytes = &pfx_bytes;
+                let executor = &executor;
+                let barreira = &barreira;
+                let abertura = &abertura;
+                let tx = tx.clone();
+                escopo.spawn(move || {
+                    let mut emissor = {
+                        let _abertura = abertura.lock().expect("serializa abertura");
+                        abrir_emissor(caminho, pfx_bytes, &empresa, executor)
+                    };
+                    barreira.wait();
+                    let resultado = emissor.confirmar_nfe(id_a);
+                    tx.send((0_usize, resultado, 0_usize))
+                        .expect("envia resultado A");
+                });
+            }
+            {
+                let caminho = &caminho;
+                let pfx_bytes = &pfx_bytes;
+                let executor = &executor;
+                let barreira = &barreira;
+                let abertura = &abertura;
+                let tx = tx.clone();
+                escopo.spawn(move || {
+                    let contador = Arc::new(AtomicUsize::new(0));
+                    let assinante =
+                        AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
+                    let mut emissor = {
+                        let _abertura = abertura.lock().expect("serializa abertura");
+                        abrir_emissor_com_assinante(
+                            caminho, pfx_bytes, &empresa, executor, &assinante,
+                        )
+                    };
+                    barreira.wait();
+                    assert!(
+                        executor.esperar_entrada(),
+                        "A deveria estar em voo antes de B"
+                    );
+                    let resultado = emissor.confirmar_nfe(id_b);
+                    tx.send((1_usize, resultado, contador.load(Ordering::SeqCst)))
+                        .expect("envia resultado B");
+                });
+            }
+            drop(tx);
+            let (papel_b, resultado_b, assinaturas_b) = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("resultado de B com A em voo");
+            let pedidos_em_voo = executor.pedidos();
+            liberar.0.liberar();
+            let (papel_a, resultado_a, _) = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("resultado de A após liberação");
+            assert_eq!(papel_b, 1);
+            assert_eq!(assinaturas_b, 0, "B em conflito não pode assinar");
+            assert!(
+                matches!(resultado_b, Err(ErroEmissor::ConflitoIdempotencia { .. })),
+                "B com A em voo deveria conflitar: {resultado_b:?}"
+            );
+            assert_eq!(pedidos_em_voo, 1);
+            assert_eq!(papel_a, 0);
+            assert!(
+                matches!(resultado_a, Ok(ResultadoNfe::Autorizada { .. })),
+                "A em voo deveria autorizar: {resultado_a:?}"
+            );
+            assert_eq!(executor.pedidos(), 1);
+        });
+    }
+
+    {
+        let caminho = dir.join("journal-rejeitada-controle.db");
+        let _ = std::fs::remove_file(&caminho);
+        let (id_a, chave_a) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let executor = ExecutorFalso::com(vec![
+            resposta_autorizacao(&chave_a, "225"),
+            resposta_autorizacao(&chave_b, "100"),
+        ]);
+        {
+            let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+            let resultado = emissor.confirmar_nfe(id_a).expect("A rejeitada");
+            assert!(matches!(resultado, ResultadoNfe::Rejeitada { .. }));
+            assert_eq!(
+                emissor.journal().operacao(id_a).expect("op A").estado,
+                EstadoOperacao::Rejeitada
+            );
+        }
+        let contador = Arc::new(AtomicUsize::new(0));
+        let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
+        let mut emissor =
+            abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
+        let resultado = emissor.confirmar_nfe(id_b).expect("B após rejeitada");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(contador.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            emissor.journal().operacao(id_b).expect("op B").estado,
+            EstadoOperacao::Autorizada
+        );
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+
+    {
+        let caminho = dir.join("journal-nao-encontrada-controle.db");
+        let _ = std::fs::remove_file(&caminho);
+        let (id_a, chave_a) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let executor = ExecutorFalso::com(vec![
+            resposta_lote_cstat("108", "Servico Paralisado Momentaneamente"),
+            resposta_consulta("217", &chave_a, None),
+            resposta_autorizacao(&chave_b, "100"),
+        ]);
+        {
+            let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+            let resultado = emissor.confirmar_nfe(id_a).expect("A desconhecida");
+            assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }));
+            let reconciliada = emissor.reconciliar_nfe(id_a).expect("A não encontrada");
+            assert!(matches!(reconciliada, ResultadoNfe::NaoEncontrada { .. }));
+            assert_eq!(
+                emissor.journal().operacao(id_a).expect("op A").estado,
+                EstadoOperacao::NaoEncontrada
+            );
+        }
+        let contador = Arc::new(AtomicUsize::new(0));
+        let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
+        let mut emissor =
+            abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
+        let resultado = emissor.confirmar_nfe(id_b).expect("B após não encontrada");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(contador.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            emissor.journal().operacao(id_b).expect("op B").estado,
+            EstadoOperacao::Autorizada
+        );
+        assert_eq!(executor.pedidos().len(), 3);
+    }
+
+    {
+        let caminho = dir.join("journal-falha-antes-do-envio.db");
+        let _ = std::fs::remove_file(&caminho);
+        let (id_a, chave_a) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let executor = ExecutorFalso::com_resultados(vec![
+            Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Timeout("escrita"))),
+            Ok(resposta_autorizacao(&chave_a, "100")),
+        ]);
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let erro = emissor
+            .confirmar_nfe(id_a)
+            .expect_err("falha antes do envio");
+        assert!(matches!(erro, ErroEmissor::Nfe(_)));
+        assert_eq!(
+            emissor.journal().operacao(id_a).expect("op A").estado,
+            EstadoOperacao::FalhaAntesDoEnvio
+        );
+        let resultado = emissor
+            .confirmar_nfe(id_a)
+            .expect("mesma operação retoma a própria reserva");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+
+    {
+        let caminho = dir.join("journal-aborta-reserva.db");
+        let _ = std::fs::remove_file(&caminho);
+        let pfx_outro = pfx_para(&dir, CNPJ);
+        let certificado_outro =
+            CertificadoA1::abrir(&pfx_outro, SENHA, &empresa).expect("certificado outro");
+        let xml_assinado = nota_a
+            .para_xml_assinado(&certificado_outro)
+            .expect("XML assinado por outro certificado");
+        let chave_a = nota_a.chave().expect("chave A");
+        let (id_b, chave_b) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let id_a = {
+            let mut journal = Journal::abrir(&caminho).expect("journal de preparação");
+            journal.garantir_empresa(&empresa).expect("empresa");
+            let (operacao, nova) = journal
+                .criar(
+                    &empresa,
+                    TpAmb::Homologacao,
+                    carimbar::TipoOperacao::EmitirNfe,
+                    chave_a.as_str(),
+                    &carimbar::hash_conteudo(&xml_assinado),
+                    &xml_assinado,
+                )
+                .expect("cria operação A");
+            assert!(nova);
+            operacao.id
+        };
+        let executor = ExecutorFalso::com(vec![resposta_autorizacao(&chave_b, "100")]);
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let erro = emissor
+            .confirmar_nfe(id_a)
+            .expect_err("assinatura de outro certificado");
+        assert!(matches!(erro, ErroEmissor::CertificadoDeOutraEmpresa));
+        assert_eq!(
+            emissor.journal().operacao(id_a).expect("op A").estado,
+            EstadoOperacao::Preparada
+        );
+        let resultado = emissor
+            .confirmar_nfe(id_b)
+            .expect("B passa após A abortar a reserva");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(executor.pedidos().len(), 1);
+    }
+
+    {
+        let caminho = dir.join("journal-outra-serie.db");
+        let _ = std::fs::remove_file(&caminho);
+        let mut nota_outra_serie = nota_a.clone();
+        nota_outra_serie.serie = 2;
+        let chave_outra = nota_outra_serie
+            .chave()
+            .expect("chave outra série")
+            .as_str()
+            .to_owned();
+        let (id_a, chave_a) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let (id_b, _) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_outra_serie);
+        let executor = ExecutorFalso::com(vec![
+            resposta_autorizacao(&chave_a, "100"),
+            resposta_autorizacao(&chave_outra, "100"),
+        ]);
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let resultado_a = emissor.confirmar_nfe(id_a).expect("A série 1");
+        assert!(matches!(resultado_a, ResultadoNfe::Autorizada { .. }));
+        let resultado_b = emissor.confirmar_nfe(id_b).expect("B série 2");
+        assert!(matches!(resultado_b, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+
+    {
+        let caminho = dir.join("journal-outra-empresa.db");
+        let _ = std::fs::remove_file(&caminho);
+        let empresa_outra = Cnpj::parse("00000002000180").expect("CNPJ outro");
+        let pfx_outro = pfx_para(&dir, "00000002000180");
+        let mut nota_outra_empresa = nota_a.clone();
+        nota_outra_empresa.emitente.cnpj = empresa_outra;
+        let chave_outra = nota_outra_empresa
+            .chave()
+            .expect("chave outra empresa")
+            .as_str()
+            .to_owned();
+        let (id_a, chave_a) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let (id_b, _) = preparar_operacao_arquivo(
+            &caminho,
+            &empresa_outra,
+            TpAmb::Homologacao,
+            &nota_outra_empresa,
+        );
+        let executor = ExecutorFalso::com(vec![
+            resposta_autorizacao(&chave_a, "100"),
+            resposta_autorizacao(&chave_outra, "100"),
+        ]);
+        {
+            let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+            let resultado = emissor.confirmar_nfe(id_a).expect("A empresa 1");
+            assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        }
+        {
+            let mut emissor = abrir_emissor(&caminho, &pfx_outro, &empresa_outra, &executor);
+            let resultado = emissor.confirmar_nfe(id_b).expect("B outra empresa");
+            assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        }
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+
+    {
+        let caminho = dir.join("journal-outro-ambiente.db");
+        let _ = std::fs::remove_file(&caminho);
+        let mut nota_producao = nota_a.clone();
+        nota_producao.ambiente = TpAmb::Producao;
+        let chave_producao = nota_producao
+            .chave()
+            .expect("chave produção")
+            .as_str()
+            .to_owned();
+        let (id_a, chave_a) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let executor = ExecutorFalso::com(vec![
+            resposta_autorizacao(&chave_a, "100"),
+            resposta_autorizacao(&chave_producao, "100"),
+        ]);
+        {
+            let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+            let resultado = emissor.confirmar_nfe(id_a).expect("A homologação");
+            assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        }
+        {
+            let aux = Journal::abrir(&caminho).expect("journal auxiliar");
+            aux.garantir_empresa(&empresa).expect("empresa");
+            aux.promover_empresa(&empresa, "a1").expect("produção");
+        }
+        let (id_b, _) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Producao, &nota_producao);
+        {
+            let cofre = cofre_para(&pfx_bytes, &empresa);
+            let journal = Journal::abrir(&caminho).expect("conexão produção");
+            let mut emissor = Emissor::com_kill_switch(
+                cofre,
+                journal,
+                empresa,
+                &executor,
+                Box::new(KillSwitchFixo(true)),
+            )
+            .expect("emissor produção");
+            let resultado = emissor.confirmar_nfe(id_b).expect("B produção");
+            assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        }
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+
+    {
+        let caminho = dir.join("journal-falha-antes-envio-outra.db");
+        let _ = std::fs::remove_file(&caminho);
+        let (id_a, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
+        let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let executor = ExecutorFalso::com_resultados(vec![
+            Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Timeout("escrita"))),
+            Ok(resposta_autorizacao(&chave_b, "100")),
+        ]);
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let erro = emissor
+            .confirmar_nfe(id_a)
+            .expect_err("A falha antes do envio");
+        assert!(matches!(erro, ErroEmissor::Nfe(_)));
+        assert_eq!(
+            emissor.journal().operacao(id_a).expect("op A").estado,
+            EstadoOperacao::FalhaAntesDoEnvio
+        );
+        let resultado = emissor
+            .confirmar_nfe(id_b)
+            .expect("B passa com A em falha antes do envio");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(
+            emissor.journal().operacao(id_a).expect("op A").estado,
+            EstadoOperacao::FalhaAntesDoEnvio
+        );
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+
+    {
+        let caminho = dir.join("journal-cuf-invalido.db");
+        let _ = std::fs::remove_file(&caminho);
+        let chave_a = nota_a.chave().expect("chave A");
+        let xml_a = nota_a.para_xml().expect("XML A");
+        let xml_invalido = xml_a.replace("<cUF>35</cUF>", "<cUF>99</cUF>");
+        assert_ne!(xml_invalido, xml_a);
+        let id_a = {
+            let mut aux = Journal::abrir(&caminho).expect("journal auxiliar");
+            aux.garantir_empresa(&empresa).expect("empresa");
+            let (operacao, nova) = aux
+                .criar(
+                    &empresa,
+                    TpAmb::Homologacao,
+                    carimbar::TipoOperacao::EmitirNfe,
+                    chave_a.as_str(),
+                    &carimbar::hash_conteudo(&xml_invalido),
+                    &xml_invalido,
+                )
+                .expect("cria operação A");
+            assert!(nova);
+            operacao.id
+        };
+        let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let executor = ExecutorFalso::com(vec![resposta_autorizacao(&chave_b, "100")]);
+        let contador = Arc::new(AtomicUsize::new(0));
+        let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
+        let mut emissor =
+            abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
+        let erro = emissor
+            .confirmar_nfe(id_a)
+            .expect_err("cUF inválido deve falhar sem reivindicar");
+        assert!(matches!(erro, ErroEmissor::Nfe(_)));
+        assert_eq!(
+            emissor.journal().operacao(id_a).expect("op A").estado,
+            EstadoOperacao::Preparada
+        );
+        assert_eq!(contador.load(Ordering::SeqCst), 0);
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        let reservas: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reservas_nfe WHERE operacao = ?1",
+                [id_a],
+                |row| row.get(0),
+            )
+            .expect("reservas");
+        assert_eq!(reservas, 0);
+        drop(conn);
+        let resultado = emissor
+            .confirmar_nfe(id_b)
+            .expect("B passa sem número preso por cUF inválido");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        assert_eq!(contador.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.pedidos().len(), 1);
+    }
+}
+
+#[test]
+fn r2b_reserva_conferida_de_novo_antes_do_envio() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let nota = nota();
+    let chave = nota.chave().expect("chave").as_str().to_owned();
+    let caminho = dir.join("journal-recheck.db");
+    let _ = std::fs::remove_file(&caminho);
+    let (id, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+    conn.execute_batch(
+        "CREATE TRIGGER troca_reserva BEFORE UPDATE OF xml_enviado ON operacoes
+         WHEN NEW.xml_enviado IS NOT NULL
+         BEGIN
+           UPDATE reservas_nfe SET operacao = -1 WHERE operacao = OLD.id;
+         END;",
+    )
+    .expect("trigger de reserva");
+    drop(conn);
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(&chave, "100")]);
+    let contador = Arc::new(AtomicUsize::new(0));
+    let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
+    let mut emissor =
+        abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
+    let erro = emissor
+        .confirmar_nfe(id)
+        .expect_err("reserva trocada antes do envio deve conflitar");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert!(executor.pedidos().is_empty());
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::Preparada
+    );
+}
+
+#[test]
+fn r2b_xml_cru_valida_serie_e_numero_antes_do_veto() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let caminho = dir.join("journal-validacao.db");
+    let _ = std::fs::remove_file(&caminho);
+    let (id_a, chave_a) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    let executor = ExecutorFalso::com(vec![
+        resposta_autorizacao(&chave_a, "110"),
+        resposta_autorizacao(CHAVE_EVENTO, "100"),
+    ]);
+    {
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let resultado = emissor.confirmar_nfe(id_a).expect("A denegada");
+        assert!(matches!(resultado, ResultadoNfe::Denegada { .. }));
+    }
+    let total_antes = {
+        let journal = Journal::abrir(&caminho).expect("journal");
+        journal
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total")
+    };
+    let xml = nota.para_xml().expect("XML");
+    for (rotulo, alterado) in [
+        ("serie", xml.replace("<serie>1</serie>", "<serie>2</serie>")),
+        ("numero", xml.replace("<nNF>1</nNF>", "<nNF>2</nNF>")),
+        (
+            "serie_invalida",
+            xml.replace("<serie>1</serie>", "<serie>x</serie>"),
+        ),
+        (
+            "numero_invalido",
+            xml.replace("<nNF>1</nNF>", "<nNF>x</nNF>"),
+        ),
+        (
+            "numero_zero_na_chave",
+            xml.replace(chave.as_str(), CHAVE_EVENTO),
+        ),
+    ] {
+        assert_ne!(alterado, xml, "{rotulo}");
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let erro = emissor
+            .preparar_nfe_xml(&alterado)
+            .expect_err("XML com série ou número incoerente deve falhar");
+        assert!(
+            matches!(erro, ErroEmissor::Divergencia { .. }),
+            "{rotulo}: erro de validação esperado: {erro:?}"
+        );
+        assert_eq!(
+            emissor
+                .journal()
+                .total_operacoes(&empresa, TpAmb::Homologacao)
+                .expect("total"),
+            total_antes,
+            "{rotulo}: validação não pode criar operação"
+        );
+    }
+    let mut nota_b = nota.clone();
+    nota_b.c_nf = "87654321".to_owned();
+    let chave_b = nota_b.chave().expect("chave B");
+    let xml_b = nota_b
+        .para_xml()
+        .expect("XML B")
+        .replace("<nNF>1</nNF>", "<nNF>2</nNF>");
+    let mut aux = Journal::abrir(&caminho).expect("journal auxiliar");
+    let (operacao_b, nova) = aux
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            chave_b.as_str(),
+            &carimbar::hash_conteudo(&xml_b),
+            &xml_b,
+        )
+        .expect("cria operação B");
+    assert!(nova);
+    drop(aux);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let erro = emissor
+        .confirmar_nfe(operacao_b.id)
+        .expect_err("XML incoerente deve falhar antes do veto de número");
+    assert!(
+        matches!(erro, ErroEmissor::Divergencia { .. }),
+        "erro de validação esperado antes do veto: {erro:?}"
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(operacao_b.id)
+            .expect("op B")
+            .estado,
+        EstadoOperacao::Preparada
+    );
+    assert_eq!(executor.pedidos().len(), 1);
+    assert_eq!(chave.as_str(), nota.chave().expect("chave").as_str());
+
+    let base_outro_zero = format!("{}87654321", &CHAVE_EVENTO[..35]);
+    let chave_outro_zero =
+        carimbar::types::ChaveAcesso::com_dv(&base_outro_zero).expect("chave outra com nNF zero");
+    let xml_zero = xml.replace(chave.as_str(), CHAVE_EVENTO);
+    let (operacao_zero, operacao_veto) = {
+        let mut aux = Journal::abrir(&caminho).expect("journal auxiliar");
+        let (operacao_veto, nova) = aux
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::EmitirNfe,
+                chave_outro_zero.as_str(),
+                &carimbar::hash_conteudo("<NFe/>"),
+                "<NFe/>",
+            )
+            .expect("cria operação veto");
+        assert!(nova);
+        assert!(
+            aux.reivindicar_envio(operacao_veto.id, "<NFe/>")
+                .expect("marca veto em voo")
+        );
+        let (operacao_zero, nova) = aux
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::EmitirNfe,
+                CHAVE_EVENTO,
+                &carimbar::hash_conteudo(&xml_zero),
+                &xml_zero,
+            )
+            .expect("cria operação zero");
+        assert!(nova);
+        (operacao_zero, operacao_veto)
+    };
+    let pedidos_antes = executor.pedidos().len();
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let erro = emissor
+        .confirmar_nfe(operacao_zero.id)
+        .expect_err("chave com nNF zero e XML com nNF 1 deve falhar na validação");
+    assert!(
+        matches!(erro, ErroEmissor::Divergencia { .. }),
+        "erro de validação esperado antes do veto: {erro:?}"
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(operacao_zero.id)
+            .expect("op zero")
+            .estado,
+        EstadoOperacao::Preparada
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(operacao_veto.id)
+            .expect("op veto")
+            .estado,
+        EstadoOperacao::Enviada
+    );
+    assert_eq!(executor.pedidos().len(), pedidos_antes);
 }

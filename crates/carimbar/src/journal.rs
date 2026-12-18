@@ -192,6 +192,7 @@ pub struct DocumentoAdnArmazenado {
 }
 
 const VERSAO_SCHEMA: i64 = 1;
+const PRAZO_REIVINDICACAO_NFE_SEGUNDOS: i64 = 300;
 
 /// Journal SQLite de operações e empresas.
 pub struct Journal {
@@ -576,6 +577,221 @@ impl Journal {
             params![id, xml_enviado, agora],
         )?;
         Ok(alteradas == 1)
+    }
+
+    /// Reivindica o envio de NF-e e reserva a série e o número no journal.
+    ///
+    /// A reserva e a transição para `enviada` acontecem na mesma transação.
+    /// Retorna `false` sem alterar o estado quando a operação não pode ser
+    /// reivindicada, e retorna conflito sem alterar o journal quando outra
+    /// operação consome a mesma série e número.
+    pub fn reivindicar_nfe(
+        &mut self,
+        id: i64,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        serie: u32,
+        numero: u64,
+    ) -> Result<bool, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let estado: Option<String> = tx
+            .query_row("SELECT estado FROM operacoes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(estado) = estado else {
+            return Err(ErroEmissor::OperacaoNaoEncontrada(id));
+        };
+        if !matches!(
+            EstadoOperacao::from_str(&estado)?,
+            EstadoOperacao::Preparada
+                | EstadoOperacao::FalhaAntesDoEnvio
+                | EstadoOperacao::NaoEncontrada
+        ) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let alteradas = tx.execute(
+            "UPDATE operacoes
+             SET estado = 'enviada', erro = NULL, atualizado_em = ?2
+             WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','nao_encontrada')",
+            params![id, agora()],
+        )?;
+        if alteradas != 1 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let serie_numero = format!("{serie:03}:{numero:09}");
+        let reserva: Option<i64> = tx
+            .query_row(
+                "SELECT operacao FROM reservas_nfe
+                 WHERE empresa = ?1 AND ambiente = ?2 AND serie = ?3 AND numero = ?4",
+                params![
+                    empresa.as_str(),
+                    ambiente_str(ambiente),
+                    i64::from(serie),
+                    i64::try_from(numero).map_err(|_| {
+                        ErroEmissor::Journal("número de NF-e fora de i64".to_owned())
+                    })?
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(dono) = reserva.filter(|dono| *dono != id) {
+            let estado_dono: Option<String> = tx
+                .query_row(
+                    "SELECT estado FROM operacoes WHERE id = ?1",
+                    [dono],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let liberado = match estado_dono.as_deref() {
+                Some(estado) => matches!(
+                    EstadoOperacao::from_str(estado)?,
+                    EstadoOperacao::Rejeitada
+                        | EstadoOperacao::NaoEncontrada
+                        | EstadoOperacao::FalhaAntesDoEnvio
+                ),
+                None => false,
+            };
+            if !liberado {
+                return Err(ErroEmissor::ConflitoIdempotencia {
+                    chave: serie_numero,
+                });
+            }
+        }
+        let serie_txt = format!("{serie:03}");
+        let numero_txt = format!("{numero:09}");
+        let outra: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM operacoes
+                 WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3 AND id != ?4
+                   AND substr(chave_operacao, 23, 3) = ?5
+                   AND substr(chave_operacao, 26, 9) = ?6
+                   AND estado NOT IN ('preparada','rejeitada','nao_encontrada','falha_antes_envio')
+                 LIMIT 1",
+                params![
+                    empresa.as_str(),
+                    ambiente_str(ambiente),
+                    TipoOperacao::EmitirNfe.as_str(),
+                    id,
+                    serie_txt,
+                    numero_txt
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if outra.is_some() {
+            return Err(ErroEmissor::ConflitoIdempotencia {
+                chave: serie_numero,
+            });
+        }
+        let prazo = agora().saturating_add(PRAZO_REIVINDICACAO_NFE_SEGUNDOS);
+        tx.execute(
+            "INSERT INTO reservas_nfe (empresa, ambiente, serie, numero, operacao, em_voo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(empresa, ambiente, serie, numero)
+             DO UPDATE SET operacao = excluded.operacao, em_voo = excluded.em_voo",
+            params![
+                empresa.as_str(),
+                ambiente_str(ambiente),
+                i64::from(serie),
+                i64::try_from(numero)
+                    .map_err(|_| ErroEmissor::Journal("número de NF-e fora de i64".to_owned()))?,
+                id,
+                prazo
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Registra o XML assinado efetivamente enviado pela operação.
+    pub fn registrar_xml_enviado_nfe(
+        &mut self,
+        id: i64,
+        xml_enviado: &str,
+    ) -> Result<(), ErroEmissor> {
+        let alteradas = self.conn.execute(
+            "UPDATE operacoes SET xml_enviado = ?2, atualizado_em = ?3
+             WHERE id = ?1 AND estado = 'enviada'",
+            params![id, xml_enviado, agora()],
+        )?;
+        self.exigir_transicao(id, alteradas, "registrar XML enviado da NF-e")
+    }
+
+    /// Confere, antes do envio, que a reserva da série e número é da operação.
+    pub fn conferir_reserva_nfe(
+        &self,
+        id: i64,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        serie: u32,
+        numero: u64,
+    ) -> Result<(), ErroEmissor> {
+        let dono: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT operacao FROM reservas_nfe
+                 WHERE empresa = ?1 AND ambiente = ?2 AND serie = ?3 AND numero = ?4",
+                params![
+                    empresa.as_str(),
+                    ambiente_str(ambiente),
+                    i64::from(serie),
+                    i64::try_from(numero).map_err(|_| {
+                        ErroEmissor::Journal("número de NF-e fora de i64".to_owned())
+                    })?
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if dono == Some(id) {
+            return Ok(());
+        }
+        Err(ErroEmissor::ConflitoIdempotencia {
+            chave: format!("{serie:03}:{numero:09}"),
+        })
+    }
+
+    /// Indica se há uma reivindicação de envio de NF-e dentro do prazo.
+    pub fn envio_nfe_em_voo(&self, id: i64) -> Result<bool, ErroEmissor> {
+        let em_voo: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM reservas_nfe WHERE operacao = ?1 AND em_voo > ?2",
+            params![id, agora()],
+            |row| row.get(0),
+        )?;
+        Ok(em_voo != 0)
+    }
+
+    /// Desfaz uma reivindicação de NF-e que falhou antes do envio.
+    pub fn abortar_reivindicacao_nfe(
+        &mut self,
+        id: i64,
+        estado_anterior: EstadoOperacao,
+    ) -> Result<(), ErroEmissor> {
+        if !matches!(
+            estado_anterior,
+            EstadoOperacao::Preparada
+                | EstadoOperacao::FalhaAntesDoEnvio
+                | EstadoOperacao::NaoEncontrada
+        ) {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let alteradas = tx.execute(
+            "UPDATE operacoes SET estado = ?2, atualizado_em = ?3
+             WHERE id = ?1 AND estado = 'enviada'",
+            params![id, estado_anterior.as_str(), agora()],
+        )?;
+        if alteradas == 1 {
+            tx.execute("DELETE FROM reservas_nfe WHERE operacao = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Persiste uma autorização.
@@ -1076,6 +1292,15 @@ fn criar_schema(conn: &Connection) -> Result<(), ErroEmissor> {
              data_hora_geracao TEXT,
              criado_em INTEGER NOT NULL,
              PRIMARY KEY (empresa, ambiente, nsu)
+         );
+         CREATE TABLE IF NOT EXISTS reservas_nfe (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('producao','homologacao')),
+             serie INTEGER NOT NULL,
+             numero INTEGER NOT NULL,
+             operacao INTEGER NOT NULL,
+             em_voo INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (empresa, ambiente, serie, numero)
          );",
     )?;
     Ok(())
@@ -1104,7 +1329,16 @@ fn garantir_schema_pedido(conn: &Connection) -> Result<(), ErroEmissor> {
          );
          CREATE UNIQUE INDEX IF NOT EXISTS operacoes_id_venda_ativa
              ON operacoes (empresa, ambiente, id_venda)
-             WHERE id_venda IS NOT NULL AND estado != 'rejeitada';",
+             WHERE id_venda IS NOT NULL AND estado != 'rejeitada';
+         CREATE TABLE IF NOT EXISTS reservas_nfe (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('producao','homologacao')),
+             serie INTEGER NOT NULL,
+             numero INTEGER NOT NULL,
+             operacao INTEGER NOT NULL,
+             em_voo INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (empresa, ambiente, serie, numero)
+         );",
     )?;
     Ok(())
 }
@@ -1130,7 +1364,13 @@ fn schema_pedido_completo(conn: &Connection) -> Result<bool, ErroEmissor> {
         [],
         |row| row.get(0),
     )?;
-    Ok(tabela == 1 && indice == 1)
+    let reservas: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table' AND name = 'reservas_nfe'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(tabela == 1 && indice == 1 && reservas == 1)
 }
 
 fn ler_linha(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Operacao, ErroEmissor>> {
