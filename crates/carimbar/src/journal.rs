@@ -1695,8 +1695,24 @@ mod tests_numeracao {
         let _ = std::fs::remove_file(&caminho);
         let empresa = Cnpj::parse("00000001000136").expect("CNPJ");
         let primeira = Journal::abrir(&caminho).expect("journal");
+        primeira
+            .conn
+            .busy_timeout(std::time::Duration::from_secs(60))
+            .expect("busy_timeout");
+        primeira
+            .conn
+            .execute_batch("PRAGMA synchronous = OFF;")
+            .expect("synchronous");
         primeira.garantir_empresa(&empresa).expect("empresa");
         let segunda = Journal::abrir(&caminho).expect("journal");
+        segunda
+            .conn
+            .busy_timeout(std::time::Duration::from_secs(60))
+            .expect("busy_timeout");
+        segunda
+            .conn
+            .execute_batch("PRAGMA synchronous = OFF;")
+            .expect("synchronous");
         let numeros = std::thread::scope(|escopo| {
             let a = escopo.spawn(move || {
                 let mut lista = Vec::new();
