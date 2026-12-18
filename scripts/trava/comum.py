@@ -38,9 +38,18 @@ class FuncaoRust:
     fim_corpo: int
     corpo_tokens: list
     chamadas: set
+    caminhos_chamadas: set
     linha_inicio: int
     linha_fim: int
     dentro_proptest: bool
+
+    @property
+    def chave(self):
+        return (
+            self.arquivo,
+            self.nome_completo,
+            tuple(tuple(cfg) for cfg in self.cfgs),
+        )
 
 
 def rodar_git(repo, args, text=True):
@@ -48,8 +57,19 @@ def rodar_git(repo, args, text=True):
         ["git", "-C", repo] + args,
         capture_output=True,
         text=text,
+        errors="replace" if text else None,
         check=False,
     )
+
+
+def primeiro_pai_merge(repo, ref="HEAD"):
+    resultado = rodar_git(repo, ["rev-list", "--parents", "-n", "1", ref])
+    if resultado.returncode != 0:
+        raise RuntimeError(resultado.stderr.strip() or "rev-list falhou")
+    partes = resultado.stdout.strip().split()
+    if len(partes) < 3:
+        raise RuntimeError(f"{ref} não é merge commit")
+    return partes[1]
 
 
 def merge_base(repo, base_ref, head="HEAD"):
@@ -289,17 +309,23 @@ def payload_cfg(atributo):
     return []
 
 
+PALAVRAS_RUST = {
+    "if", "while", "for", "match", "loop", "return", "let", "fn", "in",
+    "as", "where", "move", "async", "await", "unsafe", "const", "mut",
+    "pub", "impl", "trait", "struct", "enum", "mod", "use", "type",
+    "static", "else", "break", "continue", "ref", "self", "Self", "super",
+    "crate",
+}
+
+
+def _eh_identificador(valor):
+    return bool(valor) and (valor[0].isalpha() or valor[0] == "_" or ord(valor[0]) > 127)
+
+
 def extrair_chamadas(valores):
     chamadas = set()
-    palavras = {
-        "if", "while", "for", "match", "loop", "return", "let", "fn", "in",
-        "as", "where", "move", "async", "await", "unsafe", "const", "mut",
-        "pub", "impl", "trait", "struct", "enum", "mod", "use", "type",
-        "static", "else", "break", "continue", "ref", "self", "Self", "super",
-        "crate",
-    }
     for k, v in enumerate(valores):
-        if not (v[0].isalpha() or v[0] == "_") or v in palavras:
+        if not _eh_identificador(v) or v in PALAVRAS_RUST:
             continue
         if k + 1 < len(valores) and valores[k + 1] == "(":
             chamadas.add(v)
@@ -317,6 +343,38 @@ def extrair_chamadas(valores):
             if p < len(valores) and valores[p] == "(":
                 chamadas.add(v)
     return chamadas
+
+
+def extrair_caminhos_chamadas(valores):
+    caminhos = set()
+    for i, v in enumerate(valores):
+        if v != "(":
+            continue
+        j = i - 1
+        if j >= 0 and valores[j] == ">":
+            nivel = 1
+            j -= 1
+            while j >= 0 and nivel > 0:
+                if valores[j] == ">":
+                    nivel += 1
+                elif valores[j] == "<":
+                    nivel -= 1
+                j -= 1
+            if j >= 0 and valores[j] == "::" and j - 1 >= 0 and _eh_identificador(valores[j - 1]):
+                j -= 1
+        if j < 0 or not _eh_identificador(valores[j]) or valores[j] in PALAVRAS_RUST:
+            continue
+        segmentos = [valores[j]]
+        k = j
+        while (
+            k - 2 >= 0
+            and valores[k - 1] == "::"
+            and _eh_identificador(valores[k - 2])
+        ):
+            segmentos.insert(0, valores[k - 2])
+            k -= 2
+        caminhos.add("::".join(segmentos))
+    return caminhos
 
 
 def analisar_arquivo_rust(texto, arquivo):
@@ -513,6 +571,7 @@ def analisar_arquivo_rust(texto, arquivo):
                     fim_corpo=tokens[fechamento].inicio,
                     corpo_tokens=corpo_valores,
                     chamadas=extrair_chamadas(corpo_valores),
+                    caminhos_chamadas=extrair_caminhos_chamadas(corpo_valores),
                     linha_inicio=linha_em(inicio),
                     linha_fim=linha_em(fim),
                     dentro_proptest=em_proptest,
@@ -619,6 +678,35 @@ def extrair_motivo_sem_vermelho(corpo):
             if motivo:
                 return motivo
     return None
+
+
+def linhas_relevantes_corpo(corpo):
+    if not corpo:
+        return ()
+    return tuple(
+        linha.strip()
+        for linha in corpo.splitlines()
+        if linha.strip().startswith("Sem vermelho:")
+    )
+
+
+def edicao_relevante(evento):
+    if not isinstance(evento, dict):
+        return True
+    if evento.get("action") != "edited":
+        return True
+    mudancas = evento.get("changes")
+    if not isinstance(mudancas, dict):
+        return False
+    if "base" in mudancas:
+        return True
+    if "body" not in mudancas:
+        return False
+    corpo_mudanca = mudancas.get("body")
+    antigo = corpo_mudanca.get("from") if isinstance(corpo_mudanca, dict) else ""
+    pull = evento.get("pull_request")
+    novo = pull.get("body") if isinstance(pull, dict) else ""
+    return linhas_relevantes_corpo(antigo) != linhas_relevantes_corpo(novo)
 
 
 def avaliar_isencao(labels, corpo):
@@ -767,7 +855,117 @@ def escrever_resumo(linhas):
             arquivo.write(texto)
 
 
-def _linhas_itens_exclude_re(texto):
+def validar_regex_comum(regex):
+    i = 0
+    n = len(regex)
+    em_classe = False
+    while i < n:
+        c = regex[i]
+        if em_classe:
+            if c == "\\":
+                if i + 1 >= n:
+                    return "escape incompleto"
+                prox = regex[i + 1]
+                if prox in "dDwWsS":
+                    i += 2
+                    continue
+                if prox.isdigit():
+                    return "backreference não é comum aos dialetos"
+                if prox in "pP":
+                    return "classe Unicode não é comum aos dialetos"
+                if prox in "xuUN":
+                    return "escape Unicode não é comum aos dialetos"
+                if prox in "AzZ":
+                    return "âncora dentro de classe não é comum aos dialetos"
+                if prox.isalnum():
+                    return f"escape \\{prox} não é comum aos dialetos"
+                i += 2
+                continue
+            if c == "[" and i + 1 < n and regex[i + 1] == ":":
+                return "classe POSIX não é comum aos dialetos"
+            if c == "[":
+                return "classe aninhada não é comum aos dialetos"
+            if c in ("&", "-", "~") and i + 1 < n and regex[i + 1] == c:
+                return "operação de classe não é comum aos dialetos"
+            if c == "]":
+                em_classe = False
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 >= n:
+                return "escape incompleto"
+            prox = regex[i + 1]
+            if prox.isdigit():
+                return "backreference não é comum aos dialetos"
+            if prox in "dDwWsSbB":
+                i += 2
+                continue
+            if prox in "nrtfv":
+                i += 2
+                continue
+            if prox.isalnum():
+                return f"escape \\{prox} não é comum aos dialetos"
+            i += 2
+            continue
+        if c == "[":
+            em_classe = True
+            i += 1
+            continue
+        if c in "*+?" and i + 1 < n and regex[i + 1] == "+":
+            return "quantificador possessivo não é comum aos dialetos"
+        if c == "}" and i + 1 < n and regex[i + 1] == "+":
+            return "quantificador possessivo não é comum aos dialetos"
+        if c == "(" and i + 1 < n and regex[i + 1] == "?":
+            if regex.startswith("(?:", i):
+                i += 3
+                continue
+            return "grupo especial, lookaround, backreference ou flag inline não é comum aos dialetos"
+        i += 1
+    if em_classe:
+        return "classe de caracteres não fechada"
+    return None
+
+
+def _nome_funcao_regex_valido(nome):
+    segmento = r"[A-Za-z_][A-Za-z0-9_]*(?:<[A-Za-z0-9_, '&:*]+>)?"
+    return re.fullmatch(rf"{segmento}(?:{re.escape('::')}{segmento})*", nome) is not None
+
+
+def validar_exclusao_por_nome(regex):
+    if re.search(r":\d+(?::\d+)?(?::|\b)", regex):
+        return "exclusão por número de linha não é permitida; use o nome da função"
+    if not regex.endswith("$"):
+        return "exclusão deve terminar no nome da função"
+    indice = regex.rfind(" in ")
+    if indice != -1:
+        if _nome_funcao_regex_valido(regex[indice + 4:-1]):
+            return None
+        return "exclusão deve exigir o nome da função"
+    if ".*" in regex:
+        sufixo = regex.rsplit(".*", 1)[1][:-1]
+        if _nome_funcao_regex_valido(sufixo):
+            return None
+    return "exclusão deve exigir o nome da função"
+
+
+def funcao_da_exclusao(regex):
+    if not regex.endswith("$"):
+        return None
+    indice = regex.rfind(" in ")
+    if indice != -1:
+        nome = regex[indice + 4:-1]
+    elif ".*" in regex:
+        nome = regex.rsplit(".*", 1)[1][:-1]
+    else:
+        return None
+    if "::" in nome:
+        nome = nome.split("::")[-1]
+    if _nome_funcao_regex_valido(nome):
+        return nome
+    return None
+
+
+def localizar_linhas_itens_exclude_re(texto):
     linhas = texto.splitlines()
     inicio = None
     for i, linha in enumerate(linhas):
@@ -820,33 +1018,75 @@ def _linhas_itens_exclude_re(texto):
     return linhas_itens
 
 
+def _ler_config_mutantes_bruta(texto):
+    try:
+        dados = tomllib.loads(texto)
+    except tomllib.TOMLDecodeError as erro:
+        return None, erro
+    if not isinstance(dados, dict):
+        return None, None
+    valor = dados.get("exclude_re")
+    if not isinstance(valor, list) or any(not isinstance(item, str) for item in valor):
+        return None, None
+    linhas = texto.splitlines()
+    itens_localizados = localizar_linhas_itens_exclude_re(texto)
+    if len(itens_localizados) != len(valor):
+        itens_localizados = [0 for _ in valor]
+    contagem_por_linha = {}
+    for linha_num in itens_localizados:
+        contagem_por_linha[linha_num] = contagem_por_linha.get(linha_num, 0) + 1
+    resultado = []
+    for idx, regex in enumerate(valor):
+        linha_num = itens_localizados[idx]
+        motivo = None
+        if linha_num >= 2:
+            anterior = linhas[linha_num - 2]
+            m = re.match(r"^\s*# motivo:\s*(.*?)\s*$", anterior)
+            if m and m.group(1).strip():
+                motivo = m.group(1).strip()
+        if linha_num > 0 and contagem_por_linha.get(linha_num, 0) > 1:
+            motivo = None
+        resultado.append((linha_num, motivo, regex))
+    return resultado, None
+
+
+def analisar_config_mutantes(texto):
+    if texto is None:
+        return ["configuração ausente: .cargo/mutants.toml"], []
+    try:
+        dados = tomllib.loads(texto)
+    except tomllib.TOMLDecodeError as erro:
+        return [f"configuração inválida em .cargo/mutants.toml: {erro}"], []
+    if not isinstance(dados, dict):
+        return ["configuração inválida em .cargo/mutants.toml"], []
+    erros = []
+    for chave in dados:
+        if chave != "exclude_re":
+            erros.append(f"chave não permitida em .cargo/mutants.toml: {chave}")
+    if "exclude_re" not in dados:
+        erros.append("chave exclude_re ausente em .cargo/mutants.toml")
+        return erros, []
+    valor = dados.get("exclude_re")
+    if not isinstance(valor, list) or any(not isinstance(item, str) for item in valor):
+        erros.append("exclude_re deve ser uma lista de textos em .cargo/mutants.toml")
+        return erros, []
+    itens, _ = _ler_config_mutantes_bruta(texto)
+    entradas = []
+    for _, motivo, regex in itens or []:
+        if motivo is None:
+            erros.append(f"entrada sem motivo em .cargo/mutants.toml: {regex}")
+        else:
+            entradas.append((motivo, regex))
+    return erros, entradas
+
+
 def ler_entradas_config_mutantes(texto):
     if texto is None:
         return []
-    try:
-        dados = tomllib.loads(texto)
-    except tomllib.TOMLDecodeError:
+    itens, erro = _ler_config_mutantes_bruta(texto)
+    if erro is not None or itens is None:
         return []
-    if not isinstance(dados, dict):
-        return []
-    lista = dados.get("exclude_re", [])
-    if not isinstance(lista, list):
-        return []
-    linhas = texto.splitlines()
-    linhas_itens = _linhas_itens_exclude_re(texto)
-    entradas = []
-    for idx, regex in enumerate(lista):
-        if not isinstance(regex, str):
-            continue
-        motivo = ""
-        if idx < len(linhas_itens):
-            linha_num = linhas_itens[idx]
-            if linha_num >= 2:
-                m = re.match(r"^\s*# motivo:\s*(.*?)\s*$", linhas[linha_num - 2])
-                if m:
-                    motivo = m.group(1).strip()
-        entradas.append((motivo, regex))
-    return entradas
+    return [(motivo or "", regex) for _, motivo, regex in itens]
 
 
 def coletar_valvulas(repo, base_ref, labels, corpo, exempt_a=False, removidos=None, head="HEAD"):

@@ -6,6 +6,7 @@ use carimbar::types::Cnpj;
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SENHA: &str = "senha-sintetica-123";
@@ -25,9 +26,18 @@ struct Opcoes<'a> {
     chave: Chave,
 }
 
+static SEQUENCIA_DIRETORIO: AtomicU64 = AtomicU64::new(0);
+
 fn diretorio(nome: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("a1-{nome}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let sequencia = SEQUENCIA_DIRETORIO.fetch_add(1, Ordering::Relaxed);
+    let unico = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duracao| duracao.as_nanos())
+        .unwrap_or_default();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "a1-{nome}-{}-{unico}-{sequencia}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("cria diretório temporário");
     dir
 }

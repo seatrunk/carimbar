@@ -4,16 +4,22 @@ use carimbar::types::{Cnpj, TpAmb};
 use carimbar::{ErroEmissor, EstadoOperacao, Journal, TipoOperacao};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CNPJ: &str = "00000001000136";
 
 fn copia_temporaria(nome: &str) -> PathBuf {
+    static SEQUENCIA: AtomicUsize = AtomicUsize::new(0);
     let unico = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duracao| duracao.as_nanos())
         .unwrap_or_default();
-    let caminho = std::env::temp_dir().join(format!("carimbar-{nome}-{unico}.db"));
+    let sequencia = SEQUENCIA.fetch_add(1, Ordering::SeqCst);
+    let caminho = std::env::temp_dir().join(format!(
+        "carimbar-{nome}-{}-{sequencia}-{unico}.db",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&caminho);
     caminho
 }
@@ -661,4 +667,143 @@ fn versao_negativa_falha_sem_tocar_no_arquivo() {
     assert_eq!(bytes_depois, bytes_antes);
     assert_eq!(modificado_depois, modificado_antes);
     assert_eq!(user_version(&caminho), -1);
+}
+
+fn escrever_journal_1_anterior_as_reservas_nfe(caminho: &Path) {
+    let conn = Connection::open(caminho).expect("cria sqlite");
+    conn.execute_batch(
+        "CREATE TABLE empresas (
+             cnpj TEXT PRIMARY KEY,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('homologacao','producao')),
+             certificado_id TEXT,
+             criado_em INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL
+         );
+         CREATE TABLE operacoes (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('producao','homologacao')),
+             tipo TEXT NOT NULL,
+             chave_operacao TEXT NOT NULL,
+             hash_conteudo TEXT NOT NULL,
+             estado TEXT NOT NULL,
+             xml_preparado TEXT NOT NULL,
+             xml_enviado TEXT,
+             xml_retorno TEXT,
+             chave_nfse TEXT,
+             protocolo TEXT,
+             erro TEXT,
+             criado_em INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL,
+             id_venda TEXT,
+             identidade_pedido TEXT,
+             UNIQUE (empresa, ambiente, tipo, chave_operacao)
+         );
+         CREATE INDEX operacoes_empresa_estado
+             ON operacoes (empresa, ambiente, estado);
+         CREATE TABLE adn_cursor (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             ultimo_nsu INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente)
+         );
+         CREATE TABLE numeracao (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             modelo TEXT NOT NULL,
+             serie INTEGER NOT NULL,
+             ultimo INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente, modelo, serie)
+         );
+         CREATE TABLE adn_documentos (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             nsu INTEGER NOT NULL,
+             chave_acesso TEXT,
+             tipo_documento TEXT NOT NULL,
+             tipo_evento TEXT,
+             xml TEXT NOT NULL,
+             data_hora_geracao TEXT,
+             criado_em INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente, nsu)
+         );
+         CREATE TABLE saltos_dps (
+             operacao INTEGER NOT NULL,
+             tentativa INTEGER NOT NULL,
+             numero_anterior INTEGER NOT NULL,
+             numero_novo INTEGER NOT NULL,
+             motivo TEXT NOT NULL,
+             em INTEGER NOT NULL,
+             PRIMARY KEY (operacao, tentativa)
+         );
+         CREATE UNIQUE INDEX operacoes_id_venda_ativa
+             ON operacoes (empresa, ambiente, id_venda)
+             WHERE id_venda IS NOT NULL AND estado != 'rejeitada';
+         INSERT INTO empresas (cnpj, ambiente, certificado_id, criado_em, atualizado_em)
+             VALUES ('00000001000136', 'homologacao', 'cert-1', 1700000000, 1700000000);
+         INSERT INTO operacoes
+             (empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+              xml_preparado, criado_em, atualizado_em)
+             VALUES ('00000001000136', 'homologacao', 'nfe:emitir', 'chave-antiga', 'hash-1',
+                     'preparada', '<NFe/>', 1700000100, 1700000200);
+         PRAGMA user_version = 1;",
+    )
+    .expect("escreve esquema anterior às reservas de NF-e");
+}
+
+#[test]
+fn migra_journal_1_sem_reservas_nfe_preservando_registros() {
+    let caminho = copia_temporaria("migracao-v1-reservas-nfe");
+    escrever_journal_1_anterior_as_reservas_nfe(&caminho);
+    assert_eq!(user_version(&caminho), 1);
+    let antes = fotografar(&caminho);
+    let tabela_antes: i64 = Connection::open(&caminho)
+        .expect("abre sqlite")
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'reservas_nfe'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("consulta tabela");
+    assert_eq!(tabela_antes, 0);
+
+    let journal = Journal::abrir(&caminho).expect("migra journal da versão anterior");
+    assert_eq!(user_version(&caminho), 1);
+    assert_eq!(fotografar(&caminho), antes);
+    let conn = Connection::open(&caminho).expect("abre migrado");
+    let tabela_depois: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'reservas_nfe'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("consulta tabela");
+    assert_eq!(tabela_depois, 1);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let operacao = journal.operacao(1).expect("operação preservada");
+    assert_eq!(operacao.chave_operacao, "chave-antiga");
+    assert_eq!(operacao.estado, EstadoOperacao::Preparada);
+    assert_eq!(
+        journal
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        1
+    );
+    drop(journal);
+    let leitor = Connection::open(&caminho).expect("abre leitor");
+    leitor
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM operacoes;")
+        .expect("mantém leitor ativo");
+    let reaberto = Journal::abrir(&caminho).expect("abre journal completo com leitor ativo");
+    assert_eq!(user_version(&caminho), 1);
+    drop(leitor);
+    assert_eq!(
+        reaberto
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        1
+    );
 }

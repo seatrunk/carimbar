@@ -1,0 +1,5 @@
+crates/carimbar/src/emissor.rs:667:33: replace != with == in Emissor<'a>::confirmar_nfse
+crates/carimbar/src/emissor.rs:672:46: replace != with == in Emissor<'a>::confirmar_nfse
+crates/carimbar/src/emissor.rs:680:17: delete match arm EstadoOperacao::Autorizada in Emissor<'a>::confirmar_nfse
+crates/carimbar/src/emissor.rs:681:17: delete match arm EstadoOperacao::Rejeitada in Emissor<'a>::confirmar_nfse
+crates/carimbar/src/emissor.rs:682:17: delete match arm EstadoOperacao::Enviada | EstadoOperacao::Desconhecida in Emissor<'a>::confirmar_nfse
