@@ -1909,6 +1909,18 @@ mod tests {
     }
 
     #[test]
+    fn ler_recusa_cst_direto_parcial_com_gibscbs() {
+        let xml = include_str!("../../tests/fixtures/dps_ibscbs_restrita_gibscbs.xml")
+            .replace(
+                "<trib><CST>000</CST><cClassTrib>000001</cClassTrib><gIBSCBS><cCredPres>01</cCredPres></gIBSCBS></trib>",
+                "<trib><cClassTrib>000001</cClassTrib><gIBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib><cCredPres>01</cCredPres></gIBSCBS></trib>",
+            );
+        let documento = Documento::parse(xml.as_bytes()).expect("XML sintético");
+        let erro = Dps::ler(&documento).expect_err("CST direto parcial não deve cair no gIBSCBS");
+        assert!(erro.to_string().contains("CST"), "{erro}");
+    }
+
+    #[test]
     fn le_endereco_nacional_do_tomador() {
         let xml = dps_xml(2, "<indTotTrib>0</indTotTrib>").replace(
             "<serv>",
