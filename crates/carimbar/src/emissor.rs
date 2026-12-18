@@ -2374,13 +2374,12 @@ fn cnpj_do_certificado_der(der: &[u8]) -> Result<Cnpj, ErroEmissor> {
             let valor: &[u8] = valor;
             let (_, externo) =
                 der_parser::parse_der(valor).map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
-            let interno = match &externo.content {
-                der_parser::ber::BerObjectContent::Unknown(any)
-                    if externo.header.is_contextspecific() =>
-                {
-                    any.data
-                }
-                _ => valor,
+            let interno = if externo.header.is_contextspecific()
+                && let der_parser::ber::BerObjectContent::Unknown(any) = &externo.content
+            {
+                any.data
+            } else {
+                valor
             };
             let (_, texto) = der_parser::parse_der(interno)
                 .map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
