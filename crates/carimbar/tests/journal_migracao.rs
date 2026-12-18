@@ -4,16 +4,22 @@ use carimbar::types::{Cnpj, TpAmb};
 use carimbar::{ErroEmissor, EstadoOperacao, Journal, TipoOperacao};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CNPJ: &str = "00000001000136";
 
 fn copia_temporaria(nome: &str) -> PathBuf {
+    static SEQUENCIA: AtomicUsize = AtomicUsize::new(0);
     let unico = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duracao| duracao.as_nanos())
         .unwrap_or_default();
-    let caminho = std::env::temp_dir().join(format!("carimbar-{nome}-{unico}.db"));
+    let sequencia = SEQUENCIA.fetch_add(1, Ordering::SeqCst);
+    let caminho = std::env::temp_dir().join(format!(
+        "carimbar-{nome}-{}-{sequencia}-{unico}.db",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&caminho);
     caminho
 }

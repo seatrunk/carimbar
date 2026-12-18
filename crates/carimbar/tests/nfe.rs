@@ -29,11 +29,16 @@ const SENHA: &str = "senha-sintetica-123";
 const KEK: [u8; 32] = [5; 32];
 
 fn diretorio() -> PathBuf {
+    static SEQUENCIA: AtomicUsize = AtomicUsize::new(0);
     let unico = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duracao| duracao.as_nanos())
         .unwrap_or_default();
-    let dir = std::env::temp_dir().join(format!("carimbar-nfe-{unico}"));
+    let sequencia = SEQUENCIA.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "carimbar-nfe-{}-{sequencia}-{unico}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("diretório");
     dir
 }
