@@ -3349,6 +3349,7 @@ fn cenario_conflito_terminal(
     }
     let pedidos_antes = executor.pedidos().len();
     let barreira = Barrier::new(2);
+    let abertura = Mutex::new(());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|escopo| {
         for papel in 0..2_usize {
@@ -3356,13 +3357,22 @@ fn cenario_conflito_terminal(
             let empresa = *empresa;
             let executor = &executor;
             let barreira = &barreira;
+            let abertura = &abertura;
             let tx = tx.clone();
             let id = if papel == 0 { id_a } else { id_b };
             escopo.spawn(move || {
                 let contador = Arc::new(AtomicUsize::new(0));
                 let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
-                let mut emissor =
-                    abrir_emissor_com_assinante(caminho, pfx_bytes, &empresa, executor, &assinante);
+                let mut emissor = {
+                    let _ = abertura.lock().expect("serializa abertura");
+                    abrir_emissor_com_assinante(
+                        caminho,
+                        pfx_bytes,
+                        &empresa,
+                        executor,
+                        &assinante,
+                    )
+                };
                 barreira.wait();
                 let resultado = emissor.confirmar_nfe(id);
                 tx.send((papel, resultado, contador.load(Ordering::SeqCst)))
@@ -3439,6 +3449,7 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
         .expect("trigger de corrida");
         let executor = ExecutorFalso::com(vec![]);
         let barreira = Barrier::new(2);
+        let abertura = Mutex::new(());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|escopo| {
             for _ in 0..2 {
@@ -3446,6 +3457,7 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
                 let pfx_bytes = &pfx_bytes;
                 let executor = &executor;
                 let barreira = &barreira;
+                let abertura = &abertura;
                 let tx = tx.clone();
                 escopo.spawn(move || {
                     let cofre = cofre_para(pfx_bytes, &empresa);
@@ -3453,9 +3465,12 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
                     let contador = Arc::new(AtomicUsize::new(0));
                     let assinante =
                         AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
-                    let mut emissor = Emissor::novo(cofre, journal, empresa, executor)
-                        .expect("emissor")
-                        .com_assinante(&assinante);
+                    let mut emissor = {
+                        let _ = abertura.lock().expect("serializa abertura");
+                        Emissor::novo(cofre, journal, empresa, executor)
+                            .expect("emissor")
+                            .com_assinante(&assinante)
+                    };
                     barreira.wait();
                     let resultado = emissor.confirmar_nfe(id);
                     tx.send((resultado, contador.load(Ordering::SeqCst)))
@@ -3500,52 +3515,83 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
         resposta_autorizacao(&chave_txt, "100"),
     ]);
     let barreira = Barrier::new(2);
+    let abertura = Mutex::new(());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|escopo| {
         let liberar = LiberarNoDrop(&executor);
-        for _ in 0..2 {
+        {
             let caminho = &caminho;
             let pfx_bytes = &pfx_bytes;
             let executor = &executor;
             let barreira = &barreira;
+            let abertura = &abertura;
             let tx = tx.clone();
             escopo.spawn(move || {
                 let cofre = cofre_para(pfx_bytes, &empresa);
                 let journal = Journal::abrir(caminho).expect("conexão");
                 let contador = Arc::new(AtomicUsize::new(0));
                 let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
-                let mut emissor = Emissor::novo(cofre, journal, empresa, executor)
-                    .expect("emissor")
-                    .com_assinante(&assinante);
+                let mut emissor = {
+                    let _ = abertura.lock().expect("serializa abertura");
+                    Emissor::novo(cofre, journal, empresa, executor)
+                        .expect("emissor")
+                        .com_assinante(&assinante)
+                };
                 barreira.wait();
                 let resultado = emissor.confirmar_nfe(id);
-                tx.send((resultado, contador.load(Ordering::SeqCst)))
-                    .expect("envia resultado");
+                tx.send((0_usize, resultado, contador.load(Ordering::SeqCst)))
+                    .expect("envia resultado vencedor");
+            });
+        }
+        {
+            let caminho = &caminho;
+            let pfx_bytes = &pfx_bytes;
+            let executor = &executor;
+            let barreira = &barreira;
+            let abertura = &abertura;
+            let tx = tx.clone();
+            escopo.spawn(move || {
+                let cofre = cofre_para(pfx_bytes, &empresa);
+                let journal = Journal::abrir(caminho).expect("conexão");
+                let contador = Arc::new(AtomicUsize::new(0));
+                let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
+                let mut emissor = {
+                    let _ = abertura.lock().expect("serializa abertura");
+                    Emissor::novo(cofre, journal, empresa, executor)
+                        .expect("emissor")
+                        .com_assinante(&assinante)
+                };
+                barreira.wait();
+                assert!(
+                    executor.esperar_entrada(),
+                    "vencedor deveria estar em voo no transporte"
+                );
+                let resultado = emissor.confirmar_nfe(id);
+                tx.send((1_usize, resultado, contador.load(Ordering::SeqCst)))
+                    .expect("envia resultado perdedor");
             });
         }
         drop(tx);
-        let (primeiro, assinaturas_perdedor) = rx
+        let (papel_perdedor, perdedor, assinaturas_perdedor) = rx
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("resultado do perdedor em voo");
-        assert!(
-            executor.esperar_entrada(),
-            "vencedor deveria estar em voo no transporte"
-        );
         let pedidos_em_voo = executor.pedidos();
         liberar.0.liberar();
-        let (segundo, assinaturas_vencedor) = rx
+        let (papel_vencedor, vencedor, assinaturas_vencedor) = rx
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("resultado do vencedor");
+        assert_eq!(papel_perdedor, 1);
+        assert_eq!(papel_vencedor, 0);
         assert_eq!(assinaturas_perdedor, 0, "perdedor em voo não pode assinar");
         assert!(
-            matches!(primeiro, Err(ErroEmissor::EmAndamento(_))),
-            "perdedor em voo deveria receber EmAndamento: {primeiro:?}"
+            matches!(perdedor, Err(ErroEmissor::EmAndamento(_))),
+            "perdedor em voo deveria receber EmAndamento: {perdedor:?}"
         );
         assert_eq!(pedidos_em_voo, 1);
         assert_eq!(assinaturas_vencedor, 1);
         assert!(
-            matches!(segundo, Ok(ResultadoNfe::Autorizada { .. })),
-            "vencedor deveria autorizar: {segundo:?}"
+            matches!(vencedor, Ok(ResultadoNfe::Autorizada { .. })),
+            "vencedor deveria autorizar: {vencedor:?}"
         );
     });
     assert_eq!(executor.pedidos(), 1);
@@ -3576,6 +3622,7 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
             resposta_autorizacao(&chave_b, "100"),
         ]);
         let barreira = Barrier::new(2);
+        let abertura = Mutex::new(());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|escopo| {
             let liberar = LiberarNoDrop(&executor);
@@ -3584,9 +3631,13 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
                 let pfx_bytes = &pfx_bytes;
                 let executor = &executor;
                 let barreira = &barreira;
+                let abertura = &abertura;
                 let tx = tx.clone();
                 escopo.spawn(move || {
-                    let mut emissor = abrir_emissor(caminho, pfx_bytes, &empresa, executor);
+                    let mut emissor = {
+                        let _ = abertura.lock().expect("serializa abertura");
+                        abrir_emissor(caminho, pfx_bytes, &empresa, executor)
+                    };
                     barreira.wait();
                     let resultado = emissor.confirmar_nfe(id_a);
                     tx.send((0_usize, resultado, 0_usize))
@@ -3598,14 +3649,22 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
                 let pfx_bytes = &pfx_bytes;
                 let executor = &executor;
                 let barreira = &barreira;
+                let abertura = &abertura;
                 let tx = tx.clone();
                 escopo.spawn(move || {
                     let contador = Arc::new(AtomicUsize::new(0));
                     let assinante =
                         AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
-                    let mut emissor = abrir_emissor_com_assinante(
-                        caminho, pfx_bytes, &empresa, executor, &assinante,
-                    );
+                    let mut emissor = {
+                        let _ = abertura.lock().expect("serializa abertura");
+                        abrir_emissor_com_assinante(
+                            caminho,
+                            pfx_bytes,
+                            &empresa,
+                            executor,
+                            &assinante,
+                        )
+                    };
                     barreira.wait();
                     assert!(
                         executor.esperar_entrada(),
