@@ -3589,6 +3589,26 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
         );
     });
     assert_eq!(executor.pedidos(), 1);
+
+    let caminho = dir.join("journal-r2a-enviada-sem-reserva.db");
+    let _ = std::fs::remove_file(&caminho);
+    let (id, chave_txt) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        let xml = nota.para_xml().expect("XML");
+        assert!(
+            journal
+                .reivindicar_envio(id, &xml)
+                .expect("marca enviada sem reserva em voo")
+        );
+    }
+    let executor = ExecutorFalso::com(vec![resposta_consulta("100", &chave_txt, Some("100"))]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let resultado = emissor
+        .confirmar_nfe(id)
+        .expect("Enviada sem reserva em voo deve reconciliar");
+    assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
 }
 
 #[test]
