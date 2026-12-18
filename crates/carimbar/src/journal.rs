@@ -192,6 +192,7 @@ pub struct DocumentoAdnArmazenado {
 }
 
 const VERSAO_SCHEMA: i64 = 1;
+const PRAZO_REIVINDICACAO_NFE_SEGUNDOS: i64 = 300;
 
 /// Journal SQLite de operações e empresas.
 pub struct Journal {
@@ -649,7 +650,9 @@ impl Journal {
             let liberado = match estado_dono.as_deref() {
                 Some(estado) => matches!(
                     EstadoOperacao::from_str(estado)?,
-                    EstadoOperacao::Rejeitada | EstadoOperacao::NaoEncontrada
+                    EstadoOperacao::Rejeitada
+                        | EstadoOperacao::NaoEncontrada
+                        | EstadoOperacao::FalhaAntesDoEnvio
                 ),
                 None => false,
             };
@@ -667,7 +670,7 @@ impl Journal {
                  WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3 AND id != ?4
                    AND substr(chave_operacao, 23, 3) = ?5
                    AND substr(chave_operacao, 26, 9) = ?6
-                   AND estado NOT IN ('preparada','rejeitada','nao_encontrada')
+                   AND estado NOT IN ('preparada','rejeitada','nao_encontrada','falha_antes_envio')
                  LIMIT 1",
                 params![
                     empresa.as_str(),
@@ -685,18 +688,20 @@ impl Journal {
                 chave: serie_numero,
             });
         }
+        let prazo = agora().saturating_add(PRAZO_REIVINDICACAO_NFE_SEGUNDOS);
         tx.execute(
             "INSERT INTO reservas_nfe (empresa, ambiente, serie, numero, operacao, em_voo)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(empresa, ambiente, serie, numero)
-             DO UPDATE SET operacao = excluded.operacao, em_voo = 1",
+             DO UPDATE SET operacao = excluded.operacao, em_voo = excluded.em_voo",
             params![
                 empresa.as_str(),
                 ambiente_str(ambiente),
                 i64::from(serie),
                 i64::try_from(numero)
                     .map_err(|_| ErroEmissor::Journal("número de NF-e fora de i64".to_owned()))?,
-                id
+                id,
+                prazo
             ],
         )?;
         tx.commit()?;
@@ -750,11 +755,11 @@ impl Journal {
         })
     }
 
-    /// Indica se há uma reivindicação de envio de NF-e em andamento.
+    /// Indica se há uma reivindicação de envio de NF-e dentro do prazo.
     pub fn envio_nfe_em_voo(&self, id: i64) -> Result<bool, ErroEmissor> {
         let em_voo: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM reservas_nfe WHERE operacao = ?1 AND em_voo != 0",
-            [id],
+            "SELECT COUNT(*) FROM reservas_nfe WHERE operacao = ?1 AND em_voo > ?2",
+            params![id, agora()],
             |row| row.get(0),
         )?;
         Ok(em_voo != 0)

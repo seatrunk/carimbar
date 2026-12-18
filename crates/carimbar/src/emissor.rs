@@ -40,6 +40,12 @@ use crate::types::{Ambiente, ChaveAcesso, Cnpj, ConfirmacaoProducao, ModeloDocum
 use crate::vault::{Cofre, MetadadosCertificado};
 use crate::xml::Documento;
 use std::time::SystemTime;
+#[cfg(feature = "nfe-sha1")]
+use x509_parser::der_parser::{self, asn1_rs::FromDer};
+#[cfg(feature = "nfe-sha1")]
+use x509_parser::extensions::{GeneralName, ParsedExtension};
+#[cfg(feature = "nfe-sha1")]
+use x509_parser::prelude::X509Certificate;
 
 /// Política do kill switch de produção.
 pub trait KillSwitch: Send + Sync {
@@ -317,9 +323,16 @@ impl<'a> Emissor<'a> {
 
     /// Usa o assinante informado para assinar os documentos da fachada.
     #[cfg(feature = "nfe-sha1")]
-    pub fn com_assinante(mut self, assinante: &'a dyn crate::dsig::Signer) -> Self {
+    pub fn com_assinante(
+        mut self,
+        assinante: &'a dyn crate::dsig::Signer,
+    ) -> Result<Self, ErroEmissor> {
+        let cnpj = cnpj_do_certificado_der(assinante.certificado_der())?;
+        if cnpj != self.empresa {
+            return Err(ErroEmissor::CertificadoDeOutraEmpresa);
+        }
         self.assinante = Some(assinante);
-        self
+        Ok(self)
     }
 
     /// Define a sonda mTLS usada por [`Emissor::diagnosticar`].
@@ -1203,6 +1216,8 @@ impl<'a> Emissor<'a> {
         let chave = ChaveAcesso::parse(&operacao.chave_operacao)
             .map_err(|erro| ErroEmissor::Nfe(erro.into()))?;
         let (serie, numero) = validar_serie_numero_nfe(&documento, &chave)?;
+        let uf = uf_da_nfe(&operacao.xml_preparado)?;
+        let contingencia = contingencia_da_nfe(&operacao.xml_preparado);
         let estado_anterior = operacao.estado;
         if !self
             .journal
@@ -1255,8 +1270,6 @@ impl<'a> Emissor<'a> {
             let _ = self.journal.abortar_reivindicacao_nfe(id, estado_anterior);
             return Err(erro);
         }
-        let uf = uf_da_nfe(&operacao.xml_preparado)?;
-        let contingencia = contingencia_da_nfe(&operacao.xml_preparado);
         let cliente = ClienteNfe::novo(operacao.ambiente, uf, contingencia, self.executor);
         match cliente.autorizar_xml(&xml) {
             Ok(ResultadoAutorizacao::Autorizada(protocolo)) => {
@@ -2344,6 +2357,43 @@ fn codigo_e_motivo_evento_nfe(xml: &str) -> (u16, String) {
 }
 
 #[cfg(feature = "nfe-sha1")]
+fn cnpj_do_certificado_der(der: &[u8]) -> Result<Cnpj, ErroEmissor> {
+    let (_, folha) =
+        X509Certificate::from_der(der).map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
+    for extensao in folha.extensions() {
+        let ParsedExtension::SubjectAlternativeName(san) = extensao.parsed_extension() else {
+            continue;
+        };
+        for nome in &san.general_names {
+            let GeneralName::OtherName(oid, valor) = nome else {
+                continue;
+            };
+            if oid.to_id_string() != crate::cert::OID_CNPJ_ICP_BRASIL {
+                continue;
+            }
+            let valor: &[u8] = valor;
+            let (_, externo) =
+                der_parser::parse_der(valor).map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
+            let interno = match &externo.content {
+                der_parser::ber::BerObjectContent::Unknown(any)
+                    if externo.header.is_contextspecific() =>
+                {
+                    any.data
+                }
+                _ => valor,
+            };
+            let (_, texto) = der_parser::parse_der(interno)
+                .map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
+            let texto = texto
+                .as_str()
+                .map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
+            return Cnpj::parse(texto).map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa);
+        }
+    }
+    Err(ErroEmissor::CertificadoDeOutraEmpresa)
+}
+
+#[cfg(feature = "nfe-sha1")]
 fn chave_da_operacao_nfe(operacao: &Operacao) -> Result<ChaveAcesso, ErroEmissor> {
     ChaveAcesso::parse(&operacao.chave_operacao).map_err(|erro| ErroEmissor::Nfe(erro.into()))
 }
@@ -2437,9 +2487,6 @@ fn validar_serie_numero_nfe(
         .numero()
         .parse::<u64>()
         .map_err(|_| ErroEmissor::Divergencia { campo: "chave/nNF" })?;
-    if chave.numero() == "000000000" {
-        return Ok((serie_chave, numero_chave));
-    }
     let (serie, numero) = serie_numero_do_xml_nfe(documento)?;
     if serie != serie_chave {
         return Err(ErroEmissor::Divergencia { campo: "ide/serie" });
