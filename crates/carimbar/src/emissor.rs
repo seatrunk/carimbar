@@ -1198,13 +1198,10 @@ impl<'a> Emissor<'a> {
             .map_err(|erro| ErroEmissor::Nfe(erro.into()))?;
         let (serie, numero) = validar_serie_numero_nfe(&documento, &chave)?;
         let estado_anterior = operacao.estado;
-        if !self.journal.reivindicar_nfe(
-            id,
-            &self.empresa,
-            operacao.ambiente,
-            serie,
-            numero,
-        )? {
+        if !self
+            .journal
+            .reivindicar_nfe(id, &self.empresa, operacao.ambiente, serie, numero)?
+        {
             let atual = self.journal.operacao(id)?;
             return match atual.estado {
                 EstadoOperacao::Autorizada => self.resultado_autorizada_nfe(&atual),
@@ -1225,10 +1222,7 @@ impl<'a> Emissor<'a> {
             let certificado = self.certificado_atual()?;
             let assinante: &dyn crate::dsig::Signer = self.assinante.unwrap_or(&certificado);
             if documento.caminhos_por_local("Signature").is_empty() {
-                Ok(crate::nfe::assinar_xml(
-                    &operacao.xml_preparado,
-                    assinante,
-                )?)
+                Ok(crate::nfe::assinar_xml(&operacao.xml_preparado, assinante)?)
             } else {
                 let verificacao = crate::nfe::verificar_xml(&operacao.xml_preparado)?;
                 if verificacao.certificado_der() != certificado.certificado_der() {
@@ -1240,28 +1234,19 @@ impl<'a> Emissor<'a> {
         let xml = match preparo {
             Ok(xml) => xml,
             Err(erro) => {
-                let _ = self
-                    .journal
-                    .abortar_reivindicacao_nfe(id, estado_anterior);
+                let _ = self.journal.abortar_reivindicacao_nfe(id, estado_anterior);
                 return Err(erro);
             }
         };
         if let Err(erro) = self.journal.registrar_xml_enviado_nfe(id, &xml) {
-            let _ = self
-                .journal
-                .abortar_reivindicacao_nfe(id, estado_anterior);
+            let _ = self.journal.abortar_reivindicacao_nfe(id, estado_anterior);
             return Err(erro);
         }
-        if let Err(erro) = self.journal.conferir_reserva_nfe(
-            id,
-            &self.empresa,
-            operacao.ambiente,
-            serie,
-            numero,
-        ) {
-            let _ = self
-                .journal
-                .abortar_reivindicacao_nfe(id, estado_anterior);
+        if let Err(erro) =
+            self.journal
+                .conferir_reserva_nfe(id, &self.empresa, operacao.ambiente, serie, numero)
+        {
+            let _ = self.journal.abortar_reivindicacao_nfe(id, estado_anterior);
             return Err(erro);
         }
         let uf = uf_da_nfe(&operacao.xml_preparado)?;
@@ -2410,7 +2395,9 @@ fn serie_numero_do_xml_nfe(documento: &Documento) -> Result<(u32, u64), ErroEmis
         .raiz()
         .primeiro_filho("infNFe")
         .and_then(|inf| inf.primeiro_filho("ide"))
-        .ok_or(ErroEmissor::Divergencia { campo: "infNFe/ide" })?;
+        .ok_or(ErroEmissor::Divergencia {
+            campo: "infNFe/ide",
+        })?;
     let serie = ide
         .primeiro_filho("serie")
         .map(crate::xml::Elemento::texto)
@@ -2444,9 +2431,7 @@ fn validar_serie_numero_nfe(
     let numero_chave = chave
         .numero()
         .parse::<u64>()
-        .map_err(|_| ErroEmissor::Divergencia {
-            campo: "chave/nNF",
-        })?;
+        .map_err(|_| ErroEmissor::Divergencia { campo: "chave/nNF" })?;
     if serie != serie_chave {
         return Err(ErroEmissor::Divergencia { campo: "ide/serie" });
     }

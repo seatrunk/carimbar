@@ -3115,11 +3115,8 @@ fn pfx_para(dir: &Path, cnpj: &str) -> Vec<u8> {
 }
 
 fn cofre_para(pfx_bytes: &[u8], empresa: &Cnpj) -> Cofre {
-    let mut cofre =
-        Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
-    cofre
-        .importar(empresa, "a1", pfx_bytes, SENHA)
-        .expect("A1");
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre.importar(empresa, "a1", pfx_bytes, SENHA).expect("A1");
     cofre
 }
 
@@ -3274,10 +3271,7 @@ impl Executor for ExecutorBloqueante {
             estado.entrou = true;
             self.condicao.notify_all();
             while !estado.liberado {
-                estado = self
-                    .condicao
-                    .wait(estado)
-                    .expect("espera da liberação");
+                estado = self.condicao.wait(estado).expect("espera da liberação");
             }
         }
         drop(estado);
@@ -3310,10 +3304,8 @@ fn cenario_conflito_terminal(
     let nota_a = nota();
     let mut nota_b = nota();
     nota_b.c_nf = "87654321".to_owned();
-    let (id_a, chave_a) =
-        preparar_operacao_arquivo(&caminho, empresa, TpAmb::Homologacao, &nota_a);
-    let (id_b, chave_b) =
-        preparar_operacao_arquivo(&caminho, empresa, TpAmb::Homologacao, &nota_b);
+    let (id_a, chave_a) = preparar_operacao_arquivo(&caminho, empresa, TpAmb::Homologacao, &nota_a);
+    let (id_b, chave_b) = preparar_operacao_arquivo(&caminho, empresa, TpAmb::Homologacao, &nota_b);
     let executor = ExecutorFalso::com(vec![
         resposta_autorizacao(&chave_a, cstat_setup),
         resposta_autorizacao(&chave_b, "100"),
@@ -3363,15 +3355,9 @@ fn cenario_conflito_terminal(
             let id = if papel == 0 { id_a } else { id_b };
             escopo.spawn(move || {
                 let contador = Arc::new(AtomicUsize::new(0));
-                let assinante =
-                    AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
-                let mut emissor = abrir_emissor_com_assinante(
-                    caminho,
-                    pfx_bytes,
-                    &empresa,
-                    executor,
-                    &assinante,
-                );
+                let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
+                let mut emissor =
+                    abrir_emissor_com_assinante(caminho, pfx_bytes, &empresa, executor, &assinante);
                 barreira.wait();
                 let resultado = emissor.confirmar_nfe(id);
                 tx.send((papel, resultado, contador.load(Ordering::SeqCst)))
@@ -3503,8 +3489,7 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
 
     let caminho = dir.join("journal-r2a-em-voo.db");
     let _ = std::fs::remove_file(&caminho);
-    let (id, chave_txt) =
-        preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    let (id, chave_txt) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
     let executor = ExecutorBloqueante::com_respostas(vec![
         resposta_autorizacao(&chave_txt, "100"),
         resposta_autorizacao(&chave_txt, "100"),
@@ -3523,8 +3508,7 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
                 let cofre = cofre_para(pfx_bytes, &empresa);
                 let journal = Journal::abrir(caminho).expect("conexão");
                 let contador = Arc::new(AtomicUsize::new(0));
-                let assinante =
-                    AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
+                let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
                 let mut emissor = Emissor::novo(cofre, journal, empresa, executor)
                     .expect("emissor")
                     .com_assinante(&assinante);
@@ -3581,8 +3565,7 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
         let _ = std::fs::remove_file(&caminho);
         let (id_a, chave_a) =
             preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
-        let (id_b, _) =
-            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
         let executor = ExecutorBloqueante::com_respostas(vec![
             resposta_autorizacao(&chave_a, "100"),
             resposta_autorizacao(&chave_b, "100"),
@@ -3616,11 +3599,7 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
                     let assinante =
                         AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
                     let mut emissor = abrir_emissor_com_assinante(
-                        caminho,
-                        pfx_bytes,
-                        &empresa,
-                        executor,
-                        &assinante,
+                        caminho, pfx_bytes, &empresa, executor, &assinante,
                     );
                     barreira.wait();
                     assert!(
@@ -3662,8 +3641,7 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
         let _ = std::fs::remove_file(&caminho);
         let (id_a, chave_a) =
             preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
-        let (id_b, _) =
-            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
         let executor = ExecutorFalso::com(vec![
             resposta_autorizacao(&chave_a, "225"),
             resposta_autorizacao(&chave_b, "100"),
@@ -3679,13 +3657,8 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
         }
         let contador = Arc::new(AtomicUsize::new(0));
         let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
-        let mut emissor = abrir_emissor_com_assinante(
-            &caminho,
-            &pfx_bytes,
-            &empresa,
-            &executor,
-            &assinante,
-        );
+        let mut emissor =
+            abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
         let resultado = emissor.confirmar_nfe(id_b).expect("B após rejeitada");
         assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
         assert_eq!(contador.load(Ordering::SeqCst), 1);
@@ -3701,8 +3674,7 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
         let _ = std::fs::remove_file(&caminho);
         let (id_a, chave_a) =
             preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
-        let (id_b, _) =
-            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
+        let (id_b, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_b);
         let executor = ExecutorFalso::com(vec![
             resposta_lote_cstat("108", "Servico Paralisado Momentaneamente"),
             resposta_consulta("217", &chave_a, None),
@@ -3721,16 +3693,9 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
         }
         let contador = Arc::new(AtomicUsize::new(0));
         let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
-        let mut emissor = abrir_emissor_com_assinante(
-            &caminho,
-            &pfx_bytes,
-            &empresa,
-            &executor,
-            &assinante,
-        );
-        let resultado = emissor
-            .confirmar_nfe(id_b)
-            .expect("B após não encontrada");
+        let mut emissor =
+            abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
+        let resultado = emissor.confirmar_nfe(id_b).expect("B após não encontrada");
         assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
         assert_eq!(contador.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -3752,12 +3717,8 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
             .to_owned();
         let (id_a, chave_a) =
             preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_a);
-        let (id_b, _) = preparar_operacao_arquivo(
-            &caminho,
-            &empresa,
-            TpAmb::Homologacao,
-            &nota_outra_serie,
-        );
+        let (id_b, _) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota_outra_serie);
         let executor = ExecutorFalso::com(vec![
             resposta_autorizacao(&chave_a, "100"),
             resposta_autorizacao(&chave_outra, "100"),
@@ -3800,11 +3761,8 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
             assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
         }
         {
-            let mut emissor =
-                abrir_emissor(&caminho, &pfx_outro, &empresa_outra, &executor);
-            let resultado = emissor
-                .confirmar_nfe(id_b)
-                .expect("B outra empresa");
+            let mut emissor = abrir_emissor(&caminho, &pfx_outro, &empresa_outra, &executor);
+            let resultado = emissor.confirmar_nfe(id_b).expect("B outra empresa");
             assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
         }
         assert_eq!(executor.pedidos().len(), 2);
@@ -3832,17 +3790,12 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
             assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
         }
         {
-            let mut aux = Journal::abrir(&caminho).expect("journal auxiliar");
+            let aux = Journal::abrir(&caminho).expect("journal auxiliar");
             aux.garantir_empresa(&empresa).expect("empresa");
-            aux.promover_empresa(&empresa, "a1")
-                .expect("produção");
+            aux.promover_empresa(&empresa, "a1").expect("produção");
         }
-        let (id_b, _) = preparar_operacao_arquivo(
-            &caminho,
-            &empresa,
-            TpAmb::Producao,
-            &nota_producao,
-        );
+        let (id_b, _) =
+            preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Producao, &nota_producao);
         {
             let cofre = cofre_para(&pfx_bytes, &empresa);
             let journal = Journal::abrir(&caminho).expect("conexão produção");
@@ -3870,8 +3823,7 @@ fn r2b_reserva_conferida_de_novo_antes_do_envio() {
     let chave = nota.chave().expect("chave").as_str().to_owned();
     let caminho = dir.join("journal-recheck.db");
     let _ = std::fs::remove_file(&caminho);
-    let (id, _) =
-        preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    let (id, _) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
     let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
     conn.execute_batch(
         "CREATE TRIGGER troca_reserva BEFORE UPDATE OF xml_enviado ON operacoes
@@ -3885,20 +3837,12 @@ fn r2b_reserva_conferida_de_novo_antes_do_envio() {
     let executor = ExecutorFalso::com(vec![resposta_autorizacao(&chave, "100")]);
     let contador = Arc::new(AtomicUsize::new(0));
     let assinante = AssinanteEspiao::novo(&pfx_bytes, &empresa, Arc::clone(&contador));
-    let mut emissor = abrir_emissor_com_assinante(
-        &caminho,
-        &pfx_bytes,
-        &empresa,
-        &executor,
-        &assinante,
-    );
+    let mut emissor =
+        abrir_emissor_com_assinante(&caminho, &pfx_bytes, &empresa, &executor, &assinante);
     let erro = emissor
         .confirmar_nfe(id)
         .expect_err("reserva trocada antes do envio deve conflitar");
-    assert!(matches!(
-        erro,
-        ErroEmissor::ConflitoIdempotencia { .. }
-    ));
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
     assert!(executor.pedidos().is_empty());
     assert_eq!(
         emissor.journal().operacao(id).expect("op").estado,
@@ -3915,8 +3859,7 @@ fn r2b_xml_cru_valida_serie_e_numero_antes_do_veto() {
     let chave = nota.chave().expect("chave");
     let caminho = dir.join("journal-validacao.db");
     let _ = std::fs::remove_file(&caminho);
-    let (id_a, chave_a) =
-        preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
+    let (id_a, chave_a) = preparar_operacao_arquivo(&caminho, &empresa, TpAmb::Homologacao, &nota);
     let executor = ExecutorFalso::com(vec![resposta_autorizacao(&chave_a, "110")]);
     {
         let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
@@ -3931,10 +3874,7 @@ fn r2b_xml_cru_valida_serie_e_numero_antes_do_veto() {
     };
     let xml = nota.para_xml().expect("XML");
     for (rotulo, alterado) in [
-        (
-            "serie",
-            xml.replace("<serie>1</serie>", "<serie>2</serie>"),
-        ),
+        ("serie", xml.replace("<serie>1</serie>", "<serie>2</serie>")),
         ("numero", xml.replace("<nNF>1</nNF>", "<nNF>2</nNF>")),
         (
             "serie_invalida",
