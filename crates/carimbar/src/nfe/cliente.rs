@@ -49,6 +49,7 @@ impl Protocolo {
     }
 
     /// Monta o `nfeProc` com o XML assinado que foi enviado.
+    #[allow(dead_code)]
     pub(crate) fn nfe_proc(&self, xml_assinado: &str) -> Result<String, ErroNfe> {
         let documento = Documento::parse(self.protnfe.as_bytes())?;
         montar_nfe_proc(xml_assinado, documento.raiz())

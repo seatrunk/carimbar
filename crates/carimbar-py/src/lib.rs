@@ -379,7 +379,7 @@ impl CofrePy {
         senha: &str,
     ) -> PyResult<Py<PyDict>> {
         let empresa = cnpj(empresa)?;
-        let cofre = travar_cofre(&self.cofre)?;
+        let mut cofre = travar_cofre(&self.cofre)?;
         let meta = cofre
             .importar(&empresa, id, pfx, senha)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
@@ -395,7 +395,7 @@ impl CofrePy {
         senha: &str,
     ) -> PyResult<Py<PyDict>> {
         let empresa = cnpj(empresa)?;
-        let cofre = travar_cofre(&self.cofre)?;
+        let mut cofre = travar_cofre(&self.cofre)?;
         let meta = cofre
             .importar_para_diagnostico(&empresa, id, pfx, senha)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
@@ -414,7 +414,7 @@ impl CofrePy {
     fn configurar_empresa(&mut self, empresa: &str, perfil: &Bound<'_, PyDict>) -> PyResult<()> {
         let empresa = cnpj(empresa)?;
         let perfil = perfil_de_dict(perfil)?;
-        let cofre = travar_cofre(&self.cofre)?;
+        let mut cofre = travar_cofre(&self.cofre)?;
         cofre
             .configurar_empresa(&empresa, &perfil)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
@@ -434,7 +434,7 @@ impl CofrePy {
 
     fn remover(&mut self, empresa: &str, id: &str) -> PyResult<()> {
         let empresa = cnpj(empresa)?;
-        let cofre = travar_cofre(&self.cofre)?;
+        let mut cofre = travar_cofre(&self.cofre)?;
         cofre
             .remover(&empresa, id)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
@@ -442,14 +442,14 @@ impl CofrePy {
 
     fn rotacionar_dek(&mut self, empresa: &str) -> PyResult<u32> {
         let empresa = cnpj(empresa)?;
-        let cofre = travar_cofre(&self.cofre)?;
+        let mut cofre = travar_cofre(&self.cofre)?;
         cofre
             .rotacionar_dek(&empresa)
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
     }
 
     fn rotacionar_kek(&mut self, nova_kek_hex: &str) -> PyResult<()> {
-        let cofre = travar_cofre(&self.cofre)?;
+        let mut cofre = travar_cofre(&self.cofre)?;
         let chave = kek(nova_kek_hex)?;
         cofre
             .rotacionar_kek(Box::new(ChaveMestra::de_bytes(chave)))

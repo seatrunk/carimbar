@@ -1252,6 +1252,24 @@ impl ServidorCarimbar {
         Ok(Json(resultado_nfe(&resultado)))
     }
 }
+#[cfg(all(debug_assertions, feature = "nfe-sha1"))]
+impl ServidorCarimbar {
+    #[doc(hidden)]
+    pub fn debug_consultar_nfe(&self, empresa: &str, chave: &str) -> Result<Value, String> {
+        let resposta = self.consultar_nfe(Parameters(ConsultarNfeReq {
+            empresa: empresa.to_owned(),
+            chave: chave.to_owned(),
+        }))?;
+        Ok(resposta.0)
+    }
+}
+
+#[cfg(all(debug_assertions, feature = "nfe-sha1"))]
+#[doc(hidden)]
+pub fn debug_resultado_nfe(resultado: &ResultadoNfe) -> Value {
+    resultado_nfe(resultado)
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ServidorCarimbar {
     fn get_info(&self) -> ServerConfig {

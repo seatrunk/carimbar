@@ -1841,15 +1841,11 @@ fn preparar_emissao_nfe_mcp(
 #[test]
 fn mcp_nfe_denegada_confirmacao_json_com_e_sem_nprot() {
     let chave = chave_nfe_mcp();
-    for (rotulo, nprot) in [
-        ("com-nprot", Some("135260000000001")),
-        ("sem-nprot", None),
-    ] {
+    for (rotulo, nprot) in [("com-nprot", Some("135260000000001")), ("sem-nprot", None)] {
         let dir = diretorio();
         let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
         let replay = replay_nfe_confirmacao_mcp(&dir, &chave, nprot);
-        let (filho, recebido, mut entrada) =
-            iniciar_com(&cofre, &journal, None, Some(&replay));
+        let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
         abrir_sessao(&mut entrada, &recebido);
         let (preparada, token) =
             preparar_emissao_nfe_mcp(&mut entrada, &recebido, 2, &nfe_xml_mcp(&chave));
@@ -1878,15 +1874,11 @@ fn mcp_nfe_denegada_confirmacao_json_com_e_sem_nprot() {
 #[test]
 fn mcp_nfe_denegada_leitura_terminal_json_com_e_sem_nprot() {
     let chave = chave_nfe_mcp();
-    for (rotulo, nprot) in [
-        ("com-nprot", Some("135260000000001")),
-        ("sem-nprot", None),
-    ] {
+    for (rotulo, nprot) in [("com-nprot", Some("135260000000001")), ("sem-nprot", None)] {
         let dir = diretorio();
         let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
         let replay = replay_nfe_confirmacao_mcp(&dir, &chave, nprot);
-        let (filho, recebido, mut entrada) =
-            iniciar_com(&cofre, &journal, None, Some(&replay));
+        let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
         abrir_sessao(&mut entrada, &recebido);
         let (preparada, token) =
             preparar_emissao_nfe_mcp(&mut entrada, &recebido, 2, &nfe_xml_mcp(&chave));
@@ -1923,15 +1915,11 @@ fn mcp_nfe_denegada_leitura_terminal_json_com_e_sem_nprot() {
 #[test]
 fn mcp_nfe_denegada_reconciliacao_json_com_e_sem_nprot() {
     let chave = chave_nfe_mcp();
-    for (rotulo, nprot) in [
-        ("com-nprot", Some("135260000000001")),
-        ("sem-nprot", None),
-    ] {
+    for (rotulo, nprot) in [("com-nprot", Some("135260000000001")), ("sem-nprot", None)] {
         let dir = diretorio();
         let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
         let replay = replay_nfe_reconciliacao_mcp(&dir, &chave, nprot);
-        let (filho, recebido, mut entrada) =
-            iniciar_com(&cofre, &journal, None, Some(&replay));
+        let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
         abrir_sessao(&mut entrada, &recebido);
         let (preparada, token) =
             preparar_emissao_nfe_mcp(&mut entrada, &recebido, 2, &nfe_xml_mcp(&chave));
@@ -1968,10 +1956,7 @@ fn mcp_nfe_denegada_reconciliacao_json_com_e_sem_nprot() {
 #[test]
 fn mcp_nfe_consulta_avulsa_json_separa_chaves_nao_altera_journal() {
     let chave = chave_nfe_mcp();
-    for (rotulo, nprot) in [
-        ("com-nprot", Some("135260000000001")),
-        ("sem-nprot", None),
-    ] {
+    for (rotulo, nprot) in [("com-nprot", Some("135260000000001")), ("sem-nprot", None)] {
         let dir = diretorio();
         let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
         let antes = std::fs::read(&journal).expect("journal antes");
@@ -1984,8 +1969,7 @@ fn mcp_nfe_consulta_avulsa_json_separa_chaves_nao_altera_journal() {
             "302",
             "Uso Denegado: irregularidade fiscal do destinatario",
         );
-        let (filho, recebido, mut entrada) =
-            iniciar_com(&cofre, &journal, None, Some(&replay));
+        let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
         abrir_sessao(&mut entrada, &recebido);
         let valor = conteudo_json(&chamar_ferramenta(
             &mut entrada,
@@ -2007,8 +1991,7 @@ fn mcp_nfe_consulta_avulsa_json_separa_chaves_nao_altera_journal() {
         }
         assert_eq!(valor["codigo"], "302", "{rotulo}: {valor}");
         assert_eq!(
-            valor["motivo"],
-            "Uso Denegado: irregularidade fiscal do destinatario",
+            valor["motivo"], "Uso Denegado: irregularidade fiscal do destinatario",
             "{rotulo}: {valor}"
         );
         assert!(!objeto.contains_key("chave"), "{rotulo}: {valor}");
@@ -2042,8 +2025,7 @@ fn mcp_nfe_consulta_avulsa_json_nao_combina_chave_pedida_com_protocolo_recebido(
         "100",
         "Autorizado o uso da NF-e",
     );
-    let (filho, recebido, mut entrada) =
-        iniciar_com(&cofre, &journal, None, Some(&replay));
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
     abrir_sessao(&mut entrada, &recebido);
     let valor = conteudo_json(&chamar_ferramenta(
         &mut entrada,
@@ -2058,8 +2040,7 @@ fn mcp_nfe_consulta_avulsa_json_nao_combina_chave_pedida_com_protocolo_recebido(
     assert!(valor["protocolo"].is_null(), "{valor}");
     assert_eq!(valor["codigo"], "100", "{valor}");
     assert_eq!(
-        valor["motivo"],
-        "protocolo com chave divergente da operação",
+        valor["motivo"], "protocolo com chave divergente da operação",
         "{valor}"
     );
     let motivo = valor["motivo"].as_str().expect("motivo");
@@ -2068,4 +2049,54 @@ fn mcp_nfe_consulta_avulsa_json_nao_combina_chave_pedida_com_protocolo_recebido(
     assert!(valor.get("chave").is_none(), "{valor}");
     assert_eq!(std::fs::read(&journal).expect("journal depois"), antes);
     encerrar(filho, entrada, recebido);
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_debug_consulta_e_resultado_nfe_alcancam_caminhos_do_servidor() {
+    use carimbar_cli::mcp;
+    let chave = chave_nfe_mcp();
+    let dir = diretorio();
+    let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+    let replay = replay_nfe_consulta_mcp(
+        &dir,
+        Some(&chave),
+        Some("135260000000001"),
+        "302",
+        "Uso Denegado: irregularidade fiscal do destinatario",
+        "302",
+        "Uso Denegado: irregularidade fiscal do destinatario",
+    );
+    let config = mcp::Config {
+        cofre,
+        journal,
+        kek: Some([9; 32]),
+        raizes: None,
+        certificado: None,
+        replay: Some(replay),
+        ttl_preparacao: Duration::from_secs(60),
+        kill_switch: Arc::new(carimbar::KillSwitchFixo(true)),
+        relogio: None,
+        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
+    };
+    let servidor = mcp::ServidorCarimbar::novo(config);
+    let consulta = servidor
+        .debug_consultar_nfe(CNPJ, &chave)
+        .expect("consulta");
+    assert_eq!(consulta["estado"], "denegada");
+    assert_eq!(consulta["chave_pedida"], chave);
+    assert_eq!(consulta["protocolo"], "135260000000001");
+    let resultado = carimbar::ResultadoNfe::Denegada {
+        operacao: 7,
+        chave: carimbar::types::ChaveAcesso::parse(&chave).expect("chave"),
+        protocolo: Some("135260000000001".to_owned()),
+        codigo: "110".to_owned(),
+        motivo: "Uso Denegado".to_owned(),
+    };
+    let valor = mcp::debug_resultado_nfe(&resultado);
+    assert_eq!(valor["estado"], "denegada");
+    assert_eq!(valor["operacao"], 7);
+    assert_eq!(valor["protocolo"], "135260000000001");
+    assert_eq!(valor["codigo"], "110");
+    assert_eq!(valor["motivo"], "Uso Denegado");
 }
