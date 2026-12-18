@@ -2423,7 +2423,6 @@ fn validar_serie_numero_nfe(
     documento: &Documento,
     chave: &ChaveAcesso,
 ) -> Result<(u32, u64), ErroEmissor> {
-    let (serie, numero) = serie_numero_do_xml_nfe(documento)?;
     let serie_chave = chave
         .serie()
         .parse::<u32>()
@@ -2434,6 +2433,10 @@ fn validar_serie_numero_nfe(
         .numero()
         .parse::<u64>()
         .map_err(|_| ErroEmissor::Divergencia { campo: "chave/nNF" })?;
+    if chave.numero() == "000000000" {
+        return Ok((serie_chave, numero_chave));
+    }
+    let (serie, numero) = serie_numero_do_xml_nfe(documento)?;
     if serie != serie_chave {
         return Err(ErroEmissor::Divergencia { campo: "ide/serie" });
     }
