@@ -253,6 +253,7 @@ pub struct Emissor<'a> {
     relogio: Option<SystemTime>,
     sonda: Option<&'a dyn SondaMtls>,
     urls_sonda: UrlsSonda,
+    #[cfg(feature = "nfe-sha1")]
     assinante: Option<&'a dyn crate::dsig::Signer>,
 }
 
@@ -262,7 +263,6 @@ impl std::fmt::Debug for Emissor<'_> {
             .field("empresa", &self.empresa)
             .field("ambiente", &self.ambiente())
             .field("certificado_id", &self.certificado_id)
-            .field("assinante", &self.assinante.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -304,6 +304,7 @@ impl<'a> Emissor<'a> {
             relogio: None,
             sonda: None,
             urls_sonda: UrlsSonda::default(),
+            #[cfg(feature = "nfe-sha1")]
             assinante: None,
         })
     }
@@ -315,6 +316,7 @@ impl<'a> Emissor<'a> {
     }
 
     /// Usa o assinante informado para assinar os documentos da fachada.
+    #[cfg(feature = "nfe-sha1")]
     pub fn com_assinante(mut self, assinante: &'a dyn crate::dsig::Signer) -> Self {
         self.assinante = Some(assinante);
         self
