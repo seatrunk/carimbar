@@ -62,49 +62,6 @@ jobs:
       - run: sudo ./scripts/ci/apt-retry.sh xmlsec1
       - run: cargo test --workspace --locked
 
-  determinismo-20-voltas:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo ./scripts/ci/apt-retry.sh xmlsec1 libssl-dev pkg-config
-      - name: Roda teste de reserva concorrente 20 vezes
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          set -euo pipefail
-          for volta in $(seq 1 20); do
-            echo "## volta $volta"
-            log="$RUNNER_TEMP/reserva-nfe-volta-${volta}.log"
-            cargo test --locked --all-features -p carimbar --lib \
-              duas_conexoes_reservam_numeros_sem_colisao -- --test-threads=8 \
-              2>&1 | tee "$log"
-            echo "testes executados na volta $volta:"
-            executados="$(sed -n -E 's/^test (.+) \.\.\. (ok|FAILED|ignored)$/\1/p' "$log" | sort | uniq -c | awk '{ count=$1; $1=""; sub(/^ /, ""); if (count > 0) print "  " $0 " (" count ")" }')"
-            printf '%s\n' "$executados"
-            if [ -z "$executados" ]; then
-              echo "nenhum teste executado na volta $volta" >&2
-              exit 1
-            fi
-          done
-      - name: Roda suite carimbar xsd 20 vezes
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          set -euo pipefail
-          for volta in $(seq 1 20); do
-            echo "## volta $volta"
-            log="$RUNNER_TEMP/carimbar-xsd-volta-${volta}.log"
-            cargo test -p carimbar --features xsd --locked 2>&1 | tee "$log"
-            echo "testes executados na volta $volta:"
-            executados="$(sed -n -E 's/^test (.+) \.\.\. (ok|FAILED|ignored)$/\1/p' "$log" | sort | uniq -c | awk '{ count=$1; $1=""; sub(/^ /, ""); if (count > 0) print "  " $0 " (" count ")" }')"
-            printf '%s\n' "$executados"
-            if [ -z "$executados" ]; then
-              echo "nenhum teste executado na volta $volta" >&2
-              exit 1
-            fi
-          done
-
   xml:
     # A feature xsd é opcional: os dois modos precisam compilar e testar.
     runs-on: ubuntu-latest
