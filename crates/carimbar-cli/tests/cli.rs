@@ -617,6 +617,54 @@ fn dps_invalida_falha_sem_rede() {
 }
 
 #[cfg(feature = "nfe-sha1")]
+fn assert_nfe_incoerente_recusada_pela_cli(dir: &Path, chave: &str) {
+    let nfe = format!(
+        r#"<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><serie>1</serie><nNF>2</nNF><tpAmb>2</tpAmb></ide><emit><CNPJ>{CNPJ}</CNPJ></emit></infNFe></NFe>"#
+    );
+    std::fs::write(dir.join("nfe-incoerente.xml"), &nfe).expect("nfe incoerente");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let antes = Journal::abrir(dir.join("journal.db"))
+        .expect("journal")
+        .total_operacoes(&empresa, TpAmb::Homologacao)
+        .expect("total antes");
+    let saida = rodar(&mut comando(
+        dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe-incoerente.xml",
+            "--saida",
+            "incoerente.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&saida.stdout).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(1),
+        "emitir-nfe incoerente: stderr={stderr} stdout={stdout}"
+    );
+    assert!(
+        stderr.contains("ide/nNF"),
+        "erro de validação esperado antes do veto: {stderr}"
+    );
+    assert!(!dir.join("incoerente.xml").exists());
+    let depois = Journal::abrir(dir.join("journal.db"))
+        .expect("journal")
+        .total_operacoes(&empresa, TpAmb::Homologacao)
+        .expect("total depois");
+    assert_eq!(
+        depois, antes,
+        "XML incoerente com a chave não pode criar operação"
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
 #[test]
 fn fluxo_nfe_simulado_pela_cli() {
     let dir = diretorio("nfe");
@@ -660,6 +708,7 @@ fn fluxo_nfe_simulado_pela_cli() {
     assert_eq!(json["estado"], "autorizada");
     assert_eq!(json["chave"], chave);
     assert!(dir.join("autorizada.xml").exists());
+    assert_nfe_incoerente_recusada_pela_cli(&dir, &chave);
 }
 
 #[cfg(not(feature = "nfe-sha1"))]
@@ -706,6 +755,7 @@ fn comandos_de_eventos_nfe_pela_cli() {
         ]
     });
     std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+    assert_nfe_incoerente_recusada_pela_cli(&dir, &chave);
 
     let saida = rodar(&mut comando(
         &dir,

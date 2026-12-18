@@ -1821,12 +1821,12 @@ mod tests_nfe {
             Arc::new(carimbar::KillSwitchFixo(true)),
         );
         let chave =
-            carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000000112345678")
+            carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000001112345678")
                 .expect("chave")
                 .as_str()
                 .to_owned();
         let nfe = format!(
-            r#"<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><tpAmb>2</tpAmb></ide><emit><CNPJ>{CNPJ}</CNPJ></emit></infNFe></NFe>"#
+            r#"<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><serie>1</serie><nNF>1</nNF><tpAmb>2</tpAmb></ide><emit><CNPJ>{CNPJ}</CNPJ></emit></infNFe></NFe>"#
         );
         let corpo = format!(
             r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>104</cStat><xMotivo>Lote processado</xMotivo><protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>135</nProt><cStat>100</cStat><xMotivo>Autorizado</xMotivo></infProt></protNFe></retEnviNFe>"#
@@ -1859,7 +1859,7 @@ mod tests_nfe {
             Arc::new(carimbar::KillSwitchFixo(true)),
         );
         let chave =
-            carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000000112345678")
+            carimbar::types::ChaveAcesso::com_dv("3526110000000100013655001000000001112345678")
                 .expect("chave")
                 .as_str()
                 .to_owned();
