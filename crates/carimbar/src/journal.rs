@@ -1672,18 +1672,26 @@ mod tests_concorrencia {
 mod tests_numeracao {
     use super::*;
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCIA: AtomicU64 = AtomicU64::new(0);
 
     fn caminho() -> std::path::PathBuf {
+        let sequencia = SEQUENCIA.fetch_add(1, Ordering::Relaxed);
         let unico = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duracao| duracao.as_nanos())
             .unwrap_or_default();
-        std::env::temp_dir().join(format!("carimbar-numeracao-{unico}.db"))
+        std::env::temp_dir().join(format!(
+            "carimbar-numeracao-{}-{unico}-{sequencia}.db",
+            std::process::id()
+        ))
     }
 
     #[test]
     fn duas_conexoes_reservam_numeros_sem_colisao() {
         let caminho = caminho();
+        let _ = std::fs::remove_file(&caminho);
         let empresa = Cnpj::parse("00000001000136").expect("CNPJ");
         let primeira = Journal::abrir(&caminho).expect("journal");
         primeira.garantir_empresa(&empresa).expect("empresa");
@@ -1719,6 +1727,7 @@ mod tests_numeracao {
         assert_eq!(unicos.len(), 20);
         assert_eq!(unicos.iter().next(), Some(&1));
         assert_eq!(unicos.iter().next_back(), Some(&20));
+        let _ = std::fs::remove_file(&caminho);
     }
 }
 
