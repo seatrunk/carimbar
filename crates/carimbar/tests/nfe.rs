@@ -3364,14 +3364,8 @@ fn cenario_conflito_terminal(
                 let contador = Arc::new(AtomicUsize::new(0));
                 let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
                 let mut emissor = {
-                    let _ = abertura.lock().expect("serializa abertura");
-                    abrir_emissor_com_assinante(
-                        caminho,
-                        pfx_bytes,
-                        &empresa,
-                        executor,
-                        &assinante,
-                    )
+                    let _abertura = abertura.lock().expect("serializa abertura");
+                    abrir_emissor_com_assinante(caminho, pfx_bytes, &empresa, executor, &assinante)
                 };
                 barreira.wait();
                 let resultado = emissor.confirmar_nfe(id);
@@ -3466,7 +3460,7 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
                     let assinante =
                         AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
                     let mut emissor = {
-                        let _ = abertura.lock().expect("serializa abertura");
+                        let _abertura = abertura.lock().expect("serializa abertura");
                         Emissor::novo(cofre, journal, empresa, executor)
                             .expect("emissor")
                             .com_assinante(&assinante)
@@ -3532,7 +3526,7 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
                 let contador = Arc::new(AtomicUsize::new(0));
                 let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
                 let mut emissor = {
-                    let _ = abertura.lock().expect("serializa abertura");
+                    let _abertura = abertura.lock().expect("serializa abertura");
                     Emissor::novo(cofre, journal, empresa, executor)
                         .expect("emissor")
                         .com_assinante(&assinante)
@@ -3556,7 +3550,7 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
                 let contador = Arc::new(AtomicUsize::new(0));
                 let assinante = AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
                 let mut emissor = {
-                    let _ = abertura.lock().expect("serializa abertura");
+                    let _abertura = abertura.lock().expect("serializa abertura");
                     Emissor::novo(cofre, journal, empresa, executor)
                         .expect("emissor")
                         .com_assinante(&assinante)
@@ -3635,7 +3629,7 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
                 let tx = tx.clone();
                 escopo.spawn(move || {
                     let mut emissor = {
-                        let _ = abertura.lock().expect("serializa abertura");
+                        let _abertura = abertura.lock().expect("serializa abertura");
                         abrir_emissor(caminho, pfx_bytes, &empresa, executor)
                     };
                     barreira.wait();
@@ -3656,13 +3650,9 @@ fn r2b_operacoes_diferentes_mesma_serie_numero() {
                     let assinante =
                         AssinanteEspiao::novo(pfx_bytes, &empresa, Arc::clone(&contador));
                     let mut emissor = {
-                        let _ = abertura.lock().expect("serializa abertura");
+                        let _abertura = abertura.lock().expect("serializa abertura");
                         abrir_emissor_com_assinante(
-                            caminho,
-                            pfx_bytes,
-                            &empresa,
-                            executor,
-                            &assinante,
+                            caminho, pfx_bytes, &empresa, executor, &assinante,
                         )
                     };
                     barreira.wait();
