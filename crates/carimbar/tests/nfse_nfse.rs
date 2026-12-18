@@ -3,13 +3,13 @@
 
 use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::nfse::{
-    ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EnderecoNacional,
-    ErroFiscal, ErroNfse, EventoCancelamento, Executor, InscricaoFederal, LocalPrestacao,
-    MotivoCancelamento, NumeroDps, OpSimplesNacional, Pedido, PerfilFiscalPedido, Pessoa,
-    Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao, RegimeTributario, ResultadoEmissao,
-    ResultadoEvento, SerieDps, Servico, ServicoPadraoPedido, TipoEmitente, TipoRetencaoIssqn,
-    TotalTributos, TotalTributosPercentual, TotalTributosValor, TribIssqn, TributoMunicipal,
-    VERSAO_APLIC, Valores, comprimir_b64, descomprimir_b64,
+    ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Destinatario, Dps,
+    EnderecoNacional, ErroFiscal, ErroNfse, EventoCancelamento, Executor, IbsCbs,
+    InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps, OpSimplesNacional, Pedido,
+    PerfilFiscalPedido, Pessoa, Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao,
+    RegimeTributario, ResultadoEmissao, ResultadoEvento, SerieDps, Servico, ServicoPadraoPedido,
+    TipoEmitente, TipoRetencaoIssqn, TotalTributos, TotalTributosPercentual, TotalTributosValor,
+    TribIssqn, TributoMunicipal, VERSAO_APLIC, Valores, comprimir_b64, descomprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, Decimal, Dinheiro, TpAmb};
@@ -1564,4 +1564,104 @@ fn pedido_recusa_competencia_inexistente_e_serie_fora_do_intervalo() {
     let mut local = pedido_json_completo();
     local["local_prestacao"] = serde_json::json!("355030");
     assert!(Pedido::parse_json(&local.to_string()).is_err());
+}
+
+fn ibs_cbs_com(c_ind_op: Option<&str>) -> IbsCbs {
+    IbsCbs {
+        ind_final: Some(false),
+        c_ind_op: c_ind_op.map(str::to_owned),
+        tp_oper: None,
+        ind_dest: 1,
+        destinatario: Some(Destinatario {
+            inscricao: InscricaoFederal::parse("12345678000195").expect("CNPJ sintético"),
+            nome: "Destinatario Sintetico".to_owned(),
+        }),
+        cst: "000".to_owned(),
+        c_class_trib: "000001".to_owned(),
+    }
+}
+
+#[derive(Default)]
+struct AssinanteContado {
+    chamadas: std::cell::Cell<usize>,
+}
+
+impl Signer for AssinanteContado {
+    fn certificado_der(&self) -> &[u8] {
+        &[0x30, 0x82, 0x01, 0x00]
+    }
+
+    fn assinar_rsa_sha256(&self, _dados: &[u8]) -> Result<Vec<u8>, ErroDsig> {
+        self.chamadas.set(self.chamadas.get() + 1);
+        Ok(vec![0x30, 0x31, 0x32, 0x33])
+    }
+}
+
+#[test]
+fn dps_de_producao_sem_cindop_falha_antes_de_assinar() {
+    let mut producao = dps(TpAmb::Producao);
+    producao.ibs_cbs = Some(ibs_cbs_com(None));
+    let assinante = AssinanteContado::default();
+    let erro = producao
+        .assinar(&assinante)
+        .expect_err("cIndOp é obrigatório na produção");
+    assert!(erro.to_string().contains("cIndOp"), "{erro}");
+    assert_eq!(assinante.chamadas.get(), 0);
+    let erro = producao.para_xml().expect_err("XML sem cIndOp");
+    assert!(erro.to_string().contains("cIndOp"), "{erro}");
+}
+
+#[cfg(feature = "fachada")]
+mod dps_xml_pela_fachada {
+    use super::*;
+    use carimbar::vault::{ChaveMestra, Cofre};
+    use carimbar::{Emissor, ErroEmissor, Journal};
+
+    fn emissor<'a>(executor: &'a ExecutorFalso) -> Emissor<'a> {
+        let cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes([7_u8; 32])))
+            .expect("cofre em memória");
+        let journal = Journal::em_memoria().expect("journal em memória");
+        Emissor::novo(cofre, journal, empresa(), executor).expect("emissor")
+    }
+
+    #[test]
+    fn dps_com_id_divergente_e_recusada() {
+        let executor = ExecutorFalso::default();
+        let mut emissor = emissor(&executor);
+        let xml = dps(TpAmb::Homologacao).para_xml().expect("XML");
+        let id = "DPS355030810000000100013600001000000000000001";
+        let divergente = xml.replace(id, "DPS355030810000000100013600001000000000000002");
+        assert_ne!(xml, divergente);
+        let erro = emissor
+            .preparar_nfse_xml(&divergente)
+            .expect_err("Id divergente deve ser recusado");
+        match erro {
+            ErroEmissor::Nfse(ErroNfse::Campo { campo, .. }) => {
+                assert_eq!(campo, "infDPS/@Id");
+            }
+            outro => panic!("esperava erro de campo em infDPS/@Id: {outro:?}"),
+        }
+    }
+
+    #[test]
+    fn dps_restrita_le_ibscbs_diretos_com_gibscbs_opcional() {
+        let executor = ExecutorFalso::default();
+        let mut emissor = emissor(&executor);
+        let xml = include_str!("fixtures/dps_ibscbs_restrita_gibscbs.xml");
+        let preparada = emissor
+            .preparar_nfse_xml(xml)
+            .expect("DPS restrita com CST e cClassTrib diretos");
+        assert!(preparada.nova);
+    }
+
+    #[test]
+    fn dps_com_dest_cnaonif_e_aceita() {
+        let executor = ExecutorFalso::default();
+        let mut emissor = emissor(&executor);
+        let xml = include_str!("fixtures/dps_ibscbs_restrita_gibscbs_cnaonif.xml");
+        let preparada = emissor
+            .preparar_nfse_xml(xml)
+            .expect("dest/cNaoNIF aceito");
+        assert!(preparada.nova);
+    }
 }
