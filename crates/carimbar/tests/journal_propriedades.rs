@@ -2462,8 +2462,10 @@ proptest! {
         cenario.executar_comando(&Comando::Preparar { alvo: 0, variante: false });
         let primeiro = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
         assert!(primeiro.contains("Desconhecido"), "P1: {primeiro}");
-        cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
-        cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        let reconciliado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        assert!(reconciliado.contains("NaoEncontrada"), "P1: {reconciliado}");
+        let reenviado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
+        assert!(reenviado.contains("Autorizada"), "P1: {reenviado}");
         for comando in &corpo {
             cenario.executar_comando(comando);
         }
