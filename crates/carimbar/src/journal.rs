@@ -1674,20 +1674,45 @@ mod tests_numeracao {
     use std::collections::BTreeSet;
 
     fn caminho() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQUENCIA: AtomicU64 = AtomicU64::new(0);
+
+        let sequencia = SEQUENCIA.fetch_add(1, Ordering::Relaxed);
         let unico = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duracao| duracao.as_nanos())
             .unwrap_or_default();
-        std::env::temp_dir().join(format!("carimbar-numeracao-{unico}.db"))
+        std::env::temp_dir().join(format!(
+            "carimbar-numeracao-{}-{unico}-{sequencia}.db",
+            std::process::id()
+        ))
     }
 
     #[test]
     fn duas_conexoes_reservam_numeros_sem_colisao() {
         let caminho = caminho();
+        let _ = std::fs::remove_file(&caminho);
         let empresa = Cnpj::parse("00000001000136").expect("CNPJ");
         let primeira = Journal::abrir(&caminho).expect("journal");
+        primeira
+            .conn
+            .busy_timeout(std::time::Duration::from_secs(60))
+            .expect("busy_timeout");
+        primeira
+            .conn
+            .execute_batch("PRAGMA synchronous = OFF;")
+            .expect("synchronous");
         primeira.garantir_empresa(&empresa).expect("empresa");
         let segunda = Journal::abrir(&caminho).expect("journal");
+        segunda
+            .conn
+            .busy_timeout(std::time::Duration::from_secs(60))
+            .expect("busy_timeout");
+        segunda
+            .conn
+            .execute_batch("PRAGMA synchronous = OFF;")
+            .expect("synchronous");
         let numeros = std::thread::scope(|escopo| {
             let a = escopo.spawn(move || {
                 let mut lista = Vec::new();
@@ -1719,6 +1744,7 @@ mod tests_numeracao {
         assert_eq!(unicos.len(), 20);
         assert_eq!(unicos.iter().next(), Some(&1));
         assert_eq!(unicos.iter().next_back(), Some(&20));
+        let _ = std::fs::remove_file(&caminho);
     }
 }
 
