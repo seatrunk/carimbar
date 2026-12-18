@@ -662,7 +662,7 @@ impl<'a> Emissor<'a> {
     /// Estados já autorizados ou rejeitados são devolvidos sem rede. Estados de
     /// envio pendente são reconciliados, nunca reenviados às cegas. Pedidos
     /// recebem numeração nova e reenvio automático quando a Sefin responde
-    /// E0014, limitados a cinco saltos.
+    /// HTTP 400 ou 409 com E0014, limitados a cinco saltos.
     pub fn confirmar_nfse(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
         let operacao = self.journal.operacao(id)?;
         self.conferir_operacao(&operacao, TipoOperacao::EmitirNfse)?;
@@ -744,7 +744,11 @@ impl<'a> Emissor<'a> {
                     });
                 }
                 Ok(ResultadoEmissao::Rejeitada(rejeicao)) => {
-                    if eh_pedido && rejeicao.contem_codigo("E0014") && saltos < MAX_SALTOS_DPS {
+                    if eh_pedido
+                        && matches!(rejeicao.status, 400 | 409)
+                        && rejeicao.contem_codigo("E0014")
+                        && saltos < MAX_SALTOS_DPS
+                    {
                         saltos += 1;
                         let motivo = formatar_rejeicao(&rejeicao);
                         xml = self.saltar_ou_rejeitar(id, saltos, &motivo, &certificado)?;

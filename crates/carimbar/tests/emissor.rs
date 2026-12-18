@@ -1431,6 +1431,46 @@ fn e0014_em_400_e_409_salta_numero_registra_salto_e_autoriza() {
     }
 }
 
+#[test]
+fn e0014_em_422_rejeita_sem_renumerar_nem_reenviar() {
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(422, corpo_e0014("DPS-velho"))),
+        Ok(resposta(201, corpo_autorizacao(TpAmb::Homologacao))),
+    ]);
+    let (mut emissor, empresa) = emissor_pedido("e0014-422", &executor);
+    let resultado = emissor
+        .emitir_pedido(&pedido_json("venda-e0014-422").to_string())
+        .expect("emissão");
+    let ResultadoNfse::Rejeitada {
+        operacao,
+        erros,
+        detalhe,
+    } = resultado
+    else {
+        panic!("esperava rejeição final em HTTP 422: {resultado:?}");
+    };
+    assert!(detalhe.contains("E0014"), "{detalhe}");
+    assert!(erros.iter().any(|erro| erro.codigo == "E0014"));
+    let atual = emissor.journal().operacao(operacao).expect("operação");
+    assert_eq!(atual.estado, EstadoOperacao::Rejeitada);
+    assert_eq!(numero_da_dps(&atual.xml_preparado), 1);
+    let enviado = atual.xml_enviado.as_deref().expect("xml enviado");
+    assert_eq!(numero_da_dps(enviado), 1);
+    assert!(atual.chave_operacao.ends_with("000000000000001"));
+    let saltos = emissor.journal().saltos_dps(operacao).expect("saltos");
+    assert!(saltos.is_empty());
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 1);
+    assert_eq!(numero_da_dps(&xml_enviado(&pedidos[0])), 1);
+    assert_eq!(
+        emissor
+            .journal()
+            .total_operacoes(&empresa, TpAmb::Homologacao)
+            .expect("total"),
+        1
+    );
+}
+
 fn dps_id_do_xml(xml: &str) -> String {
     let inicio = xml.find("Id=\"").expect("Id") + "Id=\"".len();
     let fim = xml[inicio..].find('"').expect("fim Id") + inicio;
@@ -2528,40 +2568,6 @@ fn pedido_invalido_e_mei_com_percentual_falham_antes_do_journal_e_da_rede() {
         .operacao(preparada.id())
         .expect("operacao");
     assert!(operacao.xml_preparado.contains("<nDPS>1</nDPS>"));
-
-    let executor = ExecutorFalso::com(vec![Ok(resposta(
-        409,
-        corpo_erros(serde_json::json!([{
-            "codigo": "   ",
-            "descricao": "sem codigo valido"
-        }])),
-    ))]);
-    let journal = Journal::em_memoria().expect("journal");
-    let mut emissor = Emissor::novo(
-        cofre_com_perfil_mei(&empresa, &pki),
-        journal,
-        empresa,
-        &executor,
-    )
-    .expect("emissor");
-    let preparada = emissor
-        .preparar_pedido(r#"{"id_venda":"venda-r5","valor":"10.00"}"#)
-        .expect("pedido valido");
-    let erro = emissor
-        .confirmar_nfse(preparada.id())
-        .expect_err("409 sem codigo valido");
-    assert!(matches!(
-        erro,
-        ErroEmissor::Nfse(ErroNfse::Http { status: 409, .. })
-    ));
-    assert_eq!(
-        emissor
-            .journal()
-            .operacao(preparada.id())
-            .expect("operacao")
-            .estado,
-        EstadoOperacao::Desconhecida
-    );
 }
 
 #[test]

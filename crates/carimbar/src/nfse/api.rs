@@ -50,6 +50,8 @@ pub struct Rejeicao {
     pub id_dps: Option<String>,
     /// Erros informados.
     pub erros: Vec<ErroFiscal>,
+    /// Status HTTP da resposta que originou a rejeição.
+    pub status: u16,
 }
 
 impl Rejeicao {
@@ -370,7 +372,10 @@ impl<'a> ClienteSefin<'a> {
             }));
         }
         if tem_erros(&objeto) {
-            return Ok(ResultadoEmissao::Rejeitada(rejeicao_do_objeto(&objeto)));
+            return Ok(ResultadoEmissao::Rejeitada(rejeicao_do_objeto(
+                resposta.status,
+                &objeto,
+            )));
         }
         Err(ErroNfse::Json(
             "resposta de emissão sem nfseXmlGZipB64 nem erros".to_owned(),
@@ -410,7 +415,10 @@ impl<'a> ClienteSefin<'a> {
             }));
         }
         if tem_erros(&objeto) {
-            return Ok(ResultadoEvento::Rejeitado(rejeicao_do_objeto(&objeto)));
+            return Ok(ResultadoEvento::Rejeitado(rejeicao_do_objeto(
+                resposta.status,
+                &objeto,
+            )));
         }
         Err(ErroNfse::Json(
             "resposta de evento sem eventoXmlGZipB64 nem erros".to_owned(),
@@ -450,7 +458,7 @@ fn status_operacional(status: u16) -> bool {
 
 fn rejeicao_fiscal(resposta: &Resposta) -> Result<Rejeicao, ErroNfse> {
     let objeto = objeto(resposta).map_err(|_| erro_http(resposta))?;
-    let rejeicao = rejeicao_do_objeto_fiscal(&objeto);
+    let rejeicao = rejeicao_do_objeto_fiscal(resposta.status, &objeto);
     if !tem_codigo(&rejeicao) {
         return Err(erro_http(resposta));
     }
@@ -464,10 +472,11 @@ fn erro_http(resposta: &Resposta) -> ErroNfse {
     }
 }
 
-fn rejeicao_do_objeto(objeto: &Map<String, Value>) -> Rejeicao {
+fn rejeicao_do_objeto(status: u16, objeto: &Map<String, Value>) -> Rejeicao {
     Rejeicao {
         id_dps: texto(objeto, "idDps"),
         erros: erros_do_objeto(objeto),
+        status,
     }
 }
 
@@ -531,10 +540,11 @@ fn tem_erros(objeto: &Map<String, Value>) -> bool {
     !erros_do_objeto(objeto).is_empty()
 }
 
-fn rejeicao_do_objeto_fiscal(objeto: &Map<String, Value>) -> Rejeicao {
+fn rejeicao_do_objeto_fiscal(status: u16, objeto: &Map<String, Value>) -> Rejeicao {
     Rejeicao {
         id_dps: texto(objeto, "idDps"),
         erros: erros_do_objeto_fiscais(objeto),
+        status,
     }
 }
 

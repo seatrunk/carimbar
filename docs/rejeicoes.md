@@ -50,11 +50,13 @@ só com espaços não contam. Se os dois campos tiverem valores válidos, vale
 entradas sem código válido são descartadas. A Sefin não publica um formato
 fixo para o código, então qualquer string não vazia passa — por exemplo `"404"`
 ou `"Not Found"` contam como código válido, mesmo fora do padrão fiscal `E...`
-(limite aceito por não haver formato publicado).
+(limite aceito por não haver formato publicado). Esse filtro de código válido
+vale só para respostas 4xx: respostas 2xx sem XML mantêm o contrato anterior,
+inclusive quando o código está ausente ou inválido.
 
 | Código | Causa | Como o carimbar reage | O que fazer |
 |--------|-------|-----------------------|-------------|
-| `E0014` | Número da DPS já utilizado / duplicidade de numeração na Sefin. | **Somente na emissão por pedido** (`id_venda` presente, via `emitir --pedido` ou `Emissor.emitir_pedido`). Em rejeição HTTP 400 ou duplicidade HTTP 409 cujos erros contenham `E0014`, o carimbar gera uma nova DPS com o próximo número (novo `nDPS` e nova assinatura) e reenvia, até **5 saltos automáticos**. Se a 6ª tentativa também retornar `E0014`, a operação é marcada como `rejeitada` e devolvida como rejeição fiscal. Na emissão de XML cru (`--dps` / `Emissor.emitir`), não há retry: a rejeição é devolvida ao chamador. Um 409 sem `E0014` (ou sem operação de pedido) é marcado como desconhecido e reconciliado pela consulta da DPS, sem reenvio cego. | Deixe o retry automático esgotar. Se a operação continuar rejeitada após os 5 saltos, consulte o journal/numeração da série e a situação das DPS na Sefin antes de tentar de novo; não crie laços manuais de reenvio. |
+| `E0014` | Número da DPS já utilizado / duplicidade de numeração na Sefin. | **Somente na emissão por pedido** (`id_venda` presente, via `emitir --pedido` ou `Emissor.emitir_pedido`). Em rejeição HTTP 400 ou duplicidade HTTP 409 cujos erros contenham `E0014`, o carimbar gera uma nova DPS com o próximo número (novo `nDPS` e nova assinatura) e reenvia, até **5 saltos automáticos**. Se a 6ª tentativa também retornar `E0014`, a operação é marcada como `rejeitada` e devolvida como rejeição fiscal. Na emissão de XML cru (`--dps` / `Emissor.emitir`), não há retry: a rejeição é devolvida ao chamador. Um 409 sem `E0014` (ou sem operação de pedido) é marcado como desconhecido e reconciliado pela consulta da DPS, sem reenvio cego. Em HTTP 422, `E0014` não renumera: a operação é marcada como `rejeitada` final com um único envio. | Deixe o retry automático esgotar. Se a operação continuar rejeitada após os 5 saltos, consulte o journal/numeração da série e a situação das DPS na Sefin antes de tentar de novo; não crie laços manuais de reenvio. |
 
 Os demais erros fiscais devolvidos pela Sefin (sem `E0014`) marcam a operação
 como `rejeitada` e preservam os erros na resposta; corrija o documento antes de
