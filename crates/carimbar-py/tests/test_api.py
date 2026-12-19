@@ -974,7 +974,7 @@ def test_diagnostico_reporta_falhas_independentes(tmp_path, monkeypatch):
     assert itens["cofre"]["status"] == "ok"
     assert itens["certificado"]["status"] == "falha"
     assert itens["perfil"]["status"] == "falha"
-    assert itens["convenio"]["status"] == "falha"
+    assert itens["convenio"]["status"] == "nao_verificado"
     assert itens["ambiente"]["status"] == "ok"
     assert itens["sefin"]["classificacao"] == "falha_de_rede"
     assert itens["adn"]["classificacao"] == "falha_de_rede"

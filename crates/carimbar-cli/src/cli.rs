@@ -730,6 +730,14 @@ fn executar_diagnostico(
     diagnostico.ambiente_forcado = forcado.is_some();
     diagnostico.certificado = certificado.as_deref();
     diagnostico.cofre = cofre.as_ref();
+    diagnostico.cofre_caminho = bootstrap
+        .resolver_cofre()
+        .ok()
+        .map(|caminho| caminho.display().to_string());
+    diagnostico.journal_caminho = bootstrap
+        .resolver_journal()
+        .ok()
+        .map(|caminho| caminho.display().to_string());
     diagnostico.falha_cofre = falha_cofre;
     diagnostico.falha_journal = falha_journal;
     diagnostico.executor = executor.as_deref();

@@ -1011,6 +1011,14 @@ impl ServidorCarimbar {
         let mut diagnostico = Diagnostico::novo(empresa, ambiente, kill_switch, relogio);
         diagnostico.certificado = certificado.as_deref();
         diagnostico.cofre = cofre.as_ref();
+        diagnostico.cofre_caminho = bootstrap
+            .resolver_cofre()
+            .ok()
+            .map(|caminho| caminho.display().to_string());
+        diagnostico.journal_caminho = bootstrap
+            .resolver_journal()
+            .ok()
+            .map(|caminho| caminho.display().to_string());
         diagnostico.falha_cofre = falha_cofre;
         diagnostico.falha_journal = falha_journal;
         diagnostico.executor = executor.as_deref();
@@ -1600,6 +1608,19 @@ fn motivo_cancelamento(codigo: u8) -> Result<MotivoCancelamento, ErroFerramenta>
 fn versao_aplic() -> String {
     std::env::var("CARIMBAR_VER_APLIC")
         .unwrap_or_else(|_| format!("carimbar-mcp-{}", env!("CARGO_PKG_VERSION")))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn diagnosticar_relatorio(
+    servidor: &ServidorCarimbar,
+    empresa: &str,
+) -> Result<Value, ErroFerramenta> {
+    servidor
+        .diagnosticar(Parameters(DiagnosticarReq {
+            empresa: empresa.to_owned(),
+        }))
+        .map(|resposta| resposta.0)
 }
 
 #[cfg(debug_assertions)]
