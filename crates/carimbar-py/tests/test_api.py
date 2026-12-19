@@ -1529,3 +1529,147 @@ def test_cofre_com_mutex_envenenado_retorna_erro_cofre(tmp_path, monkeypatch):
         with pytest.raises(carimbar.ErroCofre) as erro:
             chamada()
         assert "envenenado" in str(erro.value)
+        assert erro.value.codigo == "cofre"
+
+
+def test_erros_python_tem_codigo_estavel_sem_replay(tmp_path, monkeypatch):
+    monkeypatch.delenv("CARIMBAR_KEK", raising=False)
+    monkeypatch.delenv("CARIMBAR_COFRE", raising=False)
+    monkeypatch.delenv("CARIMBAR_JOURNAL", raising=False)
+    ausente = tmp_path / "ausente.db"
+    with pytest.raises(carimbar.ErroCofre) as erro:
+        carimbar.Cofre(str(ausente))
+    assert erro.value.codigo == "cofre"
+    assert not ausente.exists()
+
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    with pytest.raises(carimbar.ErroCofre) as erro:
+        carimbar.Cofre(str(tmp_path / "cofre.db"), "08" * 32)
+    assert erro.value.codigo == "cofre"
+
+    with pytest.raises(carimbar.ErroValidacao) as erro:
+        carimbar.Cofre(str(tmp_path / "cofre.db"), "zz")
+    assert erro.value.codigo == "cofre"
+
+    with pytest.raises(carimbar.ErroValidacao) as erro:
+        cofre.listar("invalido")
+    assert erro.value.codigo == "validacao"
+
+    with pytest.raises(carimbar.ErroCofre) as erro:
+        cofre.importar(CNPJ, "x", b"nao e um pfx", SENHA)
+    assert erro.value.codigo == "certificado"
+
+    with pytest.raises(carimbar.ErroCofre) as erro:
+        cofre.importar(CNPJ, "b1", pfx(tmp_path, "b1").read_bytes(), "senha-errada")
+    assert erro.value.codigo == "certificado"
+
+    perfil_invalido = {
+        "razao_social": "Empresa Sintetica Codigo",
+        "municipio": "355030",
+        "op_simp_nac": 2,
+        "serie_padrao": 1,
+    }
+    with pytest.raises(carimbar.ErroCofre) as erro:
+        cofre.configurar_empresa(CNPJ, perfil_invalido)
+    assert erro.value.codigo == "validacao"
+
+    with pytest.raises(carimbar.ErroValidacao) as erro:
+        carimbar.Dinheiro("nao-e-dinheiro")
+    assert erro.value.codigo == "validacao"
+
+
+def test_erro_python_journal_corrompido_tem_codigo_journal(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    journal = tmp_path / "journal.db"
+    journal.write_bytes(b"journal corrompido")
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(journal),
+        CNPJ,
+        KEK,
+    )
+    with pytest.raises(carimbar.ErroCarimbar) as erro:
+        emissor.emitir(dps_xml())
+    assert erro.value.codigo == "journal"
+
+
+@pytest.mark.replay
+def test_erros_python_emissao_tem_codigo_estavel(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_nfse(tmp_path)),
+        relogio=INSTANTE_FIXO,
+    )
+    with pytest.raises(carimbar.ErroCarimbar) as erro:
+        emissor.emitir_pedido(PEDIDO_EQUIVALENCIA)
+    assert erro.value.codigo == "perfil_incompleto"
+
+    configurar_perfil_mei(cofre)
+    with pytest.raises(carimbar.ErroValidacao) as erro:
+        emissor.emitir(dps_xml_invalida())
+    assert erro.value.codigo == "validacao"
+
+    with pytest.raises(carimbar.ErroValidacao) as erro:
+        emissor.cancelar(CHAVE_NFSE, "descricao sintetica", motivo=7)
+    assert erro.value.codigo == "uso"
+
+    with pytest.raises(carimbar.ErroValidacao) as erro:
+        emissor.consultar("chave-invalida")
+    assert erro.value.codigo == "validacao"
+
+    primeira = emissor.emitir_pedido({**PEDIDO_EQUIVALENCIA, "valor": "10.00"})
+    assert primeira["estado"] == "autorizada"
+    with pytest.raises(carimbar.ErroConflito) as erro:
+        emissor.emitir_pedido({**PEDIDO_EQUIVALENCIA, "valor": "99.00"})
+    assert erro.value.codigo == "conflito"
+
+    monkeypatch.delenv("CARIMBAR_PRODUCAO", raising=False)
+    with pytest.raises(carimbar.ErroProducao) as erro:
+        emissor.promover_producao("a1", CNPJ)
+    assert erro.value.codigo == "producao_bloqueada"
+
+    fiscal_dir = tmp_path / "fiscal"
+    fiscal_dir.mkdir()
+    cofre_fiscal = criar_cofre(fiscal_dir, monkeypatch)
+    configurar_perfil_mei(cofre_fiscal)
+    emissor_fiscal = carimbar.Emissor.com_replay(
+        str(fiscal_dir / "cofre.db"),
+        str(fiscal_dir / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_rejeicao_e_autorizacao(fiscal_dir)),
+        relogio=INSTANTE_FIXO,
+    )
+    with pytest.raises(carimbar.ErroFiscal) as erro:
+        emissor_fiscal.emitir_pedido(PEDIDO_EQUIVALENCIA)
+    assert erro.value.codigo == "fiscal"
+
+    transporte_dir = tmp_path / "transporte"
+    transporte_dir.mkdir()
+    cofre_transporte = criar_cofre(transporte_dir, monkeypatch)
+    configurar_perfil_mei(cofre_transporte)
+    replay_http = transporte_dir / "replay-http.json"
+    replay_http.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {"url_contem": "/nfse", "status": 500, "corpo": "erro"}
+                ]
+            }
+        )
+    )
+    emissor_transporte = carimbar.Emissor.com_replay(
+        str(transporte_dir / "cofre.db"),
+        str(transporte_dir / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_http),
+    )
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as erro:
+        emissor_transporte.emitir(dps_xml())
+    assert erro.value.codigo == "transporte"

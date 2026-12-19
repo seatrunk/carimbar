@@ -3038,3 +3038,351 @@ fn nfe_consulta_avulsa_cli_json_separa_chave_de_outra_nota() {
         "empresa não deveria ter sido registrada"
     );
 }
+
+fn envelope_de_erro(stderr: &[u8]) -> serde_json::Value {
+    let texto = String::from_utf8_lossy(stderr).into_owned();
+    serde_json::from_str(&texto)
+        .unwrap_or_else(|erro| panic!("envelope JSON de erro inválido: {erro}; stderr={texto}"))
+}
+
+fn conferir_erro_cli(saida: &Output, codigo_esperado: Option<u8>, codigo_erro: &str) {
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    let stdout = String::from_utf8_lossy(&saida.stdout);
+    assert_eq!(
+        saida.status.code(),
+        codigo_esperado.map(i32::from),
+        "código de saída mudou: stderr={stderr} stdout={stdout}"
+    );
+    let valor = envelope_de_erro(&saida.stderr);
+    assert_eq!(valor["erro"]["codigo"], codigo_erro, "{valor}");
+    assert!(
+        valor["erro"]["mensagem"]
+            .as_str()
+            .is_some_and(|mensagem| !mensagem.is_empty()),
+        "{valor}"
+    );
+    assert_eq!(valor.as_object().expect("objeto").len(), 1, "{valor}");
+    assert_eq!(
+        valor["erro"].as_object().expect("erro objeto").len(),
+        2,
+        "{valor}"
+    );
+}
+
+#[test]
+fn erro_json_parse_invalido_da_cli_usa_codigo_uso() {
+    let dir = diretorio("erro-json-parse");
+    let saida = rodar(&mut comando(&dir, &["--json", "comando-inexistente"]));
+    conferir_erro_cli(&saida, Some(2), "uso");
+
+    let sem_json = rodar(&mut comando(&dir, &["comando-inexistente"]));
+    assert_eq!(sem_json.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&sem_json.stderr);
+    assert!(stderr.starts_with("carimbar: "), "{stderr}");
+}
+
+#[test]
+fn erro_json_cli_matriz_administrativa() {
+    let dir = diretorio("erro-json-uso");
+    inicializar(&dir);
+    let uso = rodar(&mut comando(&dir, &["--json", "empresa", "listar"]));
+    conferir_erro_cli(&uso, Some(2), "uso");
+
+    let dir = diretorio("erro-json-perfil");
+    preparar_empresa(&dir);
+    let perfil = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "--json", "empresa", "perfil"],
+    ));
+    conferir_erro_cli(&perfil, Some(1), "perfil_incompleto");
+
+    let dir = diretorio("erro-json-cofre");
+    preparar_empresa(&dir);
+    let mut comando_kek = comando(&dir, &["--empresa", CNPJ, "--json", "empresa", "listar"]);
+    comando_kek.env("CARIMBAR_KEK", "08".repeat(32));
+    let cofre = rodar(&mut comando_kek);
+    conferir_erro_cli(&cofre, Some(1), "cofre");
+
+    let dir = diretorio("erro-json-certificado");
+    preparar_empresa(&dir);
+    importar_certificado(&dir, "b1");
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_vazio(&dir);
+    let ambiguo = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    conferir_erro_cli(&ambiguo, Some(1), "certificado");
+
+    let dir = diretorio("erro-json-pfx");
+    inicializar(&dir);
+    std::fs::write(dir.join("invalido.p12"), b"nao e um pfx").expect("pfx inválido");
+    let invalido = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "empresa",
+            "importar",
+            "--id",
+            "a1",
+            "--pfx",
+            "invalido.p12",
+        ],
+    ));
+    conferir_erro_cli(&invalido, Some(1), "certificado");
+
+    let ausente = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "empresa",
+            "importar",
+            "--id",
+            "a1",
+            "--pfx",
+            "ausente.p12",
+        ],
+    ));
+    conferir_erro_cli(&ausente, Some(2), "arquivo");
+
+    let dir = diretorio("erro-json-arquivo");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_autorizado(&dir);
+    let escrita = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--xml-saida",
+            "ausente/sub/autorizada.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    conferir_erro_cli(&escrita, Some(1), "arquivo");
+
+    let dir = diretorio("erro-json-journal");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("journal.db"), b"journal corrompido").expect("corrompe journal");
+    let mut comando_journal = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "empresa",
+            "promover",
+            "--id",
+            "a1",
+            "--confirmar",
+            CNPJ,
+        ],
+    );
+    comando_journal.env("CARIMBAR_PRODUCAO", "1");
+    let journal = rodar(&mut comando_journal);
+    conferir_erro_cli(&journal, Some(1), "journal");
+
+    let dir = diretorio("erro-json-producao");
+    preparar_empresa(&dir);
+    let mut comando_producao = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "empresa",
+            "promover",
+            "--id",
+            "a1",
+            "--confirmar",
+            CNPJ,
+        ],
+    );
+    comando_producao.env("CARIMBAR_PRODUCAO", "0");
+    let producao = rodar(&mut comando_producao);
+    conferir_erro_cli(&producao, Some(5), "producao_bloqueada");
+}
+
+#[test]
+fn erro_json_cli_matriz_fiscal_transporte_e_conflito() {
+    let dir = diretorio("erro-json-validacao");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml_invalida()).expect("dps");
+    replay_vazio(&dir);
+    let validacao = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    conferir_erro_cli(&validacao, Some(1), "validacao");
+
+    let dir = diretorio("erro-json-fiscal");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_rejeitado(&dir);
+    let fiscal = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    conferir_erro_cli(&fiscal, Some(3), "fiscal");
+
+    let dir = diretorio("erro-json-transporte");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_vazio(&dir);
+    let transporte = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    conferir_erro_cli(&transporte, Some(4), "transporte");
+
+    let dir = diretorio("erro-json-conflito");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    std::fs::write(dir.join("pedido.json"), pedido_equivalencia().to_string()).expect("pedido");
+    replay_autorizado(&dir);
+    let args = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "emitir",
+        "--pedido",
+        "pedido.json",
+        "--replay",
+        "replay.json",
+        "--relogio",
+        INSTANTE_FIXO,
+    ];
+    let primeira = rodar(&mut comando(&dir, &args));
+    assert!(
+        primeira.status.success(),
+        "primeira emissão: {}",
+        String::from_utf8_lossy(&primeira.stderr)
+    );
+    std::fs::write(
+        dir.join("pedido.json"),
+        pedido_com("venda-equivalencia", "99.00").to_string(),
+    )
+    .expect("pedido divergente");
+    let conflito = rodar(&mut comando(&dir, &args));
+    conferir_erro_cli(&conflito, Some(6), "conflito");
+}
+
+#[test]
+fn parametros_retencoes_respeita_json() {
+    let dir = diretorio("retencoes-json");
+    preparar_empresa(&dir);
+    let corpo = r#"{"retencoes":[{"codigo":"01","valor":"1.50"}]}"#;
+    let replay = json!({
+        "respostas": [
+            {"url_contem": "retencoes", "status": 200, "corpo": corpo}
+        ]
+    });
+    std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+
+    let texto = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "parametros",
+            "retencoes",
+            "--municipio",
+            "3550308",
+            "--competencia",
+            "2026-11",
+            "--forcar",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(
+        texto.status.success(),
+        "retenções texto: {}",
+        String::from_utf8_lossy(&texto.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&texto.stdout).trim_end(),
+        corpo,
+        "saída humana deve preservar o corpo bruto"
+    );
+
+    let json = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "parametros",
+            "retencoes",
+            "--municipio",
+            "3550308",
+            "--competencia",
+            "2026-11",
+            "--forcar",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(
+        json.status.success(),
+        "retenções json: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&json.stdout).into_owned();
+    assert_ne!(
+        stdout.trim_end(),
+        corpo,
+        "com --json a saída precisa seguir o formato JSON da CLI"
+    );
+    let valor: serde_json::Value = serde_json::from_str(&stdout).expect("JSON de retenções");
+    assert_eq!(
+        valor,
+        serde_json::from_str::<serde_json::Value>(corpo).expect("corpo")
+    );
+}

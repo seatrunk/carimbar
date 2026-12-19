@@ -9,10 +9,15 @@
 use carimbar_cli::cli;
 
 fn main() {
+    let json = std::env::args_os().any(|arg| arg.to_string_lossy() == "--json");
     let codigo = match cli::executar() {
         Ok(()) => 0,
         Err(erro) => {
-            eprintln!("carimbar: {erro}");
+            if json {
+                eprintln!("{}", cli::erro_json(erro.codigo_erro(), &erro.to_string()));
+            } else {
+                eprintln!("carimbar: {erro}");
+            }
             erro.codigo()
         }
     };

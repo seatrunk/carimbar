@@ -74,6 +74,8 @@ pub mod xml;
 #[cfg(feature = "fachada")]
 pub mod bootstrap;
 #[cfg(feature = "fachada")]
+pub mod codigo_erro;
+#[cfg(feature = "fachada")]
 pub mod diagnostico;
 #[cfg(feature = "fachada")]
 mod emissor;
@@ -82,6 +84,8 @@ mod erro;
 #[cfg(feature = "fachada")]
 mod journal;
 
+#[cfg(feature = "fachada")]
+pub use codigo_erro::{ClassificarErro, CodigoErro, codigo_de_erro};
 #[cfg(feature = "fachada")]
 pub use emissor::{
     Emissor, KillSwitch, KillSwitchAmbiente, KillSwitchFixo, OperacaoPreparada, ResultadoNfe,
