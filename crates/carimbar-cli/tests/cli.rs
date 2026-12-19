@@ -2166,6 +2166,25 @@ fn diagnostico_json_aprova_ambiente_completo() {
     }
     assert_eq!(verificacao(&relatorio, "sefin")["classificacao"], "ok");
     assert_eq!(verificacao(&relatorio, "adn")["classificacao"], "ok");
+    for chave in [
+        "cofre",
+        "perfil",
+        "certificado",
+        "ambiente",
+        "convenio",
+        "sefin",
+        "adn",
+    ] {
+        let item = verificacao(&relatorio, chave);
+        assert!(item.get("acao").is_some(), "{chave}: {item}");
+        assert!(item["acao"].is_null(), "{chave}: {item}");
+        assert!(item.get("pergunta").is_some(), "{chave}: {item}");
+        assert!(item["pergunta"].is_null(), "{chave}: {item}");
+        assert_eq!(item["dados_necessarios"], json!([]), "{chave}: {item}");
+    }
+    let texto_json = relatorio.to_string();
+    assert!(!texto_json.contains(SENHA), "{texto_json}");
+    assert!(!texto_json.contains(KEK), "{texto_json}");
 }
 
 #[test]
@@ -2181,6 +2200,7 @@ fn diagnostico_reprova_ambiente_sem_cofre_e_ainda_verifica_o_ambiente() {
     assert_eq!(saida.status.code(), Some(1), "{relatorio}");
     assert_eq!(relatorio["ok"], false);
     assert_eq!(verificacao(&relatorio, "cofre")["status"], "falha");
+    assert_eq!(verificacao(&relatorio, "cofre")["acao"], "carimbar init");
     assert!(
         verificacao(&relatorio, "cofre")["detalhe"]
             .as_str()
@@ -2188,13 +2208,37 @@ fn diagnostico_reprova_ambiente_sem_cofre_e_ainda_verifica_o_ambiente() {
             .contains("cofre"),
         "{relatorio}"
     );
-    assert_eq!(verificacao(&relatorio, "perfil")["status"], "falha");
-    assert_eq!(verificacao(&relatorio, "certificado")["status"], "falha");
+    let perfil = verificacao(&relatorio, "perfil");
+    assert_eq!(perfil["status"], "nao_verificado", "{perfil}");
+    assert_eq!(perfil["dados_necessarios"], json!([]), "{perfil}");
+    assert_eq!(perfil["acao"], "carimbar init", "{perfil}");
+    assert!(perfil["pergunta"].is_null(), "{perfil}");
+    let certificado = verificacao(&relatorio, "certificado");
+    assert_eq!(certificado["status"], "nao_verificado", "{certificado}");
+    assert_eq!(certificado["dados_necessarios"], json!([]));
+    assert_eq!(certificado["acao"], "carimbar init");
     assert_eq!(verificacao(&relatorio, "ambiente")["status"], "ok");
+    for chave in ["convenio", "sefin", "adn"] {
+        let item = verificacao(&relatorio, chave);
+        assert_eq!(item["status"], "nao_verificado", "{chave}: {item}");
+        assert!(item["pergunta"].is_null(), "{chave}: {item}");
+        assert_eq!(item["dados_necessarios"], json!([]), "{chave}: {item}");
+        let acao = item["acao"].as_str().expect("ação externa");
+        assert!(acao.contains("sem correção local"), "{chave}: {acao}");
+        assert!(acao.contains("diagnostico --json"), "{chave}: {acao}");
+    }
     assert_eq!(
         relatorio["verificacoes"].as_array().expect("lista").len(),
         7
     );
+    for item in relatorio["verificacoes"].as_array().expect("lista") {
+        assert!(item.get("acao").is_some(), "{item}");
+        assert!(item.get("pergunta").is_some(), "{item}");
+        assert!(item.get("dados_necessarios").is_some(), "{item}");
+    }
+    let texto_json = relatorio.to_string();
+    assert!(!texto_json.contains(SENHA), "{texto_json}");
+    assert!(!texto_json.contains(KEK), "{texto_json}");
     assert!(!dir.join("journal.db").exists());
 }
 
@@ -2282,6 +2326,14 @@ fn diagnostico_reprova_municipio_sem_convenio() {
     assert_eq!(verificacao(&relatorio, "perfil")["status"], "ok");
     assert_eq!(verificacao(&relatorio, "sefin")["status"], "ok");
     assert_eq!(verificacao(&relatorio, "adn")["status"], "ok");
+    let convenio = verificacao(&relatorio, "convenio");
+    let acao = convenio["acao"].as_str().expect("ação do convênio");
+    assert!(acao.contains("ADN"), "{acao}");
+    assert!(acao.contains("prefeitura"), "{acao}");
+    assert!(acao.contains("sem correção local"), "{acao}");
+    assert!(acao.contains("carimbar --empresa 00000001000136 diagnostico --json"));
+    assert!(convenio["pergunta"].is_null(), "{convenio}");
+    assert_eq!(convenio["dados_necessarios"], json!([]), "{convenio}");
 }
 
 #[test]
@@ -2332,6 +2384,13 @@ fn diagnostico_reprova_falha_de_tls() {
     );
     assert_eq!(verificacao(&relatorio, "adn")["status"], "ok");
     assert_eq!(verificacao(&relatorio, "convenio")["status"], "ok");
+    let sefin = verificacao(&relatorio, "sefin");
+    let acao = sefin["acao"].as_str().expect("ação da Sefin");
+    assert!(acao.contains("Sefin"), "{acao}");
+    assert!(acao.contains("sem correção local"), "{acao}");
+    assert!(acao.contains("carimbar --empresa 00000001000136 diagnostico --json"));
+    assert!(sefin["pergunta"].is_null(), "{sefin}");
+    assert_eq!(sefin["dados_necessarios"], json!([]));
 }
 
 #[test]
@@ -2484,6 +2543,21 @@ fn diagnostico_reprova_certificado_vencido_real_e_segue_verificando() {
             .contains("vencido"),
         "{relatorio}"
     );
+    let certificado = verificacao(&relatorio, "certificado");
+    assert_eq!(
+        certificado["dados_necessarios"],
+        json!(["certificado_arquivo", "certificado_senha", "certificado_id"])
+    );
+    let acao = certificado["acao"].as_str().expect("ação do certificado");
+    assert!(acao.contains("CARIMBAR_SENHA_PFX="), "{acao}");
+    assert!(
+        acao.contains("empresa importar --id a1-principal"),
+        "{acao}"
+    );
+    let pergunta = certificado["pergunta"]
+        .as_str()
+        .expect("pergunta do certificado");
+    assert!(pergunta.contains("CARIMBAR_SENHA_PFX"), "{pergunta}");
     assert_eq!(verificacao(&relatorio, "cofre")["status"], "ok");
     assert_eq!(verificacao(&relatorio, "perfil")["status"], "ok");
     assert_eq!(verificacao(&relatorio, "ambiente")["status"], "ok");
@@ -2576,6 +2650,108 @@ fn diagnostico_texto_inclui_classificacao_e_causa_do_journal() {
 }
 
 #[test]
+fn diagnostico_reprova_perfil_ausente_com_campos_obrigatorios() {
+    let dir = diretorio("diagnostico-perfil-ausente");
+    inicializar(&dir);
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "diagnostico", "--json"],
+    ));
+
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(verificacao(&relatorio, "cofre")["status"], "ok");
+    let perfil = verificacao(&relatorio, "perfil");
+    assert_eq!(perfil["status"], "falha", "{perfil}");
+    assert_eq!(
+        perfil["dados_necessarios"],
+        json!(["razao_social", "municipio_ibge", "op_simp_nac", "serie_dps"])
+    );
+    let acao = perfil["acao"].as_str().expect("ação do perfil");
+    assert!(
+        acao.contains("carimbar --empresa 00000001000136 empresa configurar"),
+        "{acao}"
+    );
+    let pergunta = perfil["pergunta"].as_str().expect("pergunta do perfil");
+    assert!(pergunta.contains("razão social"), "{pergunta}");
+    assert!(pergunta.contains("código IBGE"), "{pergunta}");
+    let certificado = verificacao(&relatorio, "certificado");
+    assert_eq!(certificado["status"], "falha");
+    assert_eq!(
+        certificado["dados_necessarios"],
+        json!(["certificado_arquivo", "certificado_senha", "certificado_id"])
+    );
+    let acao_cert = certificado["acao"].as_str().expect("ação do certificado");
+    assert!(acao_cert.contains("CARIMBAR_SENHA_PFX="), "{acao_cert}");
+    assert!(acao_cert.contains("--id a1-principal"), "{acao_cert}");
+    assert!(!acao_cert.contains(SENHA), "{acao_cert}");
+}
+
+#[test]
+fn diagnostico_sem_cofre_imprime_um_json_e_sai_com_um() {
+    let dir = diretorio("diagnostico-saida");
+    let cofre = dir.join("cofre");
+    let journal = dir.join("journal");
+    let mut cmd = Command::new(bin());
+    cmd.current_dir(&dir)
+        .env_remove("CARIMBAR_KEK")
+        .env_remove("CARIMBAR_COFRE")
+        .env_remove("CARIMBAR_JOURNAL")
+        .env_remove("CARIMBAR_SENHA_PFX")
+        .env_remove("CARIMBAR_PRODUCAO")
+        .args([
+            "--empresa",
+            CNPJ,
+            "--cofre",
+            cofre.to_str().expect("cofre"),
+            "--journal",
+            journal.to_str().expect("journal"),
+            "diagnostico",
+            "--json",
+        ]);
+    let saida = rodar(&mut cmd);
+
+    let stdout = String::from_utf8_lossy(&saida.stdout);
+    assert!(!stdout.trim().is_empty(), "relatório vazio");
+    let relatorio: serde_json::Value =
+        serde_json::from_str(&stdout).expect("um único documento JSON do diagnóstico");
+    assert_eq!(saida.status.code(), Some(1), "{relatorio}");
+    assert_eq!(relatorio["ok"], false);
+    let verificacoes = relatorio["verificacoes"].as_array().expect("lista");
+    assert_eq!(verificacoes.len(), 7);
+    let chaves = verificacoes
+        .iter()
+        .map(|item| item["chave"].as_str().expect("chave"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        chaves,
+        vec![
+            "cofre",
+            "perfil",
+            "certificado",
+            "ambiente",
+            "convenio",
+            "sefin",
+            "adn",
+        ]
+    );
+    for item in verificacoes {
+        assert!(item.get("acao").is_some(), "{item}");
+        assert!(item.get("pergunta").is_some(), "{item}");
+        assert!(item.get("dados_necessarios").is_some(), "{item}");
+        assert!(item["dados_necessarios"].is_array(), "{item}");
+    }
+    let perfil = verificacao(&relatorio, "perfil");
+    assert_eq!(perfil["status"], "nao_verificado", "{perfil}");
+    assert_eq!(perfil["dados_necessarios"], json!([]), "{perfil}");
+    assert_eq!(perfil["acao"], "carimbar init", "{perfil}");
+    assert!(perfil["pergunta"].is_null(), "{perfil}");
+    assert!(!cofre.exists());
+    assert!(!journal.exists());
+}
+
+#[test]
 fn diagnostico_sem_empresa_tem_codigo_de_uso() {
     let dir = diretorio("diagnostico-sem-empresa");
     inicializar(&dir);
@@ -2588,10 +2764,17 @@ fn diagnostico_sem_empresa_tem_codigo_de_uso() {
         "stderr={}",
         String::from_utf8_lossy(&saida.stderr)
     );
+    let stderr = String::from_utf8_lossy(&saida.stderr);
+    assert!(stderr.contains("--empresa é obrigatório"), "{stderr}");
+    let envelope: serde_json::Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|erro| panic!("envelope JSON de erro: {erro}; stderr={stderr}"));
+    assert_eq!(envelope["erro"]["codigo"], "uso", "{envelope}");
     assert!(
-        String::from_utf8_lossy(&saida.stderr).contains("--empresa é obrigatório"),
-        "{}",
-        String::from_utf8_lossy(&saida.stderr)
+        envelope["erro"]["mensagem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--empresa é obrigatório"),
+        "{envelope}"
     );
 }
 
