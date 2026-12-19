@@ -2075,7 +2075,7 @@ fn mcp_debug_consulta_e_resultado_nfe_alcancam_caminhos_do_servidor() {
         certificado: None,
         replay: Some(replay),
         ttl_preparacao: Duration::from_secs(60),
-        kill_switch: Arc::new(carimbar::KillSwitchFixo(true)),
+        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
         relogio: None,
         urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
     };

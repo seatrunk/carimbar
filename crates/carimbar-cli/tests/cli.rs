@@ -2648,7 +2648,6 @@ fn replay_confirmacao_denegada_cli(dir: &Path, chave: &str, nprot: Option<&str>)
 #[cfg(feature = "nfe-sha1")]
 fn replay_consulta_denegada_cli(
     dir: &Path,
-    _chave_pedida: &str,
     chave_recebida: Option<&str>,
     nprot: Option<&str>,
     codigo_externo: &str,
@@ -2855,7 +2854,6 @@ fn nfe_denegada_reconciliacao_cli_json_com_e_sem_nprot() {
         );
         replay_consulta_denegada_cli(
             &dir,
-            &chave,
             Some(&chave),
             nprot,
             "302",
@@ -2907,7 +2905,6 @@ fn nfe_consulta_avulsa_cli_json_com_e_sem_nprot_nao_altera_journal() {
         let antes = std::fs::read(&journal_path).expect("journal antes");
         replay_consulta_denegada_cli(
             &dir,
-            &chave,
             Some(&chave),
             nprot,
             "302",
@@ -2971,7 +2968,6 @@ fn nfe_consulta_avulsa_cli_json_separa_chave_de_outra_nota() {
     let motivo_externo = format!("Situacao da NF-e {outra_chave} protocolo {numero_outra}");
     replay_consulta_denegada_cli(
         &dir,
-        &chave,
         Some(&outra_chave),
         Some(numero_outra),
         "100",

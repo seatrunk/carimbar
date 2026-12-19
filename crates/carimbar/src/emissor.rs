@@ -300,7 +300,13 @@ impl<'a> Emissor<'a> {
         executor: &'a dyn Executor,
         kill_switch: Box<dyn KillSwitch>,
     ) -> Result<Self, ErroEmissor> {
-        journal.garantir_empresa(&empresa)?;
+        match journal.ambiente_empresa(&empresa) {
+            Ok(_) => {}
+            Err(ErroEmissor::EmpresaNaoEncontrada(_)) => {
+                journal.garantir_empresa(&empresa)?;
+            }
+            Err(erro) => return Err(erro),
+        }
         Ok(Self {
             empresa,
             cofre,
