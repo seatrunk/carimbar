@@ -2902,10 +2902,13 @@ fn nfe_consulta_avulsa_cli_json_com_e_sem_nprot_nao_altera_journal() {
         let dir = diretorio(&format!("nfe-consulta-avulsa-{rotulo}"));
         preparar_empresa(&dir);
         let journal_path = dir.join("journal.db");
-        Journal::abrir(&journal_path)
-            .expect("journal")
-            .garantir_empresa(&Cnpj::parse(CNPJ).expect("CNPJ"))
-            .expect("empresa");
+        let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+        assert!(
+            Journal::abrir(&journal_path)
+                .expect("journal")
+                .ambiente_empresa(&empresa)
+                .is_err()
+        );
         let antes = std::fs::read(&journal_path).expect("journal antes");
         replay_consulta_denegada_cli(
             &dir,
@@ -2952,6 +2955,13 @@ fn nfe_consulta_avulsa_cli_json_com_e_sem_nprot_nao_altera_journal() {
         assert!(valor.get("erro").is_none(), "{rotulo}: {valor}");
         let depois = std::fs::read(&journal_path).expect("journal depois");
         assert_eq!(antes, depois, "{rotulo}: journal alterado");
+        assert!(
+            Journal::abrir(&journal_path)
+                .expect("journal")
+                .ambiente_empresa(&empresa)
+                .is_err(),
+            "{rotulo}: empresa não deveria ter sido registrada"
+        );
     }
 }
 
@@ -2968,10 +2978,13 @@ fn nfe_consulta_avulsa_cli_json_separa_chave_de_outra_nota() {
     let dir = diretorio("nfe-consulta-outra-nota");
     preparar_empresa(&dir);
     let journal_path = dir.join("journal.db");
-    Journal::abrir(&journal_path)
-        .expect("journal")
-        .garantir_empresa(&Cnpj::parse(CNPJ).expect("CNPJ"))
-        .expect("empresa");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    assert!(
+        Journal::abrir(&journal_path)
+            .expect("journal")
+            .ambiente_empresa(&empresa)
+            .is_err()
+    );
     let antes = std::fs::read(&journal_path).expect("journal antes");
     let motivo_externo = format!("Situacao da NF-e {outra_chave} protocolo {numero_outra}");
     replay_consulta_denegada_cli(
@@ -3017,4 +3030,11 @@ fn nfe_consulta_avulsa_cli_json_separa_chave_de_outra_nota() {
     assert!(!motivo.contains(&outra_chave), "{valor}");
     assert!(!motivo.contains(numero_outra), "{valor}");
     assert_eq!(std::fs::read(&journal_path).expect("journal depois"), antes);
+    assert!(
+        Journal::abrir(&journal_path)
+            .expect("journal")
+            .ambiente_empresa(&empresa)
+            .is_err(),
+        "empresa não deveria ter sido registrada"
+    );
 }

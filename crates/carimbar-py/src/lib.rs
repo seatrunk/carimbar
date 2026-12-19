@@ -463,6 +463,7 @@ impl CofrePy {
             .map_err(|erro| ErroCofre::new_err(erro.to_string()))
     }
 
+    #[cfg(feature = "replay")]
     fn _envenenar_mutex(&self) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guarda = match self.cofre.lock() {

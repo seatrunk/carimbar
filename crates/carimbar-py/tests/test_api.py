@@ -1210,6 +1210,7 @@ def test_emissor_sem_replay_ignora_sondas_do_ambiente_no_release(tmp_path, monke
 @pytest.mark.sem_replay
 def test_wheel_de_release_nao_expoe_com_replay():
     assert not hasattr(carimbar.Emissor, "com_replay")
+    assert not hasattr(carimbar.Cofre, "_envenenar_mutex")
 
 
 def test_diagnostico_nao_modifica_journal_existente(tmp_path, monkeypatch):
@@ -1433,7 +1434,6 @@ def test_nfe_consulta_avulsa_python_separa_chaves_e_nao_altera_journal(
         diretorio.mkdir()
         criar_cofre(diretorio, monkeypatch)
         replay = replay_nfe_consulta(diretorio, CHAVE_NFE, nprot)
-        assert emissor_nfe_replay(diretorio, replay).ambiente() == "homologacao"
         journal_path = diretorio / "journal.db"
         linhas_antes = operacoes_no_journal(diretorio)
         bytes_antes = journal_path.read_bytes()
@@ -1484,7 +1484,6 @@ def test_nfe_consulta_avulsa_python_nao_combina_chave_com_outra_nota(
         codigo_interno="100",
         motivo_interno="Autorizado o uso da NF-e",
     )
-    assert emissor_nfe_replay(tmp_path, replay).ambiente() == "homologacao"
     journal_path = tmp_path / "journal.db"
     linhas_antes = operacoes_no_journal(tmp_path)
     bytes_antes = journal_path.read_bytes()
@@ -1503,6 +1502,7 @@ def test_nfe_consulta_avulsa_python_nao_combina_chave_com_outra_nota(
     assert journal_path.read_bytes() == bytes_antes
 
 
+@pytest.mark.replay
 def test_cofre_com_mutex_envenenado_retorna_erro_cofre(tmp_path, monkeypatch):
     cofre = criar_cofre(tmp_path, monkeypatch)
     cofre._envenenar_mutex()

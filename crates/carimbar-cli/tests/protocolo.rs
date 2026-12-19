@@ -2053,8 +2053,9 @@ fn mcp_nfe_consulta_avulsa_json_nao_combina_chave_pedida_com_protocolo_recebido(
 
 #[cfg(feature = "nfe-sha1")]
 #[test]
-fn mcp_debug_consulta_e_resultado_nfe_alcancam_caminhos_do_servidor() {
+fn mcp_consulta_e_resultado_nfe_alcancam_caminhos_do_servidor() {
     use carimbar_cli::mcp;
+    use rmcp::handler::server::wrapper::Parameters;
     let chave = chave_nfe_mcp();
     let dir = diretorio();
     let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
@@ -2081,11 +2082,14 @@ fn mcp_debug_consulta_e_resultado_nfe_alcancam_caminhos_do_servidor() {
     };
     let servidor = mcp::ServidorCarimbar::novo(config);
     let consulta = servidor
-        .debug_consultar_nfe(CNPJ, &chave)
+        .consultar_nfe(Parameters(mcp::ConsultarNfeReq {
+            empresa: CNPJ.to_owned(),
+            chave: chave.clone(),
+        }))
         .expect("consulta");
-    assert_eq!(consulta["estado"], "denegada");
-    assert_eq!(consulta["chave_pedida"], chave);
-    assert_eq!(consulta["protocolo"], "135260000000001");
+    assert_eq!(consulta.0["estado"], "denegada");
+    assert_eq!(consulta.0["chave_pedida"], chave);
+    assert_eq!(consulta.0["protocolo"], "135260000000001");
     let resultado = carimbar::ResultadoNfe::Denegada {
         operacao: 7,
         chave: carimbar::types::ChaveAcesso::parse(&chave).expect("chave"),
@@ -2093,7 +2097,7 @@ fn mcp_debug_consulta_e_resultado_nfe_alcancam_caminhos_do_servidor() {
         codigo: "110".to_owned(),
         motivo: "Uso Denegado".to_owned(),
     };
-    let valor = mcp::debug_resultado_nfe(&resultado);
+    let valor = mcp::resultado_nfe(&resultado);
     assert_eq!(valor["estado"], "denegada");
     assert_eq!(valor["operacao"], 7);
     assert_eq!(valor["protocolo"], "135260000000001");

@@ -487,9 +487,11 @@ struct ConfirmarEmissaoNfeReq {
 
 #[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct ConsultarNfeReq {
-    empresa: String,
-    chave: String,
+pub struct ConsultarNfeReq {
+    /// CNPJ da empresa.
+    pub empresa: String,
+    /// Chave de acesso de 44 posições.
+    pub chave: String,
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -1047,7 +1049,7 @@ impl ServidorCarimbar {
 
     /// Consulta uma NF-e pela chave.
     #[tool(description = "Consulta a situação de uma NF-e pela chave.")]
-    fn consultar_nfe(
+    pub fn consultar_nfe(
         &self,
         Parameters(req): Parameters<ConsultarNfeReq>,
     ) -> Result<Json<Value>, String> {
@@ -1285,24 +1287,6 @@ impl ServidorCarimbar {
         Ok(Json(resultado_nfe(&resultado)))
     }
 }
-#[cfg(all(debug_assertions, feature = "nfe-sha1"))]
-impl ServidorCarimbar {
-    #[doc(hidden)]
-    pub fn debug_consultar_nfe(&self, empresa: &str, chave: &str) -> Result<Value, String> {
-        let resposta = self.consultar_nfe(Parameters(ConsultarNfeReq {
-            empresa: empresa.to_owned(),
-            chave: chave.to_owned(),
-        }))?;
-        Ok(resposta.0)
-    }
-}
-
-#[cfg(all(debug_assertions, feature = "nfe-sha1"))]
-#[doc(hidden)]
-pub fn debug_resultado_nfe(resultado: &ResultadoNfe) -> Value {
-    resultado_nfe(resultado)
-}
-
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ServidorCarimbar {
     fn get_info(&self) -> ServerConfig {
@@ -1406,7 +1390,7 @@ fn resultado_nfse(resultado: &ResultadoNfse) -> Value {
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
+pub fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
     match resultado {
         ResultadoNfe::Autorizada {
             operacao,
@@ -2057,5 +2041,46 @@ mod tests_nfe {
                 .unwrap_or_default()
                 .contains("Signature")
         );
+    }
+
+    #[test]
+    fn consulta_nfe_json_expoe_protocolo_e_campos() {
+        let (config, dir) = cenario(
+            "nfe-consulta-json",
+            TpAmb::Homologacao,
+            Arc::new(carimbar::KillSwitchFixo(true)),
+        );
+        let chave = "35261100000001000136550010000000011123456788";
+        let corpo = format!(
+            r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>302</cStat><xMotivo>Uso Denegado: irregularidade fiscal do destinatario</xMotivo><protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>135260000000001</nProt><cStat>302</cStat><xMotivo>Uso Denegado: irregularidade fiscal do destinatario</xMotivo></infProt></protNFe></retConsSitNFe>"#
+        );
+        let replay = json!({"respostas": [{"url_contem": "nfeconsultaprotocolo4", "status": 200, "corpo": corpo}]});
+        std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+        let servidor = ServidorCarimbar::novo(config);
+        let consulta = servidor
+            .consultar_nfe(Parameters(ConsultarNfeReq {
+                empresa: CNPJ.to_owned(),
+                chave: chave.to_owned(),
+            }))
+            .expect("consulta");
+        assert_eq!(consulta.0["estado"], "denegada");
+        assert_eq!(consulta.0["chave_pedida"], chave);
+        assert_eq!(consulta.0["chave_recebida"], chave);
+        assert_eq!(consulta.0["protocolo"], "135260000000001");
+        assert_eq!(consulta.0["codigo"], "302");
+        let resultado = ResultadoNfe::Denegada {
+            operacao: 7,
+            chave: carimbar::types::ChaveAcesso::parse(chave).expect("chave"),
+            protocolo: Some("135260000000001".to_owned()),
+            codigo: "110".to_owned(),
+            motivo: "Uso Denegado".to_owned(),
+        };
+        let valor = resultado_nfe(&resultado);
+        assert_eq!(valor["estado"], "denegada");
+        assert_eq!(valor["operacao"], 7);
+        assert_eq!(valor["chave"], chave);
+        assert_eq!(valor["protocolo"], "135260000000001");
+        assert_eq!(valor["codigo"], "110");
+        assert_eq!(valor["motivo"], "Uso Denegado");
     }
 }
