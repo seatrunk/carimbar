@@ -511,17 +511,19 @@ fn lote_104_com_protocolo_denegado_grava_denegada() {
     let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara");
     let id = preparada.id();
     let resultado = emissor.confirmar_nfe(id).expect("confirma");
-    let (operacao, retorno, codigo, motivo) = match &resultado {
+    let (operacao, retorno, protocolo, codigo, motivo) = match &resultado {
         ResultadoNfe::Denegada {
             operacao,
             chave,
+            protocolo,
             codigo,
             motivo,
-        } => (operacao, chave, codigo, motivo),
+        } => (operacao, chave, protocolo, codigo, motivo),
         outro => panic!("esperava denegação: {outro:?}"),
     };
     assert_eq!(*operacao, id);
     assert_eq!(retorno.as_str(), chave.as_str());
+    assert_eq!(protocolo.as_deref(), Some("135260000000001"));
     assert_eq!(codigo, "110");
     assert_eq!(motivo, motivo_protocolo("110"));
     let estado = emissor.journal().operacao(id).expect("op");
@@ -1444,7 +1446,7 @@ fn consulta_nfe_com_protocolo_de_outra_nota_nao_devolve_motivo_externo() {
         &motivo_externo,
         &protocolo,
     )]);
-    let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let emissor = Emissor::para_consulta(cofre, journal, empresa, &executor);
     let consulta = emissor.consultar_nfe(&chave).expect("consulta");
     assert_eq!(consulta.chave_pedida, chave.as_str());
     assert_eq!(consulta.chave_recebida.as_deref(), Some(chave_b.as_str()));
@@ -2121,10 +2123,10 @@ fn consultar_nfe_devolve_resultado_lido_sem_alterar_journal() {
                 assert_eq!(protocolo.numero.as_str(), numero_esperado, "{rotulo}");
                 assert!(
                     protocolo
-                        .protnfe
+                        .protnfe()
                         .contains(&format!("<cStat>{cstat_interno}</cStat>")),
                     "{rotulo}: {}",
-                    protocolo.protnfe
+                    protocolo.protnfe()
                 );
             }
             None => {
@@ -3483,11 +3485,13 @@ fn r2a_mesma_operacao_confirmada_duas_vezes() {
                     Ok(ResultadoNfe::Denegada {
                         operacao,
                         chave: retorno,
+                        protocolo,
                         codigo,
                         motivo,
                     }) => {
                         assert_eq!(operacao, id);
                         assert_eq!(retorno.as_str(), chave.as_str());
+                        assert_eq!(protocolo.as_deref(), Some("135260000000001"));
                         assert_eq!(codigo, "110");
                         assert_eq!(motivo, "Uso Denegado");
                     }

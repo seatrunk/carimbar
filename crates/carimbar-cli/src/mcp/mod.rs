@@ -335,6 +335,38 @@ impl ServidorCarimbar {
         }
         f(&mut emissor).map_err(|erro| erro.to_string())
     }
+
+    #[cfg(feature = "nfe-sha1")]
+    fn com_emissor_consulta<T>(
+        &self,
+        empresa: Cnpj,
+        f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
+    ) -> Result<T, String> {
+        let bootstrap = Bootstrap::novo(
+            self.config.opcoes(),
+            AmbienteVars::do_processo(),
+            &SystemChaveiro,
+        );
+        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
+        let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
+        let certificado = Emissor::resolver_certificado(
+            &cofre,
+            &journal,
+            &empresa,
+            self.config.certificado.as_deref(),
+        )
+        .map_err(|erro| erro.to_string())?;
+        let executor = bootstrap
+            .criar_executor(&cofre, &empresa, &certificado)
+            .map_err(|erro| erro.to_string())?;
+        let mut emissor = Emissor::para_consulta(cofre, journal, empresa, executor.as_ref());
+        emissor.selecionar_certificado(certificado);
+        #[cfg(debug_assertions)]
+        if let Some(relogio) = self.config.relogio {
+            emissor = emissor.com_relogio(relogio);
+        }
+        f(&mut emissor).map_err(|erro| erro.to_string())
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -455,9 +487,11 @@ struct ConfirmarEmissaoNfeReq {
 
 #[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct ConsultarNfeReq {
-    empresa: String,
-    chave: String,
+pub struct ConsultarNfeReq {
+    /// CNPJ da empresa.
+    pub empresa: String,
+    /// Chave de acesso de 44 posições.
+    pub chave: String,
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -1015,18 +1049,26 @@ impl ServidorCarimbar {
 
     /// Consulta uma NF-e pela chave.
     #[tool(description = "Consulta a situação de uma NF-e pela chave.")]
-    fn consultar_nfe(
+    pub fn consultar_nfe(
         &self,
         Parameters(req): Parameters<ConsultarNfeReq>,
     ) -> Result<Json<Value>, String> {
         let empresa = parse_empresa(&req.empresa)?;
         let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
-        let consulta = self.com_emissor(empresa, |emissor| emissor.consultar_nfe(&chave))?;
+        let consulta =
+            self.com_emissor_consulta(empresa, |emissor| emissor.consultar_nfe(&chave))?;
+        let protocolo = consulta
+            .protocolo
+            .as_ref()
+            .map(|protocolo| protocolo.numero.clone())
+            .filter(|numero| !numero.is_empty());
         Ok(Json(json!({
-            "chave": chave.as_str(),
+            "estado": consulta.estado.as_str(),
+            "chave_pedida": consulta.chave_pedida,
+            "chave_recebida": consulta.chave_recebida,
+            "protocolo": protocolo,
             "codigo": consulta.codigo,
             "motivo": consulta.motivo,
-            "protocolo": consulta.protocolo.map(|p| p.numero),
         })))
     }
 
@@ -1348,7 +1390,7 @@ fn resultado_nfse(resultado: &ResultadoNfse) -> Value {
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
+pub fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
     match resultado {
         ResultadoNfe::Autorizada {
             operacao,
@@ -1388,12 +1430,14 @@ fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
         ResultadoNfe::Denegada {
             operacao,
             chave,
+            protocolo,
             codigo,
             motivo,
         } => json!({
             "estado": "denegada",
             "operacao": operacao,
             "chave": chave.as_str(),
+            "protocolo": protocolo,
             "codigo": codigo,
             "motivo": motivo,
         }),
@@ -1997,5 +2041,46 @@ mod tests_nfe {
                 .unwrap_or_default()
                 .contains("Signature")
         );
+    }
+
+    #[test]
+    fn consulta_nfe_json_expoe_protocolo_e_campos() {
+        let (config, dir) = cenario(
+            "nfe-consulta-json",
+            TpAmb::Homologacao,
+            Arc::new(carimbar::KillSwitchFixo(true)),
+        );
+        let chave = "35261100000001000136550010000000011123456788";
+        let corpo = format!(
+            r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>302</cStat><xMotivo>Uso Denegado: irregularidade fiscal do destinatario</xMotivo><protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>135260000000001</nProt><cStat>302</cStat><xMotivo>Uso Denegado: irregularidade fiscal do destinatario</xMotivo></infProt></protNFe></retConsSitNFe>"#
+        );
+        let replay = json!({"respostas": [{"url_contem": "nfeconsultaprotocolo4", "status": 200, "corpo": corpo}]});
+        std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay");
+        let servidor = ServidorCarimbar::novo(config);
+        let consulta = servidor
+            .consultar_nfe(Parameters(ConsultarNfeReq {
+                empresa: CNPJ.to_owned(),
+                chave: chave.to_owned(),
+            }))
+            .expect("consulta");
+        assert_eq!(consulta.0["estado"], "denegada");
+        assert_eq!(consulta.0["chave_pedida"], chave);
+        assert_eq!(consulta.0["chave_recebida"], chave);
+        assert_eq!(consulta.0["protocolo"], "135260000000001");
+        assert_eq!(consulta.0["codigo"], "302");
+        let resultado = ResultadoNfe::Denegada {
+            operacao: 7,
+            chave: carimbar::types::ChaveAcesso::parse(chave).expect("chave"),
+            protocolo: Some("135260000000001".to_owned()),
+            codigo: "110".to_owned(),
+            motivo: "Uso Denegado".to_owned(),
+        };
+        let valor = resultado_nfe(&resultado);
+        assert_eq!(valor["estado"], "denegada");
+        assert_eq!(valor["operacao"], 7);
+        assert_eq!(valor["chave"], chave);
+        assert_eq!(valor["protocolo"], "135260000000001");
+        assert_eq!(valor["codigo"], "110");
+        assert_eq!(valor["motivo"], "Uso Denegado");
     }
 }
