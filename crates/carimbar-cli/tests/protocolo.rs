@@ -2104,3 +2104,517 @@ fn mcp_consulta_e_resultado_nfe_alcancam_caminhos_do_servidor() {
     assert_eq!(valor["codigo"], "110");
     assert_eq!(valor["motivo"], "Uso Denegado");
 }
+
+fn erro_ferramenta_json(resposta: &Value) -> Value {
+    assert_eq!(
+        resposta["result"]["isError"],
+        json!(true),
+        "erro de ferramenta esperado: {resposta}"
+    );
+    let texto = resposta["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("texto de erro ausente: {resposta}"));
+    let valor: Value = serde_json::from_str(texto)
+        .unwrap_or_else(|erro| panic!("erro JSON da ferramenta: {erro}; texto={texto}"));
+    assert_eq!(
+        resposta["result"]["structuredContent"], valor,
+        "erro estruturado divergente: {resposta}"
+    );
+    assert!(
+        valor["erro"]["codigo"].as_str().is_some(),
+        "codigo ausente: {valor}"
+    );
+    assert!(
+        valor["erro"]["mensagem"].as_str().is_some(),
+        "mensagem ausente: {valor}"
+    );
+    assert_eq!(
+        valor.as_object().expect("objeto").len(),
+        1,
+        "envelope inesperado: {valor}"
+    );
+    assert_eq!(
+        valor["erro"].as_object().expect("erro objeto").len(),
+        2,
+        "envelope inesperado: {valor}"
+    );
+    valor
+}
+
+fn conferir_erro_mcp(resposta: &Value, codigo: &str) -> Value {
+    let valor = erro_ferramenta_json(resposta);
+    assert_eq!(valor["erro"]["codigo"], codigo, "{resposta}");
+    valor
+}
+
+#[test]
+fn mcp_erros_estruturados_tem_codigo_estavel() {
+    let dir = diretorio();
+    let (filho, recebido, mut entrada) = iniciar(&dir.join("cofre.db"), &dir.join("journal.db"));
+    abrir_sessao(&mut entrada, &recebido);
+
+    let sem_cofre = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_xml()}),
+    );
+    conferir_erro_mcp(&sem_cofre, "cofre");
+    encerrar(filho, entrada, recebido);
+
+    let dir = diretorio();
+    let cofre = cofre_com_dois_certificados(&dir);
+    let (filho, recebido, mut entrada) = iniciar(&cofre, &dir.join("journal.db"));
+    abrir_sessao(&mut entrada, &recebido);
+
+    let ausente = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ}),
+    );
+    conferir_erro_mcp(&ausente, "uso");
+
+    let empresa_invalida = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "preparar_emissao",
+        json!({"empresa": "invalido", "dps_xml": dps_xml()}),
+    );
+    conferir_erro_mcp(&empresa_invalida, "validacao");
+
+    let ambiguo = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        4,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_xml()}),
+    );
+    let ambiguo_valor = conferir_erro_mcp(&ambiguo, "certificado");
+    assert!(
+        ambiguo_valor["erro"]["mensagem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("certificado ambíguo"),
+        "{ambiguo_valor}"
+    );
+
+    let perfil = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        5,
+        "perfil_empresa",
+        json!({"empresa": CNPJ}),
+    );
+    conferir_erro_mcp(&perfil, "perfil_incompleto");
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_erros_estruturados_emissao_e_transporte() {
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) =
+        iniciar_com(&cofre, &journal, Some("1794142800"), Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+
+    let dps_invalida = dps_xml().replace(
+        "<xDescServ>Servico sintetico de teste</xDescServ>",
+        "<xDescServ></xDescServ>",
+    );
+    let invalida = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_invalida}),
+    );
+    conferir_erro_mcp(&invalida, "validacao");
+
+    let preparada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "pedido": pedido_equivalencia()}),
+    ));
+    let token = preparada["token"].as_str().expect("token").to_owned();
+
+    let conflito = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        4,
+        "preparar_emissao",
+        json!({
+            "empresa": CNPJ,
+            "pedido": pedido_com("venda-equivalencia", "99.00")
+        }),
+    );
+    conferir_erro_mcp(&conflito, "conflito");
+
+    std::fs::write(&replay, json!({"respostas": []}).to_string()).expect("replay vazio");
+    let transporte = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        5,
+        "confirmar_emissao",
+        json!({"token": token}),
+    );
+    conferir_erro_mcp(&transporte, "transporte");
+    encerrar(filho, entrada, recebido);
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_rejeicao_nfe_continua_resultado_fiscal_e_erros_tem_codigo() {
+    let dir = diretorio();
+    let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+    let chave = chave_nfe_mcp();
+    let protocolo = protocolo_nfe_mcp(Some(&chave), None, "539", "Rejeicao: teste");
+    let corpo = format!(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>104</cStat><xMotivo>Lote processado</xMotivo>{protocolo}</retEnviNFe>"#
+    );
+    let replay = dir.join("replay.json");
+    std::fs::write(
+        &replay,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": corpo}]})
+            .to_string(),
+    )
+    .expect("replay");
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+
+    let preparada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao_nfe",
+        json!({"empresa": CNPJ, "nfe_xml": nfe_xml_mcp(&chave)}),
+    ));
+    let token = preparada["token"].as_str().expect("token").to_owned();
+    let resultado = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "confirmar_emissao_nfe",
+        json!({"token": token}),
+    ));
+    assert_eq!(resultado["estado"], "rejeitada", "{resultado}");
+    assert_eq!(resultado["codigo"], "539", "{resultado}");
+    assert_eq!(resultado["motivo"], "Rejeicao: teste", "{resultado}");
+    assert!(resultado.get("erro").is_none(), "{resultado}");
+
+    let chave_invalida = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        4,
+        "consultar_nfe",
+        json!({"empresa": CNPJ, "chave": "invalida"}),
+    );
+    conferir_erro_mcp(&chave_invalida, "validacao");
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_biblioteca_cobre_erros_estruturados() {
+    use carimbar_cli::mcp;
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let config = mcp::Config {
+        cofre,
+        journal,
+        kek: Some([9; 32]),
+        raizes: None,
+        certificado: None,
+        replay: Some(replay),
+        ttl_preparacao: Duration::from_secs(60),
+        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
+        relogio: None,
+        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
+    };
+    let servidor = mcp::ServidorCarimbar::novo(config);
+    assert_eq!(
+        mcp::cobertura_erros(&servidor),
+        vec![
+            "validacao",
+            "conflito",
+            "validacao",
+            "conflito",
+            "validacao",
+            "validacao"
+        ]
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_biblioteca_cobre_erros_nfe() {
+    use carimbar_cli::mcp;
+    let dir = diretorio();
+    let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+    let chave = chave_nfe_mcp();
+    let replay = replay_nfe_confirmacao_mcp(&dir, &chave, None);
+    let config = mcp::Config {
+        cofre,
+        journal,
+        kek: Some([9; 32]),
+        raizes: None,
+        certificado: None,
+        replay: Some(replay),
+        ttl_preparacao: Duration::from_secs(60),
+        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
+        relogio: None,
+        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
+    };
+    let servidor = mcp::ServidorCarimbar::novo(config);
+    assert_eq!(
+        mcp::cobertura_erros_nfe(&servidor),
+        vec![
+            "conflito",
+            "validacao",
+            "validacao",
+            "conflito",
+            "validacao",
+            "conflito",
+            "validacao",
+            "conflito"
+        ]
+    );
+}
+
+#[test]
+fn mcp_matriz_codigos_por_ferramenta() {
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) =
+        iniciar_com(&cofre, &journal, Some("1794142800"), Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let casos: Vec<(u64, &str, Value, &str)> = vec![
+        (
+            2,
+            "preparar_emissao",
+            json!({"empresa": "invalido", "dps_xml": dps_xml()}),
+            "validacao",
+        ),
+        (
+            3,
+            "confirmar_emissao",
+            json!({"token": "desconhecido"}),
+            "conflito",
+        ),
+        (
+            4,
+            "consultar_nfse",
+            json!({"empresa": CNPJ, "chave": "invalida"}),
+            "validacao",
+        ),
+        (
+            5,
+            "preparar_cancelamento",
+            json!({
+                "empresa": CNPJ,
+                "chave": "invalida",
+                "motivo": 1,
+                "descricao": "Cancelamento sintetico de teste"
+            }),
+            "validacao",
+        ),
+        (
+            6,
+            "confirmar_cancelamento",
+            json!({"token": "desconhecido"}),
+            "conflito",
+        ),
+        (
+            7,
+            "gerar_danfse",
+            json!({"empresa": CNPJ, "operacao": 999}),
+            "validacao",
+        ),
+        (
+            8,
+            "sincronizar_adn",
+            json!({"empresa": CNPJ, "limite_paginas": 1}),
+            "transporte",
+        ),
+        (
+            9,
+            "consultar_convenio",
+            json!({"empresa": CNPJ, "municipio": "3550308", "forcar": true}),
+            "transporte",
+        ),
+        (
+            10,
+            "consultar_aliquota",
+            json!({
+                "empresa": CNPJ,
+                "municipio": "3550308",
+                "servico": "010101",
+                "competencia": "2026-11",
+                "forcar": true
+            }),
+            "transporte",
+        ),
+        (
+            11,
+            "estado_operacao",
+            json!({"empresa": CNPJ, "operacao": 999}),
+            "validacao",
+        ),
+        (
+            12,
+            "diagnosticar",
+            json!({"empresa": "invalido"}),
+            "validacao",
+        ),
+        (
+            13,
+            "perfil_empresa",
+            json!({"empresa": "invalido"}),
+            "validacao",
+        ),
+    ];
+    for (id, nome, argumentos, esperado) in casos {
+        let resposta = chamar_ferramenta(&mut entrada, &recebido, id, nome, argumentos);
+        conferir_erro_mcp(&resposta, esperado);
+    }
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_erros_bootstrap_preservam_codigo_original() {
+    let dir = diretorio();
+    preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) =
+        iniciar_com_ambiente(&dir, &[("CARIMBAR_RAIZES", "raizes-ausentes".to_owned())]);
+    abrir_sessao(&mut entrada, &recebido);
+    let raizes = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_xml()}),
+    );
+    conferir_erro_mcp(&raizes, "transporte");
+    encerrar(filho, entrada, recebido);
+
+    let dir = diretorio();
+    preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[("CARIMBAR_REPLAY", "replay-ausente.json".to_owned())],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+    let replay = chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_xml()}),
+    );
+    conferir_erro_mcp(&replay, "arquivo");
+    encerrar(filho, entrada, recebido);
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_matriz_codigos_por_ferramenta_nfe() {
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) =
+        iniciar_com(&cofre, &journal, Some("1794142800"), Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let casos: Vec<(u64, &str, Value, &str)> = vec![
+        (
+            2,
+            "preparar_emissao_nfe",
+            json!({"empresa": CNPJ, "nfe_xml": "invalido"}),
+            "validacao",
+        ),
+        (
+            3,
+            "confirmar_emissao_nfe",
+            json!({"token": "desconhecido"}),
+            "conflito",
+        ),
+        (
+            4,
+            "gerar_danfe_nfe",
+            json!({"empresa": CNPJ, "operacao": 999}),
+            "validacao",
+        ),
+        (
+            5,
+            "consultar_nfe",
+            json!({"empresa": CNPJ, "chave": "invalida"}),
+            "validacao",
+        ),
+        (
+            6,
+            "preparar_cancelamento_nfe",
+            json!({
+                "empresa": CNPJ,
+                "chave": "invalida",
+                "protocolo": "135260000000001",
+                "justificativa": "Cancelamento sintetico de teste"
+            }),
+            "validacao",
+        ),
+        (
+            7,
+            "confirmar_cancelamento_nfe",
+            json!({"token": "desconhecido"}),
+            "conflito",
+        ),
+        (
+            8,
+            "preparar_cce_nfe",
+            json!({
+                "empresa": CNPJ,
+                "chave": "invalida",
+                "correcao": "Correcao sintetica de teste"
+            }),
+            "validacao",
+        ),
+        (
+            9,
+            "confirmar_cce_nfe",
+            json!({"token": "desconhecido"}),
+            "conflito",
+        ),
+        (
+            10,
+            "preparar_inutilizacao_nfe",
+            json!({
+                "empresa": CNPJ,
+                "uf": "XX",
+                "ano": 26,
+                "serie": 1,
+                "numero_inicial": 10,
+                "numero_final": 12,
+                "justificativa": "Inutilizacao sintetica de teste"
+            }),
+            "validacao",
+        ),
+        (
+            11,
+            "confirmar_inutilizacao_nfe",
+            json!({"token": "desconhecido"}),
+            "conflito",
+        ),
+        (
+            12,
+            "reconciliar_nfe",
+            json!({"empresa": CNPJ, "operacao": 999}),
+            "validacao",
+        ),
+    ];
+    for (id, nome, argumentos, esperado) in casos {
+        let resposta = chamar_ferramenta(&mut entrada, &recebido, id, nome, argumentos);
+        conferir_erro_mcp(&resposta, esperado);
+    }
+    encerrar(filho, entrada, recebido);
+}

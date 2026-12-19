@@ -25,7 +25,9 @@ use carimbar::vault::{
     RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
 };
 use carimbar::xml::Documento;
-use carimbar::{Emissor, ErroEmissor, KillSwitchAmbiente, ResultadoNfse};
+use carimbar::{
+    CodigoErro, Emissor, ErroEmissor, KillSwitchAmbiente, ResultadoNfse, codigo_de_erro,
+};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -44,53 +46,59 @@ const CODIGO_TRANSPORTE: u8 = 4;
 const CODIGO_PRODUCAO: u8 = 5;
 const CODIGO_CONFLITO: u8 = 6;
 
-/// Erro com código de saída estável.
+/// Erro com código de saída e código estável.
 #[derive(Debug)]
 pub struct ErroCli {
     mensagem: String,
     codigo: u8,
+    codigo_erro: CodigoErro,
 }
 
 impl ErroCli {
-    fn operacional(mensagem: impl Into<String>) -> Self {
+    fn com_codigos(mensagem: impl Into<String>, codigo: u8, codigo_erro: CodigoErro) -> Self {
         Self {
             mensagem: mensagem.into(),
-            codigo: CODIGO_OPERACIONAL,
+            codigo,
+            codigo_erro,
         }
+    }
+    fn operacional(mensagem: impl Into<String>) -> Self {
+        Self::com_codigos(mensagem, CODIGO_OPERACIONAL, CodigoErro::Interno)
     }
     fn uso(mensagem: impl Into<String>) -> Self {
-        Self {
-            mensagem: mensagem.into(),
-            codigo: CODIGO_USO,
-        }
+        Self::com_codigos(mensagem, CODIGO_USO, CodigoErro::Uso)
+    }
+    fn arquivo(mensagem: impl Into<String>) -> Self {
+        Self::com_codigos(mensagem, CODIGO_OPERACIONAL, CodigoErro::Arquivo)
+    }
+    fn arquivo_uso(mensagem: impl Into<String>) -> Self {
+        Self::com_codigos(mensagem, CODIGO_USO, CodigoErro::Arquivo)
+    }
+    fn validacao(mensagem: impl Into<String>) -> Self {
+        Self::com_codigos(mensagem, CODIGO_OPERACIONAL, CodigoErro::Validacao)
+    }
+    fn perfil_incompleto(mensagem: impl Into<String>) -> Self {
+        Self::com_codigos(mensagem, CODIGO_OPERACIONAL, CodigoErro::PerfilIncompleto)
+    }
+    fn journal(mensagem: impl Into<String>) -> Self {
+        Self::com_codigos(mensagem, CODIGO_OPERACIONAL, CodigoErro::Journal)
+    }
+    fn certificado_uso(mensagem: impl Into<String>) -> Self {
+        Self::com_codigos(mensagem, CODIGO_USO, CodigoErro::Certificado)
     }
     fn fiscal(mensagem: impl Into<String>) -> Self {
-        Self {
-            mensagem: mensagem.into(),
-            codigo: CODIGO_FISCAL,
-        }
+        Self::com_codigos(mensagem, CODIGO_FISCAL, CodigoErro::Fiscal)
     }
     fn transporte(mensagem: impl Into<String>) -> Self {
-        Self {
-            mensagem: mensagem.into(),
-            codigo: CODIGO_TRANSPORTE,
-        }
-    }
-    fn producao(mensagem: impl Into<String>) -> Self {
-        Self {
-            mensagem: mensagem.into(),
-            codigo: CODIGO_PRODUCAO,
-        }
-    }
-    fn conflito(mensagem: impl Into<String>) -> Self {
-        Self {
-            mensagem: mensagem.into(),
-            codigo: CODIGO_CONFLITO,
-        }
+        Self::com_codigos(mensagem, CODIGO_TRANSPORTE, CodigoErro::Transporte)
     }
     /// Código de saída.
     pub fn codigo(&self) -> u8 {
         self.codigo
+    }
+    /// Código estável de erro em `snake_case`.
+    pub fn codigo_erro(&self) -> &'static str {
+        self.codigo_erro.as_str()
     }
 }
 
@@ -102,49 +110,55 @@ impl fmt::Display for ErroCli {
 
 impl From<ErroEmissor> for ErroCli {
     fn from(erro: ErroEmissor) -> Self {
-        match &erro {
-            ErroEmissor::ProducaoBloqueada => Self::producao(erro.to_string()),
-            ErroEmissor::ConflitoIdempotencia { .. } => Self::conflito(erro.to_string()),
+        let codigo_erro = codigo_de_erro(&erro);
+        let mensagem = erro.to_string();
+        let codigo = match &erro {
+            ErroEmissor::ProducaoBloqueada => CODIGO_PRODUCAO,
+            ErroEmissor::ConflitoIdempotencia { .. } => CODIGO_CONFLITO,
             ErroEmissor::Nfse(ErroNfse::AntesDoEnvio(_))
             | ErroEmissor::Nfse(ErroNfse::ResultadoDesconhecido(_))
-            | ErroEmissor::Nfse(ErroNfse::Transporte(_)) => Self::transporte(erro.to_string()),
-            _ => Self::operacional(erro.to_string()),
-        }
+            | ErroEmissor::Nfse(ErroNfse::Transporte(_)) => CODIGO_TRANSPORTE,
+            _ => CODIGO_OPERACIONAL,
+        };
+        Self::com_codigos(mensagem, codigo, codigo_erro)
     }
 }
 
 impl From<ErroNfse> for ErroCli {
     fn from(erro: ErroNfse) -> Self {
-        match &erro {
+        let codigo_erro = codigo_de_erro(&erro);
+        let mensagem = erro.to_string();
+        let codigo = match &erro {
             ErroNfse::AntesDoEnvio(_)
             | ErroNfse::ResultadoDesconhecido(_)
-            | ErroNfse::Transporte(_) => Self::transporte(erro.to_string()),
-            _ => Self::operacional(erro.to_string()),
-        }
+            | ErroNfse::Transporte(_) => CODIGO_TRANSPORTE,
+            _ => CODIGO_OPERACIONAL,
+        };
+        Self::com_codigos(mensagem, codigo, codigo_erro)
     }
 }
 
 impl From<carimbar::types::ErroTipo> for ErroCli {
     fn from(erro: carimbar::types::ErroTipo) -> Self {
-        Self::operacional(erro.to_string())
+        Self::com_codigos(erro.to_string(), CODIGO_OPERACIONAL, codigo_de_erro(&erro))
     }
 }
 
 impl From<carimbar::vault::ErroCofre> for ErroCli {
     fn from(erro: carimbar::vault::ErroCofre) -> Self {
-        Self::operacional(erro.to_string())
+        Self::com_codigos(erro.to_string(), CODIGO_OPERACIONAL, codigo_de_erro(&erro))
     }
 }
 
 impl From<ErroBootstrap> for ErroCli {
     fn from(erro: ErroBootstrap) -> Self {
-        Self::operacional(erro.to_string())
+        Self::com_codigos(erro.to_string(), CODIGO_OPERACIONAL, codigo_de_erro(&erro))
     }
 }
 
 impl From<carimbar::transport::ErroTransporte> for ErroCli {
     fn from(erro: carimbar::transport::ErroTransporte) -> Self {
-        Self::operacional(erro.to_string())
+        Self::com_codigos(erro.to_string(), CODIGO_OPERACIONAL, codigo_de_erro(&erro))
     }
 }
 
@@ -538,9 +552,43 @@ impl Executor for ExecutorIndisponivel {
     }
 }
 
+/// Monta o envelope JSON de erro usado pela CLI com `--json`.
+pub fn erro_json(codigo: &str, mensagem: &str) -> Value {
+    json!({
+        "erro": {
+            "codigo": codigo,
+            "mensagem": mensagem,
+        }
+    })
+}
+
 /// Executa a CLI.
 pub fn executar() -> Result<(), ErroCli> {
-    let cli = Cli::parse();
+    let json = std::env::args_os().any(|arg| arg.to_string_lossy() == "--json");
+    let resultado = executar_processo(json);
+    if json && let Err(erro) = &resultado {
+        eprintln!("{}", erro_json(erro.codigo_erro(), &erro.to_string()));
+        std::process::exit(i32::from(erro.codigo()));
+    }
+    resultado
+}
+
+fn executar_processo(json: bool) -> Result<(), ErroCli> {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(erro) => {
+            let tipo = erro.kind();
+            if !json
+                || matches!(
+                    tipo,
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                )
+            {
+                erro.exit();
+            }
+            return Err(ErroCli::uso(erro.to_string()));
+        }
+    };
     executar_cli(cli, AmbienteVars::do_processo(), &SystemChaveiro)
 }
 
@@ -739,7 +787,7 @@ fn executar_empresa(
     match acao {
         EmpresaAcao::Importar { id, pfx } => {
             let bytes = fs::read(&pfx).map_err(|erro| {
-                ErroCli::uso(format!("não foi possível ler {}: {erro}", pfx.display()))
+                ErroCli::arquivo_uso(format!("não foi possível ler {}: {erro}", pfx.display()))
             })?;
             let senha = std::env::var("CARIMBAR_SENHA_PFX").map_err(|_| {
                 ErroCli::uso("defina CARIMBAR_SENHA_PFX; a senha não é aceita em argumento")
@@ -858,7 +906,7 @@ fn executar_empresa(
         }
         EmpresaAcao::Perfil => {
             let perfil = cofre.perfil(&empresa)?.ok_or_else(|| {
-                ErroCli::operacional(format!("perfil fiscal não configurado para {empresa}"))
+                ErroCli::perfil_incompleto(format!("perfil fiscal não configurado para {empresa}"))
             })?;
             imprimir(
                 cli.json,
@@ -931,7 +979,7 @@ fn executar_fiscal(
         } => match (dps, pedido) {
             (Some(dps), None) => {
                 let xml = fs::read_to_string(&dps).map_err(|erro| {
-                    ErroCli::uso(format!("não foi possível ler {}: {erro}", dps.display()))
+                    ErroCli::arquivo_uso(format!("não foi possível ler {}: {erro}", dps.display()))
                 })?;
                 let preparada = emissor.preparar_nfse_xml(&xml)?;
                 let operacao = preparada.id();
@@ -942,7 +990,7 @@ fn executar_fiscal(
                     } => {
                         if let Some(caminho) = &xml_saida {
                             fs::write(caminho, &xml_nfse).map_err(|erro| {
-                                ErroCli::operacional(format!(
+                                ErroCli::arquivo(format!(
                                     "não foi possível gravar {}: {erro}",
                                     caminho.display()
                                 ))
@@ -951,7 +999,7 @@ fn executar_fiscal(
                         if let Some(caminho) = &pdf_saida {
                             let pdf = emissor.gerar_danfse(operacao)?;
                             fs::write(caminho, pdf).map_err(|erro| {
-                                ErroCli::operacional(format!(
+                                ErroCli::arquivo(format!(
                                     "não foi possível gravar {}: {erro}",
                                     caminho.display()
                                 ))
@@ -996,7 +1044,7 @@ fn executar_fiscal(
                     } => {
                         if let Some(caminho) = &xml_saida {
                             fs::write(caminho, &xml_nfse).map_err(|erro| {
-                                ErroCli::operacional(format!(
+                                ErroCli::arquivo(format!(
                                     "não foi possível gravar {}: {erro}",
                                     caminho.display()
                                 ))
@@ -1005,7 +1053,7 @@ fn executar_fiscal(
                         if let Some(caminho) = &pdf_saida {
                             let pdf = emissor.gerar_danfse(operacao)?;
                             fs::write(caminho, pdf).map_err(|erro| {
-                                ErroCli::operacional(format!(
+                                ErroCli::arquivo(format!(
                                     "não foi possível gravar {}: {erro}",
                                     caminho.display()
                                 ))
@@ -1048,7 +1096,7 @@ fn executar_fiscal(
         #[cfg(feature = "nfe-sha1")]
         Comando::EmitirNfe { nfe, saida } => {
             let xml = fs::read_to_string(&nfe).map_err(|erro| {
-                ErroCli::uso(format!("não foi possível ler {}: {erro}", nfe.display()))
+                ErroCli::arquivo_uso(format!("não foi possível ler {}: {erro}", nfe.display()))
             })?;
             let preparada = emissor.preparar_nfe_xml(&xml)?;
             let operacao = preparada.id();
@@ -1056,7 +1104,7 @@ fn executar_fiscal(
                 ResultadoNfe::Autorizada { chave, xml, .. } => {
                     if let Some(caminho) = &saida {
                         fs::write(caminho, &xml).map_err(|erro| {
-                            ErroCli::operacional(format!(
+                            ErroCli::arquivo(format!(
                                 "não foi possível gravar {}: {erro}",
                                 caminho.display()
                             ))
@@ -1116,7 +1164,7 @@ fn executar_fiscal(
         Comando::DanfeNfe { operacao, saida } => {
             let pdf = emissor.gerar_danfe_nfe(operacao)?;
             fs::write(&saida, pdf).map_err(|erro| {
-                ErroCli::operacional(format!(
+                ErroCli::arquivo(format!(
                     "não foi possível gravar {}: {erro}",
                     saida.display()
                 ))
@@ -1144,7 +1192,7 @@ fn executar_fiscal(
                 .filter(|numero| !numero.is_empty());
             if let Some(caminho) = &saida {
                 fs::write(caminho, &xml).map_err(|erro| {
-                    ErroCli::operacional(format!(
+                    ErroCli::arquivo(format!(
                         "não foi possível gravar {}: {erro}",
                         caminho.display()
                     ))
@@ -1175,8 +1223,10 @@ fn executar_fiscal(
         } => {
             let ambiente = emissor.ambiente().tp_amb();
             let chave = ChaveAcesso::parse(&chave)?;
-            let uf =
-                Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| {
+                let codigo_erro = codigo_de_erro(&erro);
+                ErroCli::com_codigos(erro.to_string(), CODIGO_USO, codigo_erro)
+            })?;
             let dh_evento = match dh_evento {
                 Some(valor) => valor,
                 None => bootstrap.agora_fiscal()?.to_string(),
@@ -1211,8 +1261,10 @@ fn executar_fiscal(
         } => {
             let ambiente = emissor.ambiente().tp_amb();
             let chave = ChaveAcesso::parse(&chave)?;
-            let uf =
-                Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| {
+                let codigo_erro = codigo_de_erro(&erro);
+                ErroCli::com_codigos(erro.to_string(), CODIGO_USO, codigo_erro)
+            })?;
             let dh_evento = match dh_evento {
                 Some(valor) => valor,
                 None => bootstrap.agora_fiscal()?.to_string(),
@@ -1243,7 +1295,10 @@ fn executar_fiscal(
             let ambiente = emissor.ambiente().tp_amb();
             let uf = Uf::from_sigla(&uf)
                 .or_else(|_| Uf::from_codigo(uf.trim()))
-                .map_err(|erro| ErroCli::uso(erro.to_string()))?;
+                .map_err(|erro| {
+                    let codigo_erro = codigo_de_erro(&erro);
+                    ErroCli::com_codigos(erro.to_string(), CODIGO_USO, codigo_erro)
+                })?;
             let inutilizacao = InutilizacaoNfe {
                 ambiente,
                 uf,
@@ -1275,7 +1330,7 @@ fn executar_fiscal(
             let xml = emissor.consultar_nfse(&chave)?;
             if let Some(caminho) = &saida {
                 fs::write(caminho, &xml).map_err(|erro| {
-                    ErroCli::operacional(format!(
+                    ErroCli::arquivo(format!(
                         "não foi possível gravar {}: {erro}",
                         caminho.display()
                     ))
@@ -1298,7 +1353,7 @@ fn executar_fiscal(
                 ambiente,
                 chave: ChaveNfse::parse(&chave, ambiente)?,
                 autor: InscricaoFederal::parse(empresa.as_str())
-                    .map_err(|erro| ErroCli::operacional(erro.to_string()))?,
+                    .map_err(|erro| ErroCli::validacao(erro.to_string()))?,
                 ver_aplic: versao_aplic(),
                 dh_evento: bootstrap.agora_fiscal()?,
                 motivo: motivo_cancelamento(motivo)?,
@@ -1327,7 +1382,7 @@ fn executar_fiscal(
         Comando::Danfse { operacao, saida } => {
             let pdf = emissor.gerar_danfse(operacao)?;
             fs::write(&saida, pdf).map_err(|erro| {
-                ErroCli::operacional(format!(
+                ErroCli::arquivo(format!(
                     "não foi possível gravar {}: {erro}",
                     saida.display()
                 ))
@@ -1439,7 +1494,16 @@ fn executar_fiscal(
                     );
                     cliente.consultar_retencoes(&municipio, &competencia, forcar)?
                 };
-                println!("{corpo}");
+                if cli.json {
+                    let valor: Value = serde_json::from_str(&corpo).map_err(|erro| {
+                        ErroCli::transporte(format!(
+                            "resposta de retenções não é JSON válido: {erro}"
+                        ))
+                    })?;
+                    imprimir(true, &valor, &corpo);
+                } else {
+                    println!("{corpo}");
+                }
                 Ok(())
             }
         },
@@ -1456,7 +1520,7 @@ fn executar_fiscal(
 fn erro_do_certificado(erro: ErroEmissor, empresa: &Cnpj) -> ErroCli {
     match erro {
         ErroEmissor::CertificadoAusente(_) => {
-            ErroCli::uso(format!("empresa {empresa} não tem certificado importado"))
+            ErroCli::certificado_uso(format!("empresa {empresa} não tem certificado importado"))
         }
         outro => ErroCli::from(outro),
     }
@@ -1474,7 +1538,7 @@ fn metadados_da_operacao(
 ) -> Result<(Option<String>, u64), ErroCli> {
     let operacao = emissor.journal().operacao(operacao)?;
     let numero = numero_dps_do_xml(&operacao.xml_preparado)
-        .ok_or_else(|| ErroCli::operacional("operação sem número de DPS"))?;
+        .ok_or_else(|| ErroCli::journal("operação sem número de DPS"))?;
     Ok((operacao.id_venda, numero))
 }
 
@@ -1497,11 +1561,13 @@ fn ler_pedido(caminho: &std::path::Path) -> Result<String, ErroCli> {
         let mut texto = String::new();
         std::io::stdin()
             .read_to_string(&mut texto)
-            .map_err(|erro| ErroCli::uso(format!("não foi possível ler o pedido: {erro}")))?;
+            .map_err(|erro| {
+                ErroCli::arquivo_uso(format!("não foi possível ler o pedido: {erro}"))
+            })?;
         return Ok(texto);
     }
     fs::read_to_string(caminho).map_err(|erro| {
-        ErroCli::uso(format!(
+        ErroCli::arquivo_uso(format!(
             "não foi possível ler {}: {erro}",
             caminho.display()
         ))
@@ -1544,7 +1610,7 @@ fn imprimir_resultado_nfe_evento(
         } => {
             if let Some(caminho) = saida {
                 fs::write(caminho, &xml).map_err(|erro| {
-                    ErroCli::operacional(format!(
+                    ErroCli::arquivo(format!(
                         "não foi possível gravar {}: {erro}",
                         caminho.display()
                     ))
@@ -1571,7 +1637,7 @@ fn imprimir_resultado_nfe_evento(
         } => {
             if let Some(caminho) = saida {
                 fs::write(caminho, &xml).map_err(|erro| {
-                    ErroCli::operacional(format!(
+                    ErroCli::arquivo(format!(
                         "não foi possível gravar {}: {erro}",
                         caminho.display()
                     ))
@@ -1655,5 +1721,186 @@ fn imprimir(json_modo: bool, valor: &Value, texto: &str) {
         }
     } else {
         println!("{texto}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carimbar::cert::ErroCertificado;
+    use carimbar::types::ErroTipo;
+    use carimbar::vault::ErroCofre;
+
+    #[test]
+    fn envelope_json_usa_codigo_e_mensagem() {
+        let valor = erro_json("uso", "argumento ausente");
+        assert_eq!(valor["erro"]["codigo"], "uso");
+        assert_eq!(valor["erro"]["mensagem"], "argumento ausente");
+        assert_eq!(valor.as_object().expect("objeto").len(), 1);
+    }
+
+    #[test]
+    fn conversoes_preservam_saida_e_atribuem_codigo_estavel() {
+        let casos = [
+            (
+                ErroEmissor::ProducaoBloqueada,
+                CODIGO_PRODUCAO,
+                "producao_bloqueada",
+            ),
+            (
+                ErroEmissor::ConflitoIdempotencia {
+                    chave: "x".to_owned(),
+                },
+                CODIGO_CONFLITO,
+                "conflito",
+            ),
+            (
+                ErroEmissor::Nfse(ErroNfse::AntesDoEnvio(
+                    carimbar::transport::ErroTransporte::Dns {
+                        host: "x".to_owned(),
+                    },
+                )),
+                CODIGO_TRANSPORTE,
+                "transporte",
+            ),
+            (
+                ErroEmissor::Nfse(ErroNfse::ResultadoDesconhecido(
+                    carimbar::transport::ErroTransporte::Timeout("leitura"),
+                )),
+                CODIGO_TRANSPORTE,
+                "transporte",
+            ),
+            (
+                ErroEmissor::Nfse(ErroNfse::Transporte("x".to_owned())),
+                CODIGO_TRANSPORTE,
+                "transporte",
+            ),
+            (
+                ErroEmissor::Nfse(ErroNfse::Http {
+                    status: 500,
+                    corpo: "x".to_owned(),
+                }),
+                CODIGO_OPERACIONAL,
+                "transporte",
+            ),
+            (
+                ErroEmissor::Nfe(carimbar::nfe::ErroNfe::AntesDoEnvio(
+                    carimbar::transport::ErroTransporte::Timeout("leitura"),
+                )),
+                CODIGO_OPERACIONAL,
+                "transporte",
+            ),
+            (
+                ErroEmissor::Cofre(ErroCofre::ChaveIncorreta),
+                CODIGO_OPERACIONAL,
+                "cofre",
+            ),
+            (
+                ErroEmissor::Xml(carimbar::xml::ErroXml::Estrutura("x".to_owned())),
+                CODIGO_OPERACIONAL,
+                "validacao",
+            ),
+            (
+                ErroEmissor::Cofre(ErroCofre::Certificado(ErroCertificado::SenhaIncorreta)),
+                CODIGO_OPERACIONAL,
+                "certificado",
+            ),
+            (
+                ErroEmissor::PerfilAusente(Cnpj::parse("00000001000136").expect("CNPJ sintético")),
+                CODIGO_OPERACIONAL,
+                "perfil_incompleto",
+            ),
+            (
+                ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Rejeitada {
+                    codigo: "539".to_owned(),
+                    motivo: "x".to_owned(),
+                }),
+                CODIGO_OPERACIONAL,
+                "fiscal",
+            ),
+        ];
+        for (erro, saida, codigo) in casos {
+            let convertido = ErroCli::from(erro);
+            assert_eq!(convertido.codigo(), saida);
+            assert_eq!(convertido.codigo_erro(), codigo);
+        }
+
+        let tipo = ErroCli::from(ErroTipo::Repetido { campo: "cnpj" });
+        assert_eq!(tipo.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(tipo.codigo_erro(), "validacao");
+
+        let cofre = ErroCli::from(ErroCofre::ChaveIncorreta);
+        assert_eq!(cofre.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(cofre.codigo_erro(), "cofre");
+
+        let bootstrap = ErroCli::from(ErroBootstrap::KekAusente);
+        assert_eq!(bootstrap.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(bootstrap.codigo_erro(), "cofre");
+
+        let transporte = ErroCli::from(carimbar::transport::ErroTransporte::Tls("x".to_owned()));
+        assert_eq!(transporte.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(transporte.codigo_erro(), "transporte");
+
+        let nfse = ErroCli::from(ErroNfse::ResultadoDesconhecido(
+            carimbar::transport::ErroTransporte::Timeout("leitura"),
+        ));
+        assert_eq!(nfse.codigo(), CODIGO_TRANSPORTE);
+        assert_eq!(nfse.codigo_erro(), "transporte");
+
+        let nfse_antes = ErroCli::from(ErroNfse::AntesDoEnvio(
+            carimbar::transport::ErroTransporte::Timeout("leitura"),
+        ));
+        assert_eq!(nfse_antes.codigo(), CODIGO_TRANSPORTE);
+        assert_eq!(nfse_antes.codigo_erro(), "transporte");
+
+        let nfse_transporte = ErroCli::from(ErroNfse::Transporte("x".to_owned()));
+        assert_eq!(nfse_transporte.codigo(), CODIGO_TRANSPORTE);
+        assert_eq!(nfse_transporte.codigo_erro(), "transporte");
+
+        let nfse_http = ErroCli::from(ErroNfse::Http {
+            status: 500,
+            corpo: "x".to_owned(),
+        });
+        assert_eq!(nfse_http.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(nfse_http.codigo_erro(), "transporte");
+    }
+
+    #[test]
+    fn construtores_locais_atribuem_codigo_por_causa() {
+        let uso = ErroCli::uso("x");
+        assert_eq!(uso.codigo(), CODIGO_USO);
+        assert_eq!(uso.codigo_erro(), "uso");
+
+        let arquivo = ErroCli::arquivo("x");
+        assert_eq!(arquivo.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(arquivo.codigo_erro(), "arquivo");
+
+        let arquivo_uso = ErroCli::arquivo_uso("x");
+        assert_eq!(arquivo_uso.codigo(), CODIGO_USO);
+        assert_eq!(arquivo_uso.codigo_erro(), "arquivo");
+
+        let perfil = ErroCli::perfil_incompleto("x");
+        assert_eq!(perfil.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(perfil.codigo_erro(), "perfil_incompleto");
+
+        let journal = ErroCli::journal("x");
+        assert_eq!(journal.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(journal.codigo_erro(), "journal");
+
+        let certificado = ErroCli::certificado_uso("x");
+        assert_eq!(certificado.codigo(), CODIGO_USO);
+        assert_eq!(certificado.codigo_erro(), "certificado");
+
+        let fiscal = ErroCli::fiscal("x");
+        assert_eq!(fiscal.codigo(), CODIGO_FISCAL);
+        assert_eq!(fiscal.codigo_erro(), "fiscal");
+
+        let transporte = ErroCli::transporte("x");
+        assert_eq!(transporte.codigo(), CODIGO_TRANSPORTE);
+        assert_eq!(transporte.codigo_erro(), "transporte");
+
+        let interno = ErroCli::operacional("x");
+        assert_eq!(interno.codigo(), CODIGO_OPERACIONAL);
+        assert_eq!(interno.codigo_erro(), "interno");
     }
 }

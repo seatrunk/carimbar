@@ -11,8 +11,9 @@
 use base64::Engine;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
-use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, Opcoes};
+use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
 use carimbar::diagnostico::{Diagnostico, UrlsSonda, resolver_certificado_diagnostico};
+use carimbar::endpoints::ErroEndpoints;
 #[cfg(feature = "nfe-sha1")]
 use carimbar::endpoints::Uf;
 #[cfg(feature = "nfe-sha1")]
@@ -21,20 +22,23 @@ use carimbar::nfe::{
     Inutilizacao as InutilizacaoNfe,
 };
 use carimbar::nfse::{
-    Aliquota, ChaveNfse, ConsultaAliquotas, EventoCancelamento, InscricaoFederal,
+    Aliquota, ChaveNfse, ConsultaAliquotas, ErroNfse, EventoCancelamento, InscricaoFederal,
     MotivoCancelamento, ParametrosConvenio,
 };
 #[cfg(feature = "nfe-sha1")]
 use carimbar::types::ChaveAcesso;
-use carimbar::types::{Cnpj, TpAmb};
-use carimbar::vault::SystemChaveiro;
+use carimbar::types::{Cnpj, ErroTipo, TpAmb};
+use carimbar::vault::{ErroCofre, SystemChaveiro};
 use carimbar::xml::Documento;
 use carimbar::{
-    Emissor, ErroEmissor, EstadoOperacao, KillSwitch, KillSwitchAmbiente, ResultadoNfse,
+    CodigoErro, Emissor, ErroEmissor, EstadoOperacao, KillSwitch, KillSwitchAmbiente,
+    ResultadoNfse, codigo_de_erro,
 };
+use rmcp::ErrorData;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResponse, CallToolResult, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -155,6 +159,81 @@ impl Config {
     }
 }
 
+/// Erro de ferramenta MCP com código estável e mensagem legível.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErroFerramenta {
+    codigo: CodigoErro,
+    mensagem: String,
+}
+
+impl ErroFerramenta {
+    fn novo(codigo: CodigoErro, mensagem: impl Into<String>) -> Self {
+        Self {
+            codigo,
+            mensagem: mensagem.into(),
+        }
+    }
+    fn uso(mensagem: impl Into<String>) -> Self {
+        Self::novo(CodigoErro::Uso, mensagem)
+    }
+    fn conflito(mensagem: impl Into<String>) -> Self {
+        Self::novo(CodigoErro::Conflito, mensagem)
+    }
+    fn interno(mensagem: impl Into<String>) -> Self {
+        Self::novo(CodigoErro::Interno, mensagem)
+    }
+    fn json(&self) -> Value {
+        json!({
+            "erro": {
+                "codigo": self.codigo.as_str(),
+                "mensagem": self.mensagem,
+            }
+        })
+    }
+}
+
+impl From<ErroEmissor> for ErroFerramenta {
+    fn from(erro: ErroEmissor) -> Self {
+        Self::novo(codigo_de_erro(&erro), erro.to_string())
+    }
+}
+
+impl From<ErroBootstrap> for ErroFerramenta {
+    fn from(erro: ErroBootstrap) -> Self {
+        Self::novo(codigo_de_erro(&erro), erro.to_string())
+    }
+}
+
+impl From<ErroCofre> for ErroFerramenta {
+    fn from(erro: ErroCofre) -> Self {
+        Self::novo(codigo_de_erro(&erro), erro.to_string())
+    }
+}
+
+impl From<ErroNfse> for ErroFerramenta {
+    fn from(erro: ErroNfse) -> Self {
+        Self::novo(codigo_de_erro(&erro), erro.to_string())
+    }
+}
+
+impl From<ErroTipo> for ErroFerramenta {
+    fn from(erro: ErroTipo) -> Self {
+        Self::novo(codigo_de_erro(&erro), erro.to_string())
+    }
+}
+
+impl From<ErroEndpoints> for ErroFerramenta {
+    fn from(erro: ErroEndpoints) -> Self {
+        Self::novo(codigo_de_erro(&erro), erro.to_string())
+    }
+}
+
+impl IntoCallToolResult for ErroFerramenta {
+    fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
+        Ok(CallToolResult::structured_error(self.json()).into())
+    }
+}
+
 /// Payload exato vinculado a um token.
 #[derive(Debug, Clone)]
 enum Payload {
@@ -210,29 +289,29 @@ impl Preparacoes {
         token
     }
 
-    fn conferir(&self, token: &str) -> Result<Preparacao, String> {
+    fn conferir(&self, token: &str) -> Result<Preparacao, ErroFerramenta> {
         let preparacao = self
             .mapa
             .lock()
             .expect("preparações")
             .get(token)
             .cloned()
-            .ok_or_else(|| "token desconhecido, expirado ou já usado".to_owned())?;
+            .ok_or_else(|| ErroFerramenta::conflito("token desconhecido, expirado ou já usado"))?;
         if preparacao.expira_em <= Instant::now() {
-            return Err("token expirado".to_owned());
+            return Err(ErroFerramenta::conflito("token expirado"));
         }
         Ok(preparacao)
     }
 
-    fn retirar(&self, token: &str) -> Result<Preparacao, String> {
+    fn retirar(&self, token: &str) -> Result<Preparacao, ErroFerramenta> {
         let preparacao = self
             .mapa
             .lock()
             .expect("preparações")
             .remove(token)
-            .ok_or_else(|| "token desconhecido, expirado ou já usado".to_owned())?;
+            .ok_or_else(|| ErroFerramenta::conflito("token desconhecido, expirado ou já usado"))?;
         if preparacao.expira_em <= Instant::now() {
-            return Err("token expirado".to_owned());
+            return Err(ErroFerramenta::conflito("token expirado"));
         }
         Ok(preparacao)
     }
@@ -302,24 +381,24 @@ impl ServidorCarimbar {
         &self,
         empresa: Cnpj,
         f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
-    ) -> Result<T, String> {
+    ) -> Result<T, ErroFerramenta> {
         let bootstrap = Bootstrap::novo(
             self.config.opcoes(),
             AmbienteVars::do_processo(),
             &SystemChaveiro,
         );
-        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
-        let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
+        let cofre = bootstrap.abrir_cofre().map_err(ErroFerramenta::from)?;
+        let journal = bootstrap.abrir_journal().map_err(ErroFerramenta::from)?;
         let certificado = Emissor::resolver_certificado(
             &cofre,
             &journal,
             &empresa,
             self.config.certificado.as_deref(),
         )
-        .map_err(|erro| erro.to_string())?;
+        .map_err(ErroFerramenta::from)?;
         let executor = bootstrap
             .criar_executor(&cofre, &empresa, &certificado)
-            .map_err(|erro| erro.to_string())?;
+            .map_err(ErroFerramenta::from)?;
         let mut emissor = Emissor::com_kill_switch(
             cofre,
             journal,
@@ -327,13 +406,13 @@ impl ServidorCarimbar {
             executor.as_ref(),
             Box::new(KillSwitchCompartilhado(self.config.kill_switch.clone())),
         )
-        .map_err(|erro| erro.to_string())?;
+        .map_err(ErroFerramenta::from)?;
         emissor.selecionar_certificado(certificado);
         #[cfg(debug_assertions)]
         if let Some(relogio) = self.config.relogio {
             emissor = emissor.com_relogio(relogio);
         }
-        f(&mut emissor).map_err(|erro| erro.to_string())
+        f(&mut emissor).map_err(ErroFerramenta::from)
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -341,31 +420,31 @@ impl ServidorCarimbar {
         &self,
         empresa: Cnpj,
         f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
-    ) -> Result<T, String> {
+    ) -> Result<T, ErroFerramenta> {
         let bootstrap = Bootstrap::novo(
             self.config.opcoes(),
             AmbienteVars::do_processo(),
             &SystemChaveiro,
         );
-        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
-        let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
+        let cofre = bootstrap.abrir_cofre().map_err(ErroFerramenta::from)?;
+        let journal = bootstrap.abrir_journal().map_err(ErroFerramenta::from)?;
         let certificado = Emissor::resolver_certificado(
             &cofre,
             &journal,
             &empresa,
             self.config.certificado.as_deref(),
         )
-        .map_err(|erro| erro.to_string())?;
+        .map_err(ErroFerramenta::from)?;
         let executor = bootstrap
             .criar_executor(&cofre, &empresa, &certificado)
-            .map_err(|erro| erro.to_string())?;
+            .map_err(ErroFerramenta::from)?;
         let mut emissor = Emissor::para_consulta(cofre, journal, empresa, executor.as_ref());
         emissor.selecionar_certificado(certificado);
         #[cfg(debug_assertions)]
         if let Some(relogio) = self.config.relogio {
             emissor = emissor.com_relogio(relogio);
         }
-        f(&mut emissor).map_err(|erro| erro.to_string())
+        f(&mut emissor).map_err(ErroFerramenta::from)
     }
 }
 
@@ -557,7 +636,7 @@ impl ServidorCarimbar {
     fn preparar_emissao(
         &self,
         Parameters(req): Parameters<PrepararEmissaoReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         match (req.dps_xml, req.pedido) {
             (Some(dps_xml), None) => {
@@ -616,7 +695,9 @@ impl ServidorCarimbar {
                     "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
                 })))
             }
-            _ => Err("informe exatamente um de dps_xml ou pedido".to_owned()),
+            _ => Err(ErroFerramenta::uso(
+                "informe exatamente um de dps_xml ou pedido",
+            )),
         }
     }
 
@@ -627,11 +708,11 @@ impl ServidorCarimbar {
     fn confirmar_emissao(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let preparacao = self.preparacoes.conferir(&req.token)?;
         let payload = preparacao.payload.clone();
         if !matches!(&payload, Payload::Emissao(_) | Payload::EmissaoPedido(_)) {
-            return Err("token não é de emissão".to_owned());
+            return Err(ErroFerramenta::uso("token não é de emissão"));
         }
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
@@ -698,7 +779,7 @@ impl ServidorCarimbar {
                 }
                 Ok(Json(valor))
             }
-            _ => Err("token não é de emissão".to_owned()),
+            _ => Err(ErroFerramenta::uso("token não é de emissão")),
         }
     }
 
@@ -707,7 +788,7 @@ impl ServidorCarimbar {
     fn consultar_nfse(
         &self,
         Parameters(req): Parameters<ConsultarNfseReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let chave = req.chave;
         let xml = self.com_emissor(empresa, |emissor| {
@@ -725,7 +806,7 @@ impl ServidorCarimbar {
     fn preparar_cancelamento(
         &self,
         Parameters(req): Parameters<PrepararCancelamentoReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let motivo = motivo_cancelamento(req.motivo)?;
         let descricao = req.descricao;
@@ -764,10 +845,10 @@ impl ServidorCarimbar {
     fn confirmar_cancelamento(
         &self,
         Parameters(req): Parameters<ConfirmarCancelamentoReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let preparacao = self.preparacoes.conferir(&req.token)?;
         let Payload::Cancelamento(evento) = preparacao.payload.clone() else {
-            return Err("token não é de cancelamento".to_owned());
+            return Err(ErroFerramenta::uso("token não é de cancelamento"));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
@@ -785,7 +866,7 @@ impl ServidorCarimbar {
     fn gerar_danfse(
         &self,
         Parameters(req): Parameters<GerarDanfseReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let pdf = self.com_emissor(empresa, |emissor| emissor.gerar_danfse(req.operacao))?;
         Ok(Json(json!({
@@ -799,7 +880,7 @@ impl ServidorCarimbar {
     fn sincronizar_adn(
         &self,
         Parameters(req): Parameters<SincronizarAdnReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let limite = req.limite_paginas.unwrap_or(10);
         let resultado = self.com_emissor(empresa, |emissor| emissor.sincronizar_adn(limite))?;
@@ -816,7 +897,7 @@ impl ServidorCarimbar {
     fn consultar_convenio(
         &self,
         Parameters(req): Parameters<ConsultarConvenioReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let forcar = req.forcar.unwrap_or(false);
         let convenio = self.com_emissor(empresa, |emissor| {
@@ -830,7 +911,7 @@ impl ServidorCarimbar {
     fn consultar_aliquota(
         &self,
         Parameters(req): Parameters<ConsultarAliquotaReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let forcar = req.forcar.unwrap_or(false);
         let consulta = self.com_emissor(empresa, |emissor| {
@@ -844,7 +925,7 @@ impl ServidorCarimbar {
     fn estado_operacao(
         &self,
         Parameters(req): Parameters<EstadoOperacaoReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let operacao =
             self.com_emissor(empresa, |emissor| emissor.journal().operacao(req.operacao))?;
@@ -864,7 +945,7 @@ impl ServidorCarimbar {
     fn diagnosticar(
         &self,
         Parameters(req): Parameters<DiagnosticarReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let urls = self.config.urls_sonda.clone();
         let bootstrap = Bootstrap::novo(
@@ -940,7 +1021,7 @@ impl ServidorCarimbar {
         let relatorio = diagnostico.executar();
         serde_json::to_value(&relatorio)
             .map(Json)
-            .map_err(|erro| format!("relatório de diagnóstico: {erro}"))
+            .map_err(|erro| ErroFerramenta::interno(format!("relatório de diagnóstico: {erro}")))
     }
 
     /// Consulta o perfil fiscal da empresa.
@@ -950,18 +1031,23 @@ impl ServidorCarimbar {
     fn perfil_empresa(
         &self,
         Parameters(req): Parameters<PerfilEmpresaReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let bootstrap = Bootstrap::novo(
             self.config.opcoes(),
             AmbienteVars::do_processo(),
             &SystemChaveiro,
         );
-        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
+        let cofre = bootstrap.abrir_cofre().map_err(ErroFerramenta::from)?;
         let perfil = cofre
             .perfil(&empresa)
-            .map_err(|erro| erro.to_string())?
-            .ok_or_else(|| format!("perfil fiscal não configurado para {empresa}"))?;
+            .map_err(ErroFerramenta::from)?
+            .ok_or_else(|| {
+                ErroFerramenta::novo(
+                    CodigoErro::PerfilIncompleto,
+                    format!("perfil fiscal não configurado para {empresa}"),
+                )
+            })?;
         Ok(Json(json!({
             "empresa": empresa.as_str(),
             "razao_social": perfil.razao_social.as_str(),
@@ -993,7 +1079,7 @@ impl ServidorCarimbar {
     fn preparar_emissao_nfe(
         &self,
         Parameters(req): Parameters<PrepararEmissaoNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let nfe_xml = req.nfe_xml;
         let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
@@ -1020,10 +1106,10 @@ impl ServidorCarimbar {
     fn confirmar_emissao_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let preparacao = self.preparacoes.conferir(&req.token)?;
         let Payload::EmissaoNfe(operacao) = preparacao.payload.clone() else {
-            return Err("token não é de emissão de NF-e".to_owned());
+            return Err(ErroFerramenta::uso("token não é de emissão de NF-e"));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
@@ -1038,7 +1124,7 @@ impl ServidorCarimbar {
     fn gerar_danfe_nfe(
         &self,
         Parameters(req): Parameters<GerarDanfeNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let pdf = self.com_emissor(empresa, |emissor| emissor.gerar_danfe_nfe(req.operacao))?;
         Ok(Json(json!({
@@ -1052,9 +1138,9 @@ impl ServidorCarimbar {
     pub fn consultar_nfe(
         &self,
         Parameters(req): Parameters<ConsultarNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
-        let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
+        let chave = ChaveAcesso::parse(&req.chave).map_err(ErroFerramenta::from)?;
         let consulta =
             self.com_emissor_consulta(empresa, |emissor| emissor.consultar_nfe(&chave))?;
         let protocolo = consulta
@@ -1079,15 +1165,15 @@ impl ServidorCarimbar {
     fn preparar_cancelamento_nfe(
         &self,
         Parameters(req): Parameters<PrepararCancelamentoNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
-        let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
-        let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| erro.to_string())?;
+        let chave = ChaveAcesso::parse(&req.chave).map_err(ErroFerramenta::from)?;
+        let uf = Uf::from_codigo(chave.c_uf()).map_err(ErroFerramenta::from)?;
         let dh_evento = match req.dh_evento {
             Some(valor) => valor,
             None => bootstrap::agora_fiscal()
                 .map(|horario| horario.to_string())
-                .map_err(|erro| erro.to_string())?,
+                .map_err(ErroFerramenta::from)?,
         };
         let seq = req.seq_evento.unwrap_or(1);
         let protocolo = req.protocolo;
@@ -1130,10 +1216,10 @@ impl ServidorCarimbar {
     fn confirmar_cancelamento_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let preparacao = self.preparacoes.conferir(&req.token)?;
         let Payload::CancelamentoNfe(operacao) = preparacao.payload.clone() else {
-            return Err("token não é de cancelamento de NF-e".to_owned());
+            return Err(ErroFerramenta::uso("token não é de cancelamento de NF-e"));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
@@ -1150,15 +1236,15 @@ impl ServidorCarimbar {
     fn preparar_cce_nfe(
         &self,
         Parameters(req): Parameters<PrepararCceNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
-        let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
-        let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| erro.to_string())?;
+        let chave = ChaveAcesso::parse(&req.chave).map_err(ErroFerramenta::from)?;
+        let uf = Uf::from_codigo(chave.c_uf()).map_err(ErroFerramenta::from)?;
         let dh_evento = match req.dh_evento {
             Some(valor) => valor,
             None => bootstrap::agora_fiscal()
                 .map(|horario| horario.to_string())
-                .map_err(|erro| erro.to_string())?,
+                .map_err(ErroFerramenta::from)?,
         };
         let seq = req.seq_evento.unwrap_or(1);
         let correcao = req.correcao;
@@ -1199,10 +1285,12 @@ impl ServidorCarimbar {
     fn confirmar_cce_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let preparacao = self.preparacoes.conferir(&req.token)?;
         let Payload::CceNfe(operacao) = preparacao.payload.clone() else {
-            return Err("token não é de carta de correção de NF-e".to_owned());
+            return Err(ErroFerramenta::uso(
+                "token não é de carta de correção de NF-e",
+            ));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
@@ -1219,11 +1307,11 @@ impl ServidorCarimbar {
     fn preparar_inutilizacao_nfe(
         &self,
         Parameters(req): Parameters<PrepararInutilizacaoNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let uf = Uf::from_sigla(&req.uf)
             .or_else(|_| Uf::from_codigo(req.uf.trim()))
-            .map_err(|erro| erro.to_string())?;
+            .map_err(ErroFerramenta::from)?;
         let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
             let ambiente = emissor.ambiente().tp_amb();
             let inutilizacao = InutilizacaoNfe {
@@ -1260,10 +1348,10 @@ impl ServidorCarimbar {
     fn confirmar_inutilizacao_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let preparacao = self.preparacoes.conferir(&req.token)?;
         let Payload::InutilizacaoNfe(operacao) = preparacao.payload.clone() else {
-            return Err("token não é de inutilização de NF-e".to_owned());
+            return Err(ErroFerramenta::uso("token não é de inutilização de NF-e"));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
@@ -1280,7 +1368,7 @@ impl ServidorCarimbar {
     fn reconciliar_nfe(
         &self,
         Parameters(req): Parameters<ReconciliarNfeReq>,
-    ) -> Result<Json<Value>, String> {
+    ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let resultado =
             self.com_emissor(empresa, |emissor| emissor.reconciliar_nfe(req.operacao))?;
@@ -1296,8 +1384,8 @@ impl ServerHandler for ServidorCarimbar {
     }
 }
 
-fn parse_empresa(empresa: &str) -> Result<Cnpj, String> {
-    Cnpj::parse(empresa).map_err(|erro| erro.to_string())
+fn parse_empresa(empresa: &str) -> Result<Cnpj, ErroFerramenta> {
+    Cnpj::parse(empresa).map_err(ErroFerramenta::from)
 }
 
 fn ambiente_texto(ambiente: TpAmb) -> &'static str {
@@ -1310,9 +1398,12 @@ fn ambiente_texto(ambiente: TpAmb) -> &'static str {
 fn exigir_confirmacao_producao(
     ambiente: TpAmb,
     confirmar_producao: Option<bool>,
-) -> Result<(), String> {
+) -> Result<(), ErroFerramenta> {
     if ambiente == TpAmb::Producao && confirmar_producao != Some(true) {
-        return Err("produção exige confirmar_producao=true".to_owned());
+        return Err(ErroFerramenta::novo(
+            CodigoErro::ProducaoBloqueada,
+            "produção exige confirmar_producao=true",
+        ));
     }
     Ok(())
 }
@@ -1495,18 +1586,135 @@ fn aliquota_json(aliquota: &Aliquota) -> Value {
     })
 }
 
-fn motivo_cancelamento(codigo: u8) -> Result<MotivoCancelamento, String> {
+fn motivo_cancelamento(codigo: u8) -> Result<MotivoCancelamento, ErroFerramenta> {
     match codigo {
         1 => Ok(MotivoCancelamento::ErroEmissao),
         2 => Ok(MotivoCancelamento::ServicoNaoPrestado),
         9 => Ok(MotivoCancelamento::Outros),
-        outro => Err(format!("motivo {outro} inválido; use 1, 2 ou 9")),
+        outro => Err(ErroFerramenta::uso(format!(
+            "motivo {outro} inválido; use 1, 2 ou 9"
+        ))),
     }
 }
 
 fn versao_aplic() -> String {
     std::env::var("CARIMBAR_VER_APLIC")
         .unwrap_or_else(|_| format!("carimbar-mcp-{}", env!("CARGO_PKG_VERSION")))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn cobertura_erros(servidor: &ServidorCarimbar) -> Vec<&'static str> {
+    let mut codigos = Vec::new();
+    let _ = ErroFerramenta::from(ErroCofre::ChaveIncorreta);
+    if let Err(erro) = servidor.preparar_emissao(Parameters(PrepararEmissaoReq {
+        empresa: "invalido".to_owned(),
+        dps_xml: None,
+        pedido: None,
+    })) {
+        let codigo = erro.codigo.as_str();
+        let _ = erro.mensagem.is_empty();
+        let _ = IntoCallToolResult::into_call_tool_result(erro);
+        codigos.push(codigo);
+    }
+    if let Err(erro) = servidor.confirmar_emissao(Parameters(ConfirmarEmissaoReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_cancelamento(Parameters(PrepararCancelamentoReq {
+        empresa: "00000001000136".to_owned(),
+        chave: "invalida".to_owned(),
+        motivo: 1,
+        descricao: "descricao sintetica".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_cancelamento(Parameters(ConfirmarCancelamentoReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.diagnosticar(Parameters(DiagnosticarReq {
+        empresa: "invalido".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.perfil_empresa(Parameters(PerfilEmpresaReq {
+        empresa: "invalido".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    codigos
+}
+
+#[cfg(all(debug_assertions, feature = "nfe-sha1"))]
+#[doc(hidden)]
+pub fn cobertura_erros_nfe(servidor: &ServidorCarimbar) -> Vec<&'static str> {
+    let mut codigos = Vec::new();
+    if let Err(erro) = servidor.confirmar_emissao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.consultar_nfe(Parameters(ConsultarNfeReq {
+        empresa: "invalido".to_owned(),
+        chave: "invalida".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_cancelamento_nfe(Parameters(PrepararCancelamentoNfeReq {
+        empresa: "invalido".to_owned(),
+        chave: "invalida".to_owned(),
+        protocolo: "135260000000001".to_owned(),
+        justificativa: "Cancelamento sintetico de teste".to_owned(),
+        seq_evento: None,
+        dh_evento: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_cancelamento_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_cce_nfe(Parameters(PrepararCceNfeReq {
+        empresa: "invalido".to_owned(),
+        chave: "invalida".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        seq_evento: None,
+        dh_evento: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_cce_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_inutilizacao_nfe(Parameters(PrepararInutilizacaoNfeReq {
+        empresa: "invalido".to_owned(),
+        uf: "XX".to_owned(),
+        ano: 26,
+        serie: 1,
+        numero_inicial: 10,
+        numero_final: 12,
+        justificativa: "Inutilizacao sintetica de teste".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_inutilizacao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    codigos
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -1790,7 +1998,8 @@ mod tests {
             Ok(_) => panic!("DPS inválida deveria falhar"),
             Err(erro) => erro,
         };
-        assert!(erro.contains("xDescServ"), "{erro}");
+        assert_eq!(erro.codigo.as_str(), "validacao");
+        assert!(erro.mensagem.contains("xDescServ"), "{erro:?}");
         let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
         assert_eq!(
             journal
@@ -1819,7 +2028,8 @@ mod tests {
             Ok(_) => panic!("sem confirmação humana deveria falhar"),
             Err(erro) => erro,
         };
-        assert!(erro.contains("confirmar_producao"));
+        assert_eq!(erro.codigo.as_str(), "producao_bloqueada");
+        assert!(erro.mensagem.contains("confirmar_producao"));
         let resultado = servidor
             .confirmar_emissao(Parameters(ConfirmarEmissaoReq {
                 token,
@@ -1848,7 +2058,95 @@ mod tests {
             Ok(_) => panic!("kill switch deveria bloquear"),
             Err(erro) => erro,
         };
-        assert!(erro.contains("produção bloqueada"));
+        assert_eq!(erro.codigo.as_str(), "producao_bloqueada");
+        assert!(erro.mensagem.contains("produção bloqueada"));
+    }
+
+    #[test]
+    fn erro_ferramenta_serializa_envelope_json_estruturado() {
+        let erro = ErroFerramenta::novo(CodigoErro::Fiscal, "rejeitada pelo governo");
+        let valor = erro.json();
+        assert_eq!(valor["erro"]["codigo"], "fiscal");
+        assert_eq!(valor["erro"]["mensagem"], "rejeitada pelo governo");
+        assert!(IntoCallToolResult::into_call_tool_result(erro).is_ok());
+        assert_eq!(ErroFerramenta::uso("x").codigo, CodigoErro::Uso);
+        assert_eq!(ErroFerramenta::conflito("x").codigo, CodigoErro::Conflito);
+        assert_eq!(ErroFerramenta::interno("x").codigo, CodigoErro::Interno);
+    }
+
+    #[test]
+    fn matriz_de_conversoes_entrega_codigo_e_exigencia() {
+        let empresa = cnpj();
+        assert_eq!(
+            ErroFerramenta::from(ErroEmissor::PerfilAusente(empresa))
+                .codigo
+                .as_str(),
+            "perfil_incompleto"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroEmissor::ConflitoIdempotencia {
+                chave: "x".to_owned(),
+            })
+            .codigo
+            .as_str(),
+            "conflito"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroEmissor::CertificadoAmbiguo {
+                empresa,
+                disponiveis: "a1, b1".to_owned(),
+            })
+            .codigo
+            .as_str(),
+            "certificado"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroEmissor::ProducaoBloqueada)
+                .codigo
+                .as_str(),
+            "producao_bloqueada"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroCofre::ChaveIncorreta)
+                .codigo
+                .as_str(),
+            "cofre"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroCofre::Certificado(
+                carimbar::cert::ErroCertificado::SenhaIncorreta,
+            ))
+            .codigo
+            .as_str(),
+            "certificado"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroTipo::Repetido { campo: "cnpj" })
+                .codigo
+                .as_str(),
+            "validacao"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroEndpoints::Uf("XX".to_owned()))
+                .codigo
+                .as_str(),
+            "validacao"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroNfse::Http {
+                status: 500,
+                corpo: "x".to_owned(),
+            })
+            .codigo
+            .as_str(),
+            "transporte"
+        );
+        assert_eq!(
+            ErroFerramenta::from(ErroBootstrap::KekAusente)
+                .codigo
+                .as_str(),
+            "cofre"
+        );
     }
 }
 

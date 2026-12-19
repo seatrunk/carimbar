@@ -25,7 +25,9 @@ use carimbar::vault::{
     RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
 };
 use carimbar::xml::Documento;
-use carimbar::{Emissor, ErroEmissor, Journal, KillSwitchAmbiente, ResultadoNfse};
+use carimbar::{
+    CodigoErro, Emissor, ErroEmissor, Journal, KillSwitchAmbiente, ResultadoNfse, codigo_de_erro,
+};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
@@ -45,23 +47,48 @@ create_exception!(_carimbar, ErroProducao, ErroCarimbar);
 create_exception!(_carimbar, ErroConflito, ErroCarimbar);
 create_exception!(_carimbar, ErroCofre, ErroCarimbar);
 
-fn erro_py(erro: ErroEmissor) -> PyErr {
-    match &erro {
-        ErroEmissor::ProducaoBloqueada => ErroProducao::new_err(erro.to_string()),
-        ErroEmissor::ConflitoIdempotencia { .. } => ErroConflito::new_err(erro.to_string()),
-        ErroEmissor::Cofre(_) => ErroCofre::new_err(erro.to_string()),
-        ErroEmissor::Nfse(erro) => erro_nfse_py(erro),
-        ErroEmissor::Nfe(erro) => erro_nfe_py(erro),
-        ErroEmissor::Divergencia { .. }
-        | ErroEmissor::EstadoInvalido { .. }
-        | ErroEmissor::OperacaoDeOutraEmpresa(_)
-        | ErroEmissor::OperacaoNaoEncontrada(_)
-        | ErroEmissor::EmpresaNaoEncontrada(_)
-        | ErroEmissor::CertificadoAusente(_)
-        | ErroEmissor::CertificadoAmbiguo { .. }
-        | ErroEmissor::CertificadoDeOutraEmpresa => ErroValidacao::new_err(erro.to_string()),
-        _ => ErroCarimbar::new_err(erro.to_string()),
-    }
+fn marcar_codigo(erro: PyErr, codigo: CodigoErro) -> PyErr {
+    Python::attach(|py| {
+        let _ = erro.value(py).setattr("codigo", codigo.as_str());
+    });
+    erro
+}
+
+fn erro_com_codigo(codigo: CodigoErro, erro: PyErr) -> PyErr {
+    marcar_codigo(erro, codigo)
+}
+
+fn erro_cofre_de(erro: carimbar::vault::ErroCofre) -> PyErr {
+    let codigo = codigo_de_erro(&erro);
+    marcar_codigo(ErroCofre::new_err(erro.to_string()), codigo)
+}
+
+fn erro_py(erro: ErroPy) -> PyErr {
+    let codigo = erro.codigo();
+    let mensagem = erro.mensagem();
+    let pyerr = match &erro {
+        ErroPy::Emissor(erro) => match erro {
+            ErroEmissor::ProducaoBloqueada => ErroProducao::new_err(mensagem),
+            ErroEmissor::ConflitoIdempotencia { .. } => ErroConflito::new_err(mensagem),
+            ErroEmissor::Cofre(_) => ErroCofre::new_err(mensagem),
+            ErroEmissor::Nfse(erro) => erro_nfse_py(erro),
+            ErroEmissor::Nfe(erro) => erro_nfe_py(erro),
+            ErroEmissor::Divergencia { .. }
+            | ErroEmissor::EstadoInvalido { .. }
+            | ErroEmissor::OperacaoDeOutraEmpresa(_)
+            | ErroEmissor::OperacaoNaoEncontrada(_)
+            | ErroEmissor::EmpresaNaoEncontrada(_)
+            | ErroEmissor::CertificadoAusente(_)
+            | ErroEmissor::CertificadoAmbiguo { .. }
+            | ErroEmissor::CertificadoDeOutraEmpresa => ErroValidacao::new_err(mensagem),
+            _ => ErroCarimbar::new_err(mensagem),
+        },
+        ErroPy::Bootstrap(erro) => match erro {
+            ErroBootstrap::Cofre(_) => ErroCofre::new_err(mensagem),
+            _ => ErroCarimbar::new_err(mensagem),
+        },
+    };
+    marcar_codigo(pyerr, codigo)
 }
 
 fn erro_nfse_py(erro: &ErroNfse) -> PyErr {
@@ -93,11 +120,17 @@ fn erro_nfe_py(erro: &ErroNfeModelo) -> PyErr {
 fn kek(texto: &str) -> PyResult<[u8; 32]> {
     bootstrap::kek_de_hex(texto)
         .map(|chave| *chave)
-        .map_err(|erro| ErroValidacao::new_err(erro.to_string()))
+        .map_err(|erro| {
+            let codigo = codigo_de_erro(&erro);
+            marcar_codigo(ErroValidacao::new_err(erro.to_string()), codigo)
+        })
 }
 
 fn cnpj(texto: &str) -> PyResult<Cnpj> {
-    Cnpj::parse(texto).map_err(|erro| ErroValidacao::new_err(erro.to_string()))
+    Cnpj::parse(texto).map_err(|erro| {
+        let codigo = codigo_de_erro(&erro);
+        marcar_codigo(ErroValidacao::new_err(erro.to_string()), codigo)
+    })
 }
 
 fn py_para_json(valor: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -162,13 +195,40 @@ fn instante_de_segundos(segundos: i64) -> PyResult<SystemTime> {
 }
 
 fn erro_bootstrap_cofre(erro: ErroBootstrap) -> PyErr {
-    ErroCofre::new_err(erro.to_string())
+    let codigo = codigo_de_erro(&erro);
+    marcar_codigo(ErroCofre::new_err(erro.to_string()), codigo)
 }
 
-fn erro_bootstrap_emissor(erro: ErroBootstrap) -> ErroEmissor {
-    match erro {
-        ErroBootstrap::Cofre(erro) => ErroEmissor::Cofre(erro),
-        outro => ErroEmissor::Journal(outro.to_string()),
+enum ErroPy {
+    Emissor(ErroEmissor),
+    Bootstrap(ErroBootstrap),
+}
+
+impl From<ErroEmissor> for ErroPy {
+    fn from(erro: ErroEmissor) -> Self {
+        Self::Emissor(erro)
+    }
+}
+
+impl From<ErroBootstrap> for ErroPy {
+    fn from(erro: ErroBootstrap) -> Self {
+        Self::Bootstrap(erro)
+    }
+}
+
+impl ErroPy {
+    fn codigo(&self) -> CodigoErro {
+        match self {
+            Self::Emissor(erro) => codigo_de_erro(erro),
+            Self::Bootstrap(erro) => codigo_de_erro(erro),
+        }
+    }
+
+    fn mensagem(&self) -> String {
+        match self {
+            Self::Emissor(erro) => erro.to_string(),
+            Self::Bootstrap(erro) => erro.to_string(),
+        }
     }
 }
 
@@ -197,7 +257,10 @@ const CAMPOS_PERFIL: [&str; 10] = [
 ];
 
 fn erro_validacao(mensagem: impl Into<String>) -> PyErr {
-    ErroValidacao::new_err(mensagem.into())
+    marcar_codigo(
+        ErroValidacao::new_err(mensagem.into()),
+        CodigoErro::Validacao,
+    )
 }
 
 fn validar_chaves_dict(dict: &Bound<'_, PyDict>, permitidas: &[&str]) -> PyResult<()> {
@@ -280,19 +343,17 @@ fn perfil_de_dict(dict: &Bound<'_, PyDict>) -> PyResult<PerfilEmpresa> {
         _ => None,
     };
     let p_tot_trib_sn = campo_texto(dict, "p_tot_trib_sn")?
-        .map(|texto| {
-            percentual_de_texto(&texto).map_err(|erro| ErroCofre::new_err(erro.to_string()))
-        })
+        .map(|texto| percentual_de_texto(&texto).map_err(erro_cofre_de))
         .transpose()?;
     let op_simp_nac = OpSimplesNacional::de_codigo(campo_inteiro_obrigatorio(dict, "op_simp_nac")?)
-        .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+        .map_err(erro_cofre_de)?;
     let reg_ap_trib_sn = campo_inteiro(dict, "reg_ap_trib_sn")?
         .map(RegimeApuracaoSimples::de_codigo)
         .transpose()
-        .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+        .map_err(erro_cofre_de)?;
     let reg_esp_trib =
         RegimeEspecialTributacao::de_codigo(campo_inteiro(dict, "reg_esp_trib")?.unwrap_or(0))
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+            .map_err(erro_cofre_de)?;
     Ok(PerfilEmpresa {
         razao_social: campo_texto_obrigatorio(dict, "razao_social")?,
         inscricao_municipal: campo_texto(dict, "inscricao_municipal")?,
@@ -351,9 +412,12 @@ struct CofrePy {
 }
 
 fn travar_cofre<'a>(cofre: &'a Mutex<Cofre>) -> PyResult<std::sync::MutexGuard<'a, Cofre>> {
-    cofre
-        .lock()
-        .map_err(|_| ErroCofre::new_err("mutex do cofre envenenado"))
+    cofre.lock().map_err(|_| {
+        marcar_codigo(
+            ErroCofre::new_err("mutex do cofre envenenado"),
+            CodigoErro::Cofre,
+        )
+    })
 }
 
 #[pymethods]
@@ -382,7 +446,7 @@ impl CofrePy {
         let mut cofre = travar_cofre(&self.cofre)?;
         let meta = cofre
             .importar(&empresa, id, pfx, senha)
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+            .map_err(erro_cofre_de)?;
         meta_dict(py, &meta)
     }
 
@@ -398,16 +462,14 @@ impl CofrePy {
         let mut cofre = travar_cofre(&self.cofre)?;
         let meta = cofre
             .importar_para_diagnostico(&empresa, id, pfx, senha)
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+            .map_err(erro_cofre_de)?;
         meta_dict(py, &meta)
     }
 
     fn listar(&self, py: Python<'_>, empresa: &str) -> PyResult<Vec<Py<PyDict>>> {
         let empresa = cnpj(empresa)?;
         let cofre = travar_cofre(&self.cofre)?;
-        let metas = cofre
-            .listar(&empresa)
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+        let metas = cofre.listar(&empresa).map_err(erro_cofre_de)?;
         metas.iter().map(|meta| meta_dict(py, meta)).collect()
     }
 
@@ -417,15 +479,13 @@ impl CofrePy {
         let mut cofre = travar_cofre(&self.cofre)?;
         cofre
             .configurar_empresa(&empresa, &perfil)
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))
+            .map_err(erro_cofre_de)
     }
 
     fn perfil(&self, py: Python<'_>, empresa: &str) -> PyResult<Option<Py<PyDict>>> {
         let empresa = cnpj(empresa)?;
         let cofre = travar_cofre(&self.cofre)?;
-        let perfil = cofre
-            .perfil(&empresa)
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))?;
+        let perfil = cofre.perfil(&empresa).map_err(erro_cofre_de)?;
         perfil
             .as_ref()
             .map(|perfil| perfil_dict(py, perfil))
@@ -435,17 +495,13 @@ impl CofrePy {
     fn remover(&mut self, empresa: &str, id: &str) -> PyResult<()> {
         let empresa = cnpj(empresa)?;
         let mut cofre = travar_cofre(&self.cofre)?;
-        cofre
-            .remover(&empresa, id)
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))
+        cofre.remover(&empresa, id).map_err(erro_cofre_de)
     }
 
     fn rotacionar_dek(&mut self, empresa: &str) -> PyResult<u32> {
         let empresa = cnpj(empresa)?;
         let mut cofre = travar_cofre(&self.cofre)?;
-        cofre
-            .rotacionar_dek(&empresa)
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))
+        cofre.rotacionar_dek(&empresa).map_err(erro_cofre_de)
     }
 
     fn rotacionar_kek(&mut self, nova_kek_hex: &str) -> PyResult<()> {
@@ -453,14 +509,12 @@ impl CofrePy {
         let chave = kek(nova_kek_hex)?;
         cofre
             .rotacionar_kek(Box::new(ChaveMestra::de_bytes(chave)))
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))
+            .map_err(erro_cofre_de)
     }
 
     fn verificar_auditoria(&self) -> PyResult<()> {
         let cofre = travar_cofre(&self.cofre)?;
-        cofre
-            .verificar_auditoria()
-            .map_err(|erro| ErroCofre::new_err(erro.to_string()))
+        cofre.verificar_auditoria().map_err(erro_cofre_de)
     }
 
     #[cfg(feature = "replay")]
@@ -508,72 +562,68 @@ impl ConfigPy {
     }
 }
 
-fn abrir_cofre_config(config: &ConfigPy) -> Result<Cofre, ErroEmissor> {
+fn abrir_cofre_config(config: &ConfigPy) -> Result<Cofre, ErroPy> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
         &SystemChaveiro,
     );
-    bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)
+    bootstrap.abrir_cofre().map_err(ErroPy::from)
 }
 
 fn executar_com_config<T>(
     config: &ConfigPy,
     f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
-) -> Result<T, ErroEmissor> {
+) -> Result<T, ErroPy> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
         &SystemChaveiro,
     );
-    let cofre = bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)?;
-    let journal = bootstrap.abrir_journal().map_err(erro_bootstrap_emissor)?;
+    let cofre = bootstrap.abrir_cofre()?;
+    let journal = bootstrap.abrir_journal()?;
     let certificado = Emissor::resolver_certificado(
         &cofre,
         &journal,
         &config.empresa,
         config.certificado.as_deref(),
     )?;
-    let executor = bootstrap
-        .criar_executor(&cofre, &config.empresa, &certificado)
-        .map_err(erro_bootstrap_emissor)?;
+    let executor = bootstrap.criar_executor(&cofre, &config.empresa, &certificado)?;
     let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
     #[cfg(feature = "replay")]
     if let Some(relogio) = config.relogio {
         emissor = emissor.com_relogio(relogio);
     }
-    f(&mut emissor)
+    f(&mut emissor).map_err(ErroPy::from)
 }
 
 #[cfg(feature = "nfe-sha1")]
 fn executar_com_config_consulta<T>(
     config: &ConfigPy,
     f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
-) -> Result<T, ErroEmissor> {
+) -> Result<T, ErroPy> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
         &SystemChaveiro,
     );
-    let cofre = bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)?;
-    let journal = bootstrap.abrir_journal().map_err(erro_bootstrap_emissor)?;
+    let cofre = bootstrap.abrir_cofre()?;
+    let journal = bootstrap.abrir_journal()?;
     let certificado = Emissor::resolver_certificado(
         &cofre,
         &journal,
         &config.empresa,
         config.certificado.as_deref(),
     )?;
-    let executor = bootstrap
-        .criar_executor(&cofre, &config.empresa, &certificado)
-        .map_err(erro_bootstrap_emissor)?;
+    let executor = bootstrap.criar_executor(&cofre, &config.empresa, &certificado)?;
     let mut emissor = Emissor::para_consulta(cofre, journal, config.empresa, executor.as_ref());
     emissor.selecionar_certificado(certificado);
     #[cfg(feature = "replay")]
     if let Some(relogio) = config.relogio {
         emissor = emissor.com_relogio(relogio);
     }
-    f(&mut emissor)
+    f(&mut emissor).map_err(ErroPy::from)
 }
 
 fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String> {
@@ -774,10 +824,12 @@ impl EmissorPy {
             let journal = Journal::abrir(&config.journal)?;
             let executor = NoopExecutor;
             let mut emissor = Emissor::novo(cofre, journal, config.empresa, &executor)?;
-            emissor.promover_producao(
-                carimbar::types::ConfirmacaoProducao::new(confirmar),
-                &certificado,
-            )
+            emissor
+                .promover_producao(
+                    carimbar::types::ConfirmacaoProducao::new(confirmar),
+                    &certificado,
+                )
+                .map_err(ErroPy::from)
         })
         .map_err(erro_py)
     }
@@ -789,7 +841,7 @@ impl EmissorPy {
             let journal = Journal::abrir(&config.journal)?;
             let executor = NoopExecutor;
             let mut emissor = Emissor::novo(cofre, journal, config.empresa, &executor)?;
-            emissor.rebaixar_homologacao()
+            emissor.rebaixar_homologacao().map_err(ErroPy::from)
         })
         .map_err(erro_py)
     }
@@ -939,6 +991,7 @@ impl EmissorPy {
         confirmar_producao: bool,
     ) -> PyResult<Py<PyDict>> {
         let motivo = motivo_cancelamento(motivo)?;
+        let dh_evento = bootstrap::agora_fiscal().map_err(|erro| erro_py(ErroPy::from(erro)))?;
         let config = self.config.clone();
         let chave = chave.to_owned();
         let descricao = descricao.to_owned();
@@ -955,7 +1008,7 @@ impl EmissorPy {
                         autor: carimbar::nfse::InscricaoFederal::parse(config.empresa.as_str())
                             .map_err(ErroEmissor::Nfse)?,
                         ver_aplic: format!("carimbar-py-{}", env!("CARGO_PKG_VERSION")),
-                        dh_evento: bootstrap::agora_fiscal().map_err(erro_bootstrap_emissor)?,
+                        dh_evento,
                         motivo,
                         descricao,
                     };
@@ -1071,7 +1124,7 @@ impl EmissorPy {
         let config = self.config.clone();
         let relatorio = py
             .detach(move || diagnosticar_config(&config))
-            .map_err(ErroCarimbar::new_err)?;
+            .map_err(|erro| erro_com_codigo(CodigoErro::Interno, ErroCarimbar::new_err(erro)))?;
         relatorio_dict(py, &relatorio)
     }
 
@@ -1129,6 +1182,12 @@ impl EmissorPy {
         dh_evento: Option<String>,
     ) -> PyResult<Py<PyDict>> {
         let seq = n_seq_evento.unwrap_or(seq_evento);
+        let dh_evento = match dh_evento {
+            Some(valor) => valor,
+            None => bootstrap::agora_fiscal()
+                .map(|horario| horario.to_string())
+                .map_err(|erro| erro_py(ErroPy::from(erro)))?,
+        };
         let config = self.config.clone();
         let chave = chave.to_owned();
         let protocolo = protocolo.to_owned();
@@ -1144,12 +1203,6 @@ impl EmissorPy {
                     let uf = Uf::from_codigo(chave.c_uf())
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::Endpoint(erro)))?;
                     let ambiente = emissor.ambiente().tp_amb();
-                    let dh_evento = match dh_evento {
-                        Some(valor) => valor,
-                        None => bootstrap::agora_fiscal()
-                            .map(|horario| horario.to_string())
-                            .map_err(erro_bootstrap_emissor)?,
-                    };
                     let evento = EventoCancelamentoNfe {
                         ambiente,
                         uf,
@@ -1182,6 +1235,12 @@ impl EmissorPy {
         dh_evento: Option<String>,
     ) -> PyResult<Py<PyDict>> {
         let seq = n_seq_evento.unwrap_or(seq_evento);
+        let dh_evento = match dh_evento {
+            Some(valor) => valor,
+            None => bootstrap::agora_fiscal()
+                .map(|horario| horario.to_string())
+                .map_err(|erro| erro_py(ErroPy::from(erro)))?,
+        };
         let config = self.config.clone();
         let chave = chave.to_owned();
         let correcao = correcao.to_owned();
@@ -1196,12 +1255,6 @@ impl EmissorPy {
                     let uf = Uf::from_codigo(chave.c_uf())
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::Endpoint(erro)))?;
                     let ambiente = emissor.ambiente().tp_amb();
-                    let dh_evento = match dh_evento {
-                        Some(valor) => valor,
-                        None => bootstrap::agora_fiscal()
-                            .map(|horario| horario.to_string())
-                            .map_err(erro_bootstrap_emissor)?,
-                    };
                     let evento = EventoCceNfe {
                         ambiente,
                         uf,
@@ -1313,8 +1366,10 @@ impl EmissorPy {
     #[cfg(feature = "nfe-sha1")]
     fn consultar_nfe(&self, py: Python<'_>, chave: &str) -> PyResult<Py<PyDict>> {
         let config = self.config.clone();
-        let chave =
-            ChaveAcesso::parse(chave).map_err(|erro| ErroValidacao::new_err(erro.to_string()))?;
+        let chave = ChaveAcesso::parse(chave).map_err(|erro| {
+            let codigo = codigo_de_erro(&erro);
+            marcar_codigo(ErroValidacao::new_err(erro.to_string()), codigo)
+        })?;
         let consulta = py
             .detach(move || {
                 executar_com_config_consulta(&config, |emissor| emissor.consultar_nfe(&chave))
@@ -1384,13 +1439,18 @@ fn resultado_nfse_pedido(
             dict.set_item("id_venda", id_venda)?;
             Ok(dict.unbind())
         }
-        ResultadoNfse::Rejeitada { detalhe, .. } => Err(ErroFiscal::new_err(detalhe)),
-        ResultadoNfse::Desconhecido { detalhe, .. } => {
-            Err(ErroTransporteCarimbar::new_err(detalhe))
-        }
-        ResultadoNfse::NaoEncontrada { detalhe, .. } => {
-            Err(ErroTransporteCarimbar::new_err(detalhe))
-        }
+        ResultadoNfse::Rejeitada { detalhe, .. } => Err(erro_com_codigo(
+            CodigoErro::Fiscal,
+            ErroFiscal::new_err(detalhe),
+        )),
+        ResultadoNfse::Desconhecido { detalhe, .. } => Err(erro_com_codigo(
+            CodigoErro::Transporte,
+            ErroTransporteCarimbar::new_err(detalhe),
+        )),
+        ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(erro_com_codigo(
+            CodigoErro::Transporte,
+            ErroTransporteCarimbar::new_err(detalhe),
+        )),
         ResultadoNfse::Cancelada {
             operacao,
             xml_evento,
@@ -1419,13 +1479,18 @@ fn resultado_nfse(py: Python<'_>, resultado: ResultadoNfse) -> PyResult<Py<PyDic
             dict.set_item("xml_nfse", xml_nfse)?;
             Ok(dict.unbind())
         }
-        ResultadoNfse::Rejeitada { detalhe, .. } => Err(ErroFiscal::new_err(detalhe)),
-        ResultadoNfse::Desconhecido { detalhe, .. } => {
-            Err(ErroTransporteCarimbar::new_err(detalhe))
-        }
-        ResultadoNfse::NaoEncontrada { detalhe, .. } => {
-            Err(ErroTransporteCarimbar::new_err(detalhe))
-        }
+        ResultadoNfse::Rejeitada { detalhe, .. } => Err(erro_com_codigo(
+            CodigoErro::Fiscal,
+            ErroFiscal::new_err(detalhe),
+        )),
+        ResultadoNfse::Desconhecido { detalhe, .. } => Err(erro_com_codigo(
+            CodigoErro::Transporte,
+            ErroTransporteCarimbar::new_err(detalhe),
+        )),
+        ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(erro_com_codigo(
+            CodigoErro::Transporte,
+            ErroTransporteCarimbar::new_err(detalhe),
+        )),
         ResultadoNfse::Cancelada {
             operacao,
             xml_evento,
@@ -1459,13 +1524,18 @@ fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>
             dict.set_item("recibo", recibo)?;
             Ok(dict.unbind())
         }
-        ResultadoNfe::Rejeitada { codigo, motivo, .. } => {
-            Err(ErroFiscal::new_err(format!("{codigo}: {motivo}")))
-        }
-        ResultadoNfe::Desconhecida { detalhe, .. } => Err(ErroTransporteCarimbar::new_err(detalhe)),
-        ResultadoNfe::NaoEncontrada { detalhe, .. } => {
-            Err(ErroTransporteCarimbar::new_err(detalhe))
-        }
+        ResultadoNfe::Rejeitada { codigo, motivo, .. } => Err(erro_com_codigo(
+            CodigoErro::Fiscal,
+            ErroFiscal::new_err(format!("{codigo}: {motivo}")),
+        )),
+        ResultadoNfe::Desconhecida { detalhe, .. } => Err(erro_com_codigo(
+            CodigoErro::Transporte,
+            ErroTransporteCarimbar::new_err(detalhe),
+        )),
+        ResultadoNfe::NaoEncontrada { detalhe, .. } => Err(erro_com_codigo(
+            CodigoErro::Transporte,
+            ErroTransporteCarimbar::new_err(detalhe),
+        )),
         ResultadoNfe::Denegada {
             operacao,
             chave,
@@ -1513,9 +1583,10 @@ fn motivo_cancelamento(codigo: u8) -> PyResult<MotivoCancelamento> {
         1 => Ok(MotivoCancelamento::ErroEmissao),
         2 => Ok(MotivoCancelamento::ServicoNaoPrestado),
         9 => Ok(MotivoCancelamento::Outros),
-        outro => Err(ErroValidacao::new_err(format!(
-            "motivo {outro} inválido; use 1, 2 ou 9"
-        ))),
+        outro => Err(erro_com_codigo(
+            CodigoErro::Uso,
+            ErroValidacao::new_err(format!("motivo {outro} inválido; use 1, 2 ou 9")),
+        )),
     }
 }
 
@@ -1529,9 +1600,10 @@ struct DinheiroPy {
 impl DinheiroPy {
     #[new]
     fn new(valor: &str) -> PyResult<Self> {
-        let valor = valor
-            .parse::<Dinheiro>()
-            .map_err(|erro| ErroValidacao::new_err(erro.to_string()))?;
+        let valor = valor.parse::<Dinheiro>().map_err(|erro| {
+            let codigo = codigo_de_erro(&erro);
+            marcar_codigo(ErroValidacao::new_err(erro.to_string()), codigo)
+        })?;
         Ok(Self { valor })
     }
 
@@ -1543,7 +1615,7 @@ impl DinheiroPy {
         let valor = self
             .valor
             .checked_add(outro.valor)
-            .ok_or_else(|| ErroValidacao::new_err("soma excedida"))?;
+            .ok_or_else(|| erro_validacao("soma excedida"))?;
         Ok(Self { valor })
     }
 
