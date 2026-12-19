@@ -1498,6 +1498,10 @@ mod testes {
         valido_me_epp.email = Some("fiscal@exemplo.com.br".to_owned());
         valido_me_epp.inscricao_municipal = Some("12345".to_owned());
         assert!(campos_invalidos_perfil(&valido_me_epp).is_empty());
+
+        valido_me_epp.razao_social = "x".repeat(300);
+        valido_me_epp.inscricao_municipal = Some("1".repeat(15));
+        assert!(campos_invalidos_perfil(&valido_me_epp).is_empty());
     }
 
     #[test]
@@ -1792,6 +1796,9 @@ mod testes {
         assert!(!super::email_valido(&format!("{}@c.com", "a".repeat(80))));
         let largo = format!("a@{}", "b".repeat(79));
         assert!(!super::email_valido(&largo));
+        let limite = format!("{}@b.com", "a".repeat(74));
+        assert_eq!(limite.chars().count(), 80);
+        assert!(super::email_valido(&limite));
         let mut perfil = perfil_mei();
         perfil.email = Some("".to_owned());
         assert_eq!(campos_invalidos_perfil(&perfil), vec![DADO_EMAIL]);
