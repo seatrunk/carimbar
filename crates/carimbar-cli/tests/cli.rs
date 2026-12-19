@@ -2749,6 +2749,42 @@ fn diagnostico_sem_cofre_imprime_um_json_e_sai_com_um() {
     assert!(perfil["pergunta"].is_null(), "{perfil}");
     assert!(!cofre.exists());
     assert!(!journal.exists());
+
+    let dir_sem_empresa = diretorio("diagnostico-saida-sem-empresa");
+    let mut sem_empresa = Command::new(bin());
+    sem_empresa
+        .current_dir(&dir_sem_empresa)
+        .env_remove("CARIMBAR_KEK")
+        .env_remove("CARIMBAR_COFRE")
+        .env_remove("CARIMBAR_JOURNAL")
+        .env_remove("CARIMBAR_SENHA_PFX")
+        .env_remove("CARIMBAR_PRODUCAO")
+        .args([
+            "--cofre",
+            dir_sem_empresa.join("cofre").to_str().expect("cofre"),
+            "--journal",
+            dir_sem_empresa.join("journal").to_str().expect("journal"),
+            "diagnostico",
+            "--json",
+        ]);
+    let sem_empresa_saida = rodar(&mut sem_empresa);
+    assert_eq!(
+        sem_empresa_saida.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&sem_empresa_saida.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&sem_empresa_saida.stderr);
+    let envelope: serde_json::Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|erro| panic!("envelope JSON de erro: {erro}; stderr={stderr}"));
+    assert_eq!(envelope["erro"]["codigo"], "uso", "{envelope}");
+    assert!(
+        envelope["erro"]["mensagem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--empresa é obrigatório"),
+        "{envelope}"
+    );
 }
 
 #[test]
@@ -2764,17 +2800,10 @@ fn diagnostico_sem_empresa_tem_codigo_de_uso() {
         "stderr={}",
         String::from_utf8_lossy(&saida.stderr)
     );
-    let stderr = String::from_utf8_lossy(&saida.stderr);
-    assert!(stderr.contains("--empresa é obrigatório"), "{stderr}");
-    let envelope: serde_json::Value = serde_json::from_str(stderr.trim())
-        .unwrap_or_else(|erro| panic!("envelope JSON de erro: {erro}; stderr={stderr}"));
-    assert_eq!(envelope["erro"]["codigo"], "uso", "{envelope}");
     assert!(
-        envelope["erro"]["mensagem"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("--empresa é obrigatório"),
-        "{envelope}"
+        String::from_utf8_lossy(&saida.stderr).contains("--empresa é obrigatório"),
+        "{}",
+        String::from_utf8_lossy(&saida.stderr)
     );
 }
 

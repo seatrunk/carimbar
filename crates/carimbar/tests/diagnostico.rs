@@ -4,12 +4,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
+use carimbar::KillSwitchFixo;
 use carimbar::cert::CertificadoA1;
 use carimbar::diagnostico::{
     CHAVE_AMBIENTE, CHAVE_CERTIFICADO, CHAVE_COFRE, CHAVE_PERFIL, Diagnostico, StatusVerificacao,
     avaliar_certificado,
 };
-use carimbar::emissor::KillSwitchFixo;
 use carimbar::types::{Cnpj, TpAmb};
 use serde_json::Value;
 
