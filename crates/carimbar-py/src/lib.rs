@@ -545,6 +545,36 @@ fn executar_com_config<T>(
     f(&mut emissor)
 }
 
+fn executar_com_config_consulta<T>(
+    config: &ConfigPy,
+    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
+) -> Result<T, ErroEmissor> {
+    let bootstrap = Bootstrap::novo(
+        config.opcoes(),
+        AmbienteVars::do_processo(),
+        &SystemChaveiro,
+    );
+    let cofre = bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)?;
+    let journal = bootstrap.abrir_journal().map_err(erro_bootstrap_emissor)?;
+    let certificado = Emissor::resolver_certificado(
+        &cofre,
+        &journal,
+        &config.empresa,
+        config.certificado.as_deref(),
+    )?;
+    let executor = bootstrap
+        .criar_executor(&cofre, &config.empresa, &certificado)
+        .map_err(erro_bootstrap_emissor)?;
+    let mut emissor =
+        Emissor::para_consulta(cofre, journal, config.empresa, executor.as_ref());
+    emissor.selecionar_certificado(certificado);
+    #[cfg(feature = "replay")]
+    if let Some(relogio) = config.relogio {
+        emissor = emissor.com_relogio(relogio);
+    }
+    f(&mut emissor)
+}
+
 fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String> {
     #[cfg(feature = "replay")]
     let urls = if config.replay.is_some() {
@@ -1285,7 +1315,9 @@ impl EmissorPy {
         let chave =
             ChaveAcesso::parse(chave).map_err(|erro| ErroValidacao::new_err(erro.to_string()))?;
         let consulta = py
-            .detach(move || executar_com_config(&config, |emissor| emissor.consultar_nfe(&chave)))
+            .detach(move || {
+                executar_com_config_consulta(&config, |emissor| emissor.consultar_nfe(&chave))
+            })
             .map_err(erro_py)?;
         let protocolo = consulta
             .protocolo

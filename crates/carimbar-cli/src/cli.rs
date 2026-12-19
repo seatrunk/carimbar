@@ -906,6 +906,13 @@ fn executar_fiscal(
         Emissor::resolver_certificado(&cofre, &journal, &empresa, cli.certificado.as_deref())
             .map_err(|erro| erro_do_certificado(erro, &empresa))?;
     let executor = bootstrap.criar_executor(&cofre, &empresa, &certificado)?;
+    #[cfg(feature = "nfe-sha1")]
+    let mut emissor = if matches!(&comando, Comando::ConsultarNfe { .. }) {
+        Emissor::para_consulta(cofre, journal, empresa, executor.as_ref())
+    } else {
+        Emissor::novo(cofre, journal, empresa, executor.as_ref())?
+    };
+    #[cfg(not(feature = "nfe-sha1"))]
     let mut emissor = Emissor::novo(cofre, journal, empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
     #[cfg(debug_assertions)]

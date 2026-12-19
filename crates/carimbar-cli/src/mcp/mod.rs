@@ -335,6 +335,37 @@ impl ServidorCarimbar {
         }
         f(&mut emissor).map_err(|erro| erro.to_string())
     }
+
+    fn com_emissor_consulta<T>(
+        &self,
+        empresa: Cnpj,
+        f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
+    ) -> Result<T, String> {
+        let bootstrap = Bootstrap::novo(
+            self.config.opcoes(),
+            AmbienteVars::do_processo(),
+            &SystemChaveiro,
+        );
+        let cofre = bootstrap.abrir_cofre().map_err(|erro| erro.to_string())?;
+        let journal = bootstrap.abrir_journal().map_err(|erro| erro.to_string())?;
+        let certificado = Emissor::resolver_certificado(
+            &cofre,
+            &journal,
+            &empresa,
+            self.config.certificado.as_deref(),
+        )
+        .map_err(|erro| erro.to_string())?;
+        let executor = bootstrap
+            .criar_executor(&cofre, &empresa, &certificado)
+            .map_err(|erro| erro.to_string())?;
+        let mut emissor = Emissor::para_consulta(cofre, journal, empresa, executor.as_ref());
+        emissor.selecionar_certificado(certificado);
+        #[cfg(debug_assertions)]
+        if let Some(relogio) = self.config.relogio {
+            emissor = emissor.com_relogio(relogio);
+        }
+        f(&mut emissor).map_err(|erro| erro.to_string())
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -1021,7 +1052,7 @@ impl ServidorCarimbar {
     ) -> Result<Json<Value>, String> {
         let empresa = parse_empresa(&req.empresa)?;
         let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
-        let consulta = self.com_emissor(empresa, |emissor| emissor.consultar_nfe(&chave))?;
+        let consulta = self.com_emissor_consulta(empresa, |emissor| emissor.consultar_nfe(&chave))?;
         let protocolo = consulta
             .protocolo
             .as_ref()

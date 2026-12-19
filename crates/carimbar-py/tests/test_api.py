@@ -1432,10 +1432,11 @@ def test_nfe_consulta_avulsa_python_separa_chaves_e_nao_altera_journal(
         diretorio = tmp_path / rotulo
         diretorio.mkdir()
         criar_cofre(diretorio, monkeypatch)
+        replay = replay_nfe_consulta(diretorio, CHAVE_NFE, nprot)
+        assert emissor_nfe_replay(diretorio, replay).ambiente() == "homologacao"
         journal_path = diretorio / "journal.db"
         linhas_antes = operacoes_no_journal(diretorio)
         bytes_antes = journal_path.read_bytes()
-        replay = replay_nfe_consulta(diretorio, CHAVE_NFE, nprot)
         resultado = emissor_nfe_replay(diretorio, replay).consultar_nfe(CHAVE_NFE)
         assert set(resultado.keys()) == {
             "estado",
@@ -1470,9 +1471,6 @@ def test_nfe_consulta_avulsa_python_nao_combina_chave_com_outra_nota(
     tmp_path, monkeypatch
 ):
     criar_cofre(tmp_path, monkeypatch)
-    journal_path = tmp_path / "journal.db"
-    linhas_antes = operacoes_no_journal(tmp_path)
-    bytes_antes = journal_path.read_bytes()
     numero_outra = "999999999999999"
     motivo_externo = (
         f"Situacao da NF-e {CHAVE_NFE_OUTRA} protocolo {numero_outra}"
@@ -1486,6 +1484,10 @@ def test_nfe_consulta_avulsa_python_nao_combina_chave_com_outra_nota(
         codigo_interno="100",
         motivo_interno="Autorizado o uso da NF-e",
     )
+    assert emissor_nfe_replay(tmp_path, replay).ambiente() == "homologacao"
+    journal_path = tmp_path / "journal.db"
+    linhas_antes = operacoes_no_journal(tmp_path)
+    bytes_antes = journal_path.read_bytes()
     resultado = emissor_nfe_replay(tmp_path, replay).consultar_nfe(CHAVE_NFE)
     assert resultado["estado"] == "desconhecida"
     assert resultado["chave_pedida"] == CHAVE_NFE

@@ -307,7 +307,40 @@ impl<'a> Emissor<'a> {
             }
             Err(erro) => return Err(erro),
         }
-        Ok(Self {
+        Ok(Self::montar(
+            cofre,
+            journal,
+            empresa,
+            executor,
+            kill_switch,
+        ))
+    }
+
+    /// Cria a fachada para consulta sem gravar a empresa no journal.
+    #[must_use]
+    pub fn para_consulta(
+        cofre: Cofre,
+        journal: Journal,
+        empresa: Cnpj,
+        executor: &'a dyn Executor,
+    ) -> Self {
+        Self::montar(
+            cofre,
+            journal,
+            empresa,
+            executor,
+            Box::new(KillSwitchAmbiente),
+        )
+    }
+
+    fn montar(
+        cofre: Cofre,
+        journal: Journal,
+        empresa: Cnpj,
+        executor: &'a dyn Executor,
+        kill_switch: Box<dyn KillSwitch>,
+    ) -> Self {
+        Self {
             empresa,
             cofre,
             journal,
@@ -320,7 +353,7 @@ impl<'a> Emissor<'a> {
             urls_sonda: UrlsSonda::default(),
             #[cfg(feature = "nfe-sha1")]
             assinante: None,
-        })
+        }
     }
 
     /// Fixa o relógio usado nos pedidos (para testes determinísticos).
