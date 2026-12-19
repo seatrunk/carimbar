@@ -1,5 +1,7 @@
 # carimbar
 
+> **Para agentes de IA:** siga o [INSTALL.md](INSTALL.md) para instalar, configurar os dados e emitir a primeira nota.
+
 **Emissão direta de NF-e e NFS-e Nacional para devs e agentes de IA, sem provedor intermediário.**
 
 [![Licença: Apache-2.0](https://img.shields.io/badge/licen%C3%A7a-Apache--2.0-blue.svg)](LICENSE)

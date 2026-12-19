@@ -154,6 +154,72 @@ jobs:
           python -m pip install --force-reinstall --no-deps crates/carimbar-py/dist-replay/*.whl
           python -m pytest crates/carimbar-py/tests -q -m "not sem_replay"
 
+  instalacao-binario:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Compila o binário de debug com replay
+        run: cargo build --locked -p carimbar-cli --bin carimbar --no-default-features
+      - name: Publica o binário de debug
+        uses: actions/upload-artifact@v4
+        with:
+          name: carimbar-binario-instalacao
+          path: target/debug/carimbar
+          if-no-files-found: error
+
+  instalacao-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Constrói o wheel de debug com replay
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/carimbar-py
+          command: build
+          args: --out dist --features replay
+          manylinux: auto
+          before-script-linux: |
+            if command -v dnf >/dev/null 2>&1; then
+              dnf install -y perl-IPC-Cmd perl-Time-Piece
+            else
+              yum install -y perl-IPC-Cmd perl-Time-Piece
+            fi
+      - name: Publica o wheel de debug
+        uses: actions/upload-artifact@v4
+        with:
+          name: carimbar-wheel-instalacao
+          path: crates/carimbar-py/dist/*.whl
+          if-no-files-found: error
+
+  instalacao-e2e:
+    needs: [instalacao-binario, instalacao-wheel]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: carimbar-binario-instalacao
+          path: artefatos
+      - uses: actions/download-artifact@v4
+        with:
+          name: carimbar-wheel-instalacao
+          path: dist
+      - name: Instala o wheel de debug com replay e o pytest
+        run: |
+          python -m pip install --upgrade pip pytest
+          python -m pip install dist/*.whl
+      - name: Segue o fluxo do INSTALL.md com o binário e o wheel
+        env:
+          CARIMBAR_E2E_INSTALACAO: "1"
+          CARIMBAR_BIN: ${{ github.workspace }}/artefatos/carimbar
+        run: |
+          chmod +x "$CARIMBAR_BIN"
+          python -m pytest crates/carimbar-py/tests/test_instalacao_e2e.py -q
+
   wheel-cross:
     # Mesma configuração do job `wheels` do release.yml para os alvos que usam
     # as imagens rust-cross (Ubuntu com apt) em vez das imagens quay.io/pypa:
