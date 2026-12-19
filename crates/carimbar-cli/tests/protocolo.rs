@@ -2150,8 +2150,7 @@ fn conferir_erro_mcp(resposta: &Value, codigo: &str) -> Value {
 #[test]
 fn mcp_erros_estruturados_tem_codigo_estavel() {
     let dir = diretorio();
-    let (mut filho, recebido, mut entrada) =
-        iniciar(&dir.join("cofre.db"), &dir.join("journal.db"));
+    let (filho, recebido, mut entrada) = iniciar(&dir.join("cofre.db"), &dir.join("journal.db"));
     abrir_sessao(&mut entrada, &recebido);
 
     let sem_cofre = chamar_ferramenta(
@@ -2166,7 +2165,7 @@ fn mcp_erros_estruturados_tem_codigo_estavel() {
 
     let dir = diretorio();
     let cofre = cofre_com_dois_certificados(&dir);
-    let (mut filho, recebido, mut entrada) = iniciar(&cofre, &dir.join("journal.db"));
+    let (filho, recebido, mut entrada) = iniciar(&cofre, &dir.join("journal.db"));
     abrir_sessao(&mut entrada, &recebido);
 
     let ausente = chamar_ferramenta(
@@ -2317,4 +2316,125 @@ fn mcp_rejeicao_nfe_continua_resultado_fiscal_e_erros_tem_codigo() {
     );
     conferir_erro_mcp(&chave_invalida, "validacao");
     encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_biblioteca_cobre_erros_estruturados() {
+    use carimbar_cli::mcp;
+    use rmcp::handler::server::wrapper::Parameters;
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let config = mcp::Config {
+        cofre,
+        journal,
+        kek: Some([9; 32]),
+        raizes: None,
+        certificado: None,
+        replay: Some(replay),
+        ttl_preparacao: Duration::from_secs(60),
+        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
+        relogio: None,
+        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
+    };
+    let servidor = mcp::ServidorCarimbar::novo(config);
+    let erro = match servidor.preparar_emissao(Parameters(mcp::PrepararEmissaoReq {
+        empresa: "invalido".to_owned(),
+        dps_xml: None,
+        pedido: None,
+    })) {
+        Ok(_) => panic!("empresa inválida deveria falhar"),
+        Err(erro) => erro,
+    };
+    assert_eq!(erro.codigo.as_str(), "validacao");
+    assert!(!erro.mensagem.is_empty());
+    assert!(rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(erro).is_ok());
+    let _ = mcp::ErroFerramenta::from(carimbar::vault::ErroCofre::ChaveIncorreta);
+    let _ = servidor.confirmar_emissao(Parameters(mcp::ConfirmarEmissaoReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.preparar_cancelamento(Parameters(mcp::PrepararCancelamentoReq {
+        empresa: CNPJ.to_owned(),
+        chave: "invalida".to_owned(),
+        motivo: 1,
+        descricao: "descricao sintetica".to_owned(),
+    }));
+    let _ = servidor.confirmar_cancelamento(Parameters(mcp::ConfirmarCancelamentoReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.diagnosticar(Parameters(mcp::DiagnosticarReq {
+        empresa: CNPJ.to_owned(),
+    }));
+    let _ = servidor.perfil_empresa(Parameters(mcp::PerfilEmpresaReq {
+        empresa: CNPJ.to_owned(),
+    }));
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_biblioteca_cobre_erros_nfe() {
+    use carimbar_cli::mcp;
+    use rmcp::handler::server::wrapper::Parameters;
+    let dir = diretorio();
+    let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+    let chave = chave_nfe_mcp();
+    let replay = replay_nfe_confirmacao_mcp(&dir, &chave, None);
+    let config = mcp::Config {
+        cofre,
+        journal,
+        kek: Some([9; 32]),
+        raizes: None,
+        certificado: None,
+        replay: Some(replay),
+        ttl_preparacao: Duration::from_secs(60),
+        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
+        relogio: None,
+        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
+    };
+    let servidor = mcp::ServidorCarimbar::novo(config);
+    let _ = servidor.confirmar_emissao_nfe(Parameters(mcp::ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.consultar_nfe(Parameters(mcp::ConsultarNfeReq {
+        empresa: CNPJ.to_owned(),
+        chave: "invalida".to_owned(),
+    }));
+    let _ = servidor.preparar_cancelamento_nfe(Parameters(mcp::PrepararCancelamentoNfeReq {
+        empresa: CNPJ.to_owned(),
+        chave: "invalida".to_owned(),
+        protocolo: "135260000000001".to_owned(),
+        justificativa: "Cancelamento sintetico de teste".to_owned(),
+        seq_evento: None,
+        dh_evento: None,
+    }));
+    let _ = servidor.confirmar_cancelamento_nfe(Parameters(mcp::ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.preparar_cce_nfe(Parameters(mcp::PrepararCceNfeReq {
+        empresa: CNPJ.to_owned(),
+        chave: "invalida".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        seq_evento: None,
+        dh_evento: None,
+    }));
+    let _ = servidor.confirmar_cce_nfe(Parameters(mcp::ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.preparar_inutilizacao_nfe(Parameters(mcp::PrepararInutilizacaoNfeReq {
+        empresa: CNPJ.to_owned(),
+        uf: "XX".to_owned(),
+        ano: 26,
+        serie: 1,
+        numero_inicial: 10,
+        numero_final: 12,
+        justificativa: "Inutilizacao sintetica de teste".to_owned(),
+    }));
+    let _ = servidor.confirmar_inutilizacao_nfe(Parameters(mcp::ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
 }

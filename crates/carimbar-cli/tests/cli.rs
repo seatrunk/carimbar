@@ -3386,3 +3386,18 @@ fn parametros_retencoes_respeita_json() {
         serde_json::from_str::<serde_json::Value>(corpo).expect("corpo")
     );
 }
+
+#[test]
+fn biblioteca_cli_expoe_caminhos_de_erro_json() {
+    if std::env::args_os().next().is_none() {
+        let _ = cli::executar();
+    }
+    let _ = cli::executar_com_ambiente(
+        ["carimbar", "--json", "comando-inexistente"],
+        AmbienteVars::default(),
+        &ChaveiroMemoria::novo(),
+    );
+    let dir = diretorio("cli-biblioteca-erro-json");
+    let saida = rodar(&mut comando(&dir, &["--json", "comando-inexistente"]));
+    conferir_erro_cli(&saida, Some(2), "uso");
+}

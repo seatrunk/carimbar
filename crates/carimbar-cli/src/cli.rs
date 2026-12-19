@@ -564,6 +564,16 @@ pub fn erro_json(codigo: &str, mensagem: &str) -> Value {
 
 /// Executa a CLI.
 pub fn executar() -> Result<(), ErroCli> {
+    let json = std::env::args_os().any(|arg| arg.to_string_lossy() == "--json");
+    let resultado = executar_processo();
+    if json && let Err(erro) = &resultado {
+        eprintln!("{}", erro_json(erro.codigo_erro(), &erro.to_string()));
+        std::process::exit(i32::from(erro.codigo()));
+    }
+    resultado
+}
+
+fn executar_processo() -> Result<(), ErroCli> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(erro) => {

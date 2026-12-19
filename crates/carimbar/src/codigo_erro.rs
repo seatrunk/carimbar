@@ -17,7 +17,6 @@ use crate::transport::{ErroEnvio, ErroTransporte};
 use crate::types::ErroTipo;
 use crate::vault::ErroCofre;
 use crate::xml::ErroXml;
-use std::fmt;
 
 /// Conjunto fechado de códigos estáveis de erro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,12 +64,6 @@ impl CodigoErro {
             Self::Transporte => "transporte",
             Self::Interno => "interno",
         }
-    }
-}
-
-impl fmt::Display for CodigoErro {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -353,7 +346,6 @@ mod tests {
         ];
         for (codigo, texto) in tabela {
             assert_eq!(codigo.as_str(), texto);
-            assert_eq!(codigo.to_string(), texto);
         }
     }
 
