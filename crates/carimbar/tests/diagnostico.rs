@@ -91,6 +91,8 @@ fn diagnostico_expoe_acao_pergunta_e_dados_necessarios() {
         Some(StatusVerificacao::NaoVerificado)
     );
     assert!(relatorio.falhou(CHAVE_PERFIL));
+    assert!(!relatorio.falhou(CHAVE_AMBIENTE));
+    assert!(!relatorio.falhou("inexistente"));
     assert!(!relatorio.passou(CHAVE_PERFIL));
     assert_eq!(StatusVerificacao::NaoVerificado.as_str(), "nao_verificado");
     assert_eq!(

@@ -1158,17 +1158,11 @@ fn email_valido(valor: &str) -> bool {
 }
 
 fn proximo_id_certificado(existentes: &[&str], base: &str) -> String {
-    if !existentes.contains(&base) {
-        return base.to_owned();
-    }
-    let mut sequencia = 2_u32;
-    loop {
-        let candidato = format!("{base}-{sequencia}");
-        if !existentes.contains(&candidato.as_str()) {
-            return candidato;
-        }
-        sequencia += 1;
-    }
+    std::iter::once(base.to_owned())
+        .chain((2_u32..).map(|sequencia| format!("{base}-{sequencia}")))
+        .take(100_000)
+        .find(|candidato| !existentes.iter().any(|id| id == candidato))
+        .unwrap_or_else(|| base.to_owned())
 }
 
 fn sucesso(chave: &'static str, detalhe: impl Into<String>) -> VerificacaoDiagnostico {
@@ -1335,16 +1329,7 @@ fn acao_configurar_perfil(
             acao.push_str(&format!(" --email \"{valor}\""));
         }
     }
-    let op_valida = perfil.and_then(|perfil| {
-        if perfil.op_simp_nac == 2 {
-            Some(2_u8)
-        } else if perfil.op_simp_nac == 3 {
-            Some(3_u8)
-        } else {
-            None
-        }
-    });
-    let incluir_condicionais = op_valida != Some(2);
+    let incluir_condicionais = perfil.is_none_or(|perfil| perfil.op_simp_nac != 2);
     if incluir_condicionais {
         let reg_ap = if let Some(perfil) = perfil
             && !invalido(CampoPerfil::RegApTribSn)
@@ -1635,15 +1620,17 @@ mod testes {
     fn acao_do_cofre_orienta_kek_quando_falha_e_usa_caminhos() {
         let kill = KillSwitchFixo(true);
         let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
-        diagnostico.falha_cofre = Some("chave mestra incorreta".to_owned());
         diagnostico.cofre_caminho = Some("/tmp/cofre-teste.db".to_owned());
         diagnostico.journal_caminho = Some("/tmp/journal-teste.db".to_owned());
-        let acao = diagnostico.acao_cofre();
-        assert!(acao.contains("CARIMBAR_KEK"));
-        assert!(acao.contains("64 caracteres hexadecimais"));
-        assert!(acao.contains("--cofre /tmp/cofre-teste.db"));
-        assert!(acao.contains("--journal /tmp/journal-teste.db"));
-        assert!(acao.ends_with(" init"));
+        for indicador in ["KEK", "kek", "chave mestra", "chaveiro"] {
+            diagnostico.falha_cofre = Some(format!("falha de {indicador}"));
+            let acao = diagnostico.acao_cofre();
+            assert!(acao.contains("CARIMBAR_KEK"), "{indicador}: {acao}");
+            assert!(acao.contains("64 caracteres hexadecimais"));
+            assert!(acao.contains("--cofre /tmp/cofre-teste.db"));
+            assert!(acao.contains("--journal /tmp/journal-teste.db"));
+            assert!(acao.ends_with(" init"));
+        }
         diagnostico.falha_cofre = Some("cofre ausente".to_owned());
         let sem_kek = diagnostico.acao_cofre();
         assert!(!sem_kek.contains("CARIMBAR_KEK"));
@@ -1844,9 +1831,16 @@ mod testes {
         assert_eq!(verificacao.dados_necessarios, vec![DADO_EMAIL]);
         assert_eq!(verificacao.detalhe, "perfil fiscal inválido: email");
         let acao = verificacao.acao.as_deref().expect("ação");
-        assert!(acao.contains("--email \"<email>\""));
-        assert!(acao.contains("--reg-ap-trib-sn 1"));
-        assert!(acao.contains("--p-tot-trib-sn \"5.00\""));
+        assert!(
+            acao.contains("--razao-social \"Empresa Sintetica\""),
+            "{acao}"
+        );
+        assert!(acao.contains("--municipio 3550308"), "{acao}");
+        assert!(acao.contains("--op-simp-nac 3"), "{acao}");
+        assert!(acao.contains("--serie 1"), "{acao}");
+        assert!(acao.contains("--email \"<email>\""), "{acao}");
+        assert!(acao.contains("--reg-ap-trib-sn 1"), "{acao}");
+        assert!(acao.contains("--p-tot-trib-sn \"5.00\""), "{acao}");
         let pergunta = verificacao.pergunta.as_deref().expect("pergunta");
         assert!(pergunta.contains("e-mail"));
         assert!(!pergunta.contains("razão social"));
@@ -1890,6 +1884,51 @@ mod testes {
         assert!(!limpa.contains("--reg-ap-trib-sn"), "{limpa}");
         assert!(!limpa.contains("--p-tot-trib-sn"), "{limpa}");
         assert!(limpa.contains("--reg-esp-trib 0"), "{limpa}");
+
+        let mut invalidos = perfil_bruto_mei();
+        invalidos.razao_social = " ".to_owned();
+        invalidos.municipio = "123".to_owned();
+        invalidos.op_simp_nac = 1;
+        let placeholders = acao_configurar_perfil(
+            &empresa,
+            &[
+                CampoPerfil::RazaoSocial,
+                CampoPerfil::MunicipioIbge,
+                CampoPerfil::OpSimpNac,
+            ],
+            Some(&invalidos),
+        );
+        assert!(
+            placeholders.contains("--razao-social \"<razao_social>\""),
+            "{placeholders}"
+        );
+        assert!(
+            placeholders.contains("--municipio <municipio_ibge>"),
+            "{placeholders}"
+        );
+        assert!(
+            placeholders.contains("--op-simp-nac <2|3>"),
+            "{placeholders}"
+        );
+
+        let mut reg_invalido = perfil_bruto_mei();
+        reg_invalido.reg_esp_trib = 0;
+        let reg_invalido_acao = acao_configurar_perfil(
+            &empresa,
+            &[CampoPerfil::RegimeEspecial],
+            Some(&reg_invalido),
+        );
+        assert!(
+            reg_invalido_acao.contains("--reg-esp-trib <0|1|2|3|4|5|6|9>"),
+            "{reg_invalido_acao}"
+        );
+        let mut reg_errado = perfil_bruto_mei();
+        reg_errado.reg_esp_trib = 7;
+        let reg_errado_acao = acao_configurar_perfil(&empresa, &[], Some(&reg_errado));
+        assert!(
+            reg_errado_acao.contains("--reg-esp-trib <0|1|2|3|4|5|6|9>"),
+            "{reg_errado_acao}"
+        );
     }
 
     #[test]
@@ -1975,6 +2014,8 @@ mod testes {
         let perfil = relatorio.verificacao(CHAVE_PERFIL).expect("perfil");
         assert!(perfil.nao_verificado());
         assert!(relatorio.falhou(CHAVE_PERFIL));
+        assert!(!relatorio.falhou(CHAVE_AMBIENTE));
+        assert!(!relatorio.falhou("inexistente"));
     }
 
     #[test]
