@@ -212,9 +212,7 @@ fn cofre_com_perfil_bruto(nome: &str, json: &str) -> Cofre {
             .expect("perfil valido");
     }
     gravar_perfil_bruto(&caminho, kek_bytes, json);
-    let cofre =
-        Cofre::abrir(&caminho, Box::new(ChaveMestra::de_bytes(kek_bytes))).expect("reabre cofre");
-    cofre
+    Cofre::abrir(&caminho, Box::new(ChaveMestra::de_bytes(kek_bytes))).expect("reabre cofre")
 }
 
 #[test]

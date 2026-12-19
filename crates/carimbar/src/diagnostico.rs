@@ -2081,8 +2081,10 @@ mod testes {
         sem_executor.cofre = Some(&cofre);
         sem_executor.falha_executor = Some("transporte desligado".to_owned());
         sem_executor.sonda = Some(&sonda);
-        let relatorio = sem_executor.executar();
-        let convenio = relatorio.verificacao(CHAVE_CONVENIO).expect("convênio");
+        let perfil_valido = EstadoPerfil::Valido(perfil_mei());
+        let perfil_verif = verificar_perfil(&empresa(), &perfil_valido, "carimbar init");
+        let convenio =
+            sem_executor.verificar_convenio(&perfil_valido, &perfil_verif, &certificado_ok());
         assert_eq!(convenio.status, StatusVerificacao::Falha);
         assert!(convenio.detalhe.contains("transporte desligado"));
         let acao = convenio.acao.as_deref().expect("ação");
