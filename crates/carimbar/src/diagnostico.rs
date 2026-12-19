@@ -2076,10 +2076,11 @@ mod testes {
             .configurar_empresa(&empresa(), &perfil_mei())
             .expect("perfil");
         let kill = KillSwitchFixo(true);
+        let sonda = SondaTeste(ResultadoSonda::ok(Some(200)));
         let mut sem_executor = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
         sem_executor.cofre = Some(&cofre);
         sem_executor.falha_executor = Some("transporte desligado".to_owned());
-        sem_executor.sonda = Some(&SondaTeste(ResultadoSonda::ok(Some(200))));
+        sem_executor.sonda = Some(&sonda);
         let relatorio = sem_executor.executar();
         let convenio = relatorio.verificacao(CHAVE_CONVENIO).expect("convênio");
         assert_eq!(convenio.status, StatusVerificacao::Falha);
@@ -2095,7 +2096,7 @@ mod testes {
         let mut com_erro = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
         com_erro.cofre = Some(&cofre);
         com_erro.executor = Some(&executor_erro);
-        com_erro.sonda = Some(&SondaTeste(ResultadoSonda::ok(Some(200))));
+        com_erro.sonda = Some(&sonda);
         let relatorio = com_erro.executar();
         let convenio = relatorio.verificacao(CHAVE_CONVENIO).expect("convênio");
         assert_eq!(convenio.status, StatusVerificacao::Falha);
@@ -2193,7 +2194,7 @@ mod testes {
     #[test]
     fn sonda_sem_certificado_fica_nao_verificada_e_sem_sonda_fica_falha_externa() {
         let kill = KillSwitchFixo(true);
-        let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
+        let diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
         let cert_falha = super::falha_certificado(
             CHAVE_CERTIFICADO,
             "certificado ausente",
