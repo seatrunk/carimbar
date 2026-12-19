@@ -573,7 +573,7 @@ fn abrir_cofre_config(config: &ConfigPy) -> Result<Cofre, ErroPy> {
 
 fn executar_com_config<T>(
     config: &ConfigPy,
-    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroPy>,
+    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
 ) -> Result<T, ErroPy> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
@@ -595,13 +595,13 @@ fn executar_com_config<T>(
     if let Some(relogio) = config.relogio {
         emissor = emissor.com_relogio(relogio);
     }
-    f(&mut emissor)
+    f(&mut emissor).map_err(ErroPy::from)
 }
 
 #[cfg(feature = "nfe-sha1")]
 fn executar_com_config_consulta<T>(
     config: &ConfigPy,
-    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroPy>,
+    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
 ) -> Result<T, ErroPy> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
@@ -623,7 +623,7 @@ fn executar_com_config_consulta<T>(
     if let Some(relogio) = config.relogio {
         emissor = emissor.com_relogio(relogio);
     }
-    f(&mut emissor)
+    f(&mut emissor).map_err(ErroPy::from)
 }
 
 fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String> {
@@ -908,7 +908,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     let resultado = emissor.emitir_pedido(&pedido_json)?;
                     let operacao_id = operacao_do_resultado(&resultado);
@@ -937,7 +937,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
                     emissor.confirmar_nfse(preparada.id())
@@ -959,7 +959,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     emissor.confirmar_nfse(operacao)
                 })
@@ -991,6 +991,7 @@ impl EmissorPy {
         confirmar_producao: bool,
     ) -> PyResult<Py<PyDict>> {
         let motivo = motivo_cancelamento(motivo)?;
+        let dh_evento = bootstrap::agora_fiscal().map_err(|erro| erro_py(ErroPy::from(erro)))?;
         let config = self.config.clone();
         let chave = chave.to_owned();
         let descricao = descricao.to_owned();
@@ -998,7 +999,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     let ambiente = emissor.ambiente().tp_amb();
                     let evento = EventoCancelamento {
@@ -1007,7 +1008,7 @@ impl EmissorPy {
                         autor: carimbar::nfse::InscricaoFederal::parse(config.empresa.as_str())
                             .map_err(ErroEmissor::Nfse)?,
                         ver_aplic: format!("carimbar-py-{}", env!("CARGO_PKG_VERSION")),
-                        dh_evento: bootstrap::agora_fiscal()?,
+                        dh_evento,
                         motivo,
                         descricao,
                     };
@@ -1156,7 +1157,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     let preparada = emissor.preparar_nfe_xml(&nfe_xml)?;
                     emissor.confirmar_nfe(preparada.id())
@@ -1181,6 +1182,12 @@ impl EmissorPy {
         dh_evento: Option<String>,
     ) -> PyResult<Py<PyDict>> {
         let seq = n_seq_evento.unwrap_or(seq_evento);
+        let dh_evento = match dh_evento {
+            Some(valor) => valor,
+            None => bootstrap::agora_fiscal()
+                .map(|horario| horario.to_string())
+                .map_err(|erro| erro_py(ErroPy::from(erro)))?,
+        };
         let config = self.config.clone();
         let chave = chave.to_owned();
         let protocolo = protocolo.to_owned();
@@ -1189,17 +1196,13 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     let chave = ChaveAcesso::parse(&chave)
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::from(erro)))?;
                     let uf = Uf::from_codigo(chave.c_uf())
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::Endpoint(erro)))?;
                     let ambiente = emissor.ambiente().tp_amb();
-                    let dh_evento = match dh_evento {
-                        Some(valor) => valor,
-                        None => bootstrap::agora_fiscal().map(|horario| horario.to_string())?,
-                    };
                     let evento = EventoCancelamentoNfe {
                         ambiente,
                         uf,
@@ -1232,6 +1235,12 @@ impl EmissorPy {
         dh_evento: Option<String>,
     ) -> PyResult<Py<PyDict>> {
         let seq = n_seq_evento.unwrap_or(seq_evento);
+        let dh_evento = match dh_evento {
+            Some(valor) => valor,
+            None => bootstrap::agora_fiscal()
+                .map(|horario| horario.to_string())
+                .map_err(|erro| erro_py(ErroPy::from(erro)))?,
+        };
         let config = self.config.clone();
         let chave = chave.to_owned();
         let correcao = correcao.to_owned();
@@ -1239,17 +1248,13 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     let chave = ChaveAcesso::parse(&chave)
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::from(erro)))?;
                     let uf = Uf::from_codigo(chave.c_uf())
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::Endpoint(erro)))?;
                     let ambiente = emissor.ambiente().tp_amb();
-                    let dh_evento = match dh_evento {
-                        Some(valor) => valor,
-                        None => bootstrap::agora_fiscal().map(|horario| horario.to_string())?,
-                    };
                     let evento = EventoCceNfe {
                         ambiente,
                         uf,
@@ -1312,7 +1317,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     let uf = Uf::from_sigla(&uf)
                         .or_else(|_| Uf::from_codigo(uf.trim()))
@@ -1349,7 +1354,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada.into());
+                        return Err(ErroEmissor::ProducaoBloqueada);
                     }
                     emissor.reconciliar_nfe(operacao)
                 })
