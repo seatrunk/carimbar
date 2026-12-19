@@ -1,7 +1,5 @@
 //! Modelo da DPS v1.01, serialização na ordem do XSD oficial e assinatura.
 
-#![cfg_attr(not(feature = "fachada"), allow(dead_code))]
-
 use crate::dsig::{Signer, assinar};
 use crate::nfse::erro::ErroNfse;
 use crate::nfse::identificadores::{
@@ -516,7 +514,7 @@ impl Dps {
             self.valores.total_tributos,
         )?;
         if let Some(ibs_cbs) = &self.ibs_cbs {
-            validar_ibs_cbs(ibs_cbs)?;
+            validar_ibs_cbs(self.ambiente, ibs_cbs)?;
             exigir_destinatario_ibs_cbs(ibs_cbs)?;
         }
         Ok(())
@@ -575,8 +573,9 @@ impl Dps {
     /// Lê uma DPS de um documento XML já interpretado e aplica as regras de
     /// [`Dps::validar`] aos grupos que o modelo representa.
     ///
-    /// O `Id` do XML não é armazenado: como em [`Dps::documento`], ele é
-    /// derivado dos campos por [`Dps::id`]. Alternativas do XSD que o modelo
+    /// O `Id` do XML precisa coincidir com o derivado de `cLocEmi`, inscrição,
+    /// `serie` e `nDPS` por [`Dps::id`]; divergência é erro de validação. O
+    /// valor não é armazenado. Alternativas do XSD que o modelo
     /// não representa ficam de fora da leitura — tomador, intermediário ou
     /// destinatário identificado por `NIF` ou `cNaoNIF`, e endereço no exterior
     /// em `end/endExt` —, de modo que o XML recebido segue inalterado para
@@ -584,6 +583,7 @@ impl Dps {
     /// `vTotTrib` e `pTotTrib`. O grupo IBS/CBS exige `<dest>` quando
     /// `indDest = 1`, com o mesmo erro de campo de [`Dps::validar`]; `dest` sem
     /// `CNPJ`, `CPF`, `NIF` ou `cNaoNIF` é recusado.
+    #[cfg_attr(not(feature = "fachada"), allow(dead_code))]
     pub(crate) fn ler(documento: &Documento) -> Result<Self, ErroNfse> {
         let inf = documento
             .raiz()
@@ -624,10 +624,21 @@ impl Dps {
             servico: ler_servico(filho(inf, "serv")?)?,
             valores: ler_valores(filho(inf, "valores")?)?,
             ibs_cbs: match inf.primeiro_filho("IBSCBS") {
-                Some(ibs_cbs) => Some(ler_ibs_cbs(ibs_cbs)?),
+                Some(ibs_cbs) => Some(ler_ibs_cbs(ibs_cbs, ambiente)?),
                 None => None,
             },
         };
+        let id_calculado = dps.id()?;
+        match inf.atributo("Id") {
+            Some(id) if id == id_calculado.as_str() => {}
+            Some(id) => {
+                return Err(ErroNfse::campo(
+                    "infDPS/@Id",
+                    format!("difere do Id calculado ({id_calculado}): {id:?}"),
+                ));
+            }
+            None => return Err(ErroNfse::campo("infDPS/@Id", "obrigatório")),
+        }
         dps.validar_identificacao()?;
         validar_servico(&dps.servico)?;
         validar_valores(&dps.valores)?;
@@ -636,7 +647,7 @@ impl Dps {
             dps.valores.total_tributos,
         )?;
         if let Some(ibs_cbs) = &dps.ibs_cbs {
-            validar_ibs_cbs(ibs_cbs)?;
+            validar_ibs_cbs(dps.ambiente, ibs_cbs)?;
         }
         Ok(dps)
     }
@@ -679,7 +690,7 @@ impl Dps {
             .com_filho(No::Elemento(montar_servico(&self.servico)))
             .com_filho(No::Elemento(montar_valores(&self.valores)));
         if let Some(ibs_cbs) = &self.ibs_cbs {
-            inf = inf.com_filho(No::Elemento(montar_ibs_cbs(ibs_cbs)));
+            inf = inf.com_filho(No::Elemento(montar_ibs_cbs(ibs_cbs, self.ambiente)));
         }
 
         let raiz = el("DPS")
@@ -893,8 +904,11 @@ fn montar_tributos(valores: &Valores) -> Elemento {
         .com_filho(No::Elemento(total))
 }
 
-fn montar_ibs_cbs(ibs_cbs: &IbsCbs) -> Elemento {
+fn montar_ibs_cbs(ibs_cbs: &IbsCbs, ambiente: TpAmb) -> Elemento {
     let mut raiz = el("IBSCBS");
+    if ambiente == TpAmb::Producao {
+        raiz = raiz.com_filho(No::Elemento(txt("finNFSe", 0)));
+    }
     if let Some(ind_final) = ibs_cbs.ind_final {
         raiz = raiz.com_filho(No::Elemento(txt("indFinal", u8::from(ind_final))));
     }
@@ -910,34 +924,49 @@ fn montar_ibs_cbs(ibs_cbs: &IbsCbs) -> Elemento {
         dest = dest.com_filho(No::Elemento(txt("xNome", &destinatario.nome)));
         raiz = raiz.com_filho(No::Elemento(dest));
     }
-    let trib = el("trib")
-        .com_filho(No::Elemento(txt("CST", &ibs_cbs.cst)))
-        .com_filho(No::Elemento(txt("cClassTrib", &ibs_cbs.c_class_trib)));
+    let cst = txt("CST", &ibs_cbs.cst);
+    let class_trib = txt("cClassTrib", &ibs_cbs.c_class_trib);
+    let trib = if ambiente == TpAmb::Producao {
+        let g_ibs_cbs = el("gIBSCBS")
+            .com_filho(No::Elemento(cst))
+            .com_filho(No::Elemento(class_trib));
+        el("trib").com_filho(No::Elemento(g_ibs_cbs))
+    } else {
+        el("trib")
+            .com_filho(No::Elemento(cst))
+            .com_filho(No::Elemento(class_trib))
+    };
     let valores = el("valores").com_filho(No::Elemento(trib));
     raiz.com_filho(No::Elemento(valores))
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn filho<'a>(pai: &'a Elemento, local: &'static str) -> Result<&'a Elemento, ErroNfse> {
     pai.primeiro_filho(local)
         .ok_or_else(|| ErroNfse::campo(local, "obrigatório"))
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn texto_obrigatorio(pai: &Elemento, local: &'static str) -> Result<String, ErroNfse> {
     Ok(filho(pai, local)?.texto())
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn texto_limpo(pai: &Elemento, local: &'static str) -> Result<String, ErroNfse> {
     Ok(texto_obrigatorio(pai, local)?.trim().to_owned())
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn opcional(pai: &Elemento, local: &str) -> Option<String> {
     pai.primeiro_filho(local).map(|elemento| elemento.texto())
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn opcional_limpo(pai: &Elemento, local: &str) -> Option<String> {
     opcional(pai, local).map(|valor| valor.trim().to_owned())
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn inteiro<T: std::str::FromStr>(campo: &'static str, valor: &str) -> Result<T, ErroNfse> {
     valor
         .trim()
@@ -945,6 +974,7 @@ fn inteiro<T: std::str::FromStr>(campo: &'static str, valor: &str) -> Result<T, 
         .map_err(|_| ErroNfse::campo(campo, format!("esperado número inteiro: {valor:?}")))
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn decimal_de(campo: &'static str, valor: &str) -> Result<Decimal, ErroNfse> {
     valor
         .trim()
@@ -952,6 +982,7 @@ fn decimal_de(campo: &'static str, valor: &str) -> Result<Decimal, ErroNfse> {
         .map_err(|_| ErroNfse::campo(campo, format!("esperado número decimal: {valor:?}")))
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn dinheiro_de(campo: &'static str, valor: &str) -> Result<Dinheiro, ErroNfse> {
     valor
         .trim()
@@ -959,6 +990,7 @@ fn dinheiro_de(campo: &'static str, valor: &str) -> Result<Dinheiro, ErroNfse> {
         .map_err(|erro| ErroNfse::campo(campo, erro.to_string()))
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn inscricao(elemento: &Elemento) -> Result<Option<InscricaoFederal>, ErroNfse> {
     elemento
         .primeiro_filho("CNPJ")
@@ -967,10 +999,12 @@ fn inscricao(elemento: &Elemento) -> Result<Option<InscricaoFederal>, ErroNfse> 
         .transpose()
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn inscricao_de(elemento: &Elemento, campo: &'static str) -> Result<InscricaoFederal, ErroNfse> {
     inscricao(elemento)?.ok_or_else(|| ErroNfse::campo(campo, "esperado CNPJ ou CPF"))
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn tipo_emitente(valor: &str) -> Result<TipoEmitente, ErroNfse> {
     match inteiro::<u8>("tpEmit", valor)? {
         1 => Ok(TipoEmitente::Prestador),
@@ -983,6 +1017,7 @@ fn tipo_emitente(valor: &str) -> Result<TipoEmitente, ErroNfse> {
     }
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn motivo_emissao_ti(valor: &str) -> Result<MotivoEmissaoTi, ErroNfse> {
     match inteiro::<u8>("cMotivoEmisTI", valor)? {
         1 => Ok(MotivoEmissaoTi::Importacao),
@@ -996,6 +1031,7 @@ fn motivo_emissao_ti(valor: &str) -> Result<MotivoEmissaoTi, ErroNfse> {
     }
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn op_simples_nacional(valor: &str) -> Result<OpSimplesNacional, ErroNfse> {
     match inteiro::<u8>("prest/regTrib/opSimpNac", valor)? {
         1 => Ok(OpSimplesNacional::NaoOptante),
@@ -1008,6 +1044,7 @@ fn op_simples_nacional(valor: &str) -> Result<OpSimplesNacional, ErroNfse> {
     }
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn regime_apuracao_simples(valor: &str) -> Result<RegimeApuracaoSimples, ErroNfse> {
     match inteiro::<u8>("prest/regTrib/regApTribSN", valor)? {
         1 => Ok(RegimeApuracaoSimples::SimplesNacional),
@@ -1020,6 +1057,7 @@ fn regime_apuracao_simples(valor: &str) -> Result<RegimeApuracaoSimples, ErroNfs
     }
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn regime_especial(valor: &str) -> Result<RegimeEspecialTributacao, ErroNfse> {
     match inteiro::<u8>("prest/regTrib/regEspTrib", valor)? {
         0 => Ok(RegimeEspecialTributacao::Nenhum),
@@ -1037,6 +1075,7 @@ fn regime_especial(valor: &str) -> Result<RegimeEspecialTributacao, ErroNfse> {
     }
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn motivo_substituicao(valor: &str) -> Result<MotivoSubstituicao, ErroNfse> {
     match valor {
         "01" => Ok(MotivoSubstituicao::DesenquadramentoSimples),
@@ -1052,6 +1091,7 @@ fn motivo_substituicao(valor: &str) -> Result<MotivoSubstituicao, ErroNfse> {
     }
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn trib_issqn(valor: &str) -> Result<TribIssqn, ErroNfse> {
     match inteiro::<u8>("valores/trib/tribMun/tribISSQN", valor)? {
         1 => Ok(TribIssqn::Tributavel),
@@ -1065,6 +1105,7 @@ fn trib_issqn(valor: &str) -> Result<TribIssqn, ErroNfse> {
     }
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn tipo_retencao(valor: &str) -> Result<TipoRetencaoIssqn, ErroNfse> {
     match inteiro::<u8>("valores/trib/tribMun/tpRetISSQN", valor)? {
         1 => Ok(TipoRetencaoIssqn::NaoRetido),
@@ -1077,6 +1118,7 @@ fn tipo_retencao(valor: &str) -> Result<TipoRetencaoIssqn, ErroNfse> {
     }
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_substituicao(subst: &Elemento, ambiente: TpAmb) -> Result<Substituicao, ErroNfse> {
     Ok(Substituicao {
         chave: ChaveNfse::parse(&texto_limpo(subst, "chSubstda")?, ambiente)?,
@@ -1085,6 +1127,7 @@ fn ler_substituicao(subst: &Elemento, ambiente: TpAmb) -> Result<Substituicao, E
     })
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_prestador(prest: &Elemento) -> Result<Prestador, ErroNfse> {
     let regime = filho(prest, "regTrib")?;
     Ok(Prestador {
@@ -1103,10 +1146,12 @@ fn ler_prestador(prest: &Elemento) -> Result<Prestador, ErroNfse> {
     })
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn identificacao_alternativa(pessoa: &Elemento) -> bool {
     pessoa.primeiro_filho("NIF").is_some() || pessoa.primeiro_filho("cNaoNIF").is_some()
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_pessoa(pessoa: &Elemento, campo: &'static str) -> Result<Option<Pessoa>, ErroNfse> {
     let Some(inscricao) = inscricao(pessoa)? else {
         if identificacao_alternativa(pessoa) {
@@ -1127,6 +1172,7 @@ fn ler_pessoa(pessoa: &Elemento, campo: &'static str) -> Result<Option<Pessoa>, 
     }))
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_endereco(end: &Elemento) -> Result<Option<EnderecoNacional>, ErroNfse> {
     let Some(end_nac) = end.primeiro_filho("endNac") else {
         return Ok(None);
@@ -1141,6 +1187,7 @@ fn ler_endereco(end: &Elemento) -> Result<Option<EnderecoNacional>, ErroNfse> {
     }))
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_servico(servico: &Elemento) -> Result<Servico, ErroNfse> {
     let local = filho(servico, "locPrest")?;
     let local_prestacao = match (
@@ -1173,6 +1220,7 @@ fn ler_servico(servico: &Elemento) -> Result<Servico, ErroNfse> {
     })
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_valores(valores: &Elemento) -> Result<Valores, ErroNfse> {
     let servico_prestado = filho(valores, "vServPrest")?;
     let descontos = valores.primeiro_filho("vDescCondIncond");
@@ -1214,6 +1262,7 @@ fn ler_valores(valores: &Elemento) -> Result<Valores, ErroNfse> {
     })
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_total_tributos(total: &Elemento) -> Result<TotalTributos, ErroNfse> {
     if let Some(percentual) = total.primeiro_filho("pTotTribSN") {
         let valor = decimal_de("valores/trib/totTrib/pTotTribSN", &percentual.texto())?;
@@ -1264,9 +1313,16 @@ fn ler_total_tributos(total: &Elemento) -> Result<TotalTributos, ErroNfse> {
     }
 }
 
-fn ler_ibs_cbs(raiz: &Elemento) -> Result<IbsCbs, ErroNfse> {
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
+fn ler_ibs_cbs(raiz: &Elemento, ambiente: TpAmb) -> Result<IbsCbs, ErroNfse> {
     let trib = filho(filho(raiz, "valores")?, "trib")?;
-    let tributos = trib.primeiro_filho("gIBSCBS").unwrap_or(trib);
+    let tributos = if ambiente == TpAmb::Producao {
+        filho(trib, "gIBSCBS")?
+    } else if trib.primeiro_filho("CST").is_some() || trib.primeiro_filho("cClassTrib").is_some() {
+        trib
+    } else {
+        trib.primeiro_filho("gIBSCBS").unwrap_or(trib)
+    };
     let ind_dest = inteiro("IBSCBS/indDest", &texto_limpo(raiz, "indDest")?)?;
     let dest = raiz.primeiro_filho("dest");
     if ind_dest == 1 && dest.is_none() {
@@ -1307,6 +1363,7 @@ fn ler_ibs_cbs(raiz: &Elemento) -> Result<IbsCbs, ErroNfse> {
     })
 }
 
+#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn indicador_final(valor: &str) -> Result<bool, ErroNfse> {
     match inteiro::<u8>("IBSCBS/indFinal", valor)? {
         0 => Ok(false),
@@ -1548,12 +1605,17 @@ fn exigir_destinatario_ibs_cbs(ibs_cbs: &IbsCbs) -> Result<(), ErroNfse> {
     Ok(())
 }
 
-fn validar_ibs_cbs(ibs_cbs: &IbsCbs) -> Result<(), ErroNfse> {
+fn validar_ibs_cbs(ambiente: TpAmb, ibs_cbs: &IbsCbs) -> Result<(), ErroNfse> {
     if ibs_cbs.ind_dest > 1 {
         return Err(ErroNfse::campo("IBSCBS/indDest", "esperado 0 ou 1"));
     }
     if let Some(c_ind_op) = &ibs_cbs.c_ind_op {
         exigir_digitos("IBSCBS/cIndOp", c_ind_op, 6)?;
+    } else if ambiente == TpAmb::Producao {
+        return Err(ErroNfse::campo(
+            "IBSCBS/cIndOp",
+            "obrigatório no ambiente de produção",
+        ));
     }
     if let Some(tp_oper) = ibs_cbs.tp_oper
         && !(1..=6).contains(&tp_oper)
@@ -1691,6 +1753,171 @@ mod tests {
     fn le_nao_optante_com_indicador_falha_com_e0713() {
         let erro = ler(1, "<indTotTrib>0</indTotTrib>").expect_err("não optante com indTotTrib");
         assert!(erro.to_string().contains("E0713"), "mensagem: {erro}");
+    }
+
+    fn dps_completa(ambiente: TpAmb) -> Dps {
+        Dps {
+            ambiente,
+            dh_emi: DataHoraFiscal::parse("2026-11-08T10:00:00-03:00").expect("dhEmi"),
+            ver_aplic: "carimbar-0.0.4".to_owned(),
+            serie: SerieDps::new(3).expect("série"),
+            numero: NumeroDps::new(42).expect("número"),
+            d_compet: DataFiscal::parse("2026-11-08").expect("dCompet"),
+            tp_emit: TipoEmitente::Prestador,
+            c_motivo_emis_ti: None,
+            ch_nfse_rej: None,
+            c_loc_emi: CodigoMunicipio::new("3550308").expect("município"),
+            substituicao: None,
+            prestador: Prestador {
+                inscricao: InscricaoFederal::parse("00000001000136").expect("CNPJ"),
+                inscricao_municipal: Some("12345".to_owned()),
+                nome: Some("Empresa Sintetica".to_owned()),
+                email: Some("fiscal@exemplo.com.br".to_owned()),
+                regime: RegimeTributario::mei(),
+            },
+            tomador: Some(Pessoa {
+                inscricao: InscricaoFederal::parse("52998224725").expect("CPF"),
+                inscricao_municipal: None,
+                nome: Some("Tomador Sintetico".to_owned()),
+                endereco: Some(EnderecoNacional {
+                    municipio: CodigoMunicipio::new("3550308").expect("município"),
+                    cep: "01001000".to_owned(),
+                    logradouro: "Rua A".to_owned(),
+                    numero: "100".to_owned(),
+                    complemento: Some("Sala 1".to_owned()),
+                    bairro: "Centro".to_owned(),
+                }),
+                email: Some("tomador@exemplo.com.br".to_owned()),
+            }),
+            intermediario: None,
+            servico: Servico {
+                local_prestacao: LocalPrestacao::Municipio(
+                    CodigoMunicipio::new("3550308").expect("município"),
+                ),
+                codigo_tributacao_nacional: "010101".to_owned(),
+                codigo_tributacao_municipal: Some("001".to_owned()),
+                codigo_nbs: Some("123456789".to_owned()),
+                codigo_interno: Some("ABC123".to_owned()),
+                descricao: "Servico sintetico de teste".to_owned(),
+                informacoes_complementares: Some("Informacao complementar".to_owned()),
+            },
+            valores: Valores {
+                valor_recebido: Some("9.00".parse::<Dinheiro>().expect("vReceb")),
+                valor_servico: "10.00".parse::<Dinheiro>().expect("vServ"),
+                desconto_incondicional: Some("0.50".parse::<Dinheiro>().expect("vDescIncond")),
+                desconto_condicional: Some("0.25".parse::<Dinheiro>().expect("vDescCond")),
+                tributo_municipal: TributoMunicipal {
+                    trib_issqn: TribIssqn::Tributavel,
+                    tipo_retencao: TipoRetencaoIssqn::NaoRetido,
+                    aliquota: Some(Decimal::new(500, 2)),
+                },
+                total_tributos: TotalTributos::IndicadorZero,
+            },
+            ibs_cbs: Some(IbsCbs {
+                ind_final: Some(false),
+                c_ind_op: Some("100301".to_owned()),
+                tp_oper: None,
+                ind_dest: 1,
+                destinatario: Some(Destinatario {
+                    inscricao: InscricaoFederal::parse("12345678000195").expect("CNPJ"),
+                    nome: "Destinatario Sintetico".to_owned(),
+                }),
+                cst: "000".to_owned(),
+                c_class_trib: "000001".to_owned(),
+            }),
+        }
+    }
+
+    fn ler_fixture(nome: &str) -> Result<Dps, ErroNfse> {
+        let caminho = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(nome);
+        let xml = std::fs::read(caminho).expect("fixture");
+        let documento = Documento::parse(&xml).expect("XML da fixture");
+        Dps::ler(&documento)
+    }
+
+    #[test]
+    fn ida_e_volta_da_dps_com_ibs_cbs_nos_dois_ambientes() {
+        for ambiente in [TpAmb::Homologacao, TpAmb::Producao] {
+            let dps = dps_completa(ambiente);
+            let documento = dps.documento().expect("documento");
+            let xml = documento.to_xml().expect("XML");
+            if ambiente == TpAmb::Producao {
+                assert!(
+                    xml.contains("<IBSCBS><finNFSe>0</finNFSe>"),
+                    "produção deve declarar finNFSe dentro de IBSCBS: {xml}"
+                );
+            } else {
+                assert!(
+                    xml.contains("<tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>"),
+                    "produção restrita mantém finNFSe em infDPS: {xml}"
+                );
+                assert!(!xml.contains("<IBSCBS><finNFSe>"));
+            }
+            assert_eq!(Dps::ler(&documento).expect("leitura"), dps);
+        }
+    }
+
+    #[test]
+    fn le_fixtures_de_ibs_cbs_por_ambiente() {
+        let producao = ler_fixture("dps_ibscbs_producao.xml").expect("produção");
+        assert_eq!(producao.ambiente, TpAmb::Producao);
+        let ibs = producao.ibs_cbs.expect("IBS/CBS de produção");
+        assert_eq!(ibs.c_ind_op.as_deref(), Some("100301"));
+        assert_eq!(ibs.cst, "000");
+        assert_eq!(ibs.c_class_trib, "000001");
+        assert_eq!(
+            ibs.destinatario.expect("destinatário").inscricao.as_str(),
+            "12345678000195"
+        );
+
+        let producao_cnaonif =
+            ler_fixture("dps_ibscbs_producao_cnaonif.xml").expect("produção sem NIF");
+        assert!(
+            producao_cnaonif
+                .ibs_cbs
+                .expect("IBS/CBS")
+                .destinatario
+                .is_none()
+        );
+
+        let restrita = ler_fixture("dps_ibscbs_restrita.xml").expect("restrita");
+        assert_eq!(restrita.ambiente, TpAmb::Homologacao);
+        assert_eq!(
+            restrita.ibs_cbs.expect("IBS/CBS").c_ind_op.as_deref(),
+            Some("100301")
+        );
+
+        let sem_cindop =
+            ler_fixture("dps_ibscbs_restrita_sem_cindop.xml").expect("restrita sem cIndOp");
+        assert_eq!(sem_cindop.ibs_cbs.expect("IBS/CBS").c_ind_op, None);
+
+        let com_gibscbs = ler_fixture("dps_ibscbs_restrita_gibscbs.xml")
+            .expect("restrita com CST direto e gIBSCBS opcional");
+        let ibs = com_gibscbs.ibs_cbs.expect("IBS/CBS restrita");
+        assert_eq!(ibs.cst, "000");
+        assert_eq!(ibs.c_class_trib, "000001");
+        assert_eq!(
+            ibs.destinatario.expect("destinatário").nome,
+            "Destinatario Sintetico"
+        );
+
+        let cnaonif = ler_fixture("dps_ibscbs_restrita_gibscbs_cnaonif.xml")
+            .expect("restrita com dest/cNaoNIF");
+        assert!(cnaonif.ibs_cbs.expect("IBS/CBS").destinatario.is_none());
+    }
+
+    #[test]
+    fn ler_recusa_cst_direto_parcial_com_gibscbs() {
+        let xml = include_str!("../../tests/fixtures/dps_ibscbs_restrita_gibscbs.xml")
+            .replace(
+                "<trib><CST>000</CST><cClassTrib>000001</cClassTrib><gIBSCBS><cCredPres>01</cCredPres></gIBSCBS></trib>",
+                "<trib><cClassTrib>000001</cClassTrib><gIBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib><cCredPres>01</cCredPres></gIBSCBS></trib>",
+            );
+        let documento = Documento::parse(xml.as_bytes()).expect("XML sintético");
+        let erro = Dps::ler(&documento).expect_err("CST direto parcial não deve cair no gIBSCBS");
+        assert!(erro.to_string().contains("CST"), "{erro}");
     }
 
     #[test]
