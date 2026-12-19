@@ -365,6 +365,16 @@ impl Cofre {
     /// Retorna [`ErroCofre::RegistroAdulterado`] quando o registro não autentica
     /// e [`ErroCofre::Formato`] quando o conteúdo decifrado é inválido.
     pub fn perfil(&self, empresa: &Cnpj) -> Result<Option<PerfilEmpresa>, ErroCofre> {
+        let Some(claro) = self.perfil_bruto(empresa)? else {
+            return Ok(None);
+        };
+        Ok(Some(perfil_de_json(&claro)?))
+    }
+
+    pub(crate) fn perfil_bruto(
+        &self,
+        empresa: &Cnpj,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, ErroCofre> {
         let cnpj = empresa.as_str();
         let linha = self
             .conn
@@ -391,7 +401,7 @@ impl Cofre {
         let dek = abrir_dek(self.provedor.as_ref(), cnpj, versao, &dek_selada)?;
         let claro = abrir_com_chave(&dek, &perfil_selado, &aad_perfil(cnpj, versao))
             .map_err(|_| ErroCofre::RegistroAdulterado)?;
-        Ok(Some(perfil_de_json(&claro)?))
+        Ok(Some(claro))
     }
 
     /// Lista os metadados dos certificados da empresa, ordenados por `id`.

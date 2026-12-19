@@ -1369,13 +1369,9 @@ fn mcp_diagnostico_com_falhas_devolve_relatorio_completo() {
         "{perfil}"
     );
     let convenio = item("convenio");
-    assert_eq!(convenio["status"], "falha");
-    assert!(
-        convenio["acao"].as_str().is_some_and(
-            |acao| acao.contains("sem correção local") && acao.contains("diagnostico --json")
-        ),
-        "{convenio}"
-    );
+    assert_eq!(convenio["status"], "nao_verificado");
+    assert_eq!(convenio["acao"], perfil["acao"], "{convenio}");
+    assert_eq!(convenio["detalhe"], perfil["detalhe"], "{convenio}");
     assert!(convenio["pergunta"].is_null(), "{convenio}");
     assert_eq!(item("ambiente")["status"], "ok");
     assert_eq!(item("sefin")["classificacao"], "falha_de_rede");
@@ -1451,11 +1447,17 @@ fn mcp_diagnostico_kek_errada_devolve_relatorio_e_nao_cria_journal() {
 
     assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
     assert_eq!(relatorio["ok"], false, "{relatorio}");
-    assert_eq!(item_relatorio(&relatorio, "cofre")["status"], "falha");
+    let cofre = item_relatorio(&relatorio, "cofre");
+    assert_eq!(cofre["status"], "falha");
+    let acao_cofre = cofre["acao"].as_str().expect("ação do cofre");
+    assert!(acao_cofre.contains("CARIMBAR_KEK"), "{acao_cofre}");
+    assert!(acao_cofre.contains("--cofre "), "{acao_cofre}");
+    assert!(acao_cofre.contains("--journal "), "{acao_cofre}");
+    assert!(acao_cofre.ends_with(" init"), "{acao_cofre}");
     let perfil = item_relatorio(&relatorio, "perfil");
     assert_eq!(perfil["status"], "nao_verificado", "{perfil}");
     assert_eq!(perfil["dados_necessarios"], json!([]), "{perfil}");
-    assert_eq!(perfil["acao"], "carimbar init", "{perfil}");
+    assert_eq!(perfil["acao"], acao_cofre, "{perfil}");
     assert!(perfil["pergunta"].is_null(), "{perfil}");
     assert_eq!(item_relatorio(&relatorio, "ambiente")["status"], "ok");
     assert!(!dir.join("journal.db").exists());
@@ -1489,7 +1491,10 @@ fn mcp_diagnostico_cofre_ausente_devolve_relatorio_e_nao_cria_journal() {
     assert_eq!(relatorio["ok"], false, "{relatorio}");
     let cofre = item_relatorio(&relatorio, "cofre");
     assert_eq!(cofre["status"], "falha");
-    assert_eq!(cofre["acao"], "carimbar init");
+    let acao_cofre = cofre["acao"].as_str().expect("ação do cofre");
+    assert!(acao_cofre.contains("--cofre "), "{acao_cofre}");
+    assert!(acao_cofre.contains("--journal "), "{acao_cofre}");
+    assert!(acao_cofre.ends_with(" init"), "{acao_cofre}");
     assert!(
         cofre["detalhe"]
             .as_str()
@@ -1500,7 +1505,7 @@ fn mcp_diagnostico_cofre_ausente_devolve_relatorio_e_nao_cria_journal() {
     let perfil = item_relatorio(&relatorio, "perfil");
     assert_eq!(perfil["status"], "nao_verificado", "{perfil}");
     assert_eq!(perfil["dados_necessarios"], json!([]), "{perfil}");
-    assert_eq!(perfil["acao"], "carimbar init", "{perfil}");
+    assert_eq!(perfil["acao"], acao_cofre, "{perfil}");
     assert!(perfil["pergunta"].is_null(), "{perfil}");
     assert_eq!(item_relatorio(&relatorio, "ambiente")["status"], "ok");
     assert!(!dir.join("journal.db").exists());
@@ -1574,6 +1579,13 @@ fn mcp_diagnostico_certificado_ambiguo_devolve_relatorio_completo() {
     assert_eq!(relatorio["ok"], false, "{relatorio}");
     let certificado = item_relatorio(&relatorio, "certificado");
     assert_eq!(certificado["status"], "falha");
+    assert!(
+        certificado["detalhe"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ambíguo"),
+        "{relatorio}"
+    );
     assert_eq!(certificado["dados_necessarios"], json!(["certificado_id"]));
     assert!(
         certificado["acao"]
@@ -2391,6 +2403,48 @@ fn mcp_rejeicao_nfe_continua_resultado_fiscal_e_erros_tem_codigo() {
     );
     conferir_erro_mcp(&chave_invalida, "validacao");
     encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_biblioteca_diagnostico_usa_caminhos_e_dependencias() {
+    use carimbar_cli::mcp;
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let cofre_path = dir.join("cofre.db");
+    {
+        let mut cofre = Cofre::criar(&cofre_path, Box::new(ChaveMestra::de_bytes([9; 32])))
+            .expect("cria cofre");
+        cofre
+            .configurar_empresa(&empresa, &perfil_mei())
+            .expect("configura perfil");
+    }
+    let config = mcp::Config {
+        cofre: cofre_path,
+        journal: dir.join("journal.db"),
+        kek: Some([9; 32]),
+        raizes: None,
+        certificado: None,
+        replay: None,
+        ttl_preparacao: Duration::from_secs(60),
+        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
+        relogio: None,
+        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
+    };
+    let servidor = mcp::ServidorCarimbar::novo(config);
+    let relatorio = mcp::diagnosticar_relatorio(&servidor, CNPJ).expect("diagnóstico");
+    let certificado = item_relatorio(&relatorio, "certificado");
+    assert_eq!(certificado["status"], "falha");
+    assert_eq!(
+        certificado["dados_necessarios"],
+        json!(["certificado_arquivo", "certificado_senha", "certificado_id"])
+    );
+    for chave in ["sefin", "adn"] {
+        let item = item_relatorio(&relatorio, chave);
+        assert_eq!(item["status"], "nao_verificado", "{chave}: {item}");
+        assert_eq!(item["acao"], certificado["acao"], "{chave}: {item}");
+    }
+    assert_eq!(item_relatorio(&relatorio, "perfil")["status"], "ok");
+    assert_eq!(relatorio["ok"], false);
 }
 
 #[test]

@@ -32,7 +32,7 @@
 
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::bootstrap::formatar_tempo;
 use crate::cert::CertificadoA1;
@@ -42,7 +42,10 @@ use crate::journal::Journal;
 use crate::nfse::{ClienteParametros, Executor};
 use crate::transport::SondaMtls;
 use crate::types::{Cnpj, Decimal, TpAmb};
-use crate::vault::{Cofre, ErroCofre, OpSimplesNacional, PerfilEmpresa};
+use crate::vault::{
+    Cofre, ErroCofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
+    RegimeEspecialTributacao, ServicoPadrao, percentual_de_texto,
+};
 
 /// Identificador de `dados_necessarios` para o CNPJ da empresa.
 pub const DADO_CNPJ: &str = "cnpj";
@@ -95,14 +98,54 @@ pub const DADOS_NECESSARIOS_VALIDOS: &[&str] = &[
     DADO_REGIME_ESPECIAL,
 ];
 
-/// Alias público da lista canônica de identificadores de configuração.
-pub const DADOS_CONFIGURACAO: &[&str] = DADOS_NECESSARIOS_VALIDOS;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CampoPerfil {
+    RazaoSocial,
+    InscricaoMunicipal,
+    Email,
+    MunicipioIbge,
+    OpSimpNac,
+    RegApTribSn,
+    PTotTribSn,
+    RegimeEspecial,
+    SerieDps,
+}
 
-const CAMPOS_PERFIL_OBRIGATORIOS: &[&str] = &[
-    DADO_RAZAO_SOCIAL,
-    DADO_MUNICIPIO_IBGE,
-    DADO_OP_SIMP_NAC,
-    DADO_SERIE_DPS,
+impl CampoPerfil {
+    fn identificador(self) -> &'static str {
+        match self {
+            Self::RazaoSocial => DADO_RAZAO_SOCIAL,
+            Self::InscricaoMunicipal => DADO_INSCRICAO_MUNICIPAL,
+            Self::Email => DADO_EMAIL,
+            Self::MunicipioIbge => DADO_MUNICIPIO_IBGE,
+            Self::OpSimpNac => DADO_OP_SIMP_NAC,
+            Self::RegApTribSn => DADO_REG_AP_TRIB_SN,
+            Self::PTotTribSn => DADO_P_TOT_TRIB_SN,
+            Self::RegimeEspecial => DADO_REGIME_ESPECIAL,
+            Self::SerieDps => DADO_SERIE_DPS,
+        }
+    }
+
+    fn rotulo(self) -> &'static str {
+        match self {
+            Self::RazaoSocial => "razão social",
+            Self::InscricaoMunicipal => "inscrição municipal opcional",
+            Self::Email => "e-mail opcional",
+            Self::MunicipioIbge => "código IBGE do município",
+            Self::OpSimpNac => "opção do Simples Nacional (2 para MEI ou 3 para ME/EPP)",
+            Self::RegApTribSn => "regime de apuração do Simples Nacional (1, 2 ou 3)",
+            Self::PTotTribSn => "percentual de tributos do Simples Nacional (0.00 a 99.99)",
+            Self::RegimeEspecial => "regime especial de tributação (0 a 6 ou 9; padrão 0)",
+            Self::SerieDps => "série da DPS",
+        }
+    }
+}
+
+const CAMPOS_PERFIL_OBRIGATORIOS: &[CampoPerfil] = &[
+    CampoPerfil::RazaoSocial,
+    CampoPerfil::MunicipioIbge,
+    CampoPerfil::OpSimpNac,
+    CampoPerfil::SerieDps,
 ];
 
 const ID_CERTIFICADO_SUGERIDO: &str = "a1-principal";
@@ -216,9 +259,10 @@ impl RelatorioDiagnostico {
             .map(|verificacao| verificacao.status)
     }
 
-    /// `true` quando a verificação existe e falhou.
+    /// `true` quando a verificação existe e não passou.
     pub fn falhou(&self, chave: &str) -> bool {
-        self.status(chave) == Some(StatusVerificacao::Falha)
+        self.status(chave)
+            .is_some_and(|status| status != StatusVerificacao::Ok)
     }
 
     /// `true` quando a verificação existe e passou.
@@ -301,6 +345,10 @@ pub struct Diagnostico<'a> {
     pub certificado: Option<&'a str>,
     /// Cofre aberto.
     pub cofre: Option<&'a Cofre>,
+    /// Caminho do cofre usado na execução, quando conhecido.
+    pub cofre_caminho: Option<String>,
+    /// Caminho do journal usado na execução, quando conhecido.
+    pub journal_caminho: Option<String>,
     /// Motivo da indisponibilidade do cofre, quando ele não abriu.
     pub falha_cofre: Option<String>,
     /// Motivo da indisponibilidade do journal em leitura.
@@ -334,6 +382,8 @@ impl<'a> Diagnostico<'a> {
             relogio,
             certificado: None,
             cofre: None,
+            cofre_caminho: None,
+            journal_caminho: None,
             falha_cofre: None,
             falha_journal: None,
             executor: None,
@@ -347,15 +397,18 @@ impl<'a> Diagnostico<'a> {
 
     /// Executa as sete verificações, na ordem, sem interromper na primeira.
     pub fn executar(&self) -> RelatorioDiagnostico {
+        let acao_cofre = self.acao_cofre();
         let perfil = self.estado_perfil();
+        let perfil_verificacao = verificar_perfil(&self.empresa, &perfil, &acao_cofre);
+        let certificado = self.verificar_certificado();
         let verificacoes = vec![
-            self.verificar_cofre(),
-            verificar_perfil(&self.empresa, &perfil),
-            self.verificar_certificado(),
+            self.verificar_cofre(&acao_cofre),
+            perfil_verificacao.clone(),
+            certificado.clone(),
             self.verificar_ambiente(),
-            self.verificar_convenio(&perfil),
-            self.verificar_sonda(ChaveSonda::Sefin),
-            self.verificar_sonda(ChaveSonda::Adn),
+            self.verificar_convenio(&perfil, &perfil_verificacao, &certificado),
+            self.verificar_sonda(ChaveSonda::Sefin, &certificado),
+            self.verificar_sonda(ChaveSonda::Adn, &certificado),
         ];
         let ok = verificacoes.iter().all(VerificacaoDiagnostico::sucesso);
         RelatorioDiagnostico {
@@ -370,18 +423,44 @@ impl<'a> Diagnostico<'a> {
         let Some(cofre) = self.cofre else {
             return EstadoPerfil::CofreIndisponivel(self.motivo_sem_cofre());
         };
-        match cofre.perfil(&self.empresa) {
-            Ok(Some(perfil)) => match perfil.validar() {
-                Ok(()) => EstadoPerfil::Valido(perfil),
-                Err(erro) => EstadoPerfil::Invalido {
-                    motivo: format!("perfil fiscal inválido: {erro}"),
-                    dados: campos_invalidos_perfil(&perfil),
+        match cofre.perfil_bruto(&self.empresa) {
+            Ok(Some(bytes)) => match serde_json::from_slice::<PerfilArmazenado>(&bytes) {
+                Ok(bruto) => {
+                    let dados = campos_invalidos_perfil(&bruto);
+                    if dados.is_empty() {
+                        match bruto_para_perfil(&bruto) {
+                            Some(perfil) => EstadoPerfil::Valido(perfil),
+                            None => EstadoPerfil::Invalido {
+                                motivo: "perfil fiscal inválido: perfil armazenado inválido"
+                                    .to_owned(),
+                                dados: CAMPOS_PERFIL_OBRIGATORIOS.to_vec(),
+                                perfil: None,
+                            },
+                        }
+                    } else {
+                        let motivo = dados
+                            .iter()
+                            .map(|campo| campo.identificador())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        EstadoPerfil::Invalido {
+                            motivo: format!("perfil fiscal inválido: {motivo}"),
+                            dados,
+                            perfil: Some(bruto),
+                        }
+                    }
+                }
+                Err(_) => EstadoPerfil::Invalido {
+                    motivo: "perfil fiscal inválido: perfil armazenado inválido".to_owned(),
+                    dados: CAMPOS_PERFIL_OBRIGATORIOS.to_vec(),
+                    perfil: None,
                 },
             },
             Ok(None) => EstadoPerfil::Ausente,
             Err(erro) => EstadoPerfil::Invalido {
                 motivo: format!("perfil fiscal inválido: {erro}"),
-                dados: dados_do_erro_perfil(&erro),
+                dados: CAMPOS_PERFIL_OBRIGATORIOS.to_vec(),
+                perfil: None,
             },
         }
     }
@@ -393,12 +472,35 @@ impl<'a> Diagnostico<'a> {
         }
     }
 
-    fn verificar_cofre(&self) -> VerificacaoDiagnostico {
+    fn acao_cofre(&self) -> String {
+        let mut comando = String::from("carimbar");
+        if let Some(caminho) = &self.cofre_caminho {
+            comando.push_str(&format!(" --cofre {caminho}"));
+        }
+        if let Some(caminho) = &self.journal_caminho {
+            comando.push_str(&format!(" --journal {caminho}"));
+        }
+        comando.push_str(" init");
+        let falha = self.falha_cofre.as_deref().unwrap_or_default();
+        if falha.contains("KEK")
+            || falha.contains("kek")
+            || falha.contains("chave mestra")
+            || falha.contains("chaveiro")
+        {
+            format!(
+                "Defina a KEK correta em CARIMBAR_KEK (64 caracteres hexadecimais) e rode: CARIMBAR_KEK=<64 hex> {comando}"
+            )
+        } else {
+            comando
+        }
+    }
+
+    fn verificar_cofre(&self, acao_cofre: &str) -> VerificacaoDiagnostico {
         let Some(cofre) = self.cofre else {
             return falha_com(
                 CHAVE_COFRE,
                 self.motivo_sem_cofre(),
-                Some(acao_cofre()),
+                Some(acao_cofre.to_owned()),
                 None,
                 Vec::new(),
             );
@@ -414,7 +516,7 @@ impl<'a> Diagnostico<'a> {
             Err(erro) => falha_com(
                 CHAVE_COFRE,
                 format!("cofre: {erro}"),
-                Some(acao_cofre()),
+                Some(acao_cofre.to_owned()),
                 None,
                 Vec::new(),
             ),
@@ -422,69 +524,82 @@ impl<'a> Diagnostico<'a> {
     }
 
     fn verificar_certificado(&self) -> VerificacaoDiagnostico {
+        let acao_cofre = self.acao_cofre();
         let Some(cofre) = self.cofre else {
-            return nao_verificado(CHAVE_CERTIFICADO, self.motivo_sem_cofre(), acao_cofre());
+            return nao_verificado(CHAVE_CERTIFICADO, self.motivo_sem_cofre(), acao_cofre);
         };
+        let lista = match cofre.listar(&self.empresa) {
+            Ok(lista) => lista,
+            Err(erro) => {
+                return falha_com(
+                    CHAVE_CERTIFICADO,
+                    format!("cofre: {erro}"),
+                    Some(acao_cofre),
+                    None,
+                    Vec::new(),
+                );
+            }
+        };
+        let ids = lista
+            .iter()
+            .map(|meta| meta.id.as_str())
+            .collect::<Vec<_>>();
+        let id_sugerido = proximo_id_certificado(&ids, ID_CERTIFICADO_SUGERIDO);
         let id = match self.certificado.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => id.to_owned(),
-            None => match cofre.listar(&self.empresa) {
-                Ok(lista) => match lista.as_slice() {
-                    [] => {
-                        return falha_certificado(
-                            CHAVE_CERTIFICADO,
-                            format!("certificado ausente para {}", self.empresa),
-                            acao_importar_certificado(&self.empresa, ID_CERTIFICADO_SUGERIDO),
-                            pergunta_certificado(&self.empresa),
-                            dados_certificado(),
-                        );
-                    }
-                    [unico] => unico.id.clone(),
-                    varios => {
-                        let disponiveis = varios
-                            .iter()
-                            .map(|meta| meta.id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let pergunta = format!(
-                            "Qual dos certificados importados devo usar para {}: {disponiveis}?",
-                            self.empresa
-                        );
-                        return falha_com(
-                            CHAVE_CERTIFICADO,
-                            format!("certificado ambíguo; escolha um entre {disponiveis}"),
-                            Some(format!(
-                                "carimbar --empresa {} --certificado <id> diagnostico --json",
-                                self.empresa
-                            )),
-                            Some(pergunta),
-                            vec![DADO_CERTIFICADO_ID],
-                        );
-                    }
-                },
-                Err(erro) => {
+            None => match lista.as_slice() {
+                [] => {
+                    return falha_certificado(
+                        CHAVE_CERTIFICADO,
+                        format!("certificado ausente para {}", self.empresa),
+                        acao_importar_certificado(&self.empresa, &id_sugerido),
+                        pergunta_certificado(&self.empresa, &id_sugerido),
+                        dados_certificado(),
+                    );
+                }
+                [unico] => unico.id.clone(),
+                varios => {
+                    let disponiveis = varios
+                        .iter()
+                        .map(|meta| meta.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let pergunta = format!(
+                        "Qual dos certificados importados devo usar para {}: {disponiveis}?",
+                        self.empresa
+                    );
                     return falha_com(
                         CHAVE_CERTIFICADO,
-                        format!("cofre: {erro}"),
-                        Some(acao_cofre()),
-                        None,
-                        Vec::new(),
+                        format!("certificado ambíguo; escolha um entre {disponiveis}"),
+                        Some(format!(
+                            "carimbar --empresa {} --certificado <id> diagnostico --json",
+                            self.empresa
+                        )),
+                        Some(pergunta),
+                        vec![DADO_CERTIFICADO_ID],
                     );
                 }
             },
         };
         match cofre.certificado_para_diagnostico(&self.empresa, &id) {
-            Ok(certificado) => avaliar_certificado(&certificado, &id, &self.empresa, self.relogio),
+            Ok(certificado) => avaliar_certificado_com_sugestao(
+                &certificado,
+                &id,
+                &self.empresa,
+                self.relogio,
+                &id_sugerido,
+            ),
             Err(ErroCofre::CertificadoNaoEncontrado) => falha_certificado(
                 CHAVE_CERTIFICADO,
                 format!("certificado {id}: certificado não encontrado"),
                 acao_importar_certificado(&self.empresa, &id),
-                pergunta_certificado(&self.empresa),
+                pergunta_certificado(&self.empresa, &id),
                 dados_certificado(),
             ),
             Err(erro) => falha_com(
                 CHAVE_CERTIFICADO,
                 format!("certificado {id}: {erro}"),
-                Some(acao_cofre()),
+                Some(acao_cofre),
                 None,
                 Vec::new(),
             ),
@@ -525,34 +640,24 @@ impl<'a> Diagnostico<'a> {
         }
     }
 
-    fn verificar_convenio(&self, perfil: &EstadoPerfil) -> VerificacaoDiagnostico {
+    fn verificar_convenio(
+        &self,
+        perfil: &EstadoPerfil,
+        perfil_verificacao: &VerificacaoDiagnostico,
+        certificado: &VerificacaoDiagnostico,
+    ) -> VerificacaoDiagnostico {
         let perfil = match perfil {
             EstadoPerfil::Valido(perfil) => perfil,
-            EstadoPerfil::CofreIndisponivel(motivo) => {
-                return nao_verificado(
-                    CHAVE_CONVENIO,
-                    motivo.clone(),
+            EstadoPerfil::Ausente
+            | EstadoPerfil::Invalido { .. }
+            | EstadoPerfil::CofreIndisponivel(_) => {
+                let acao = perfil_verificacao.acao.clone().unwrap_or_else(|| {
                     acao_externa(
-                        "O convênio municipal depende do ADN e da prefeitura; sem correção local, corrija antes o cofre e encaminhe o erro à prefeitura ou ao ADN se persistir.",
+                        "O convênio municipal depende do perfil fiscal; sem correção local, corrija o perfil e encaminhe o erro à prefeitura ou ao ADN se persistir.",
                         &self.empresa,
-                    ),
-                );
-            }
-            EstadoPerfil::Ausente => {
-                return falha_externa(
-                    CHAVE_CONVENIO,
-                    format!("perfil fiscal ausente para {}", self.empresa),
-                    "O convênio municipal é definido no ADN e na prefeitura; sem correção local, configure antes o perfil fiscal e encaminhe à prefeitura ou ao ADN se o município continuar sem convênio.",
-                    &self.empresa,
-                );
-            }
-            EstadoPerfil::Invalido { motivo, .. } => {
-                return falha_externa(
-                    CHAVE_CONVENIO,
-                    motivo.clone(),
-                    "O convênio municipal é definido no ADN e na prefeitura; sem correção local, corrija antes o perfil fiscal e encaminhe à prefeitura ou ao ADN se o município continuar sem convênio.",
-                    &self.empresa,
-                );
+                    )
+                });
+                return nao_verificado(CHAVE_CONVENIO, perfil_verificacao.detalhe.clone(), acao);
             }
         };
         let Some(executor) = self.executor else {
@@ -562,6 +667,15 @@ impl<'a> Diagnostico<'a> {
                 ),
                 None => "executor de transporte indisponível para consultar o convênio".to_owned(),
             };
+            if !certificado.sucesso() {
+                let acao = certificado.acao.clone().unwrap_or_else(|| {
+                    acao_externa(
+                        "O convênio depende do certificado; corrija o certificado e encaminhe o erro à prefeitura ou ao ADN se persistir.",
+                        &self.empresa,
+                    )
+                });
+                return nao_verificado(CHAVE_CONVENIO, detalhe, acao);
+            }
             return falha_externa(
                 CHAVE_CONVENIO,
                 detalhe,
@@ -602,7 +716,11 @@ impl<'a> Diagnostico<'a> {
         }
     }
 
-    fn verificar_sonda(&self, alvo: ChaveSonda) -> VerificacaoDiagnostico {
+    fn verificar_sonda(
+        &self,
+        alvo: ChaveSonda,
+        certificado: &VerificacaoDiagnostico,
+    ) -> VerificacaoDiagnostico {
         let chave = alvo.chave();
         let orientacao = alvo.orientacao_externa();
         let Some(sonda) = self.sonda else {
@@ -610,8 +728,12 @@ impl<'a> Diagnostico<'a> {
                 .falha_sonda
                 .clone()
                 .unwrap_or_else(|| "sonda mTLS indisponível".to_owned());
-            if self.cofre.is_none() {
-                return nao_verificado(chave, motivo, acao_externa(orientacao, &self.empresa));
+            if !certificado.sucesso() {
+                let acao = certificado
+                    .acao
+                    .clone()
+                    .unwrap_or_else(|| acao_externa(orientacao, &self.empresa));
+                return nao_verificado(chave, motivo, acao);
             }
             return falha_externa(chave, motivo, orientacao, &self.empresa);
         };
@@ -772,6 +894,16 @@ pub fn avaliar_certificado(
     empresa: &Cnpj,
     relogio: SystemTime,
 ) -> VerificacaoDiagnostico {
+    avaliar_certificado_com_sugestao(certificado, id, empresa, relogio, ID_CERTIFICADO_SUGERIDO)
+}
+
+fn avaliar_certificado_com_sugestao(
+    certificado: &CertificadoA1,
+    id: &str,
+    empresa: &Cnpj,
+    relogio: SystemTime,
+    id_sugerido: &str,
+) -> VerificacaoDiagnostico {
     if certificado.cnpj() != empresa {
         return falha_com(
             CHAVE_CERTIFICADO,
@@ -779,8 +911,8 @@ pub fn avaliar_certificado(
                 "titular do certificado {id} é {} e difere do CNPJ {empresa} da empresa",
                 certificado.cnpj()
             ),
-            Some(acao_importar_certificado(empresa, ID_CERTIFICADO_SUGERIDO)),
-            Some(pergunta_certificado(empresa)),
+            Some(acao_importar_certificado(empresa, id_sugerido)),
+            Some(pergunta_certificado(empresa, id_sugerido)),
             vec![
                 DADO_CNPJ,
                 DADO_CERTIFICADO_ARQUIVO,
@@ -796,8 +928,8 @@ pub fn avaliar_certificado(
                 "certificado {id} ainda não é válido: começa em {}",
                 formatar_tempo(certificado.valido_desde())
             ),
-            acao_importar_certificado(empresa, ID_CERTIFICADO_SUGERIDO),
-            pergunta_certificado(empresa),
+            acao_importar_certificado(empresa, id_sugerido),
+            pergunta_certificado(empresa, id_sugerido),
             dados_certificado(),
         );
     }
@@ -808,8 +940,8 @@ pub fn avaliar_certificado(
                 "certificado {id} vencido em {}",
                 formatar_tempo(certificado.valido_ate())
             ),
-            acao_importar_certificado(empresa, ID_CERTIFICADO_SUGERIDO),
-            pergunta_certificado(empresa),
+            acao_importar_certificado(empresa, id_sugerido),
+            pergunta_certificado(empresa, id_sugerido),
             dados_certificado(),
         );
     }
@@ -823,17 +955,44 @@ pub fn avaliar_certificado(
     )
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PerfilArmazenado {
+    razao_social: String,
+    inscricao_municipal: Option<String>,
+    email: Option<String>,
+    municipio: String,
+    op_simp_nac: u8,
+    reg_ap_trib_sn: Option<u8>,
+    reg_esp_trib: u8,
+    p_tot_trib_sn: Option<String>,
+    serie_padrao: u32,
+    servico_padrao: Option<ServicoArmazenado>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServicoArmazenado {
+    codigo: String,
+    descricao: String,
+}
+
 enum EstadoPerfil {
     Valido(PerfilEmpresa),
     Ausente,
     Invalido {
         motivo: String,
-        dados: Vec<&'static str>,
+        dados: Vec<CampoPerfil>,
+        perfil: Option<PerfilArmazenado>,
     },
     CofreIndisponivel(String),
 }
 
-fn verificar_perfil(empresa: &Cnpj, perfil: &EstadoPerfil) -> VerificacaoDiagnostico {
+fn verificar_perfil(
+    empresa: &Cnpj,
+    perfil: &EstadoPerfil,
+    acao_cofre: &str,
+) -> VerificacaoDiagnostico {
     match perfil {
         EstadoPerfil::Valido(perfil) => sucesso(
             CHAVE_PERFIL,
@@ -847,71 +1006,133 @@ fn verificar_perfil(empresa: &Cnpj, perfil: &EstadoPerfil) -> VerificacaoDiagnos
             falha_com(
                 CHAVE_PERFIL,
                 format!("perfil fiscal ausente para {empresa}"),
-                Some(acao_configurar_perfil(empresa, &dados)),
+                Some(acao_configurar_perfil(empresa, &dados, None)),
                 Some(pergunta_perfil(empresa, &dados)),
-                dados,
+                identificadores_perfil(&dados),
             )
         }
-        EstadoPerfil::Invalido { motivo, dados } => falha_com(
+        EstadoPerfil::Invalido {
+            motivo,
+            dados,
+            perfil,
+        } => falha_com(
             CHAVE_PERFIL,
             motivo.clone(),
-            Some(acao_configurar_perfil(empresa, dados)),
+            Some(acao_configurar_perfil(empresa, dados, perfil.as_ref())),
             Some(pergunta_perfil(empresa, dados)),
-            dados.clone(),
+            identificadores_perfil(dados),
         ),
         EstadoPerfil::CofreIndisponivel(motivo) => {
-            nao_verificado(CHAVE_PERFIL, motivo.clone(), acao_cofre())
+            nao_verificado(CHAVE_PERFIL, motivo.clone(), acao_cofre.to_owned())
         }
     }
 }
 
-fn campos_invalidos_perfil(perfil: &PerfilEmpresa) -> Vec<&'static str> {
+fn identificadores_perfil(dados: &[CampoPerfil]) -> Vec<&'static str> {
+    dados.iter().map(|campo| campo.identificador()).collect()
+}
+
+fn adicionar_campo(dados: &mut Vec<CampoPerfil>, campo: CampoPerfil) {
+    if !dados.contains(&campo) {
+        dados.push(campo);
+    }
+}
+
+fn campos_invalidos_perfil(perfil: &PerfilArmazenado) -> Vec<CampoPerfil> {
     let mut dados = Vec::new();
     let tamanho_razao = perfil.razao_social.chars().count();
     if tamanho_razao == 0 || tamanho_razao > 300 || perfil.razao_social.trim().is_empty() {
-        dados.push(DADO_RAZAO_SOCIAL);
+        adicionar_campo(&mut dados, CampoPerfil::RazaoSocial);
     }
     if let Some(inscricao) = &perfil.inscricao_municipal
         && (inscricao.trim().is_empty() || inscricao.chars().count() > 15)
     {
-        dados.push(DADO_INSCRICAO_MUNICIPAL);
+        adicionar_campo(&mut dados, CampoPerfil::InscricaoMunicipal);
     }
     if let Some(email) = &perfil.email
         && !email_valido(email)
     {
-        dados.push(DADO_EMAIL);
+        adicionar_campo(&mut dados, CampoPerfil::Email);
     }
     if perfil.municipio.len() != 7 || !perfil.municipio.bytes().all(|byte| byte.is_ascii_digit()) {
-        dados.push(DADO_MUNICIPIO_IBGE);
+        adicionar_campo(&mut dados, CampoPerfil::MunicipioIbge);
     }
-    match perfil.op_simp_nac {
-        OpSimplesNacional::Mei => {
-            if perfil.reg_ap_trib_sn.is_some() {
-                dados.push(DADO_REG_AP_TRIB_SN);
+    let op = if perfil.op_simp_nac == 2 {
+        Some(OpSimplesNacional::Mei)
+    } else if perfil.op_simp_nac == 3 {
+        Some(OpSimplesNacional::MeEpp)
+    } else {
+        adicionar_campo(&mut dados, CampoPerfil::OpSimpNac);
+        None
+    };
+    match perfil.reg_ap_trib_sn {
+        Some(codigo) => match RegimeApuracaoSimples::de_codigo(codigo) {
+            Ok(_) => {
+                if matches!(op, Some(OpSimplesNacional::Mei)) {
+                    adicionar_campo(&mut dados, CampoPerfil::RegApTribSn);
+                }
             }
-            if perfil.p_tot_trib_sn.is_some() {
-                dados.push(DADO_P_TOT_TRIB_SN);
+            Err(_) => adicionar_campo(&mut dados, CampoPerfil::RegApTribSn),
+        },
+        None => {
+            if matches!(op, Some(OpSimplesNacional::MeEpp)) {
+                adicionar_campo(&mut dados, CampoPerfil::RegApTribSn);
             }
         }
-        OpSimplesNacional::MeEpp => {
-            if perfil.reg_ap_trib_sn.is_none() {
-                dados.push(DADO_REG_AP_TRIB_SN);
+    }
+    match &perfil.p_tot_trib_sn {
+        Some(texto) => match percentual_de_texto(texto) {
+            Ok(valor) => {
+                if !percentual_valido(valor) || matches!(op, Some(OpSimplesNacional::Mei)) {
+                    adicionar_campo(&mut dados, CampoPerfil::PTotTribSn);
+                }
             }
-            if perfil.p_tot_trib_sn.is_none() {
-                dados.push(DADO_P_TOT_TRIB_SN);
+            Err(_) => adicionar_campo(&mut dados, CampoPerfil::PTotTribSn),
+        },
+        None => {
+            if matches!(op, Some(OpSimplesNacional::MeEpp)) {
+                adicionar_campo(&mut dados, CampoPerfil::PTotTribSn);
             }
         }
     }
-    if let Some(percentual) = perfil.p_tot_trib_sn
-        && !percentual_valido(percentual)
-        && !dados.contains(&DADO_P_TOT_TRIB_SN)
-    {
-        dados.push(DADO_P_TOT_TRIB_SN);
+    if RegimeEspecialTributacao::de_codigo(perfil.reg_esp_trib).is_err() {
+        adicionar_campo(&mut dados, CampoPerfil::RegimeEspecial);
     }
     if !(1..=49_999).contains(&perfil.serie_padrao) {
-        dados.push(DADO_SERIE_DPS);
+        adicionar_campo(&mut dados, CampoPerfil::SerieDps);
     }
     dados
+}
+
+fn bruto_para_perfil(bruto: &PerfilArmazenado) -> Option<PerfilEmpresa> {
+    let op_simp_nac = OpSimplesNacional::de_codigo(bruto.op_simp_nac).ok()?;
+    let reg_ap_trib_sn = bruto
+        .reg_ap_trib_sn
+        .map(RegimeApuracaoSimples::de_codigo)
+        .transpose()
+        .ok()?;
+    let p_tot_trib_sn = bruto
+        .p_tot_trib_sn
+        .as_deref()
+        .map(percentual_de_texto)
+        .transpose()
+        .ok()?;
+    let reg_esp_trib = RegimeEspecialTributacao::de_codigo(bruto.reg_esp_trib).ok()?;
+    Some(PerfilEmpresa {
+        razao_social: bruto.razao_social.clone(),
+        inscricao_municipal: bruto.inscricao_municipal.clone(),
+        email: bruto.email.clone(),
+        municipio: bruto.municipio.clone(),
+        op_simp_nac,
+        reg_ap_trib_sn,
+        reg_esp_trib,
+        p_tot_trib_sn,
+        serie_padrao: bruto.serie_padrao,
+        servico_padrao: bruto.servico_padrao.as_ref().map(|servico| ServicoPadrao {
+            codigo: servico.codigo.clone(),
+            descricao: servico.descricao.clone(),
+        }),
+    })
 }
 
 fn percentual_valido(valor: Decimal) -> bool {
@@ -936,28 +1157,18 @@ fn email_valido(valor: &str) -> bool {
     rotulos.len() >= 2 && rotulos.iter().all(|rotulo| !rotulo.is_empty())
 }
 
-fn dados_do_erro_perfil(erro: &ErroCofre) -> Vec<&'static str> {
-    let texto = erro.to_string();
-    let mut dados = Vec::new();
-    for (marcador, identificador) in [
-        ("razao_social", DADO_RAZAO_SOCIAL),
-        ("inscricao_municipal", DADO_INSCRICAO_MUNICIPAL),
-        ("email", DADO_EMAIL),
-        ("municipio", DADO_MUNICIPIO_IBGE),
-        ("op_simp_nac", DADO_OP_SIMP_NAC),
-        ("reg_ap_trib_sn", DADO_REG_AP_TRIB_SN),
-        ("reg_esp_trib", DADO_REGIME_ESPECIAL),
-        ("p_tot_trib_sn", DADO_P_TOT_TRIB_SN),
-        ("serie_padrao", DADO_SERIE_DPS),
-    ] {
-        if texto.contains(marcador) {
-            dados.push(identificador);
+fn proximo_id_certificado(existentes: &[&str], base: &str) -> String {
+    if !existentes.contains(&base) {
+        return base.to_owned();
+    }
+    let mut sequencia = 2_u32;
+    loop {
+        let candidato = format!("{base}-{sequencia}");
+        if !existentes.contains(&candidato.as_str()) {
+            return candidato;
         }
+        sequencia += 1;
     }
-    if dados.is_empty() {
-        dados.extend_from_slice(CAMPOS_PERFIL_OBRIGATORIOS);
-    }
-    dados
 }
 
 fn sucesso(chave: &'static str, detalhe: impl Into<String>) -> VerificacaoDiagnostico {
@@ -1022,10 +1233,6 @@ fn falha_certificado(
     )
 }
 
-fn acao_cofre() -> String {
-    "carimbar init".to_owned()
-}
-
 fn dados_certificado() -> Vec<&'static str> {
     vec![
         DADO_CERTIFICADO_ARQUIVO,
@@ -1041,9 +1248,9 @@ fn acao_importar_certificado(empresa: &Cnpj, id: &str) -> String {
     )
 }
 
-fn pergunta_certificado(empresa: &Cnpj) -> String {
+fn pergunta_certificado(empresa: &Cnpj, id_sugerido: &str) -> String {
     format!(
-        "Qual é o caminho do certificado A1 (.pfx/.p12) dessa empresa? Defina a senha somente em CARIMBAR_SENHA_PFX, nunca no chat nem em argumento, e use o identificador {ID_CERTIFICADO_SUGERIDO} ao importar o certificado de {}.",
+        "Qual é o caminho do certificado A1 (.pfx/.p12) dessa empresa? Defina a senha somente em CARIMBAR_SENHA_PFX, nunca no chat nem em argumento, e use o identificador {id_sugerido} ao importar o certificado de {}.",
         empresa.as_str()
     )
 }
@@ -1071,30 +1278,114 @@ fn falha_externa(
     )
 }
 
-fn acao_configurar_perfil(empresa: &Cnpj, dados: &[&str]) -> String {
+fn acao_configurar_perfil(
+    empresa: &Cnpj,
+    dados: &[CampoPerfil],
+    perfil: Option<&PerfilArmazenado>,
+) -> String {
+    let invalido = |campo: CampoPerfil| dados.contains(&campo);
+    let razao = if let Some(perfil) = perfil
+        && !invalido(CampoPerfil::RazaoSocial)
+    {
+        format!("\"{}\"", perfil.razao_social)
+    } else {
+        "\"<razao_social>\"".to_owned()
+    };
+    let municipio = if let Some(perfil) = perfil
+        && !invalido(CampoPerfil::MunicipioIbge)
+    {
+        perfil.municipio.clone()
+    } else {
+        "<municipio_ibge>".to_owned()
+    };
+    let op = if let Some(perfil) = perfil
+        && !invalido(CampoPerfil::OpSimpNac)
+        && matches!(perfil.op_simp_nac, 2 | 3)
+    {
+        perfil.op_simp_nac.to_string()
+    } else {
+        "<2|3>".to_owned()
+    };
+    let serie = if let Some(perfil) = perfil
+        && !invalido(CampoPerfil::SerieDps)
+    {
+        perfil.serie_padrao.to_string()
+    } else {
+        "<serie_dps>".to_owned()
+    };
     let mut acao = format!(
-        "carimbar --empresa {} empresa configurar --razao-social \"<razao_social>\" --municipio <municipio_ibge> --op-simp-nac <2|3> --serie <serie_dps>",
+        "carimbar --empresa {} empresa configurar --razao-social {razao} --municipio {municipio} --op-simp-nac {op} --serie {serie}",
         empresa.as_str()
     );
-    if dados.contains(&DADO_INSCRICAO_MUNICIPAL) {
-        acao.push_str(" --inscricao-municipal \"<inscricao_municipal>\"");
+    if let Some(perfil) = perfil {
+        if let Some(inscricao) = &perfil.inscricao_municipal {
+            let valor = if invalido(CampoPerfil::InscricaoMunicipal) {
+                "<inscricao_municipal>".to_owned()
+            } else {
+                inscricao.clone()
+            };
+            acao.push_str(&format!(" --inscricao-municipal \"{valor}\""));
+        }
+        if let Some(email) = &perfil.email {
+            let valor = if invalido(CampoPerfil::Email) {
+                "<email>".to_owned()
+            } else {
+                email.clone()
+            };
+            acao.push_str(&format!(" --email \"{valor}\""));
+        }
     }
-    if dados.contains(&DADO_EMAIL) {
-        acao.push_str(" --email \"<email>\"");
+    let op_valida = perfil.and_then(|perfil| {
+        if perfil.op_simp_nac == 2 {
+            Some(2_u8)
+        } else if perfil.op_simp_nac == 3 {
+            Some(3_u8)
+        } else {
+            None
+        }
+    });
+    let incluir_condicionais = op_valida != Some(2);
+    if incluir_condicionais {
+        let reg_ap = if let Some(perfil) = perfil
+            && !invalido(CampoPerfil::RegApTribSn)
+            && let Some(codigo) = perfil.reg_ap_trib_sn
+        {
+            codigo.to_string()
+        } else {
+            "<1|2|3>".to_owned()
+        };
+        let p_tot = if let Some(perfil) = perfil
+            && !invalido(CampoPerfil::PTotTribSn)
+            && let Some(texto) = &perfil.p_tot_trib_sn
+        {
+            format!("\"{texto}\"")
+        } else {
+            "\"<0.00-99.99>\"".to_owned()
+        };
+        acao.push_str(&format!(
+            " --reg-ap-trib-sn {reg_ap} --p-tot-trib-sn {p_tot}"
+        ));
     }
-    if dados.contains(&DADO_REG_AP_TRIB_SN) {
-        acao.push_str(" --reg-ap-trib-sn <1|2|3>");
-    }
-    if dados.contains(&DADO_P_TOT_TRIB_SN) {
-        acao.push_str(" --p-tot-trib-sn <0.00-99.99>");
-    }
-    if dados.contains(&DADO_REGIME_ESPECIAL) {
-        acao.push_str(" --reg-esp-trib <0|1|2|3|4|5|6|9>");
+    if let Some(perfil) = perfil {
+        let reg_esp = if invalido(CampoPerfil::RegimeEspecial)
+            || RegimeEspecialTributacao::de_codigo(perfil.reg_esp_trib).is_err()
+        {
+            "<0|1|2|3|4|5|6|9>".to_owned()
+        } else {
+            perfil.reg_esp_trib.to_string()
+        };
+        acao.push_str(&format!(" --reg-esp-trib {reg_esp}"));
+        if let Some(servico) = &perfil.servico_padrao {
+            acao.push_str(&format!(
+                " --servico-codigo {} --servico-descricao \"{}\"",
+                servico.codigo, servico.descricao
+            ));
+        }
     }
     acao
 }
 
-fn pergunta_perfil(empresa: &Cnpj, dados: &[&str]) -> String {
+fn pergunta_perfil(empresa: &Cnpj, dados: &[CampoPerfil]) -> String {
     if dados.is_empty() {
         return format!(
             "Quais são os dados fiscais corretos da empresa {}?",
@@ -1103,19 +1394,7 @@ fn pergunta_perfil(empresa: &Cnpj, dados: &[&str]) -> String {
     }
     let rotulos = dados
         .iter()
-        .map(|dado| match *dado {
-            DADO_CNPJ => "CNPJ",
-            DADO_RAZAO_SOCIAL => "razão social",
-            DADO_MUNICIPIO_IBGE => "código IBGE do município",
-            DADO_OP_SIMP_NAC => "opção do Simples Nacional (2 para MEI ou 3 para ME/EPP)",
-            DADO_INSCRICAO_MUNICIPAL => "inscrição municipal opcional",
-            DADO_EMAIL => "e-mail opcional",
-            DADO_SERIE_DPS => "série da DPS",
-            DADO_REG_AP_TRIB_SN => "regime de apuração do Simples Nacional (1, 2 ou 3)",
-            DADO_P_TOT_TRIB_SN => "percentual de tributos do Simples Nacional (0.00 a 99.99)",
-            DADO_REGIME_ESPECIAL => "regime especial de tributação (0 a 6 ou 9; padrão 0)",
-            _ => "outro dado fiscal",
-        })
+        .map(|campo| campo.rotulo())
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -1134,17 +1413,18 @@ mod testes {
     use crate::transport::{ErroEnvio, Requisicao, Resposta, ResultadoSonda, SondaMtls};
     use crate::types::{Cnpj, Decimal, TpAmb};
     use crate::vault::{
-        ChaveMestra, Cofre, ErroCofre, OpSimplesNacional, PerfilEmpresa, RegimeEspecialTributacao,
+        ChaveMestra, Cofre, OpSimplesNacional, PerfilEmpresa, RegimeEspecialTributacao,
     };
 
     use super::{
         CHAVE_ADN, CHAVE_AMBIENTE, CHAVE_CERTIFICADO, CHAVE_COFRE, CHAVE_CONVENIO, CHAVE_PERFIL,
-        CHAVE_SEFIN, ChaveSonda, DADO_CERTIFICADO_ARQUIVO, DADO_CERTIFICADO_ID,
-        DADO_CERTIFICADO_SENHA, DADO_CNPJ, DADO_EMAIL, DADO_INSCRICAO_MUNICIPAL,
-        DADO_MUNICIPIO_IBGE, DADO_OP_SIMP_NAC, DADO_P_TOT_TRIB_SN, DADO_RAZAO_SOCIAL,
-        DADO_REG_AP_TRIB_SN, DADO_REGIME_ESPECIAL, DADO_SERIE_DPS, DADOS_CONFIGURACAO,
-        DADOS_NECESSARIOS_VALIDOS, Diagnostico, EstadoPerfil, StatusVerificacao, UrlsSonda,
-        campos_invalidos_perfil, dados_do_erro_perfil, verificar_perfil,
+        CHAVE_SEFIN, CampoPerfil, ChaveSonda, DADO_CERTIFICADO_ARQUIVO, DADO_CERTIFICADO_ID,
+        DADO_CERTIFICADO_SENHA, DADO_EMAIL, DADO_INSCRICAO_MUNICIPAL, DADO_MUNICIPIO_IBGE,
+        DADO_OP_SIMP_NAC, DADO_P_TOT_TRIB_SN, DADO_RAZAO_SOCIAL, DADO_REG_AP_TRIB_SN,
+        DADO_REGIME_ESPECIAL, DADO_SERIE_DPS, DADOS_NECESSARIOS_VALIDOS, Diagnostico, EstadoPerfil,
+        PerfilArmazenado, ServicoArmazenado, StatusVerificacao, UrlsSonda, acao_configurar_perfil,
+        bruto_para_perfil, campos_invalidos_perfil, email_valido, identificadores_perfil,
+        pergunta_perfil, proximo_id_certificado, verificar_perfil,
     };
 
     const CNPJ: &str = "00000001000136";
@@ -1180,6 +1460,36 @@ mod testes {
         Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes([7; 32]))).expect("cofre")
     }
 
+    fn perfil_bruto_mei() -> PerfilArmazenado {
+        PerfilArmazenado {
+            razao_social: "Empresa Sintetica".to_owned(),
+            inscricao_municipal: None,
+            email: None,
+            municipio: "3550308".to_owned(),
+            op_simp_nac: 2,
+            reg_ap_trib_sn: None,
+            reg_esp_trib: 0,
+            p_tot_trib_sn: None,
+            serie_padrao: 1,
+            servico_padrao: None,
+        }
+    }
+
+    fn perfil_bruto_me_epp() -> PerfilArmazenado {
+        PerfilArmazenado {
+            razao_social: "Empresa Sintetica".to_owned(),
+            inscricao_municipal: None,
+            email: None,
+            municipio: "3550308".to_owned(),
+            op_simp_nac: 3,
+            reg_ap_trib_sn: Some(1),
+            reg_esp_trib: 0,
+            p_tot_trib_sn: Some("5.00".to_owned()),
+            serie_padrao: 1,
+            servico_padrao: None,
+        }
+    }
+
     fn perfil_mei() -> PerfilEmpresa {
         PerfilEmpresa {
             razao_social: "Empresa Sintetica".to_owned(),
@@ -1195,13 +1505,8 @@ mod testes {
         }
     }
 
-    fn perfil_me_epp() -> PerfilEmpresa {
-        let mut perfil = perfil_mei();
-        perfil.op_simp_nac = OpSimplesNacional::MeEpp;
-        perfil.reg_ap_trib_sn =
-            Some(crate::vault::RegimeApuracaoSimples::de_codigo(1).expect("regime de apuração"));
-        perfil.p_tot_trib_sn = Some("5.00".parse::<Decimal>().expect("decimal"));
-        perfil
+    fn campos_ids(perfil: &PerfilArmazenado) -> Vec<&'static str> {
+        identificadores_perfil(&campos_invalidos_perfil(perfil))
     }
 
     fn corpo_convenio(tipo: &str) -> Vec<u8> {
@@ -1226,16 +1531,18 @@ mod testes {
             .collect()
     }
 
+    fn certificado_ok() -> super::VerificacaoDiagnostico {
+        super::sucesso(CHAVE_CERTIFICADO, "ok")
+    }
+
     #[test]
     fn identificadores_validos_sao_publicos_unicos_e_completos() {
-        assert_eq!(DADOS_CONFIGURACAO, DADOS_NECESSARIOS_VALIDOS);
         assert_eq!(DADOS_NECESSARIOS_VALIDOS.len(), 13);
         let mut vistos = std::collections::BTreeSet::new();
         for identificador in DADOS_NECESSARIOS_VALIDOS {
             assert!(vistos.insert(*identificador), "duplicado: {identificador}");
         }
         for identificador in [
-            DADO_CNPJ,
             DADO_CERTIFICADO_ARQUIVO,
             DADO_CERTIFICADO_SENHA,
             DADO_CERTIFICADO_ID,
@@ -1251,6 +1558,7 @@ mod testes {
         ] {
             assert!(DADOS_NECESSARIOS_VALIDOS.contains(&identificador));
         }
+        assert!(DADOS_NECESSARIOS_VALIDOS.contains(&"cnpj"));
     }
 
     #[test]
@@ -1269,10 +1577,12 @@ mod testes {
     }
 
     #[test]
-    fn cofre_inacessivel_deixa_perfil_nao_verificado_sem_dados() {
+    fn cofre_inacessivel_deixa_dependentes_nao_verificados() {
         let kill = KillSwitchFixo(true);
         let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
         diagnostico.falha_cofre = Some("cofre ausente".to_owned());
+        diagnostico.cofre_caminho = Some("/dados/cofre.db".to_owned());
+        diagnostico.journal_caminho = Some("/dados/journal.db".to_owned());
 
         let relatorio = diagnostico.executar();
 
@@ -1291,25 +1601,20 @@ mod testes {
         );
         let cofre = relatorio.verificacao(CHAVE_COFRE).expect("cofre");
         assert_eq!(cofre.status, StatusVerificacao::Falha);
-        assert_eq!(cofre.acao.as_deref(), Some("carimbar init"));
+        let acao_cofre = cofre.acao.as_deref().expect("ação do cofre");
+        assert!(acao_cofre.contains("carimbar --cofre /dados/cofre.db"));
+        assert!(acao_cofre.contains("--journal /dados/journal.db"));
+        assert!(acao_cofre.ends_with(" init"));
         assert_eq!(cofre.pergunta, None);
         assert!(cofre.dados_necessarios.is_empty());
 
-        let perfil = relatorio.verificacao(CHAVE_PERFIL).expect("perfil");
-        assert_eq!(perfil.status, StatusVerificacao::NaoVerificado);
-        assert!(perfil.nao_verificado());
-        assert!(!perfil.sucesso());
-        assert_eq!(perfil.acao.as_deref(), Some("carimbar init"));
-        assert_eq!(perfil.pergunta, None);
-        assert!(perfil.dados_necessarios.is_empty());
-        assert!(perfil.detalhe.contains("cofre indisponível"));
-
-        let certificado = relatorio
-            .verificacao(CHAVE_CERTIFICADO)
-            .expect("certificado");
-        assert_eq!(certificado.status, StatusVerificacao::NaoVerificado);
-        assert_eq!(certificado.acao.as_deref(), Some("carimbar init"));
-        assert!(certificado.dados_necessarios.is_empty());
+        for chave in [CHAVE_PERFIL, CHAVE_CERTIFICADO] {
+            let item = relatorio.verificacao(chave).expect("dependente");
+            assert_eq!(item.status, StatusVerificacao::NaoVerificado, "{chave}");
+            assert_eq!(item.acao.as_deref(), Some(acao_cofre), "{chave}");
+            assert_eq!(item.pergunta, None);
+            assert!(item.dados_necessarios.is_empty());
+        }
 
         let ambiente = relatorio.verificacao(CHAVE_AMBIENTE).expect("ambiente");
         assert_eq!(ambiente.status, StatusVerificacao::Ok);
@@ -1318,22 +1623,35 @@ mod testes {
         assert!(ambiente.dados_necessarios.is_empty());
 
         for chave in [CHAVE_CONVENIO, CHAVE_SEFIN, CHAVE_ADN] {
-            let verificacao = relatorio.verificacao(chave).expect("externa");
-            assert_eq!(
-                verificacao.status,
-                StatusVerificacao::NaoVerificado,
-                "{chave}"
-            );
-            let acao = verificacao.acao.as_deref().expect("ação externa");
-            assert!(acao.contains("sem correção local"), "{chave}: {acao}");
-            assert!(acao.contains("carimbar --empresa 00000001000136 diagnostico --json"));
-            assert_eq!(verificacao.pergunta, None, "{chave}");
-            assert!(verificacao.dados_necessarios.is_empty(), "{chave}");
+            let item = relatorio.verificacao(chave).expect("dependente externo");
+            assert_eq!(item.status, StatusVerificacao::NaoVerificado, "{chave}");
+            assert_eq!(item.acao.as_deref(), Some(acao_cofre), "{chave}");
+            assert_eq!(item.pergunta, None, "{chave}");
+            assert!(item.dados_necessarios.is_empty(), "{chave}");
         }
     }
 
     #[test]
-    fn perfil_ausente_em_cofre_legivel_lista_campos_obrigatorios() {
+    fn acao_do_cofre_orienta_kek_quando_falha_e_usa_caminhos() {
+        let kill = KillSwitchFixo(true);
+        let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
+        diagnostico.falha_cofre = Some("chave mestra incorreta".to_owned());
+        diagnostico.cofre_caminho = Some("/tmp/cofre-teste.db".to_owned());
+        diagnostico.journal_caminho = Some("/tmp/journal-teste.db".to_owned());
+        let acao = diagnostico.acao_cofre();
+        assert!(acao.contains("CARIMBAR_KEK"));
+        assert!(acao.contains("64 caracteres hexadecimais"));
+        assert!(acao.contains("--cofre /tmp/cofre-teste.db"));
+        assert!(acao.contains("--journal /tmp/journal-teste.db"));
+        assert!(acao.ends_with(" init"));
+        diagnostico.falha_cofre = Some("cofre ausente".to_owned());
+        let sem_kek = diagnostico.acao_cofre();
+        assert!(!sem_kek.contains("CARIMBAR_KEK"));
+        assert!(sem_kek.contains("--cofre /tmp/cofre-teste.db"));
+    }
+
+    #[test]
+    fn perfil_ausente_em_cofre_legivel_lista_campos_obrigatorios_e_condicionais() {
         let kill = KillSwitchFixo(true);
         let cofre = cofre_memoria();
         let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
@@ -1359,12 +1677,21 @@ mod testes {
         assert!(acao.contains("--municipio"));
         assert!(acao.contains("--op-simp-nac"));
         assert!(acao.contains("--serie"));
+        assert!(acao.contains("--reg-ap-trib-sn <1|2|3>"));
+        assert!(acao.contains("--p-tot-trib-sn \"<0.00-99.99>\""));
         let pergunta = perfil.pergunta.as_deref().expect("pergunta do perfil");
         assert!(pergunta.contains("razão social"));
         assert!(pergunta.contains("código IBGE do município"));
         assert!(pergunta.contains("opção do Simples Nacional"));
         assert!(pergunta.contains("série da DPS"));
         assert!(perfil.detalhe.contains("perfil fiscal ausente"));
+
+        let convenio = relatorio.verificacao(CHAVE_CONVENIO).expect("convênio");
+        assert_eq!(convenio.status, StatusVerificacao::NaoVerificado);
+        assert_eq!(convenio.acao, perfil.acao);
+        assert_eq!(convenio.detalhe, perfil.detalhe);
+        assert_eq!(convenio.pergunta, None);
+        assert!(convenio.dados_necessarios.is_empty());
 
         let certificado = relatorio
             .verificacao(CHAVE_CERTIFICADO)
@@ -1386,6 +1713,14 @@ mod testes {
         assert!(pergunta_cert.contains("CARIMBAR_SENHA_PFX"));
         assert!(pergunta_cert.contains("a1-principal"));
         assert!(!pergunta_cert.contains("--senha"));
+
+        for chave in [CHAVE_SEFIN, CHAVE_ADN] {
+            let sonda = relatorio.verificacao(chave).expect("sonda");
+            assert_eq!(sonda.status, StatusVerificacao::NaoVerificado, "{chave}");
+            assert_eq!(sonda.acao, certificado.acao, "{chave}");
+            assert_eq!(sonda.pergunta, None);
+            assert!(sonda.dados_necessarios.is_empty());
+        }
     }
 
     #[test]
@@ -1409,147 +1744,253 @@ mod testes {
     }
 
     #[test]
-    fn perfil_invalido_lista_apenas_campos_invalidos() {
-        let mut razao = perfil_mei();
+    fn perfil_invalido_lista_tipadamente_os_campos_invalidos() {
+        let mut razao = perfil_bruto_mei();
         razao.razao_social = "   ".to_owned();
-        assert_eq!(campos_invalidos_perfil(&razao), vec![DADO_RAZAO_SOCIAL]);
+        assert_eq!(campos_ids(&razao), vec![DADO_RAZAO_SOCIAL]);
 
-        let mut razao_longa = perfil_mei();
-        razao_longa.razao_social = "x".repeat(301);
-        assert_eq!(
-            campos_invalidos_perfil(&razao_longa),
-            vec![DADO_RAZAO_SOCIAL]
-        );
+        razao.razao_social = "x".repeat(301);
+        assert_eq!(campos_ids(&razao), vec![DADO_RAZAO_SOCIAL]);
+        razao.razao_social = "x".repeat(300);
+        assert!(campos_ids(&razao).is_empty());
 
-        let mut inscricao = perfil_mei();
+        let mut inscricao = perfil_bruto_mei();
         inscricao.inscricao_municipal = Some(" ".to_owned());
-        assert_eq!(
-            campos_invalidos_perfil(&inscricao),
-            vec![DADO_INSCRICAO_MUNICIPAL]
-        );
+        assert_eq!(campos_ids(&inscricao), vec![DADO_INSCRICAO_MUNICIPAL]);
         inscricao.inscricao_municipal = Some("1".repeat(16));
-        assert_eq!(
-            campos_invalidos_perfil(&inscricao),
-            vec![DADO_INSCRICAO_MUNICIPAL]
-        );
+        assert_eq!(campos_ids(&inscricao), vec![DADO_INSCRICAO_MUNICIPAL]);
+        inscricao.inscricao_municipal = Some("1".repeat(15));
+        assert!(campos_ids(&inscricao).is_empty());
 
-        let mut email = perfil_mei();
+        let mut email = perfil_bruto_mei();
         email.email = Some("sem-arroba".to_owned());
-        assert_eq!(campos_invalidos_perfil(&email), vec![DADO_EMAIL]);
-        email.email = Some("a@b".to_owned());
-        assert_eq!(campos_invalidos_perfil(&email), vec![DADO_EMAIL]);
-        email.email = Some("a b@c.com".to_owned());
-        assert_eq!(campos_invalidos_perfil(&email), vec![DADO_EMAIL]);
+        assert_eq!(campos_ids(&email), vec![DADO_EMAIL]);
         email.email = Some(format!("{}@c.com", "a".repeat(80)));
-        assert_eq!(campos_invalidos_perfil(&email), vec![DADO_EMAIL]);
+        assert_eq!(campos_ids(&email), vec![DADO_EMAIL]);
+        email.email = Some(format!("{}@b.com", "a".repeat(74)));
+        assert!(campos_ids(&email).is_empty());
 
-        let mut municipio = perfil_mei();
+        let mut municipio = perfil_bruto_mei();
         municipio.municipio = "355030".to_owned();
-        assert_eq!(
-            campos_invalidos_perfil(&municipio),
-            vec![DADO_MUNICIPIO_IBGE]
-        );
+        assert_eq!(campos_ids(&municipio), vec![DADO_MUNICIPIO_IBGE]);
         municipio.municipio = "35503a8".to_owned();
+        assert_eq!(campos_ids(&municipio), vec![DADO_MUNICIPIO_IBGE]);
+
+        let mut op = perfil_bruto_mei();
+        op.op_simp_nac = 1;
+        assert_eq!(campos_ids(&op), vec![DADO_OP_SIMP_NAC]);
+
+        let mut mei_reg = perfil_bruto_mei();
+        mei_reg.reg_ap_trib_sn = Some(1);
+        assert_eq!(campos_ids(&mei_reg), vec![DADO_REG_AP_TRIB_SN]);
+        mei_reg.reg_ap_trib_sn = Some(9);
+        assert_eq!(campos_ids(&mei_reg), vec![DADO_REG_AP_TRIB_SN]);
+
+        let mut mei_pct = perfil_bruto_mei();
+        mei_pct.p_tot_trib_sn = Some("99.99".to_owned());
+        assert_eq!(campos_ids(&mei_pct), vec![DADO_P_TOT_TRIB_SN]);
+
+        let mut meepp_sem = perfil_bruto_me_epp();
+        meepp_sem.reg_ap_trib_sn = None;
+        meepp_sem.p_tot_trib_sn = None;
         assert_eq!(
-            campos_invalidos_perfil(&municipio),
-            vec![DADO_MUNICIPIO_IBGE]
-        );
-
-        let mut mei_reg = perfil_mei();
-        mei_reg.reg_ap_trib_sn =
-            Some(crate::vault::RegimeApuracaoSimples::de_codigo(1).expect("regime de apuração"));
-        assert_eq!(campos_invalidos_perfil(&mei_reg), vec![DADO_REG_AP_TRIB_SN]);
-
-        let mut mei_pct = perfil_mei();
-        mei_pct.p_tot_trib_sn = Some("10.00".parse::<Decimal>().expect("decimal"));
-        assert_eq!(campos_invalidos_perfil(&mei_pct), vec![DADO_P_TOT_TRIB_SN]);
-
-        let mut miejpp_sem = perfil_me_epp();
-        miejpp_sem.reg_ap_trib_sn = None;
-        miejpp_sem.p_tot_trib_sn = None;
-        assert_eq!(
-            campos_invalidos_perfil(&miejpp_sem),
+            campos_ids(&meepp_sem),
             vec![DADO_REG_AP_TRIB_SN, DADO_P_TOT_TRIB_SN]
         );
 
-        let mut serie = perfil_mei();
+        let mut serie = perfil_bruto_mei();
         serie.serie_padrao = 0;
-        assert_eq!(campos_invalidos_perfil(&serie), vec![DADO_SERIE_DPS]);
-        serie.serie_padrao = 50_000;
-        assert_eq!(campos_invalidos_perfil(&serie), vec![DADO_SERIE_DPS]);
+        assert_eq!(campos_ids(&serie), vec![DADO_SERIE_DPS]);
+        serie.serie_padrao = 49_999;
+        assert!(campos_ids(&serie).is_empty());
 
-        for texto in ["-0.01", "100.00", "12.345"] {
-            let mut pct = perfil_me_epp();
-            pct.p_tot_trib_sn = Some(texto.parse::<Decimal>().expect("decimal"));
-            assert_eq!(campos_invalidos_perfil(&pct), vec![DADO_P_TOT_TRIB_SN]);
+        for texto in ["-0.01", "100.00", "12.345", "texto"] {
+            let mut pct = perfil_bruto_me_epp();
+            pct.p_tot_trib_sn = Some(texto.to_owned());
+            assert_eq!(campos_ids(&pct), vec![DADO_P_TOT_TRIB_SN], "{texto}");
         }
+        let mut pct_zero = perfil_bruto_me_epp();
+        pct_zero.p_tot_trib_sn = Some("0.00".to_owned());
+        assert!(campos_ids(&pct_zero).is_empty());
 
-        let mut varios = perfil_mei();
+        let mut reg_esp = perfil_bruto_mei();
+        reg_esp.reg_esp_trib = 7;
+        assert_eq!(campos_ids(&reg_esp), vec![DADO_REGIME_ESPECIAL]);
+
+        let mut varios = perfil_bruto_mei();
         varios.email = Some("invalido".to_owned());
         varios.municipio = "123".to_owned();
-        assert_eq!(
-            campos_invalidos_perfil(&varios),
-            vec![DADO_EMAIL, DADO_MUNICIPIO_IBGE]
-        );
+        assert_eq!(campos_ids(&varios), vec![DADO_EMAIL, DADO_MUNICIPIO_IBGE]);
 
-        let mut valido_me_epp = perfil_me_epp();
-        valido_me_epp.serie_padrao = 49_999;
-        valido_me_epp.p_tot_trib_sn = Some("99.99".parse::<Decimal>().expect("decimal"));
-        valido_me_epp.email = Some("fiscal@exemplo.com.br".to_owned());
-        valido_me_epp.inscricao_municipal = Some("12345".to_owned());
-        assert!(campos_invalidos_perfil(&valido_me_epp).is_empty());
-
-        valido_me_epp.razao_social = "x".repeat(300);
-        valido_me_epp.inscricao_municipal = Some("1".repeat(15));
-        assert!(campos_invalidos_perfil(&valido_me_epp).is_empty());
+        let mut mei_com_pct = perfil_bruto_mei();
+        mei_com_pct.p_tot_trib_sn = Some("99.99".to_owned());
+        assert_eq!(campos_ids(&mei_com_pct), vec![DADO_P_TOT_TRIB_SN]);
     }
 
     #[test]
     fn estado_de_perfil_invalido_preserva_so_os_campos_invalidos() {
-        let estado = EstadoPerfil::Invalido {
-            motivo: "perfil fiscal inválido: email inválido".to_owned(),
-            dados: vec![DADO_EMAIL],
+        let bruto = PerfilArmazenado {
+            email: Some("invalido".to_owned()),
+            ..perfil_bruto_me_epp()
         };
-        let verificacao = verificar_perfil(&empresa(), &estado);
+        let dados = campos_invalidos_perfil(&bruto);
+        let estado = EstadoPerfil::Invalido {
+            motivo: "perfil fiscal inválido: email".to_owned(),
+            dados,
+            perfil: Some(bruto),
+        };
+        let verificacao = verificar_perfil(&empresa(), &estado, "carimbar init");
         assert_eq!(verificacao.status, StatusVerificacao::Falha);
         assert_eq!(verificacao.dados_necessarios, vec![DADO_EMAIL]);
-        assert_eq!(
-            verificacao.detalhe,
-            "perfil fiscal inválido: email inválido"
-        );
+        assert_eq!(verificacao.detalhe, "perfil fiscal inválido: email");
         let acao = verificacao.acao.as_deref().expect("ação");
-        assert!(acao.contains("--email"));
+        assert!(acao.contains("--email \"<email>\""));
+        assert!(acao.contains("--reg-ap-trib-sn 1"));
+        assert!(acao.contains("--p-tot-trib-sn \"5.00\""));
         let pergunta = verificacao.pergunta.as_deref().expect("pergunta");
         assert!(pergunta.contains("e-mail"));
         assert!(!pergunta.contains("razão social"));
     }
 
     #[test]
-    fn erro_de_perfil_mapeia_identificador_e_usa_fallback() {
-        let casos = [
-            ("razao_social inválida", vec![DADO_RAZAO_SOCIAL]),
-            ("inscricao_municipal vazia", vec![DADO_INSCRICAO_MUNICIPAL]),
-            ("email inválido", vec![DADO_EMAIL]),
-            ("municipio inválido", vec![DADO_MUNICIPIO_IBGE]),
-            ("op_simp_nac deve ser 2", vec![DADO_OP_SIMP_NAC]),
-            ("reg_ap_trib_sn ausente", vec![DADO_REG_AP_TRIB_SN]),
-            ("reg_esp_trib fora da faixa", vec![DADO_REGIME_ESPECIAL]),
-            ("p_tot_trib_sn inválido", vec![DADO_P_TOT_TRIB_SN]),
-            ("serie_padrao fora da faixa", vec![DADO_SERIE_DPS]),
+    fn acao_do_perfil_preserva_opcionais_e_condicionais_e_limpa_mei() {
+        let empresa = empresa();
+        let mut meepp = perfil_bruto_me_epp();
+        meepp.inscricao_municipal = Some("98765".to_owned());
+        meepp.email = Some("invalido".to_owned());
+        meepp.reg_esp_trib = 5;
+        meepp.serie_padrao = 7;
+        meepp.servico_padrao = Some(ServicoArmazenado {
+            codigo: "010101".to_owned(),
+            descricao: "Consultoria".to_owned(),
+        });
+        let acao = acao_configurar_perfil(&empresa, &[CampoPerfil::Email], Some(&meepp));
+        assert!(acao.contains("--inscricao-municipal \"98765\""), "{acao}");
+        assert!(acao.contains("--email \"<email>\""), "{acao}");
+        assert!(acao.contains("--reg-ap-trib-sn 1"), "{acao}");
+        assert!(acao.contains("--p-tot-trib-sn \"5.00\""), "{acao}");
+        assert!(acao.contains("--reg-esp-trib 5"), "{acao}");
+        assert!(acao.contains("--serie 7"), "{acao}");
+        assert!(acao.contains("--servico-codigo 010101"), "{acao}");
+        assert!(
+            acao.contains("--servico-descricao \"Consultoria\""),
+            "{acao}"
+        );
+
+        let ausente = acao_configurar_perfil(&empresa, super::CAMPOS_PERFIL_OBRIGATORIOS, None);
+        assert!(ausente.contains("--reg-ap-trib-sn <1|2|3>"), "{ausente}");
+        assert!(
+            ausente.contains("--p-tot-trib-sn \"<0.00-99.99>\""),
+            "{ausente}"
+        );
+
+        let mut mei = perfil_bruto_mei();
+        mei.p_tot_trib_sn = Some("99.99".to_owned());
+        let limpa = acao_configurar_perfil(&empresa, &[CampoPerfil::PTotTribSn], Some(&mei));
+        assert!(!limpa.contains("--reg-ap-trib-sn"), "{limpa}");
+        assert!(!limpa.contains("--p-tot-trib-sn"), "{limpa}");
+        assert!(limpa.contains("--reg-esp-trib 0"), "{limpa}");
+    }
+
+    #[test]
+    fn comandos_e_perguntas_do_perfil_cobrem_rotulos_tipados() {
+        let empresa = empresa();
+        let dados = [
+            CampoPerfil::InscricaoMunicipal,
+            CampoPerfil::Email,
+            CampoPerfil::RegApTribSn,
+            CampoPerfil::PTotTribSn,
+            CampoPerfil::RegimeEspecial,
         ];
-        for (texto, esperado) in casos {
-            let erro = ErroCofre::Parametro(texto.to_owned());
-            assert_eq!(dados_do_erro_perfil(&erro), esperado, "{texto}");
+        let pergunta = pergunta_perfil(&empresa, &dados);
+        assert!(pergunta.contains("inscrição municipal"));
+        assert!(pergunta.contains("e-mail"));
+        assert!(pergunta.contains("regime de apuração"));
+        assert!(pergunta.contains("percentual de tributos"));
+        assert!(pergunta.contains("regime especial"));
+        assert!(pergunta_perfil(&empresa, &[]).contains("dados fiscais"));
+        for campo in [
+            CampoPerfil::RazaoSocial,
+            CampoPerfil::MunicipioIbge,
+            CampoPerfil::OpSimpNac,
+            CampoPerfil::SerieDps,
+        ] {
+            let texto = pergunta_perfil(&empresa, &[campo]);
+            assert!(texto.contains(campo.rotulo()), "{campo:?}");
+            assert_eq!(
+                identificadores_perfil(&[campo]),
+                vec![campo.identificador()]
+            );
         }
-        let erro = ErroCofre::Formato("perfil armazenado inválido".to_owned());
+    }
+
+    #[test]
+    fn validacao_de_email_recusa_casos_de_borda() {
+        for valido in ["a@b.com", "fiscal@exemplo.com.br"] {
+            assert!(email_valido(valido), "{valido}");
+        }
+        for invalido in [
+            "",
+            "sem-arroba",
+            "@b.com",
+            "a@",
+            "a@b",
+            "a@@b.com",
+            "a@.com",
+            "a@b..com",
+            "a b@c.com",
+        ] {
+            assert!(!email_valido(invalido), "{invalido}");
+        }
+        assert!(!email_valido(&format!("{}@c.com", "a".repeat(80))));
+        let largo = format!("a@{}", "b".repeat(79));
+        assert!(!email_valido(&largo));
+        let limite = format!("{}@b.com", "a".repeat(74));
+        assert_eq!(limite.chars().count(), 80);
+        assert!(email_valido(&limite));
+    }
+
+    #[test]
+    fn percentual_valido_aceita_limites_e_metodo_nao_verificado_distingue_status() {
+        assert!(super::percentual_valido(
+            "0.00".parse::<Decimal>().expect("decimal")
+        ));
+        assert!(super::percentual_valido(
+            "99.99".parse::<Decimal>().expect("decimal")
+        ));
+        assert!(!super::percentual_valido(
+            "100.00".parse::<Decimal>().expect("decimal")
+        ));
+        assert!(!super::percentual_valido(
+            "12.345".parse::<Decimal>().expect("decimal")
+        ));
+        assert!(!super::percentual_valido(
+            "-0.01".parse::<Decimal>().expect("decimal")
+        ));
+        let kill = KillSwitchFixo(true);
+        let diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
+        let relatorio = diagnostico.executar();
+        let ambiente = relatorio.verificacao(CHAVE_AMBIENTE).expect("ambiente");
+        assert!(!ambiente.nao_verificado());
+        let perfil = relatorio.verificacao(CHAVE_PERFIL).expect("perfil");
+        assert!(perfil.nao_verificado());
+        assert!(relatorio.falhou(CHAVE_PERFIL));
+    }
+
+    #[test]
+    fn proximo_id_certificado_evita_ids_existentes() {
+        assert_eq!(proximo_id_certificado(&[], "a1-principal"), "a1-principal");
         assert_eq!(
-            dados_do_erro_perfil(&erro),
-            vec![
-                DADO_RAZAO_SOCIAL,
-                DADO_MUNICIPIO_IBGE,
-                DADO_OP_SIMP_NAC,
-                DADO_SERIE_DPS,
-            ]
+            proximo_id_certificado(&["outro"], "a1-principal"),
+            "a1-principal"
+        );
+        assert_eq!(
+            proximo_id_certificado(&["a1-principal"], "a1-principal"),
+            "a1-principal-2"
+        );
+        assert_eq!(
+            proximo_id_certificado(&["a1-principal", "a1-principal-2"], "a1-principal"),
+            "a1-principal-3"
         );
     }
 
@@ -1615,6 +2056,7 @@ mod testes {
         let mut sem_convenio = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
         sem_convenio.cofre = Some(&cofre);
         sem_convenio.executor = Some(&executor_vazio);
+        sem_convenio.sonda = Some(&sonda);
         let relatorio = sem_convenio.executar();
         let convenio = relatorio.verificacao(CHAVE_CONVENIO).expect("convênio");
         assert_eq!(convenio.status, StatusVerificacao::Falha);
@@ -1637,6 +2079,7 @@ mod testes {
         let mut sem_executor = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
         sem_executor.cofre = Some(&cofre);
         sem_executor.falha_executor = Some("transporte desligado".to_owned());
+        sem_executor.sonda = Some(&SondaTeste(ResultadoSonda::ok(Some(200))));
         let relatorio = sem_executor.executar();
         let convenio = relatorio.verificacao(CHAVE_CONVENIO).expect("convênio");
         assert_eq!(convenio.status, StatusVerificacao::Falha);
@@ -1652,6 +2095,7 @@ mod testes {
         let mut com_erro = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
         com_erro.cofre = Some(&cofre);
         com_erro.executor = Some(&executor_erro);
+        com_erro.sonda = Some(&SondaTeste(ResultadoSonda::ok(Some(200))));
         let relatorio = com_erro.executar();
         let convenio = relatorio.verificacao(CHAVE_CONVENIO).expect("convênio");
         assert_eq!(convenio.status, StatusVerificacao::Falha);
@@ -1659,6 +2103,51 @@ mod testes {
         assert!(acao.contains("sem correção local"));
         assert!(acao.contains("prefeitura"));
         assert!(acao.contains("diagnostico --json"));
+    }
+
+    #[test]
+    fn convenio_depende_de_perfil_e_certificado_falhos() {
+        let kill = KillSwitchFixo(true);
+        let cofre = cofre_memoria();
+        let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
+        diagnostico.cofre = Some(&cofre);
+        let estado = EstadoPerfil::Invalido {
+            motivo: "perfil fiscal inválido: email".to_owned(),
+            dados: vec![CampoPerfil::Email],
+            perfil: Some(PerfilArmazenado {
+                email: Some("invalido".to_owned()),
+                ..perfil_bruto_mei()
+            }),
+        };
+        let perfil_verif = verificar_perfil(&empresa(), &estado, "carimbar init");
+        let cert_ok = certificado_ok();
+        let convenio = diagnostico.verificar_convenio(&estado, &perfil_verif, &cert_ok);
+        assert_eq!(convenio.status, StatusVerificacao::NaoVerificado);
+        assert_eq!(convenio.acao, perfil_verif.acao);
+        assert_eq!(convenio.detalhe, perfil_verif.detalhe);
+        assert!(convenio.dados_necessarios.is_empty());
+
+        let cert_falha = super::falha_certificado(
+            CHAVE_CERTIFICADO,
+            "certificado ausente",
+            "acao-do-certificado".to_owned(),
+            "pergunta do certificado".to_owned(),
+            Vec::new(),
+        );
+        let mut com_cofre = cofre_memoria();
+        com_cofre
+            .configurar_empresa(&empresa(), &perfil_mei())
+            .expect("perfil");
+        let mut com_perfil = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
+        com_perfil.cofre = Some(&com_cofre);
+        let valido = EstadoPerfil::Valido(perfil_mei());
+        let convenio = com_perfil.verificar_convenio(&valido, &perfil_verif, &cert_falha);
+        assert_eq!(convenio.status, StatusVerificacao::NaoVerificado);
+        assert_eq!(convenio.acao.as_deref(), Some("acao-do-certificado"));
+        assert_eq!(
+            convenio.detalhe,
+            "executor de transporte indisponível para consultar o convênio"
+        );
     }
 
     #[test]
@@ -1672,7 +2161,7 @@ mod testes {
             adn: Some("https://adn.exemplo.invalid/contribuintes/DFe/0".to_owned()),
         };
         for alvo in [ChaveSonda::Sefin, ChaveSonda::Adn] {
-            let verificacao = diagnostico.verificar_sonda(alvo);
+            let verificacao = diagnostico.verificar_sonda(alvo, &certificado_ok());
             assert_eq!(verificacao.status, StatusVerificacao::Ok);
             assert_eq!(verificacao.acao, None);
             assert_eq!(verificacao.pergunta, None);
@@ -1687,7 +2176,7 @@ mod testes {
             sefin: Some("https://sefin.exemplo.invalid/nfse".to_owned()),
             adn: Some("https://adn.exemplo.invalid/contribuintes/DFe/0".to_owned()),
         };
-        let sefin = falho.verificar_sonda(ChaveSonda::Sefin);
+        let sefin = falho.verificar_sonda(ChaveSonda::Sefin, &certificado_ok());
         assert_eq!(sefin.status, StatusVerificacao::Falha);
         assert_eq!(sefin.classificacao, Some("falha_de_rede"));
         let acao = sefin.acao.as_deref().expect("ação");
@@ -1695,132 +2184,38 @@ mod testes {
         assert!(acao.contains("sem correção local"));
         assert!(acao.contains("diagnostico --json"));
         assert_eq!(sefin.pergunta, None);
-        let adn = falho.verificar_sonda(ChaveSonda::Adn);
+        let adn = falho.verificar_sonda(ChaveSonda::Adn, &certificado_ok());
         let acao = adn.acao.as_deref().expect("ação");
         assert!(acao.contains("ADN"));
         assert!(acao.contains("sem correção local"));
     }
 
     #[test]
-    fn sonda_sem_falha_configurada_ainda_orienta_reteste() {
+    fn sonda_sem_certificado_fica_nao_verificada_e_sem_sonda_fica_falha_externa() {
         let kill = KillSwitchFixo(true);
-        let cofre = cofre_memoria();
         let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
-        diagnostico.cofre = Some(&cofre);
-        let sefin = diagnostico.verificar_sonda(ChaveSonda::Sefin);
+        let cert_falha = super::falha_certificado(
+            CHAVE_CERTIFICADO,
+            "certificado ausente",
+            "acao-do-certificado".to_owned(),
+            "pergunta do certificado".to_owned(),
+            Vec::new(),
+        );
+        for alvo in [ChaveSonda::Sefin, ChaveSonda::Adn] {
+            let sonda = diagnostico.verificar_sonda(alvo, &cert_falha);
+            assert_eq!(sonda.status, StatusVerificacao::NaoVerificado);
+            assert_eq!(sonda.acao.as_deref(), Some("acao-do-certificado"));
+            assert_eq!(sonda.detalhe, "sonda mTLS indisponível");
+        }
+        let cert_ok = certificado_ok();
+        let sefin = diagnostico.verificar_sonda(ChaveSonda::Sefin, &cert_ok);
         assert_eq!(sefin.status, StatusVerificacao::Falha);
         assert!(sefin.detalhe.contains("sonda mTLS indisponível"));
         let acao = sefin.acao.as_deref().expect("ação");
         assert!(acao.contains("Sefin"));
         assert!(acao.contains("carimbar --empresa 00000001000136 diagnostico --json"));
     }
-    #[test]
-    fn convenio_depende_de_perfil_invalido_e_mantem_orientacao_externa() {
-        let kill = KillSwitchFixo(true);
-        let cofre = cofre_memoria();
-        let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
-        diagnostico.cofre = Some(&cofre);
-        let estado = EstadoPerfil::Invalido {
-            motivo: "perfil fiscal inválido: email inválido".to_owned(),
-            dados: vec![DADO_EMAIL],
-        };
-        let convenio = diagnostico.verificar_convenio(&estado);
-        assert_eq!(convenio.status, StatusVerificacao::Falha);
-        assert_eq!(convenio.detalhe, "perfil fiscal inválido: email inválido");
-        let acao = convenio.acao.as_deref().expect("ação do convênio");
-        assert!(acao.contains("sem correção local"));
-        assert!(acao.contains("ADN"));
-        assert!(acao.contains("carimbar --empresa 00000001000136 diagnostico --json"));
-        assert_eq!(convenio.pergunta, None);
-        assert!(convenio.dados_necessarios.is_empty());
-    }
 
-    #[test]
-    fn comandos_e_perguntas_do_perfil_cobrem_campos_opcionais_e_condicionais() {
-        let empresa = empresa();
-        let dados = [
-            DADO_INSCRICAO_MUNICIPAL,
-            DADO_EMAIL,
-            DADO_REG_AP_TRIB_SN,
-            DADO_P_TOT_TRIB_SN,
-            DADO_REGIME_ESPECIAL,
-        ];
-        let acao = super::acao_configurar_perfil(&empresa, &dados);
-        assert!(acao.contains("--inscricao-municipal"));
-        assert!(acao.contains("--email"));
-        assert!(acao.contains("--reg-ap-trib-sn"));
-        assert!(acao.contains("--p-tot-trib-sn"));
-        assert!(acao.contains("--reg-esp-trib"));
-
-        let pergunta = super::pergunta_perfil(&empresa, &dados);
-        assert!(pergunta.contains("inscrição municipal"));
-        assert!(pergunta.contains("e-mail"));
-        assert!(pergunta.contains("regime de apuração"));
-        assert!(pergunta.contains("percentual de tributos"));
-        assert!(pergunta.contains("regime especial"));
-        assert!(super::pergunta_perfil(&empresa, &[]).contains("dados fiscais"));
-
-        for (dado, rotulo) in [
-            (DADO_CNPJ, "CNPJ"),
-            (DADO_RAZAO_SOCIAL, "razão social"),
-            (DADO_MUNICIPIO_IBGE, "código IBGE"),
-            (DADO_OP_SIMP_NAC, "Simples Nacional"),
-            (DADO_SERIE_DPS, "série da DPS"),
-        ] {
-            assert!(
-                super::pergunta_perfil(&empresa, &[dado]).contains(rotulo),
-                "{dado}"
-            );
-        }
-        assert!(super::pergunta_perfil(&empresa, &["desconhecido"]).contains("outro dado"));
-    }
-
-    #[test]
-    fn validacao_de_email_recusa_casos_de_borda() {
-        for valido in ["a@b.com", "fiscal@exemplo.com.br"] {
-            assert!(super::email_valido(valido), "{valido}");
-        }
-        for invalido in [
-            "",
-            "sem-arroba",
-            "@b.com",
-            "a@",
-            "a@b",
-            "a@@b.com",
-            "a@.com",
-            "a@b..com",
-            "a b@c.com",
-        ] {
-            assert!(!super::email_valido(invalido), "{invalido}");
-        }
-        assert!(!super::email_valido(&format!("{}@c.com", "a".repeat(80))));
-        let largo = format!("a@{}", "b".repeat(79));
-        assert!(!super::email_valido(&largo));
-        let limite = format!("{}@b.com", "a".repeat(74));
-        assert_eq!(limite.chars().count(), 80);
-        assert!(super::email_valido(&limite));
-        let mut perfil = perfil_mei();
-        perfil.email = Some("".to_owned());
-        assert_eq!(campos_invalidos_perfil(&perfil), vec![DADO_EMAIL]);
-        perfil.email = Some("a@b..com".to_owned());
-        assert_eq!(campos_invalidos_perfil(&perfil), vec![DADO_EMAIL]);
-        perfil.email = Some("a@b.com".to_owned());
-        assert!(campos_invalidos_perfil(&perfil).is_empty());
-    }
-
-    #[test]
-    fn percentual_zero_e_valido_e_metodo_nao_verificado_distingue_os_status() {
-        let mut perfil = perfil_me_epp();
-        perfil.p_tot_trib_sn = Some("0.00".parse::<Decimal>().expect("decimal"));
-        assert!(campos_invalidos_perfil(&perfil).is_empty());
-        let kill = KillSwitchFixo(true);
-        let diagnostico = Diagnostico::novo(empresa(), TpAmb::Homologacao, &kill, UNIX_EPOCH);
-        let relatorio = diagnostico.executar();
-        let ambiente = relatorio.verificacao(CHAVE_AMBIENTE).expect("ambiente");
-        assert!(!ambiente.nao_verificado());
-        let perfil = relatorio.verificacao(CHAVE_PERFIL).expect("perfil");
-        assert!(perfil.nao_verificado());
-    }
     static PROXIMO_BANCO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn banco_temporario(nome: &str) -> std::path::PathBuf {
@@ -1918,5 +2313,22 @@ mod testes {
         );
         assert!(perfil.pergunta.is_some());
         limpar_banco(&caminho);
+    }
+
+    #[test]
+    fn bruto_para_perfil_converte_valores_validos() {
+        let bruto = perfil_bruto_me_epp();
+        let perfil = bruto_para_perfil(&bruto).expect("converte");
+        assert_eq!(perfil.municipio, "3550308");
+        assert_eq!(perfil.op_simp_nac.codigo(), 3);
+        assert_eq!(perfil.reg_ap_trib_sn.expect("reg").codigo(), 1);
+        assert_eq!(perfil.p_tot_trib_sn.expect("pct").to_string(), "5.00");
+        assert!(
+            bruto_para_perfil(&PerfilArmazenado {
+                op_simp_nac: 1,
+                ..perfil_bruto_mei()
+            })
+            .is_none()
+        );
     }
 }
