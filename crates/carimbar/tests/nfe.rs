@@ -1446,7 +1446,7 @@ fn consulta_nfe_com_protocolo_de_outra_nota_nao_devolve_motivo_externo() {
         &motivo_externo,
         &protocolo,
     )]);
-    let emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let emissor = Emissor::para_consulta(cofre, journal, empresa, &executor);
     let consulta = emissor.consultar_nfe(&chave).expect("consulta");
     assert_eq!(consulta.chave_pedida, chave.as_str());
     assert_eq!(consulta.chave_recebida.as_deref(), Some(chave_b.as_str()));

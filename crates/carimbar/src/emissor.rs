@@ -307,13 +307,7 @@ impl<'a> Emissor<'a> {
             }
             Err(erro) => return Err(erro),
         }
-        Ok(Self::montar(
-            cofre,
-            journal,
-            empresa,
-            executor,
-            kill_switch,
-        ))
+        Ok(Self::montar(cofre, journal, empresa, executor, kill_switch))
     }
 
     /// Cria a fachada para consulta sem gravar a empresa no journal.

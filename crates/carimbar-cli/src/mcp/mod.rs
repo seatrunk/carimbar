@@ -336,6 +336,7 @@ impl ServidorCarimbar {
         f(&mut emissor).map_err(|erro| erro.to_string())
     }
 
+    #[cfg(feature = "nfe-sha1")]
     fn com_emissor_consulta<T>(
         &self,
         empresa: Cnpj,
@@ -1052,7 +1053,8 @@ impl ServidorCarimbar {
     ) -> Result<Json<Value>, String> {
         let empresa = parse_empresa(&req.empresa)?;
         let chave = ChaveAcesso::parse(&req.chave).map_err(|erro| erro.to_string())?;
-        let consulta = self.com_emissor_consulta(empresa, |emissor| emissor.consultar_nfe(&chave))?;
+        let consulta =
+            self.com_emissor_consulta(empresa, |emissor| emissor.consultar_nfe(&chave))?;
         let protocolo = consulta
             .protocolo
             .as_ref()

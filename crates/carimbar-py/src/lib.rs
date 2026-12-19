@@ -545,6 +545,7 @@ fn executar_com_config<T>(
     f(&mut emissor)
 }
 
+#[cfg(feature = "nfe-sha1")]
 fn executar_com_config_consulta<T>(
     config: &ConfigPy,
     f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
@@ -565,8 +566,7 @@ fn executar_com_config_consulta<T>(
     let executor = bootstrap
         .criar_executor(&cofre, &config.empresa, &certificado)
         .map_err(erro_bootstrap_emissor)?;
-    let mut emissor =
-        Emissor::para_consulta(cofre, journal, config.empresa, executor.as_ref());
+    let mut emissor = Emissor::para_consulta(cofre, journal, config.empresa, executor.as_ref());
     emissor.selecionar_certificado(certificado);
     #[cfg(feature = "replay")]
     if let Some(relogio) = config.relogio {
