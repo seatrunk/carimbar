@@ -3453,6 +3453,13 @@ fn erro_json_subcomando_ausente_usa_codigo_uso_com_exit_dois() {
         "stdout={}",
         String::from_utf8_lossy(&saida.stdout)
     );
+    let ajuda = rodar(&mut comando(&dir, &["--json", "--help"]));
+    assert!(ajuda.status.success());
+    assert!(
+        String::from_utf8_lossy(&ajuda.stdout).contains("empresa"),
+        "stdout={}",
+        String::from_utf8_lossy(&ajuda.stdout)
+    );
 }
 
 #[test]
