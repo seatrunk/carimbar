@@ -9,8 +9,8 @@
 
 use carimbar::dsig::{ErroDsig, Signer};
 use carimbar::nfse::{
-    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EnderecoNacional,
-    EventoCancelamento, InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps,
+    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Destinatario, Dps, EnderecoNacional,
+    EventoCancelamento, IbsCbs, InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps,
     OpSimplesNacional, Pedido, PerfilFiscalPedido, Pessoa, Prestador, RegimeApuracaoSimples,
     RegimeEspecialTributacao, RegimeTributario, SerieDps, Servico, ServicoPadraoPedido,
     TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
@@ -90,6 +90,23 @@ fn dps(ambiente: TpAmb) -> Dps {
         },
         ibs_cbs: None,
     }
+}
+
+fn dps_com_ibs_cbs(ambiente: TpAmb, c_ind_op: Option<&str>) -> Dps {
+    let mut valor = dps(ambiente);
+    valor.ibs_cbs = Some(IbsCbs {
+        ind_final: Some(false),
+        c_ind_op: c_ind_op.map(str::to_owned),
+        tp_oper: None,
+        ind_dest: 1,
+        destinatario: Some(Destinatario {
+            inscricao: InscricaoFederal::parse("12345678000195").expect("CNPJ sintético"),
+            nome: "Destinatario Sintetico".to_owned(),
+        }),
+        cst: "000".to_owned(),
+        c_class_trib: "000001".to_owned(),
+    });
+    valor
 }
 
 fn chave(ambiente: TpAmb) -> ChaveNfse {
@@ -176,6 +193,88 @@ fn dps_restrita_com_fin_nfse_nao_passa_no_xsd_de_producao() {
     let homologacao = dps(TpAmb::Homologacao).para_xml().expect("XML");
     carimbar::xml::xsd::validar(homologacao.as_bytes(), &schema)
         .expect_err("finNFSe não existe na produção");
+}
+
+#[test]
+fn dps_com_ibs_cbs_passa_no_xsd_do_proprio_ambiente() {
+    let restrito = esquema("nfse_v1.01_20261020", "DPS_v1.01.xsd");
+    let producao = esquema("nfse_v1.01_20260209", "DPS_v1.01.xsd");
+
+    for c_ind_op in [Some("100301"), None] {
+        let xml = dps_com_ibs_cbs(TpAmb::Homologacao, c_ind_op)
+            .para_xml()
+            .expect("XML restrito");
+        assert!(
+            !xml.contains("<IBSCBS><finNFSe>"),
+            "finNFSe fica em infDPS na produção restrita: {xml}"
+        );
+        carimbar::xml::xsd::validar(xml.as_bytes(), &restrito).expect("DPS restrita com IBS/CBS");
+    }
+
+    let xml = dps_com_ibs_cbs(TpAmb::Producao, Some("100301"))
+        .para_xml()
+        .expect("XML de produção");
+    assert!(
+        xml.contains("<IBSCBS><finNFSe>0</finNFSe>"),
+        "finNFSe fica em IBSCBS na produção: {xml}"
+    );
+    assert!(
+        xml.contains(
+            "<valores><trib><gIBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib></gIBSCBS></trib></valores>"
+        ),
+        "CST e cClassTrib ficam em gIBSCBS na produção: {xml}"
+    );
+    carimbar::xml::xsd::validar(xml.as_bytes(), &producao).expect("DPS de produção com IBS/CBS");
+
+    let fixtures = [
+        ("nfse_v1.01_20260209", "dps_ibscbs_producao.xml"),
+        ("nfse_v1.01_20260209", "dps_ibscbs_producao_cnaonif.xml"),
+        ("nfse_v1.01_20261020", "dps_ibscbs_restrita.xml"),
+        ("nfse_v1.01_20261020", "dps_ibscbs_restrita_sem_cindop.xml"),
+        ("nfse_v1.01_20261020", "dps_ibscbs_restrita_gibscbs.xml"),
+        (
+            "nfse_v1.01_20261020",
+            "dps_ibscbs_restrita_gibscbs_cnaonif.xml",
+        ),
+    ];
+    for (pacote, arquivo) in fixtures {
+        let caminho = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(arquivo);
+        let xml = std::fs::read(&caminho).expect("fixture");
+        carimbar::xml::xsd::validar(&xml, esquema(pacote, "DPS_v1.01.xsd"))
+            .unwrap_or_else(|erro| panic!("{arquivo}: {erro}"));
+    }
+}
+
+#[test]
+fn dps_com_involucro_de_cst_trocado_falha_no_proprio_xsd() {
+    let restrito = esquema("nfse_v1.01_20261020", "DPS_v1.01.xsd");
+    let producao = esquema("nfse_v1.01_20260209", "DPS_v1.01.xsd");
+    let cst = "<CST>000</CST><cClassTrib>000001</cClassTrib>";
+    let com_grupo = format!("<gIBSCBS>{cst}</gIBSCBS>");
+
+    let xml_restrito = dps_com_ibs_cbs(TpAmb::Homologacao, Some("100301"))
+        .para_xml()
+        .expect("XML restrito");
+    carimbar::xml::xsd::validar(xml_restrito.as_bytes(), &restrito).expect("restrita válida");
+    let direto = format!("<trib>{cst}</trib>");
+    assert!(xml_restrito.contains(&direto));
+    let trocado = xml_restrito.replace(&direto, &format!("<trib>{com_grupo}</trib>"));
+    assert_ne!(xml_restrito, trocado);
+    carimbar::xml::xsd::validar(trocado.as_bytes(), &restrito)
+        .expect_err("invólucro de produção não passa no XSD restrito");
+
+    let xml_producao = dps_com_ibs_cbs(TpAmb::Producao, Some("100301"))
+        .para_xml()
+        .expect("XML de produção");
+    carimbar::xml::xsd::validar(xml_producao.as_bytes(), &producao).expect("produção válida");
+    let agrupado = format!("<trib>{com_grupo}</trib>");
+    assert!(xml_producao.contains(&agrupado));
+    let trocado = xml_producao.replace(&agrupado, &format!("<trib>{cst}</trib>"));
+    assert_ne!(xml_producao, trocado);
+    carimbar::xml::xsd::validar(trocado.as_bytes(), &producao)
+        .expect_err("invólucro restrito não passa no XSD de produção");
 }
 
 #[test]
