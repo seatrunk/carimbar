@@ -1326,10 +1326,7 @@ fn ler_ibs_cbs(raiz: &Elemento, ambiente: TpAmb) -> Result<IbsCbs, ErroNfse> {
     let ind_dest = inteiro("IBSCBS/indDest", &texto_limpo(raiz, "indDest")?)?;
     let dest = raiz.primeiro_filho("dest");
     if ind_dest == 1 && dest.is_none() {
-        return Err(ErroNfse::campo(
-            "IBSCBS/dest",
-            "obrigatório quando indDest = 1",
-        ));
+        return Err(erro_destinatario_ausente());
     }
     Ok(IbsCbs {
         ind_final: match raiz.primeiro_filho("indFinal") {
@@ -1595,12 +1592,13 @@ fn validar_dinheiro(campo: &'static str, valor: Dinheiro) -> Result<(), ErroNfse
     Ok(())
 }
 
+fn erro_destinatario_ausente() -> ErroNfse {
+    ErroNfse::campo("IBSCBS/dest", "obrigatório quando indDest = 1")
+}
+
 fn exigir_destinatario_ibs_cbs(ibs_cbs: &IbsCbs) -> Result<(), ErroNfse> {
     if ibs_cbs.ind_dest == 1 && ibs_cbs.destinatario.is_none() {
-        return Err(ErroNfse::campo(
-            "IBSCBS/dest",
-            "obrigatório quando indDest = 1",
-        ));
+        return Err(erro_destinatario_ausente());
     }
     Ok(())
 }
