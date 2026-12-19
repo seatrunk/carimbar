@@ -1,3 +1,5 @@
+//! Testes de documentação contra as tabelas do INSTALL.md.
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,9 +7,7 @@ use std::path::{Path, PathBuf};
 use carimbar::diagnostico::DADOS_NECESSARIOS_VALIDOS;
 
 fn raiz() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
 fn ler(caminho: &Path) -> Result<String, String> {
@@ -67,10 +67,7 @@ fn comparar_tabela(
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    let do_codigo = codigo
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
+    let do_codigo = codigo.iter().map(String::as_str).collect::<BTreeSet<_>>();
     let mut erros = Vec::new();
     for item in do_codigo.difference(&da_documentacao) {
         erros.push(format!(
@@ -239,7 +236,10 @@ fn copias_temporarias_revelam_divergencias_de_chave_e_codigo() {
         let erro = verificar_arquivo(&caminho)
             .expect_err("a cópia divergente do INSTALL.md precisa falhar");
         assert!(erro.contains(tabela), "{nome}: {erro}");
-        assert!(erro.contains(&format!("'{identificador}'")), "{nome}: {erro}");
+        assert!(
+            erro.contains(&format!("'{identificador}'")),
+            "{nome}: {erro}"
+        );
         assert!(erro.contains(sentido), "{nome}: {erro}");
     }
 }
@@ -248,10 +248,16 @@ fn copias_temporarias_revelam_divergencias_de_chave_e_codigo() {
 fn arquivos_da_documentacao_existem_com_links_e_frases_exigidos() {
     let raiz = raiz();
     for arquivo in ["INSTALL.md", "AGENTS.md"] {
-        assert!(raiz.join(arquivo).is_file(), "{arquivo} precisa existir na raiz");
+        assert!(
+            raiz.join(arquivo).is_file(),
+            "{arquivo} precisa existir na raiz"
+        );
     }
     let readme = ler(&raiz.join("README.md")).expect("lê README.md");
-    assert!(readme.contains("INSTALL.md"), "README.md precisa apontar INSTALL.md");
+    assert!(
+        readme.contains("INSTALL.md"),
+        "README.md precisa apontar INSTALL.md"
+    );
     let install = ler(&raiz.join("INSTALL.md")).expect("lê INSTALL.md");
     let frases = [
         "Nunca peça a senha do certificado no chat nem a passe como argumento de linha de comando.",
@@ -260,7 +266,10 @@ fn arquivos_da_documentacao_existem_com_links_e_frases_exigidos() {
         "Nunca apague o cofre nem o journal.",
     ];
     for frase in frases {
-        assert!(install.contains(frase), "frase ausente em INSTALL.md: {frase}");
+        assert!(
+            install.contains(frase),
+            "frase ausente em INSTALL.md: {frase}"
+        );
     }
     let agents = ler(&raiz.join("AGENTS.md")).expect("lê AGENTS.md");
     let mut restante = agents.as_str();
@@ -276,10 +285,19 @@ fn arquivos_da_documentacao_existem_com_links_e_frases_exigidos() {
             continue;
         }
         let alvo = link.split('#').next().unwrap_or(link);
-        assert!(raiz.join(alvo).is_file(), "link do AGENTS.md aponta para arquivo ausente: {link}");
+        assert!(
+            raiz.join(alvo).is_file(),
+            "link do AGENTS.md aponta para arquivo ausente: {link}"
+        );
         encontrados += 1;
     }
     assert!(encontrados >= 2, "AGENTS.md precisa ter links locais");
-    assert!(agents.contains("](INSTALL.md)"), "AGENTS.md precisa apontar INSTALL.md");
-    assert!(agents.contains("](CONTRIBUTING.md)"), "AGENTS.md precisa apontar CONTRIBUTING.md");
+    assert!(
+        agents.contains("](INSTALL.md)"),
+        "AGENTS.md precisa apontar INSTALL.md"
+    );
+    assert!(
+        agents.contains("](CONTRIBUTING.md)"),
+        "AGENTS.md precisa apontar CONTRIBUTING.md"
+    );
 }
