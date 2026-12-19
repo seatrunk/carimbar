@@ -1604,74 +1604,100 @@ fn versao_aplic() -> String {
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn cobertura_erros(servidor: &ServidorCarimbar) {
+pub fn cobertura_erros(servidor: &ServidorCarimbar) -> Vec<&'static str> {
+    let mut codigos = Vec::new();
     let _ = ErroFerramenta::from(ErroCofre::ChaveIncorreta);
     if let Err(erro) = servidor.preparar_emissao(Parameters(PrepararEmissaoReq {
         empresa: "invalido".to_owned(),
         dps_xml: None,
         pedido: None,
     })) {
-        let _ = erro.codigo.as_str();
+        let codigo = erro.codigo.as_str();
         let _ = erro.mensagem.is_empty();
         let _ = IntoCallToolResult::into_call_tool_result(erro);
+        codigos.push(codigo);
     }
-    let _ = servidor.confirmar_emissao(Parameters(ConfirmarEmissaoReq {
+    if let Err(erro) = servidor.confirmar_emissao(Parameters(ConfirmarEmissaoReq {
         token: "desconhecido".to_owned(),
         confirmar_producao: None,
-    }));
-    let _ = servidor.preparar_cancelamento(Parameters(PrepararCancelamentoReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_cancelamento(Parameters(PrepararCancelamentoReq {
         empresa: "00000001000136".to_owned(),
         chave: "invalida".to_owned(),
         motivo: 1,
         descricao: "descricao sintetica".to_owned(),
-    }));
-    let _ = servidor.confirmar_cancelamento(Parameters(ConfirmarCancelamentoReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_cancelamento(Parameters(ConfirmarCancelamentoReq {
         token: "desconhecido".to_owned(),
         confirmar_producao: None,
-    }));
-    let _ = servidor.diagnosticar(Parameters(DiagnosticarReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.diagnosticar(Parameters(DiagnosticarReq {
         empresa: "invalido".to_owned(),
-    }));
-    let _ = servidor.perfil_empresa(Parameters(PerfilEmpresaReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.perfil_empresa(Parameters(PerfilEmpresaReq {
         empresa: "invalido".to_owned(),
-    }));
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    codigos
 }
 
 #[cfg(all(debug_assertions, feature = "nfe-sha1"))]
 #[doc(hidden)]
-pub fn cobertura_erros_nfe(servidor: &ServidorCarimbar) {
-    let _ = servidor.confirmar_emissao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+pub fn cobertura_erros_nfe(servidor: &ServidorCarimbar) -> Vec<&'static str> {
+    let mut codigos = Vec::new();
+    if let Err(erro) = servidor.confirmar_emissao_nfe(Parameters(ConfirmarEmissaoNfeReq {
         token: "desconhecido".to_owned(),
         confirmar_producao: None,
-    }));
-    let _ = servidor.consultar_nfe(Parameters(ConsultarNfeReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.consultar_nfe(Parameters(ConsultarNfeReq {
         empresa: "invalido".to_owned(),
         chave: "invalida".to_owned(),
-    }));
-    let _ = servidor.preparar_cancelamento_nfe(Parameters(PrepararCancelamentoNfeReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_cancelamento_nfe(Parameters(PrepararCancelamentoNfeReq {
         empresa: "invalido".to_owned(),
         chave: "invalida".to_owned(),
         protocolo: "135260000000001".to_owned(),
         justificativa: "Cancelamento sintetico de teste".to_owned(),
         seq_evento: None,
         dh_evento: None,
-    }));
-    let _ = servidor.confirmar_cancelamento_nfe(Parameters(ConfirmarEmissaoNfeReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_cancelamento_nfe(Parameters(ConfirmarEmissaoNfeReq {
         token: "desconhecido".to_owned(),
         confirmar_producao: None,
-    }));
-    let _ = servidor.preparar_cce_nfe(Parameters(PrepararCceNfeReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_cce_nfe(Parameters(PrepararCceNfeReq {
         empresa: "invalido".to_owned(),
         chave: "invalida".to_owned(),
         correcao: "Correcao sintetica de teste".to_owned(),
         seq_evento: None,
         dh_evento: None,
-    }));
-    let _ = servidor.confirmar_cce_nfe(Parameters(ConfirmarEmissaoNfeReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_cce_nfe(Parameters(ConfirmarEmissaoNfeReq {
         token: "desconhecido".to_owned(),
         confirmar_producao: None,
-    }));
-    let _ = servidor.preparar_inutilizacao_nfe(Parameters(PrepararInutilizacaoNfeReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_inutilizacao_nfe(Parameters(PrepararInutilizacaoNfeReq {
         empresa: "invalido".to_owned(),
         uf: "XX".to_owned(),
         ano: 26,
@@ -1679,11 +1705,16 @@ pub fn cobertura_erros_nfe(servidor: &ServidorCarimbar) {
         numero_inicial: 10,
         numero_final: 12,
         justificativa: "Inutilizacao sintetica de teste".to_owned(),
-    }));
-    let _ = servidor.confirmar_inutilizacao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_inutilizacao_nfe(Parameters(ConfirmarEmissaoNfeReq {
         token: "desconhecido".to_owned(),
         confirmar_producao: None,
-    }));
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    codigos
 }
 
 #[cfg(all(test, debug_assertions))]

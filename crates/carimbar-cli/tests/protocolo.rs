@@ -2336,7 +2336,17 @@ fn mcp_biblioteca_cobre_erros_estruturados() {
         urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
     };
     let servidor = mcp::ServidorCarimbar::novo(config);
-    mcp::cobertura_erros(&servidor);
+    assert_eq!(
+        mcp::cobertura_erros(&servidor),
+        vec![
+            "validacao",
+            "conflito",
+            "validacao",
+            "conflito",
+            "validacao",
+            "validacao"
+        ]
+    );
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -2360,7 +2370,19 @@ fn mcp_biblioteca_cobre_erros_nfe() {
         urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
     };
     let servidor = mcp::ServidorCarimbar::novo(config);
-    mcp::cobertura_erros_nfe(&servidor);
+    assert_eq!(
+        mcp::cobertura_erros_nfe(&servidor),
+        vec![
+            "conflito",
+            "validacao",
+            "validacao",
+            "conflito",
+            "validacao",
+            "conflito",
+            "validacao",
+            "conflito"
+        ]
+    );
 }
 
 #[test]
