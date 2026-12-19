@@ -8,6 +8,7 @@ import sqlite3
 import ssl
 import subprocess
 import threading
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -610,7 +611,7 @@ XML_PEDIDO_EQUIVALENCIA = (
     '<infDPS Id="DPS355030810000000100013600001000000000000001">'
     "<tpAmb>2</tpAmb>"
     "<dhEmi>2026-11-08T09:59:00-03:00</dhEmi>"
-    "<verAplic>carimbar-0.0.4</verAplic>"
+    f"<verAplic>carimbar-{version('carimbar')}</verAplic>"
     "<serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet>"
     "<tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi>"
     "<prest><CNPJ>00000001000136</CNPJ>"
