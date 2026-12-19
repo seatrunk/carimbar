@@ -63,24 +63,30 @@ fn erro_cofre_de(erro: carimbar::vault::ErroCofre) -> PyErr {
     marcar_codigo(ErroCofre::new_err(erro.to_string()), codigo)
 }
 
-fn erro_py(erro: ErroEmissor) -> PyErr {
-    let codigo = codigo_de_erro(&erro);
-    let mensagem = erro.to_string();
+fn erro_py(erro: ErroPy) -> PyErr {
+    let codigo = erro.codigo();
+    let mensagem = erro.mensagem();
     let pyerr = match &erro {
-        ErroEmissor::ProducaoBloqueada => ErroProducao::new_err(mensagem),
-        ErroEmissor::ConflitoIdempotencia { .. } => ErroConflito::new_err(mensagem),
-        ErroEmissor::Cofre(_) => ErroCofre::new_err(mensagem),
-        ErroEmissor::Nfse(erro) => erro_nfse_py(erro),
-        ErroEmissor::Nfe(erro) => erro_nfe_py(erro),
-        ErroEmissor::Divergencia { .. }
-        | ErroEmissor::EstadoInvalido { .. }
-        | ErroEmissor::OperacaoDeOutraEmpresa(_)
-        | ErroEmissor::OperacaoNaoEncontrada(_)
-        | ErroEmissor::EmpresaNaoEncontrada(_)
-        | ErroEmissor::CertificadoAusente(_)
-        | ErroEmissor::CertificadoAmbiguo { .. }
-        | ErroEmissor::CertificadoDeOutraEmpresa => ErroValidacao::new_err(mensagem),
-        _ => ErroCarimbar::new_err(mensagem),
+        ErroPy::Emissor(erro) => match erro {
+            ErroEmissor::ProducaoBloqueada => ErroProducao::new_err(mensagem),
+            ErroEmissor::ConflitoIdempotencia { .. } => ErroConflito::new_err(mensagem),
+            ErroEmissor::Cofre(_) => ErroCofre::new_err(mensagem),
+            ErroEmissor::Nfse(erro) => erro_nfse_py(erro),
+            ErroEmissor::Nfe(erro) => erro_nfe_py(erro),
+            ErroEmissor::Divergencia { .. }
+            | ErroEmissor::EstadoInvalido { .. }
+            | ErroEmissor::OperacaoDeOutraEmpresa(_)
+            | ErroEmissor::OperacaoNaoEncontrada(_)
+            | ErroEmissor::EmpresaNaoEncontrada(_)
+            | ErroEmissor::CertificadoAusente(_)
+            | ErroEmissor::CertificadoAmbiguo { .. }
+            | ErroEmissor::CertificadoDeOutraEmpresa => ErroValidacao::new_err(mensagem),
+            _ => ErroCarimbar::new_err(mensagem),
+        },
+        ErroPy::Bootstrap(erro) => match erro {
+            ErroBootstrap::Cofre(_) => ErroCofre::new_err(mensagem),
+            _ => ErroCarimbar::new_err(mensagem),
+        },
     };
     marcar_codigo(pyerr, codigo)
 }
@@ -193,10 +199,36 @@ fn erro_bootstrap_cofre(erro: ErroBootstrap) -> PyErr {
     marcar_codigo(ErroCofre::new_err(erro.to_string()), codigo)
 }
 
-fn erro_bootstrap_emissor(erro: ErroBootstrap) -> ErroEmissor {
-    match erro {
-        ErroBootstrap::Cofre(erro) => ErroEmissor::Cofre(erro),
-        outro => ErroEmissor::Journal(outro.to_string()),
+enum ErroPy {
+    Emissor(ErroEmissor),
+    Bootstrap(ErroBootstrap),
+}
+
+impl From<ErroEmissor> for ErroPy {
+    fn from(erro: ErroEmissor) -> Self {
+        Self::Emissor(erro)
+    }
+}
+
+impl From<ErroBootstrap> for ErroPy {
+    fn from(erro: ErroBootstrap) -> Self {
+        Self::Bootstrap(erro)
+    }
+}
+
+impl ErroPy {
+    fn codigo(&self) -> CodigoErro {
+        match self {
+            Self::Emissor(erro) => codigo_de_erro(erro),
+            Self::Bootstrap(erro) => codigo_de_erro(erro),
+        }
+    }
+
+    fn mensagem(&self) -> String {
+        match self {
+            Self::Emissor(erro) => erro.to_string(),
+            Self::Bootstrap(erro) => erro.to_string(),
+        }
     }
 }
 
@@ -530,35 +562,33 @@ impl ConfigPy {
     }
 }
 
-fn abrir_cofre_config(config: &ConfigPy) -> Result<Cofre, ErroEmissor> {
+fn abrir_cofre_config(config: &ConfigPy) -> Result<Cofre, ErroPy> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
         &SystemChaveiro,
     );
-    bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)
+    bootstrap.abrir_cofre().map_err(ErroPy::from)
 }
 
 fn executar_com_config<T>(
     config: &ConfigPy,
-    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
-) -> Result<T, ErroEmissor> {
+    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroPy>,
+) -> Result<T, ErroPy> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
         &SystemChaveiro,
     );
-    let cofre = bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)?;
-    let journal = bootstrap.abrir_journal().map_err(erro_bootstrap_emissor)?;
+    let cofre = bootstrap.abrir_cofre()?;
+    let journal = bootstrap.abrir_journal()?;
     let certificado = Emissor::resolver_certificado(
         &cofre,
         &journal,
         &config.empresa,
         config.certificado.as_deref(),
     )?;
-    let executor = bootstrap
-        .criar_executor(&cofre, &config.empresa, &certificado)
-        .map_err(erro_bootstrap_emissor)?;
+    let executor = bootstrap.criar_executor(&cofre, &config.empresa, &certificado)?;
     let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())?;
     emissor.selecionar_certificado(certificado);
     #[cfg(feature = "replay")]
@@ -571,24 +601,22 @@ fn executar_com_config<T>(
 #[cfg(feature = "nfe-sha1")]
 fn executar_com_config_consulta<T>(
     config: &ConfigPy,
-    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
-) -> Result<T, ErroEmissor> {
+    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroPy>,
+) -> Result<T, ErroPy> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
         &SystemChaveiro,
     );
-    let cofre = bootstrap.abrir_cofre().map_err(erro_bootstrap_emissor)?;
-    let journal = bootstrap.abrir_journal().map_err(erro_bootstrap_emissor)?;
+    let cofre = bootstrap.abrir_cofre()?;
+    let journal = bootstrap.abrir_journal()?;
     let certificado = Emissor::resolver_certificado(
         &cofre,
         &journal,
         &config.empresa,
         config.certificado.as_deref(),
     )?;
-    let executor = bootstrap
-        .criar_executor(&cofre, &config.empresa, &certificado)
-        .map_err(erro_bootstrap_emissor)?;
+    let executor = bootstrap.criar_executor(&cofre, &config.empresa, &certificado)?;
     let mut emissor = Emissor::para_consulta(cofre, journal, config.empresa, executor.as_ref());
     emissor.selecionar_certificado(certificado);
     #[cfg(feature = "replay")]
@@ -796,10 +824,12 @@ impl EmissorPy {
             let journal = Journal::abrir(&config.journal)?;
             let executor = NoopExecutor;
             let mut emissor = Emissor::novo(cofre, journal, config.empresa, &executor)?;
-            emissor.promover_producao(
-                carimbar::types::ConfirmacaoProducao::new(confirmar),
-                &certificado,
-            )
+            emissor
+                .promover_producao(
+                    carimbar::types::ConfirmacaoProducao::new(confirmar),
+                    &certificado,
+                )
+                .map_err(ErroPy::from)
         })
         .map_err(erro_py)
     }
@@ -811,7 +841,7 @@ impl EmissorPy {
             let journal = Journal::abrir(&config.journal)?;
             let executor = NoopExecutor;
             let mut emissor = Emissor::novo(cofre, journal, config.empresa, &executor)?;
-            emissor.rebaixar_homologacao()
+            emissor.rebaixar_homologacao().map_err(ErroPy::from)
         })
         .map_err(erro_py)
     }
@@ -878,7 +908,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     let resultado = emissor.emitir_pedido(&pedido_json)?;
                     let operacao_id = operacao_do_resultado(&resultado);
@@ -907,7 +937,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
                     emissor.confirmar_nfse(preparada.id())
@@ -929,7 +959,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     emissor.confirmar_nfse(operacao)
                 })
@@ -968,7 +998,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     let ambiente = emissor.ambiente().tp_amb();
                     let evento = EventoCancelamento {
@@ -977,7 +1007,7 @@ impl EmissorPy {
                         autor: carimbar::nfse::InscricaoFederal::parse(config.empresa.as_str())
                             .map_err(ErroEmissor::Nfse)?,
                         ver_aplic: format!("carimbar-py-{}", env!("CARGO_PKG_VERSION")),
-                        dh_evento: bootstrap::agora_fiscal().map_err(erro_bootstrap_emissor)?,
+                        dh_evento: bootstrap::agora_fiscal()?,
                         motivo,
                         descricao,
                     };
@@ -1126,7 +1156,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     let preparada = emissor.preparar_nfe_xml(&nfe_xml)?;
                     emissor.confirmar_nfe(preparada.id())
@@ -1159,7 +1189,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     let chave = ChaveAcesso::parse(&chave)
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::from(erro)))?;
@@ -1168,9 +1198,7 @@ impl EmissorPy {
                     let ambiente = emissor.ambiente().tp_amb();
                     let dh_evento = match dh_evento {
                         Some(valor) => valor,
-                        None => bootstrap::agora_fiscal()
-                            .map(|horario| horario.to_string())
-                            .map_err(erro_bootstrap_emissor)?,
+                        None => bootstrap::agora_fiscal().map(|horario| horario.to_string())?,
                     };
                     let evento = EventoCancelamentoNfe {
                         ambiente,
@@ -1211,7 +1239,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     let chave = ChaveAcesso::parse(&chave)
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::from(erro)))?;
@@ -1220,9 +1248,7 @@ impl EmissorPy {
                     let ambiente = emissor.ambiente().tp_amb();
                     let dh_evento = match dh_evento {
                         Some(valor) => valor,
-                        None => bootstrap::agora_fiscal()
-                            .map(|horario| horario.to_string())
-                            .map_err(erro_bootstrap_emissor)?,
+                        None => bootstrap::agora_fiscal().map(|horario| horario.to_string())?,
                     };
                     let evento = EventoCceNfe {
                         ambiente,
@@ -1286,7 +1312,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     let uf = Uf::from_sigla(&uf)
                         .or_else(|_| Uf::from_codigo(uf.trim()))
@@ -1323,7 +1349,7 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(ErroEmissor::ProducaoBloqueada.into());
                     }
                     emissor.reconciliar_nfe(operacao)
                 })

@@ -565,7 +565,7 @@ pub fn erro_json(codigo: &str, mensagem: &str) -> Value {
 /// Executa a CLI.
 pub fn executar() -> Result<(), ErroCli> {
     let json = std::env::args_os().any(|arg| arg.to_string_lossy() == "--json");
-    let resultado = executar_processo();
+    let resultado = executar_processo(json);
     if json && let Err(erro) = &resultado {
         eprintln!("{}", erro_json(erro.codigo_erro(), &erro.to_string()));
         std::process::exit(i32::from(erro.codigo()));
@@ -573,16 +573,17 @@ pub fn executar() -> Result<(), ErroCli> {
     resultado
 }
 
-fn executar_processo() -> Result<(), ErroCli> {
+fn executar_processo(json: bool) -> Result<(), ErroCli> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(erro) => {
-            if matches!(
-                erro.kind(),
-                clap::error::ErrorKind::DisplayHelp
-                    | clap::error::ErrorKind::DisplayVersion
-                    | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-            ) {
+            let tipo = erro.kind();
+            if !json
+                || matches!(
+                    tipo,
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                )
+            {
                 erro.exit();
             }
             return Err(ErroCli::uso(erro.to_string()));
@@ -1222,8 +1223,10 @@ fn executar_fiscal(
         } => {
             let ambiente = emissor.ambiente().tp_amb();
             let chave = ChaveAcesso::parse(&chave)?;
-            let uf =
-                Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| {
+                let codigo_erro = codigo_de_erro(&erro);
+                ErroCli::com_codigos(erro.to_string(), CODIGO_USO, codigo_erro)
+            })?;
             let dh_evento = match dh_evento {
                 Some(valor) => valor,
                 None => bootstrap.agora_fiscal()?.to_string(),
@@ -1258,8 +1261,10 @@ fn executar_fiscal(
         } => {
             let ambiente = emissor.ambiente().tp_amb();
             let chave = ChaveAcesso::parse(&chave)?;
-            let uf =
-                Uf::from_codigo(chave.c_uf()).map_err(|erro| ErroCli::uso(erro.to_string()))?;
+            let uf = Uf::from_codigo(chave.c_uf()).map_err(|erro| {
+                let codigo_erro = codigo_de_erro(&erro);
+                ErroCli::com_codigos(erro.to_string(), CODIGO_USO, codigo_erro)
+            })?;
             let dh_evento = match dh_evento {
                 Some(valor) => valor,
                 None => bootstrap.agora_fiscal()?.to_string(),
@@ -1290,7 +1295,10 @@ fn executar_fiscal(
             let ambiente = emissor.ambiente().tp_amb();
             let uf = Uf::from_sigla(&uf)
                 .or_else(|_| Uf::from_codigo(uf.trim()))
-                .map_err(|erro| ErroCli::uso(erro.to_string()))?;
+                .map_err(|erro| {
+                    let codigo_erro = codigo_de_erro(&erro);
+                    ErroCli::com_codigos(erro.to_string(), CODIGO_USO, codigo_erro)
+                })?;
             let inutilizacao = InutilizacaoNfe {
                 ambiente,
                 uf,
@@ -1486,10 +1494,16 @@ fn executar_fiscal(
                     );
                     cliente.consultar_retencoes(&municipio, &competencia, forcar)?
                 };
-                let valor: Value = serde_json::from_str(&corpo).map_err(|erro| {
-                    ErroCli::transporte(format!("resposta de retenções não é JSON válido: {erro}"))
-                })?;
-                imprimir(cli.json, &valor, &corpo);
+                if cli.json {
+                    let valor: Value = serde_json::from_str(&corpo).map_err(|erro| {
+                        ErroCli::transporte(format!(
+                            "resposta de retenções não é JSON válido: {erro}"
+                        ))
+                    })?;
+                    imprimir(true, &valor, &corpo);
+                } else {
+                    println!("{corpo}");
+                }
                 Ok(())
             }
         },

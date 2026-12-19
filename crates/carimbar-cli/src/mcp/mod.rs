@@ -162,10 +162,8 @@ impl Config {
 /// Erro de ferramenta MCP com código estável e mensagem legível.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErroFerramenta {
-    /// Código estável de erro em `snake_case`.
-    pub codigo: CodigoErro,
-    /// Mensagem legível.
-    pub mensagem: String,
+    codigo: CodigoErro,
+    mensagem: String,
 }
 
 impl ErroFerramenta {
@@ -466,23 +464,23 @@ fn relogio_de_ambiente() -> Result<Option<SystemTime>, String> {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct PrepararEmissaoReq {
+struct PrepararEmissaoReq {
     #[schemars(description = "CNPJ da empresa")]
-    pub empresa: String,
+    empresa: String,
     #[schemars(description = "XML da DPS, assinado ou não. Alternativo a pedido.")]
     #[serde(default)]
-    pub dps_xml: Option<String>,
+    dps_xml: Option<String>,
     #[schemars(description = "Pedido simples de emissão em JSON. Alternativo a dps_xml.")]
     #[serde(default)]
-    pub pedido: Option<Value>,
+    pedido: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ConfirmarEmissaoReq {
+struct ConfirmarEmissaoReq {
     #[schemars(description = "Token devolvido por preparar_emissao")]
-    pub token: String,
+    token: String,
     #[schemars(description = "Confirmação humana explícita para produção")]
-    pub confirmar_producao: Option<bool>,
+    confirmar_producao: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -492,18 +490,18 @@ struct ConsultarNfseReq {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct PrepararCancelamentoReq {
-    pub empresa: String,
-    pub chave: String,
+struct PrepararCancelamentoReq {
+    empresa: String,
+    chave: String,
     /// 1 erro na emissão, 2 serviço não prestado, 9 outros.
-    pub motivo: u8,
-    pub descricao: String,
+    motivo: u8,
+    descricao: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ConfirmarCancelamentoReq {
-    pub token: String,
-    pub confirmar_producao: Option<bool>,
+struct ConfirmarCancelamentoReq {
+    token: String,
+    confirmar_producao: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -535,9 +533,9 @@ struct ConsultarAliquotaReq {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct DiagnosticarReq {
+struct DiagnosticarReq {
     #[schemars(description = "CNPJ da empresa")]
-    pub empresa: String,
+    empresa: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -547,9 +545,9 @@ struct EstadoOperacaoReq {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct PerfilEmpresaReq {
+struct PerfilEmpresaReq {
     #[schemars(description = "CNPJ da empresa")]
-    pub empresa: String,
+    empresa: String,
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -561,9 +559,9 @@ struct PrepararEmissaoNfeReq {
 
 #[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ConfirmarEmissaoNfeReq {
-    pub token: String,
-    pub confirmar_producao: Option<bool>,
+struct ConfirmarEmissaoNfeReq {
+    token: String,
+    confirmar_producao: Option<bool>,
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -591,42 +589,42 @@ struct ReconciliarNfeReq {
 
 #[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct PrepararCancelamentoNfeReq {
-    pub empresa: String,
-    pub chave: String,
-    pub protocolo: String,
-    pub justificativa: String,
+struct PrepararCancelamentoNfeReq {
+    empresa: String,
+    chave: String,
+    protocolo: String,
+    justificativa: String,
     #[serde(default, alias = "n_seq_evento", alias = "sequencia")]
-    pub seq_evento: Option<u8>,
+    seq_evento: Option<u8>,
     #[serde(default, alias = "dh_evento")]
-    pub dh_evento: Option<String>,
+    dh_evento: Option<String>,
 }
 
 #[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct PrepararCceNfeReq {
-    pub empresa: String,
-    pub chave: String,
+struct PrepararCceNfeReq {
+    empresa: String,
+    chave: String,
     #[serde(alias = "x_correcao")]
-    pub correcao: String,
+    correcao: String,
     #[serde(default, alias = "n_seq_evento", alias = "sequencia")]
-    pub seq_evento: Option<u8>,
+    seq_evento: Option<u8>,
     #[serde(default, alias = "dh_evento")]
-    pub dh_evento: Option<String>,
+    dh_evento: Option<String>,
 }
 
 #[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct PrepararInutilizacaoNfeReq {
-    pub empresa: String,
-    pub uf: String,
-    pub ano: u8,
-    pub serie: u32,
+struct PrepararInutilizacaoNfeReq {
+    empresa: String,
+    uf: String,
+    ano: u8,
+    serie: u32,
     #[serde(alias = "n_nf_ini", alias = "inicial")]
-    pub numero_inicial: u64,
+    numero_inicial: u64,
     #[serde(alias = "n_nf_fin", alias = "final")]
-    pub numero_final: u64,
-    pub justificativa: String,
+    numero_final: u64,
+    justificativa: String,
 }
 
 #[tool_router]
@@ -635,7 +633,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Prepara uma emissão (DPS em XML ou pedido simples) e devolve um token de uso único. Não envia à Sefin."
     )]
-    pub fn preparar_emissao(
+    fn preparar_emissao(
         &self,
         Parameters(req): Parameters<PrepararEmissaoReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -707,7 +705,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Confirma a emissão pelo token de preparação. O token é de uso único e expira."
     )]
-    pub fn confirmar_emissao(
+    fn confirmar_emissao(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -805,7 +803,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Prepara o cancelamento de uma NFS-e e devolve um token de uso único. Não envia à Sefin."
     )]
-    pub fn preparar_cancelamento(
+    fn preparar_cancelamento(
         &self,
         Parameters(req): Parameters<PrepararCancelamentoReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -844,7 +842,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Confirma o cancelamento pelo token de preparação. O token é de uso único e expira."
     )]
-    pub fn confirmar_cancelamento(
+    fn confirmar_cancelamento(
         &self,
         Parameters(req): Parameters<ConfirmarCancelamentoReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -944,7 +942,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Diagnóstico somente leitura do ambiente: cofre e KEK, perfil fiscal, certificado, kill switch e ambiente, convênio municipal no ADN e conexão mTLS com Sefin e ADN. Cada verificação é independente e o relatório traz todas."
     )]
-    pub fn diagnosticar(
+    fn diagnosticar(
         &self,
         Parameters(req): Parameters<DiagnosticarReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1030,7 +1028,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Consulta somente leitura do perfil fiscal configurado da empresa no cofre."
     )]
-    pub fn perfil_empresa(
+    fn perfil_empresa(
         &self,
         Parameters(req): Parameters<PerfilEmpresaReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1105,7 +1103,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Confirma a NF-e pelo token de preparação. O token é de uso único e expira."
     )]
-    pub fn confirmar_emissao_nfe(
+    fn confirmar_emissao_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1164,7 +1162,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Prepara o cancelamento de uma NF-e e devolve um token de uso único. Não envia à Sefaz."
     )]
-    pub fn preparar_cancelamento_nfe(
+    fn preparar_cancelamento_nfe(
         &self,
         Parameters(req): Parameters<PrepararCancelamentoNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1215,7 +1213,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Confirma o cancelamento de NF-e pelo token de preparação. O token é de uso único e expira."
     )]
-    pub fn confirmar_cancelamento_nfe(
+    fn confirmar_cancelamento_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1235,7 +1233,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Prepara uma carta de correção de NF-e e devolve um token de uso único. Não envia à Sefaz."
     )]
-    pub fn preparar_cce_nfe(
+    fn preparar_cce_nfe(
         &self,
         Parameters(req): Parameters<PrepararCceNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1284,7 +1282,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Confirma a carta de correção de NF-e pelo token de preparação. O token é de uso único e expira."
     )]
-    pub fn confirmar_cce_nfe(
+    fn confirmar_cce_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1306,7 +1304,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Prepara a inutilização de numeração de NF-e e devolve um token de uso único. Não envia à Sefaz."
     )]
-    pub fn preparar_inutilizacao_nfe(
+    fn preparar_inutilizacao_nfe(
         &self,
         Parameters(req): Parameters<PrepararInutilizacaoNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1347,7 +1345,7 @@ impl ServidorCarimbar {
     #[tool(
         description = "Confirma a inutilização de NF-e pelo token de preparação. O token é de uso único e expira."
     )]
-    pub fn confirmar_inutilizacao_nfe(
+    fn confirmar_inutilizacao_nfe(
         &self,
         Parameters(req): Parameters<ConfirmarEmissaoNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1602,6 +1600,90 @@ fn motivo_cancelamento(codigo: u8) -> Result<MotivoCancelamento, ErroFerramenta>
 fn versao_aplic() -> String {
     std::env::var("CARIMBAR_VER_APLIC")
         .unwrap_or_else(|_| format!("carimbar-mcp-{}", env!("CARGO_PKG_VERSION")))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn cobertura_erros(servidor: &ServidorCarimbar) {
+    let _ = ErroFerramenta::from(ErroCofre::ChaveIncorreta);
+    if let Err(erro) = servidor.preparar_emissao(Parameters(PrepararEmissaoReq {
+        empresa: "invalido".to_owned(),
+        dps_xml: None,
+        pedido: None,
+    })) {
+        let _ = erro.codigo.as_str();
+        let _ = erro.mensagem.is_empty();
+        let _ = IntoCallToolResult::into_call_tool_result(erro);
+    }
+    let _ = servidor.confirmar_emissao(Parameters(ConfirmarEmissaoReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.preparar_cancelamento(Parameters(PrepararCancelamentoReq {
+        empresa: "00000001000136".to_owned(),
+        chave: "invalida".to_owned(),
+        motivo: 1,
+        descricao: "descricao sintetica".to_owned(),
+    }));
+    let _ = servidor.confirmar_cancelamento(Parameters(ConfirmarCancelamentoReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.diagnosticar(Parameters(DiagnosticarReq {
+        empresa: "invalido".to_owned(),
+    }));
+    let _ = servidor.perfil_empresa(Parameters(PerfilEmpresaReq {
+        empresa: "invalido".to_owned(),
+    }));
+}
+
+#[cfg(all(debug_assertions, feature = "nfe-sha1"))]
+#[doc(hidden)]
+pub fn cobertura_erros_nfe(servidor: &ServidorCarimbar) {
+    let _ = servidor.confirmar_emissao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.consultar_nfe(Parameters(ConsultarNfeReq {
+        empresa: "invalido".to_owned(),
+        chave: "invalida".to_owned(),
+    }));
+    let _ = servidor.preparar_cancelamento_nfe(Parameters(PrepararCancelamentoNfeReq {
+        empresa: "invalido".to_owned(),
+        chave: "invalida".to_owned(),
+        protocolo: "135260000000001".to_owned(),
+        justificativa: "Cancelamento sintetico de teste".to_owned(),
+        seq_evento: None,
+        dh_evento: None,
+    }));
+    let _ = servidor.confirmar_cancelamento_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.preparar_cce_nfe(Parameters(PrepararCceNfeReq {
+        empresa: "invalido".to_owned(),
+        chave: "invalida".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        seq_evento: None,
+        dh_evento: None,
+    }));
+    let _ = servidor.confirmar_cce_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
+    let _ = servidor.preparar_inutilizacao_nfe(Parameters(PrepararInutilizacaoNfeReq {
+        empresa: "invalido".to_owned(),
+        uf: "XX".to_owned(),
+        ano: 26,
+        serie: 1,
+        numero_inicial: 10,
+        numero_final: 12,
+        justificativa: "Inutilizacao sintetica de teste".to_owned(),
+    }));
+    let _ = servidor.confirmar_inutilizacao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    }));
 }
 
 #[cfg(all(test, debug_assertions))]

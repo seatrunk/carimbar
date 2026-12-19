@@ -2,6 +2,7 @@
 
 #[test]
 fn classificador_publico_cobre_variantes_e_precedencia() {
+    use carimbar::endpoints::ErroEndpoints;
     use carimbar::types::ErroTipo;
     use carimbar::vault::ErroCofre;
     use carimbar::{CodigoErro, ErroEmissor, codigo_de_erro};
@@ -21,6 +22,14 @@ fn classificador_publico_cobre_variantes_e_precedencia() {
 
     assert_eq!(
         codigo_de_erro(&ErroTipo::Repetido { campo: "cnpj" }),
+        CodigoErro::Validacao
+    );
+    assert_eq!(
+        codigo_de_erro(&ErroEndpoints::NaoDisponivel {
+            servico: "nfse",
+            contexto: "SP".to_owned(),
+            ambiente: "homologacao",
+        }),
         CodigoErro::Validacao
     );
     assert_eq!(

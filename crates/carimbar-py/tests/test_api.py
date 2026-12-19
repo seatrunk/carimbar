@@ -1673,3 +1673,316 @@ def test_erros_python_emissao_tem_codigo_estavel(tmp_path, monkeypatch):
     with pytest.raises(carimbar.ErroTransporteCarimbar) as erro:
         emissor_transporte.emitir(dps_xml())
     assert erro.value.codigo == "transporte"
+
+
+def _assert_err(esperado, chamada, codigo):
+    with pytest.raises(esperado) as erro:
+        chamada()
+    assert erro.value.codigo == codigo, str(erro.value)
+
+
+def test_matriz_erros_emissor_por_operacao(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    _assert_err(
+        carimbar.ErroValidacao,
+        lambda: carimbar.Emissor(
+            str(tmp_path / "cofre.db"),
+            str(tmp_path / "journal.db"),
+            "invalido",
+            KEK,
+        ),
+        "validacao",
+    )
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: carimbar.Emissor(
+            str(tmp_path / "ausente.db"),
+            str(tmp_path / "journal.db"),
+            CNPJ,
+            KEK,
+        ),
+        "cofre",
+    )
+    raizes_ausentes = str(tmp_path / "raizes-ausentes")
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        None,
+        raizes_ausentes,
+    )
+    operacoes = [
+        ("ambiente", lambda: emissor.ambiente()),
+        ("preparar_emissao", lambda: emissor.preparar_emissao(dps_xml())),
+        ("preparar_pedido", lambda: emissor.preparar_pedido(PEDIDO_EQUIVALENCIA)),
+        ("emitir_pedido", lambda: emissor.emitir_pedido(PEDIDO_EQUIVALENCIA)),
+        ("emitir", lambda: emissor.emitir(dps_xml())),
+        ("confirmar_emissao", lambda: emissor.confirmar_emissao(1)),
+        ("consultar", lambda: emissor.consultar(CHAVE_NFSE)),
+        ("cancelar", lambda: emissor.cancelar(CHAVE_NFSE, "descricao sintetica")),
+        ("gerar_danfse", lambda: emissor.gerar_danfse(1)),
+        ("sincronizar_adn", lambda: emissor.sincronizar_adn(1)),
+        ("consultar_convenio", lambda: emissor.consultar_convenio("3550308", True)),
+        (
+            "consultar_aliquota",
+            lambda: emissor.consultar_aliquota("3550308", "010101", "2026-11", True),
+        ),
+        ("estado_operacao", lambda: emissor.estado_operacao(1)),
+    ]
+    for rotulo, chamada in operacoes:
+        with pytest.raises(carimbar.ErroCarimbar) as erro:
+            chamada()
+        assert erro.value.codigo == "transporte", (rotulo, str(erro.value))
+    relatorio = emissor.diagnosticar()
+    assert isinstance(relatorio, dict)
+    assert relatorio["empresa"] == CNPJ
+
+    monkeypatch.delenv("CARIMBAR_PRODUCAO", raising=False)
+    _assert_err(
+        carimbar.ErroProducao,
+        lambda: emissor.promover_producao("a1", CNPJ),
+        "producao_bloqueada",
+    )
+
+    bloqueio = tmp_path / "bloqueio"
+    bloqueio.write_text("arquivo")
+    emissor_journal = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(bloqueio / "journal.db"),
+        CNPJ,
+        KEK,
+    )
+    _assert_err(
+        carimbar.ErroCarimbar,
+        lambda: emissor_journal.emitir(dps_xml_invalida()),
+        "arquivo",
+    )
+    _assert_err(
+        carimbar.ErroCarimbar,
+        lambda: emissor_journal.rebaixar_homologacao(),
+        "journal",
+    )
+
+
+@pytest.mark.replay
+def test_matriz_erros_emissor_nfe_por_operacao(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        None,
+        str(tmp_path / "raizes-ausentes"),
+    )
+    operacoes = [
+        ("emitir_nfe", lambda: emissor.emitir_nfe(nfe_xml())),
+        (
+            "cancelar_nfe",
+            lambda: emissor.cancelar_nfe(
+                CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste"
+            ),
+        ),
+        (
+            "cce_nfe",
+            lambda: emissor.cce_nfe(CHAVE_NFE, "Correcao sintetica de teste"),
+        ),
+        (
+            "carta_correcao_nfe",
+            lambda: emissor.carta_correcao_nfe(
+                CHAVE_NFE, "Correcao sintetica de teste"
+            ),
+        ),
+        (
+            "inutilizar_nfe",
+            lambda: emissor.inutilizar_nfe(
+                "SP", 26, 1, 10, 12, "Inutilizacao sintetica de teste"
+            ),
+        ),
+        ("reconciliar_nfe", lambda: emissor.reconciliar_nfe(1)),
+        ("consultar_nfe", lambda: emissor.consultar_nfe(CHAVE_NFE)),
+        ("gerar_danfe_nfe", lambda: emissor.gerar_danfe_nfe(1)),
+    ]
+    for rotulo, chamada in operacoes:
+        with pytest.raises(carimbar.ErroCarimbar) as erro:
+            chamada()
+        assert erro.value.codigo == "transporte", (rotulo, str(erro.value))
+
+    replay_valido = replay_nfse(tmp_path)
+    emissor_valido = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_valido),
+    )
+    _assert_err(
+        carimbar.ErroValidacao,
+        lambda: emissor_valido.inutilizar_nfe(
+            "XX", 26, 1, 10, 12, "Inutilizacao sintetica de teste"
+        ),
+        "validacao",
+    )
+
+
+def test_matriz_erros_cofre_por_operacao(tmp_path, monkeypatch):
+    assert carimbar.validar_cnpj(CNPJ)
+    assert not carimbar.validar_cnpj("invalido")
+    assert carimbar.validar_chave_acesso(CHAVE_NFE)
+    assert not carimbar.validar_chave_acesso("invalida")
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    ausente = tmp_path / "ausente.db"
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: carimbar.Cofre(str(ausente)),
+        "cofre",
+    )
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: carimbar.Cofre(str(tmp_path / "cofre.db"), "08" * 32),
+        "cofre",
+    )
+    _assert_err(
+        carimbar.ErroValidacao,
+        lambda: carimbar.Cofre(str(tmp_path / "cofre.db"), "zz"),
+        "cofre",
+    )
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: cofre.importar(CNPJ, "b1", b"nao e pfx", SENHA),
+        "certificado",
+    )
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: cofre._importar_para_diagnostico(CNPJ, "d1", b"nao e pfx", SENHA),
+        "certificado",
+    )
+    _assert_err(
+        carimbar.ErroValidacao,
+        lambda: cofre.listar("invalido"),
+        "validacao",
+    )
+    _assert_err(
+        carimbar.ErroValidacao,
+        lambda: cofre.configurar_empresa(
+            CNPJ, {"razao_social": "Empresa Sintetica"}
+        ),
+        "validacao",
+    )
+    _assert_err(
+        carimbar.ErroValidacao,
+        lambda: cofre.perfil("invalido"),
+        "validacao",
+    )
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: cofre.remover(CNPJ, "nao-existe"),
+        "certificado",
+    )
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: cofre.rotacionar_dek(CNPJ_OUTRO),
+        "cofre",
+    )
+    _assert_err(
+        carimbar.ErroValidacao,
+        lambda: cofre.rotacionar_kek("zz"),
+        "cofre",
+    )
+
+    bloqueio = tmp_path / "bloqueio"
+    bloqueio.write_text("arquivo")
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: carimbar.inicializar(
+            cofre=str(bloqueio / "cofre.db"),
+            journal=str(bloqueio / "journal.db"),
+        ),
+        "arquivo",
+    )
+    _assert_err(
+        carimbar.ErroValidacao,
+        lambda: carimbar.Dinheiro("nao-e-dinheiro"),
+        "validacao",
+    )
+
+    del cofre
+    conexao = sqlite3.connect(tmp_path / "cofre.db")
+    try:
+        conexao.execute("UPDATE auditoria SET detalhe = 'adulterado' WHERE seq = 1")
+        conexao.commit()
+    finally:
+        conexao.close()
+    cofre_reaberto = carimbar.Cofre(str(tmp_path / "cofre.db"), KEK)
+    _assert_err(
+        carimbar.ErroCofre,
+        lambda: cofre_reaberto.verificar_auditoria(),
+        "cofre",
+    )
+
+
+def test_erros_bootstrap_preservam_codigo_original(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+
+    emissor_raizes = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        None,
+        str(tmp_path / "raizes-ausentes"),
+    )
+    _assert_err(
+        carimbar.ErroCarimbar,
+        lambda: emissor_raizes.emitir(dps_xml()),
+        "transporte",
+    )
+
+    bloqueio = tmp_path / "bloqueio"
+    bloqueio.write_text("arquivo")
+    emissor_caminho = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(bloqueio / "journal.db"),
+        CNPJ,
+        KEK,
+    )
+    _assert_err(
+        carimbar.ErroCarimbar,
+        lambda: emissor_caminho.emitir(dps_xml()),
+        "arquivo",
+    )
+
+    emissor_kek = carimbar.Emissor(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        None,
+    )
+    monkeypatch.setenv("CARIMBAR_KEK", "zz")
+    _assert_err(
+        carimbar.ErroCarimbar,
+        lambda: emissor_kek.emitir(dps_xml()),
+        "cofre",
+    )
+
+
+@pytest.mark.replay
+def test_erro_bootstrap_replay_preserva_codigo_original(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    emissor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(tmp_path / "replay-ausente.json"),
+    )
+    _assert_err(
+        carimbar.ErroCarimbar,
+        lambda: emissor.emitir(dps_xml()),
+        "arquivo",
+    )

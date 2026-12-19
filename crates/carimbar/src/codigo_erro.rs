@@ -172,8 +172,9 @@ impl ClassificarErro for ErroDsig {
 impl ClassificarErro for ErroEndpoints {
     fn codigo_erro(&self) -> CodigoErro {
         match self {
-            Self::NaoDisponivel { .. } => CodigoErro::Transporte,
-            Self::Uf(_) | Self::ParametroAusente(_) => CodigoErro::Validacao,
+            Self::NaoDisponivel { .. } | Self::Uf(_) | Self::ParametroAusente(_) => {
+                CodigoErro::Validacao
+            }
             Self::Placeholder(_) | Self::PlaceholderDesconhecido(_) => CodigoErro::Interno,
         }
     }
@@ -541,7 +542,7 @@ mod tests {
                     contexto: "x".to_owned(),
                     ambiente: "homologacao",
                 },
-                CodigoErro::Transporte,
+                CodigoErro::Validacao,
             ),
             (ErroEndpoints::Uf("XX".to_owned()), CodigoErro::Validacao),
             (

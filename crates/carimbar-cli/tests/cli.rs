@@ -765,7 +765,7 @@ fn comandos_de_eventos_nfe_pela_cli() {
             "--json",
             "cancelar-nfe",
             "--chave",
-            &chave,
+            chave,
             "--protocolo",
             "135260000000001",
             "--justificativa",
@@ -795,7 +795,7 @@ fn comandos_de_eventos_nfe_pela_cli() {
             "--json",
             "cce-nfe",
             "--chave",
-            &chave,
+            chave,
             "--correcao",
             "Correcao sintetica de teste",
             "--seq-evento",
@@ -3078,7 +3078,11 @@ fn erro_json_parse_invalido_da_cli_usa_codigo_uso() {
     let sem_json = rodar(&mut comando(&dir, &["comando-inexistente"]));
     assert_eq!(sem_json.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&sem_json.stderr);
-    assert!(stderr.starts_with("carimbar: "), "{stderr}");
+    assert!(!stderr.is_empty(), "{stderr}");
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&sem_json.stderr).is_err(),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -3385,6 +3389,43 @@ fn parametros_retencoes_respeita_json() {
         valor,
         serde_json::from_str::<serde_json::Value>(corpo).expect("corpo")
     );
+
+    for status in [200_u16, 400, 404] {
+        let corpo_bruto = format!("corpo nao json {status}");
+        let replay = json!({
+            "respostas": [
+                {"url_contem": "retencoes", "status": status, "corpo": corpo_bruto}
+            ]
+        });
+        std::fs::write(dir.join("replay-retencoes.json"), replay.to_string())
+            .expect("replay bruto");
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "parametros",
+                "retencoes",
+                "--municipio",
+                "3550308",
+                "--competencia",
+                "2026-11",
+                "--forcar",
+                "--replay",
+                "replay-retencoes.json",
+            ],
+        ));
+        assert!(
+            saida.status.success(),
+            "retenções sem json status {status}: {}",
+            String::from_utf8_lossy(&saida.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&saida.stdout).trim_end(),
+            corpo_bruto,
+            "corpo bruto status {status}"
+        );
+    }
 }
 
 #[test]
@@ -3400,4 +3441,254 @@ fn biblioteca_cli_expoe_caminhos_de_erro_json() {
     let dir = diretorio("cli-biblioteca-erro-json");
     let saida = rodar(&mut comando(&dir, &["--json", "comando-inexistente"]));
     conferir_erro_cli(&saida, Some(2), "uso");
+}
+
+#[test]
+fn erro_json_subcomando_ausente_usa_codigo_uso_com_exit_dois() {
+    let dir = diretorio("erro-json-subcomando-ausente");
+    let saida = rodar(&mut comando(&dir, &["--json", "empresa"]));
+    conferir_erro_cli(&saida, Some(2), "uso");
+    assert!(
+        String::from_utf8_lossy(&saida.stdout).is_empty(),
+        "stdout={}",
+        String::from_utf8_lossy(&saida.stdout)
+    );
+}
+
+#[test]
+fn erro_json_matriz_fiscal_transporte_por_raizes_ausentes() {
+    let dir = diretorio("erro-json-raizes-ausentes");
+    preparar_empresa(&dir);
+    let chave_nfse = format!("{}{}{}", "355030", CNPJ, "0".repeat(30));
+    let operacoes: Vec<Vec<&str>> = vec![
+        vec!["emitir", "--dps", "dps.xml"],
+        vec!["emitir", "--pedido", "pedido.json"],
+        vec!["consultar", "--chave", &chave_nfse],
+        vec![
+            "cancelar",
+            "--chave",
+            &chave_nfse,
+            "--descricao",
+            "Cancelamento sintetico de teste",
+        ],
+        vec!["danfse", "--operacao", "1", "--saida", "danfse.pdf"],
+        vec!["adn", "sincronizar", "--limite-paginas", "1"],
+        vec!["adn", "documentos"],
+        vec![
+            "parametros",
+            "convenio",
+            "--municipio",
+            "3550308",
+            "--forcar",
+        ],
+        vec![
+            "parametros",
+            "aliquota",
+            "--municipio",
+            "3550308",
+            "--servico",
+            "010101",
+            "--competencia",
+            "2026-11",
+            "--forcar",
+        ],
+        vec![
+            "parametros",
+            "retencoes",
+            "--municipio",
+            "3550308",
+            "--competencia",
+            "2026-11",
+            "--forcar",
+        ],
+        vec!["diagnostico", "--ambiente", "ambiente-invalido"],
+    ];
+    for args in operacoes {
+        let mut cmd = comando(&dir, &["--empresa", CNPJ, "--json"]);
+        if args[0] != "diagnostico" {
+            cmd.arg("--raizes").arg("raizes-ausentes");
+            cmd.args(&args);
+            let saida = rodar(&mut cmd);
+            conferir_erro_cli(&saida, Some(1), "transporte");
+        } else {
+            cmd.args(&args);
+            let saida = rodar(&mut cmd);
+            conferir_erro_cli(&saida, Some(2), "uso");
+        }
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn erro_json_matriz_nfe_transporte_por_raizes_ausentes() {
+    let dir = diretorio("erro-json-nfe-raizes-ausentes");
+    preparar_empresa(&dir);
+    let chave = "35261100000001000136550010000000011123456788";
+    let operacoes: Vec<Vec<&str>> = vec![
+        vec!["emitir-nfe", "--nfe", "nfe.xml"],
+        vec!["danfe-nfe", "--operacao", "1", "--saida", "danfe.pdf"],
+        vec!["consultar-nfe", "--chave", chave],
+        vec![
+            "cancelar-nfe",
+            "--chave",
+            chave,
+            "--protocolo",
+            "135260000000001",
+            "--justificativa",
+            "Cancelamento sintetico de teste",
+        ],
+        vec![
+            "cce-nfe",
+            "--chave",
+            chave,
+            "--correcao",
+            "Correcao sintetica de teste",
+        ],
+        vec![
+            "inutilizar-nfe",
+            "--uf",
+            "SP",
+            "--ano",
+            "26",
+            "--serie",
+            "1",
+            "--numero-inicial",
+            "10",
+            "--numero-final",
+            "12",
+            "--justificativa",
+            "Inutilizacao sintetica de teste",
+        ],
+        vec!["reconciliar-nfe", "--operacao", "1"],
+    ];
+    for args in operacoes {
+        let mut cmd = comando(&dir, &["--empresa", CNPJ, "--json"]);
+        cmd.arg("--raizes").arg("raizes-ausentes").args(&args);
+        let saida = rodar(&mut cmd);
+        conferir_erro_cli(&saida, Some(1), "transporte");
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn inutilizar_nfe_uf_invalida_usa_validacao_com_exit_dois() {
+    let dir = diretorio("nfe-uf-invalida");
+    preparar_empresa(&dir);
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "inutilizar-nfe",
+            "--uf",
+            "XX",
+            "--ano",
+            "26",
+            "--serie",
+            "1",
+            "--numero-inicial",
+            "10",
+            "--numero-final",
+            "12",
+            "--justificativa",
+            "Inutilizacao sintetica de teste",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    conferir_erro_cli(&saida, Some(2), "validacao");
+}
+
+#[test]
+fn erro_json_matriz_administrativa_por_operacao() {
+    let dir = diretorio("matriz-admin-base");
+    preparar_empresa(&dir);
+    let perfil = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "--json", "empresa", "perfil"],
+    ));
+    conferir_erro_cli(&perfil, Some(1), "perfil_incompleto");
+
+    let listar = {
+        let mut cmd = comando(&dir, &["--empresa", CNPJ, "--json", "empresa", "listar"]);
+        cmd.env("CARIMBAR_KEK", "08".repeat(32));
+        rodar(&mut cmd)
+    };
+    conferir_erro_cli(&listar, Some(1), "cofre");
+
+    let importar = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "empresa",
+            "importar",
+            "--id",
+            "b1",
+            "--pfx",
+            "ausente.p12",
+        ],
+    ));
+    conferir_erro_cli(&importar, Some(2), "arquivo");
+
+    let configurar = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "empresa",
+            "configurar",
+            "--razao-social",
+            "Empresa Sintetica",
+            "--municipio",
+            "3550308",
+            "--op-simp-nac",
+            "1",
+            "--serie",
+            "1",
+        ],
+    ));
+    conferir_erro_cli(&configurar, Some(1), "validacao");
+
+    let promover = {
+        let mut cmd = comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "empresa",
+                "promover",
+                "--id",
+                "a1",
+                "--confirmar",
+                CNPJ,
+            ],
+        );
+        cmd.env("CARIMBAR_PRODUCAO", "0");
+        rodar(&mut cmd)
+    };
+    conferir_erro_cli(&promover, Some(5), "producao_bloqueada");
+
+    let rebaixar_dir = diretorio("matriz-admin-rebaixar");
+    preparar_empresa(&rebaixar_dir);
+    std::fs::write(rebaixar_dir.join("journal.db"), b"journal corrompido")
+        .expect("corrompe journal");
+    let rebaixar = rodar(&mut comando(
+        &rebaixar_dir,
+        &["--empresa", CNPJ, "--json", "empresa", "rebaixar"],
+    ));
+    conferir_erro_cli(&rebaixar, Some(1), "journal");
+
+    let init_dir = diretorio("matriz-admin-init");
+    std::fs::write(init_dir.join("bloqueio"), b"arquivo").expect("arquivo de bloqueio");
+    let init = rodar(&mut comando(
+        &init_dir,
+        &["--json", "--cofre", "bloqueio/cofre.db", "init"],
+    ));
+    conferir_erro_cli(&init, Some(1), "arquivo");
 }
