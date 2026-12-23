@@ -439,16 +439,12 @@ fn certificado_com_bytes_excedentes_no_key_info_e_rejeitado() {
     assert_eq!(verificar(&documento), Err(ErroDsig::CertificadoInvalido));
 }
 
-#[test]
-fn alteracao_do_certificado_e_rejeitada() {
-    let (_a1, xml) = assinada("certificado-alterado");
-    let outro = a1("certificado-outro");
+fn xml_com_certificado_alterado(xml: &str, outro_der: &[u8]) -> String {
     let base64 = base64::engine::general_purpose::STANDARD;
     let tag = "<X509Certificate>";
     let inicio = xml.find(tag).expect("certificado") + tag.len();
     let fim = xml.find("</X509Certificate>").expect("fim do certificado");
     let original = base64.decode(&xml[inicio..fim]).expect("DER base64");
-    let outro_der = outro.certificado.certificado_der();
     assert_ne!(original.as_slice(), outro_der);
     let alterado = format!(
         "{}{}{}",
@@ -457,6 +453,101 @@ fn alteracao_do_certificado_e_rejeitada() {
         &xml[fim..]
     );
     assert_ne!(xml, alterado);
+    alterado
+}
+
+fn casos_estruturais(xml: &str) -> Vec<(String, ErroDsig)> {
+    let enveloped = format!(
+        "<Transform Algorithm=\"{}\"/>",
+        carimbar::dsig::ALG_ENVELOPED
+    );
+    let c14n = format!("<Transform Algorithm=\"{}\"/>", carimbar::dsig::ALG_C14N);
+    let cadeia = format!("<Transforms>{enveloped}{c14n}</Transforms>");
+    vec![
+        (
+            trocar(xml, &cadeia, ""),
+            ErroDsig::Estrutura("filhos inválidos em Reference".to_owned()),
+        ),
+        (
+            trocar(xml, &cadeia, "<Transforms/>"),
+            ErroDsig::Estrutura("filhos inválidos em Transforms".to_owned()),
+        ),
+        (
+            trocar(
+                xml,
+                &cadeia,
+                &format!("<Transforms>{enveloped}</Transforms>"),
+            ),
+            ErroDsig::Estrutura("filhos inválidos em Transforms".to_owned()),
+        ),
+        (
+            trocar(
+                xml,
+                &cadeia,
+                &format!("<Transforms>{c14n}{enveloped}</Transforms>"),
+            ),
+            ErroDsig::AlgoritmoNaoSuportado {
+                campo: "Transform",
+                uri: carimbar::dsig::ALG_C14N.to_owned(),
+            },
+        ),
+        (
+            trocar(
+                xml,
+                &cadeia,
+                &format!("<Transforms>{enveloped}{enveloped}</Transforms>"),
+            ),
+            ErroDsig::AlgoritmoNaoSuportado {
+                campo: "Transform",
+                uri: carimbar::dsig::ALG_ENVELOPED.to_owned(),
+            },
+        ),
+        (
+            trocar(xml, &cadeia, &format!("{cadeia}{cadeia}")),
+            ErroDsig::Estrutura("filhos inválidos em Reference".to_owned()),
+        ),
+        (
+            trocar(
+                xml,
+                &enveloped,
+                &format!(
+                    "<Transform Algorithm=\"{}\"><XPath>1</XPath></Transform>",
+                    carimbar::dsig::ALG_ENVELOPED
+                ),
+            ),
+            ErroDsig::Estrutura("filhos inválidos em Transform".to_owned()),
+        ),
+        (
+            trocar(
+                xml,
+                "<SignedInfo>",
+                "<SignedInfo><externo xmlns=\"urn:outro\"/>",
+            ),
+            ErroDsig::Estrutura("elemento fora do namespace XMLDSig".to_owned()),
+        ),
+        (
+            trocar(xml, "<DigestValue>", "<DigestValue><Inesperado/>"),
+            ErroDsig::Estrutura("filhos inválidos em DigestValue".to_owned()),
+        ),
+    ]
+}
+
+fn conferir_casos_estruturais(
+    xml: &str,
+    verificar: impl Fn(&Documento) -> Result<carimbar::dsig::Verificacao, ErroDsig>,
+) {
+    for (indice, (variante, esperado)) in casos_estruturais(xml).into_iter().enumerate() {
+        assert_ne!(xml, variante, "variante {indice} não alterou o XML");
+        let documento = Documento::parse(variante.as_bytes()).expect("XML bem formado");
+        assert_eq!(verificar(&documento), Err(esperado), "variante {indice}");
+    }
+}
+
+#[test]
+fn alteracao_do_certificado_e_rejeitada() {
+    let (_a1, xml) = assinada("certificado-alterado");
+    let outro = a1("certificado-outro");
+    let alterado = xml_com_certificado_alterado(&xml, outro.certificado.certificado_der());
     let documento = Documento::parse(alterado.as_bytes()).expect("XML válido");
     assert_eq!(verificar(&documento), Err(ErroDsig::AssinaturaInvalida));
 }
@@ -464,53 +555,7 @@ fn alteracao_do_certificado_e_rejeitada() {
 #[test]
 fn estrutura_e_transformadas_fora_do_perfil_sao_rejeitadas() {
     let (_a1, xml) = assinada("estrutura");
-    let enveloped = format!(
-        "<Transform Algorithm=\"{}\"/>",
-        carimbar::dsig::ALG_ENVELOPED
-    );
-    let c14n = format!("<Transform Algorithm=\"{}\"/>", carimbar::dsig::ALG_C14N);
-    let cadeia = format!("<Transforms>{enveloped}{c14n}</Transforms>");
-    let variantes = [
-        trocar(&xml, &cadeia, ""),
-        trocar(&xml, &cadeia, "<Transforms/>"),
-        trocar(
-            &xml,
-            &cadeia,
-            &format!("<Transforms>{enveloped}</Transforms>"),
-        ),
-        trocar(
-            &xml,
-            &cadeia,
-            &format!("<Transforms>{c14n}{enveloped}</Transforms>"),
-        ),
-        trocar(
-            &xml,
-            &cadeia,
-            &format!("<Transforms>{enveloped}{enveloped}</Transforms>"),
-        ),
-        trocar(&xml, &cadeia, &format!("{cadeia}{cadeia}")),
-        trocar(
-            &xml,
-            &enveloped,
-            &format!(
-                "<Transform Algorithm=\"{}\"><XPath>1</XPath></Transform>",
-                carimbar::dsig::ALG_ENVELOPED
-            ),
-        ),
-        trocar(
-            &xml,
-            "<SignedInfo>",
-            "<SignedInfo><externo xmlns=\"urn:outro\"/>",
-        ),
-        trocar(&xml, "<DigestValue>", "<DigestValue><Inesperado/>"),
-    ];
-    for variante in variantes {
-        let documento = Documento::parse(variante.as_bytes()).expect("XML bem formado");
-        assert!(matches!(
-            verificar(&documento),
-            Err(ErroDsig::Estrutura(_)) | Err(ErroDsig::AlgoritmoNaoSuportado { .. })
-        ));
-    }
+    conferir_casos_estruturais(&xml, verificar);
 }
 
 #[test]
@@ -832,6 +877,24 @@ mod nfe {
             ),
             Err(ErroDsig::AssinaturaInvalida)
         );
+    }
+
+    #[test]
+    fn alteracao_do_certificado_e_rejeitada() {
+        let (_a1, xml) = assinada("nfe-certificado-alterado");
+        let outro = a1("nfe-certificado-outro");
+        let alterado = xml_com_certificado_alterado(&xml, outro.certificado.certificado_der());
+        let documento = Documento::parse(alterado.as_bytes()).expect("XML válido");
+        assert_eq!(
+            verificar_com_perfil(&documento, PERFIL),
+            Err(ErroDsig::AssinaturaInvalida)
+        );
+    }
+
+    #[test]
+    fn estrutura_e_transformadas_fora_do_perfil_sao_rejeitadas() {
+        let (_a1, xml) = assinada("nfe-estrutura");
+        conferir_casos_estruturais(&xml, |documento| verificar_com_perfil(documento, PERFIL));
     }
 
     #[test]

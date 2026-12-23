@@ -1483,6 +1483,67 @@ fn assinar_xmlsec_legado_nfse(
     legado
 }
 
+fn sem_declaracao_xml(xml: &str) -> String {
+    let texto = xml.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let corpo = match texto.strip_prefix("<?xml") {
+        Some(resto) if resto.starts_with(char::is_whitespace) => match resto.find("?>") {
+            Some(fim) => {
+                resto[fim + 2..].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            }
+            None => texto,
+        },
+        _ => texto,
+    };
+    corpo.trim_end().to_owned()
+}
+
+fn legado_com_marcador(legado: String) -> String {
+    let marcado = legado.replacen("<ds:Signature", "<!-- legado --><ds:Signature", 1);
+    assert_ne!(legado, marcado);
+    marcado
+}
+
+fn preparar_nao_encontrada_nfse(
+    caminho: &Path,
+    empresa: &Cnpj,
+    chave: &str,
+    xml_preparado: &str,
+    xml_enviado: Option<&str>,
+) -> i64 {
+    let mut journal = Journal::abrir(caminho).expect("journal");
+    journal.garantir_empresa(empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfse,
+            chave,
+            &carimbar::hash_conteudo(xml_preparado),
+            xml_preparado,
+        )
+        .expect("cria operação");
+    let id = operacao.id;
+    let enviado = xml_enviado.unwrap_or(xml_preparado);
+    assert!(
+        journal
+            .reivindicar_envio(id, enviado)
+            .expect("reivindica envio")
+    );
+    journal
+        .marcar_nao_encontrada(id, "DPS não encontrada")
+        .expect("marca não encontrada");
+    drop(journal);
+    if xml_enviado.is_none() {
+        let conn = rusqlite::Connection::open(caminho).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET xml_enviado = NULL WHERE id = ?1",
+            [id],
+        )
+        .expect("limpa xml enviado");
+    }
+    id
+}
+
 #[test]
 fn dps_assinada_usa_namespace_padrao_sem_prefixo_e_verifica() {
     let nome = "dps-namespace-padrao";
@@ -1567,6 +1628,302 @@ fn xml_externo_com_prefixo_nao_transmite_nfse() {
     assert!(operacao.xml_enviado.is_none());
     assert_eq!(operacao.xml_preparado, legado);
     assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn xml_externo_com_prefixo_nao_transmite_nfse_em_falha_antes_envio() {
+    let nome = "externo-nfse-falha-antes-envio";
+    let dir = diretorio(nome);
+    let pki = pki(nome);
+    let empresa = empresa();
+    let documento_dps = dps(TpAmb::Homologacao);
+    let xml_sem_assinatura = documento_dps.para_xml().expect("xml");
+    let chave = documento_dps.id().expect("id");
+    let legado = assinar_xmlsec_legado_nfse(&xml_sem_assinatura, "</DPS>", &dir, "infDPS");
+    carimbar::dsig::verificar(&Documento::parse(legado.as_bytes()).expect("XML legado"))
+        .expect("legado válido");
+    let mut journal = Journal::em_memoria().expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfse,
+            chave.as_str(),
+            &carimbar::hash_conteudo(&legado),
+            &legado,
+        )
+        .expect("cria operação");
+    let id = operacao.id;
+    assert!(
+        journal
+            .reivindicar_envio(id, &legado)
+            .expect("reivindica envio")
+    );
+    journal
+        .marcar_falha_antes_envio(id, "timeout")
+        .expect("falha antes do envio");
+    let executor = ExecutorFalso::default();
+    let mut emissor = Emissor::novo(
+        cofre_com_certificado(&empresa, &pki),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let erro = emissor
+        .confirmar_nfse(id)
+        .expect_err("prefixo deve ser recusado antes da rede");
+    assert!(matches!(
+        erro,
+        ErroEmissor::Assinatura(ErroDsig::FormatoNamespaceNaoPadrao)
+    ));
+    let operacao = emissor.journal().operacao(id).expect("operação");
+    assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
+    assert_eq!(operacao.xml_preparado, legado);
+    assert_eq!(operacao.xml_enviado.as_deref(), Some(legado.as_str()));
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn nao_encontrada_retransmite_xml_enviado_legado_nfse() {
+    for (nome, externo) in [
+        ("nao-encontrada-nfse-preparado", false),
+        ("nao-encontrada-nfse-externo", true),
+    ] {
+        let dir = diretorio(nome);
+        let pki = pki(nome);
+        let empresa = empresa();
+        let documento_dps = dps(TpAmb::Homologacao);
+        let xml_sem_assinatura = documento_dps.para_xml().expect("xml");
+        let chave = documento_dps.id().expect("id");
+        let legado = sem_declaracao_xml(&assinar_xmlsec_legado_nfse(
+            &xml_sem_assinatura,
+            "</DPS>",
+            &dir,
+            "infDPS",
+        ));
+        let legado = legado_com_marcador(legado);
+        let xml_preparado = if externo {
+            legado.clone()
+        } else {
+            xml_sem_assinatura
+        };
+        let caminho = dir.join("journal-nao-encontrada.db");
+        let _ = std::fs::remove_file(&caminho);
+        let id = preparar_nao_encontrada_nfse(
+            &caminho,
+            &empresa,
+            chave.as_str(),
+            &xml_preparado,
+            Some(&legado),
+        );
+        let executor = ExecutorFalso::com(vec![Ok(resposta(
+            201,
+            corpo_autorizacao(TpAmb::Homologacao),
+        ))]);
+        let journal = Journal::abrir(&caminho).expect("journal");
+        let mut emissor = Emissor::novo(
+            cofre_com_certificado(&empresa, &pki),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let resultado = emissor.confirmar_nfse(id).expect("confirma");
+        assert!(
+            matches!(resultado, ResultadoNfse::Autorizada { .. }),
+            "{nome}: {resultado:?}"
+        );
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 1, "{nome}");
+        assert_eq!(xml_enviado(&pedidos[0]), legado, "{nome}");
+        let operacao = emissor.journal().operacao(id).expect("operação");
+        assert_eq!(
+            operacao.xml_enviado.as_deref(),
+            Some(legado.as_str()),
+            "{nome}"
+        );
+    }
+}
+
+#[test]
+fn nao_encontrada_com_xml_enviado_de_outro_certificado_reassina_nfse() {
+    let nome = "nao-encontrada-nfse-outro-certificado";
+    let dir = diretorio(nome);
+    let pki = pki(nome);
+    let empresa = empresa();
+    let nome_outro = "nao-encontrada-nfse-certificado-outro";
+    let dir_outro = diretorio(nome_outro);
+    let pki_outro = pki(nome_outro);
+    let certificado = CertificadoA1::abrir(&pki.pfx, SENHA, &empresa).expect("A1");
+    let certificado_outro =
+        CertificadoA1::abrir(&pki_outro.pfx, SENHA, &empresa).expect("A1 outro");
+    let documento_dps = dps(TpAmb::Homologacao);
+    let xml_sem_assinatura = documento_dps.para_xml().expect("xml");
+    let chave = documento_dps.id().expect("id");
+    let legado = sem_declaracao_xml(&assinar_xmlsec_legado_nfse(
+        &xml_sem_assinatura,
+        "</DPS>",
+        &dir_outro,
+        "infDPS",
+    ));
+    let verificacao =
+        carimbar::dsig::verificar(&Documento::parse(legado.as_bytes()).expect("XML legado"))
+            .expect("legado válido");
+    assert_eq!(
+        verificacao.certificado_der(),
+        certificado_outro.certificado_der()
+    );
+    let caminho = dir.join("journal-nao-encontrada.db");
+    let _ = std::fs::remove_file(&caminho);
+    let id = preparar_nao_encontrada_nfse(
+        &caminho,
+        &empresa,
+        chave.as_str(),
+        &xml_sem_assinatura,
+        Some(&legado),
+    );
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        201,
+        corpo_autorizacao(TpAmb::Homologacao),
+    ))]);
+    let journal = Journal::abrir(&caminho).expect("journal");
+    let mut emissor = Emissor::novo(
+        cofre_com_certificado(&empresa, &pki),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let resultado = emissor.confirmar_nfse(id).expect("confirma");
+    assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 1);
+    let enviado = xml_enviado(&pedidos[0]);
+    assert_ne!(enviado, legado);
+    let documento = conferir_assinatura_padrao_nfse(&enviado, "DPS", "infDPS");
+    let verificacao = carimbar::dsig::verificar(&documento).expect("verifica");
+    assert_eq!(verificacao.id(), chave.as_str());
+    assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(id)
+            .expect("operação")
+            .xml_enviado
+            .as_deref(),
+        Some(enviado.as_str())
+    );
+}
+
+#[test]
+fn nao_encontrada_com_xml_enviado_de_outro_id_reassina_nfse() {
+    let nome = "nao-encontrada-nfse-outro-id";
+    let dir = diretorio(nome);
+    let pki = pki(nome);
+    let empresa = empresa();
+    let certificado = CertificadoA1::abrir(&pki.pfx, SENHA, &empresa).expect("A1");
+    let documento_dps = dps(TpAmb::Homologacao);
+    let xml_sem_assinatura = documento_dps.para_xml().expect("xml");
+    let chave = documento_dps.id().expect("id");
+    let mut outra = dps(TpAmb::Homologacao);
+    outra.numero = NumeroDps::new(2).expect("número");
+    let xml_outra = outra.para_xml().expect("xml outra");
+    assert_ne!(xml_outra, xml_sem_assinatura);
+    let legado = sem_declaracao_xml(&assinar_xmlsec_legado_nfse(
+        &xml_outra, "</DPS>", &dir, "infDPS",
+    ));
+    let caminho = dir.join("journal-nao-encontrada.db");
+    let _ = std::fs::remove_file(&caminho);
+    let id = preparar_nao_encontrada_nfse(
+        &caminho,
+        &empresa,
+        chave.as_str(),
+        &xml_sem_assinatura,
+        Some(&legado),
+    );
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        201,
+        corpo_autorizacao(TpAmb::Homologacao),
+    ))]);
+    let journal = Journal::abrir(&caminho).expect("journal");
+    let mut emissor = Emissor::novo(
+        cofre_com_certificado(&empresa, &pki),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let resultado = emissor.confirmar_nfse(id).expect("confirma");
+    assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 1);
+    let enviado = xml_enviado(&pedidos[0]);
+    assert_ne!(enviado, legado);
+    let documento = conferir_assinatura_padrao_nfse(&enviado, "DPS", "infDPS");
+    let verificacao = carimbar::dsig::verificar(&documento).expect("verifica");
+    assert_eq!(verificacao.id(), chave.as_str());
+    assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
+}
+
+#[test]
+fn nao_encontrada_sem_xml_enviado_assinado_reassina_nfse() {
+    for (nome, ausente) in [
+        ("nao-encontrada-nfse-ausente", true),
+        ("nao-encontrada-nfse-sem-assinatura", false),
+    ] {
+        let dir = diretorio(nome);
+        let pki = pki(nome);
+        let empresa = empresa();
+        let certificado = CertificadoA1::abrir(&pki.pfx, SENHA, &empresa).expect("A1");
+        let documento_dps = dps(TpAmb::Homologacao);
+        let xml_sem_assinatura = documento_dps.para_xml().expect("xml");
+        let chave = documento_dps.id().expect("id");
+        let caminho = dir.join("journal-nao-encontrada.db");
+        let _ = std::fs::remove_file(&caminho);
+        let xml_enviado = if ausente {
+            None
+        } else {
+            Some(xml_sem_assinatura.as_str())
+        };
+        let id = preparar_nao_encontrada_nfse(
+            &caminho,
+            &empresa,
+            chave.as_str(),
+            &xml_sem_assinatura,
+            xml_enviado,
+        );
+        let executor = ExecutorFalso::com(vec![Ok(resposta(
+            201,
+            corpo_autorizacao(TpAmb::Homologacao),
+        ))]);
+        let journal = Journal::abrir(&caminho).expect("journal");
+        let mut emissor = Emissor::novo(
+            cofre_com_certificado(&empresa, &pki),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let resultado = emissor.confirmar_nfse(id).expect("confirma");
+        assert!(
+            matches!(resultado, ResultadoNfse::Autorizada { .. }),
+            "{nome}: {resultado:?}"
+        );
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 1, "{nome}");
+        let enviado = xml_enviado(&pedidos[0]);
+        assert_ne!(enviado, xml_sem_assinatura, "{nome}");
+        let documento = conferir_assinatura_padrao_nfse(&enviado, "DPS", "infDPS");
+        let verificacao = carimbar::dsig::verificar(&documento).expect("verifica");
+        assert_eq!(verificacao.id(), chave.as_str(), "{nome}");
+        assert_eq!(
+            verificacao.certificado_der(),
+            certificado.certificado_der(),
+            "{nome}"
+        );
+    }
 }
 
 #[test]
