@@ -401,15 +401,15 @@ impl Desenhista {
                 icc_profile: None,
             }),
         });
-        let mut indice = 0;
-        while indice < bits.len() {
-            if bits[indice] == 1 {
-                let inicio = indice;
-                while indice < bits.len() && bits[indice] == 1 {
-                    indice += 1;
-                }
-                let x = x0 + inicio as f32 * largura;
-                let largura_barra = (indice - inicio) as f32 * largura;
+        for (indice, bit) in bits.iter().enumerate() {
+            let anterior = bits[..indice].last().copied().unwrap_or(0);
+            if *bit == 1 && anterior == 0 {
+                let comprimento = bits[indice..]
+                    .iter()
+                    .take_while(|bit| **bit == 1)
+                    .count();
+                let x = x0 + indice as f32 * largura;
+                let largura_barra = comprimento as f32 * largura;
                 self.ops.push(Op::DrawRectangle {
                     rectangle: Rect::from_xywh(
                         Pt::from(Mm(x)),
@@ -418,8 +418,6 @@ impl Desenhista {
                         Pt::from(Mm(altura)),
                     ),
                 });
-            } else {
-                indice += 1;
             }
         }
         self.y -= altura + 4.0;
@@ -617,47 +615,72 @@ fn codificar_code128(chave: &str) -> Result<String, ErroDanfe> {
     }
     let mut saida = String::from("\u{0106}");
     let mut conjunto_c = true;
-    let mut i = 0;
-    while i < bytes.len() {
-        if conjunto_c {
-            let mut run = 0;
-            while i + run < bytes.len() && bytes[i + run].is_ascii_digit() {
-                run += 1;
-            }
-            let pares = run / 2;
-            for par in 0..pares {
-                saida.push(bytes[i + par * 2] as char);
-                saida.push(bytes[i + par * 2 + 1] as char);
-            }
-            i += pares * 2;
-            if i < bytes.len() {
+    let mut grupos = bytes
+        .chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit())
+        .peekable();
+    while let Some(grupo) = grupos.next() {
+        let tem_resto = grupos.peek().is_some();
+        if !grupo[0].is_ascii_digit() {
+            if conjunto_c {
                 saida.push('\u{00C0}');
                 conjunto_c = false;
             }
-        } else if bytes[i].is_ascii_digit() {
-            let mut run = 0;
-            while i + run < bytes.len() && bytes[i + run].is_ascii_digit() {
-                run += 1;
+            for byte in grupo {
+                saida.push(*byte as char);
             }
-            if run >= 4 {
-                if run % 2 == 0 {
-                    saida.push('\u{0106}');
-                    conjunto_c = true;
-                } else {
-                    saida.push(bytes[i] as char);
-                    i += 1;
-                    saida.push('\u{0106}');
-                    conjunto_c = true;
+            continue;
+        }
+        if conjunto_c {
+            let mut pares = grupo.chunks_exact(2);
+            for par in &mut pares {
+                saida.push(par[0] as char);
+                saida.push(par[1] as char);
+            }
+            let sobra = pares.remainder();
+            if !sobra.is_empty() {
+                saida.push('\u{00C0}');
+                conjunto_c = false;
+                for byte in sobra {
+                    saida.push(*byte as char);
                 }
-            } else {
-                for _ in 0..run {
-                    saida.push(bytes[i] as char);
-                    i += 1;
+            } else if tem_resto {
+                saida.push('\u{00C0}');
+                conjunto_c = false;
+            }
+            continue;
+        }
+        match grupo.len() {
+            digitos if digitos < 4 => {
+                for byte in grupo {
+                    saida.push(*byte as char);
                 }
             }
-        } else {
-            saida.push(bytes[i] as char);
-            i += 1;
+            digitos if digitos % 2 == 0 => {
+                saida.push('\u{0106}');
+                conjunto_c = true;
+                for par in grupo.chunks_exact(2) {
+                    saida.push(par[0] as char);
+                    saida.push(par[1] as char);
+                }
+                if tem_resto {
+                    saida.push('\u{00C0}');
+                    conjunto_c = false;
+                }
+            }
+            _ => {
+                let (primeiro, restantes) = grupo.split_at(1);
+                saida.push(primeiro[0] as char);
+                saida.push('\u{0106}');
+                conjunto_c = true;
+                for par in restantes.chunks_exact(2) {
+                    saida.push(par[0] as char);
+                    saida.push(par[1] as char);
+                }
+                if tem_resto {
+                    saida.push('\u{00C0}');
+                    conjunto_c = false;
+                }
+            }
         }
     }
     Ok(saida)
