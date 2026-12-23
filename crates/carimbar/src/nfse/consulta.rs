@@ -348,17 +348,16 @@ pub(super) fn comparar_dps(original: &Elemento, recuperada: &Elemento) -> Option
             ),
         ));
     }
-    if registros_originais.len() < registros_recuperados.len() {
+    if let Some((campo, conteudo)) = registros_originais.get(registros_recuperados.len()) {
+        Some(divergencia(
+            campo.clone(),
+            format!("ausente {:?}", conteudo),
+        ))
+    } else {
         let (campo, conteudo) = &registros_recuperados[registros_originais.len()];
         Some(divergencia(
             campo.clone(),
             format!("inesperado {:?}", conteudo),
-        ))
-    } else {
-        let (campo, conteudo) = &registros_originais[registros_recuperados.len()];
-        Some(divergencia(
-            campo.clone(),
-            format!("ausente {:?}", conteudo),
         ))
     }
 }
