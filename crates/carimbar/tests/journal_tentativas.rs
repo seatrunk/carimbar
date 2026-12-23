@@ -1,3 +1,5 @@
+//! Testes de evidência durável de envio e reserva com prazo no journal.
+
 use carimbar::types::{Cnpj, TpAmb};
 use carimbar::{
     DesfechoTentativaNfse, ErroEmissor, EstadoOperacao, EstadoTentativa, Journal, ReservaEnvioNfse,
