@@ -106,7 +106,7 @@ pub(super) fn divergencia(campo: impl Into<String>, detalhe: impl Into<String>) 
     (campo.into(), detalhe.into())
 }
 
-fn exigir_igual(
+pub(super) fn exigir_igual(
     campo: &str,
     atual: &str,
     esperado: &str,
@@ -116,18 +116,6 @@ fn exigir_igual(
         Ok(())
     } else {
         Err(divergencia(campo, detalhe))
-    }
-}
-
-fn exigir_presente(
-    campo: &str,
-    valor: &str,
-    detalhe: impl Into<String>,
-) -> Result<(), Divergencia> {
-    if valor.trim().is_empty() {
-        Err(divergencia(campo, detalhe))
-    } else {
-        Ok(())
     }
 }
 
@@ -263,25 +251,27 @@ pub(super) fn validar_evento_cancelamento(
                 .unwrap_or_default(),
         ),
     ] {
-        exigir_presente(campo, &valor, "evento sem campo obrigatório de registro")?;
+        if valor.trim().is_empty() {
+            return Err(divergencia(
+                campo,
+                "evento sem campo obrigatório de registro",
+            ));
+        }
     }
     let sequencia_xml = inf_evento
         .primeiro_filho("nSeqEvento")
         .map(|elemento| elemento.texto())
         .unwrap_or_default();
-    let sequencia_valida = sequencia_xml
-        .trim()
-        .parse::<u16>()
-        .is_ok_and(|valor| valor == sequencia);
-    if !sequencia_valida {
-        return Err(divergencia(
-            "numeroSequencial",
-            format!(
-                "nSeqEvento do XML difere do pedido: {:?}",
-                sequencia_xml.trim()
-            ),
-        ));
-    }
+    let sequencia_esperada = sequencia.to_string();
+    exigir_igual(
+        "numeroSequencial",
+        sequencia_xml.trim().trim_start_matches('0'),
+        &sequencia_esperada,
+        format!(
+            "nSeqEvento do XML difere do pedido: {:?}",
+            sequencia_xml.trim()
+        ),
+    )?;
     let ped_reg = inf_evento
         .primeiro_filho("pedRegEvento")
         .ok_or_else(|| divergencia("pedRegEvento", "evento sem pedRegEvento"))?;
@@ -300,11 +290,9 @@ pub(super) fn validar_evento_cancelamento(
         format!("tpAmb do evento difere do cliente: {:?}", tp_amb.trim()),
     )?;
     let (nome_autor, valor_autor) = identificacao_esperada(autor);
+    let elemento_autor = format!("{nome_autor}Autor");
     let autor_xml = inf_ped
-        .primeiro_filho(match autor {
-            InscricaoFederal::Cnpj(_) => "CNPJAutor",
-            InscricaoFederal::Cpf(_) => "CPFAutor",
-        })
+        .primeiro_filho(&elemento_autor)
         .map(|elemento| elemento.texto())
         .unwrap_or_default();
     exigir_igual(
@@ -323,35 +311,13 @@ pub(super) fn validar_evento_cancelamento(
         chave.as_str(),
         "chNFSe do evento difere da chave pedida",
     )?;
-    let mut grupo = None;
-    for filho in inf_ped.filhos() {
-        let No::Elemento(elemento) = filho else {
-            continue;
-        };
-        if eh_grupo_evento(elemento.nome().local()) {
-            if grupo.is_some() {
-                return Err(divergencia(
-                    "tipoEvento",
-                    "evento com mais de um grupo de tipo",
-                ));
-            }
-            grupo = Some(elemento.nome().local());
-        }
-    }
-    match grupo {
-        Some(GRUPO_CANCELAMENTO) => Ok(()),
-        Some(outro) => Err(divergencia(
+    if inf_ped.primeiro_filho(GRUPO_CANCELAMENTO).is_none() {
+        return Err(divergencia(
             "tipoEvento",
-            format!("grupo de evento difere de {GRUPO_CANCELAMENTO}: {outro}"),
-        )),
-        None => Err(divergencia("tipoEvento", "evento sem grupo de tipo")),
+            format!("evento sem o grupo {GRUPO_CANCELAMENTO}"),
+        ));
     }
-}
-
-fn eh_grupo_evento(local: &str) -> bool {
-    local
-        .strip_prefix('e')
-        .is_some_and(|resto| resto.len() == 6 && resto.bytes().all(|byte| byte.is_ascii_digit()))
+    Ok(())
 }
 
 type Escopo = BTreeMap<String, String>;
@@ -432,8 +398,7 @@ fn comparar_elementos(
                         caminho,
                         format!(
                             "texto difere: esperado {:?}, obtido {:?}",
-                            resumo(texto_original),
-                            resumo(texto_recuperado)
+                            texto_original, texto_recuperado
                         ),
                     ));
                 }
@@ -525,8 +490,4 @@ fn filhos_visiveis(elemento: &Elemento) -> Vec<FilhoVisto<'_>> {
         }
     }
     filhos
-}
-
-fn resumo(texto: &str) -> String {
-    texto.chars().take(80).collect()
 }

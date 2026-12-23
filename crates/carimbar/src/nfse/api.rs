@@ -12,7 +12,8 @@ use crate::dsig::Signer;
 use crate::endpoints::{ConsultaNfse, ServicoNfse, resolver_nfse};
 use crate::nfse::consulta::{
     NfseCorrespondente, ResultadoConsultaDps, ResultadoConsultaEvento, ResultadoConsultaNfse,
-    ResultadoReconciliacaoEmissao, comparar_dps, validar_evento_cancelamento, validar_nfse,
+    ResultadoReconciliacaoEmissao, comparar_dps, exigir_igual, validar_evento_cancelamento,
+    validar_nfse,
 };
 use crate::nfse::dps::Dps;
 use crate::nfse::erro::ErroNfse;
@@ -324,11 +325,13 @@ impl<'a> ClienteSefin<'a> {
                 detalhe: "resposta de consulta de DPS sem idDps".to_owned(),
             });
         };
-        if id_retornado != id.as_str() {
-            return Ok(ResultadoConsultaDps::Divergente {
-                campo: "idDps".to_owned(),
-                detalhe: format!("idDps retornado difere do pedido: {id_retornado}"),
-            });
+        if let Err((campo, detalhe)) = exigir_igual(
+            "idDps",
+            &id_retornado,
+            id.as_str(),
+            format!("idDps retornado difere do pedido: {id_retornado}"),
+        ) {
+            return Ok(ResultadoConsultaDps::Divergente { campo, detalhe });
         }
         let Some(chave_texto) = texto(&objeto, "chaveAcesso") else {
             return Ok(ResultadoConsultaDps::Inconclusivo {
@@ -364,23 +367,6 @@ impl<'a> ClienteSefin<'a> {
             ));
         }
         let original = dps.documento()?;
-        let id = dps.id()?;
-        self.reconciliar_emissao_documento(&id, &original, &dps.prestador.inscricao)
-    }
-
-    /// Reconcilia uma emissão a partir do XML original da DPS.
-    pub fn reconciliar_emissao_xml(
-        &self,
-        dps_original: &str,
-    ) -> Result<ResultadoReconciliacaoEmissao, ErroNfse> {
-        let original = Documento::parse(dps_original.as_bytes())?;
-        let dps = Dps::ler(&original)?;
-        if dps.ambiente != self.ambiente {
-            return Err(ErroNfse::campo(
-                "dps.tpAmb",
-                "a DPS não pertence ao ambiente do cliente",
-            ));
-        }
         let id = dps.id()?;
         self.reconciliar_emissao_documento(&id, &original, &dps.prestador.inscricao)
     }
@@ -442,22 +428,6 @@ impl<'a> ClienteSefin<'a> {
         Ok(ResultadoConsultaEvento::Correspondente(EventoRegistrado {
             xml_evento,
         }))
-    }
-
-    /// Reconcilia o cancelamento a partir do pedido que originou o resultado
-    /// incerto.
-    pub fn reconciliar_cancelamento(
-        &self,
-        evento: &EventoCancelamento,
-        numero_sequencial: u16,
-    ) -> Result<ResultadoConsultaEvento, ErroNfse> {
-        if evento.ambiente != self.ambiente {
-            return Err(ErroNfse::campo(
-                "evento.tpAmb",
-                "o evento não pertence ao ambiente do cliente",
-            ));
-        }
-        self.consultar_evento_cancelamento(&evento.chave, &evento.autor, numero_sequencial)
     }
 
     /// Assina e registra o evento de cancelamento.
@@ -573,11 +543,13 @@ impl<'a> ClienteSefin<'a> {
         }
         let chave_retorno =
             texto(&objeto, "chaveAcesso").unwrap_or_else(|| chave.as_str().to_owned());
-        if chave_retorno.trim() != chave.as_str() {
-            return Ok(ConsultaNfseInterna::Divergente {
-                campo: "chaveAcesso".to_owned(),
-                detalhe: format!("chave retornada difere da consultada: {chave_retorno}"),
-            });
+        if let Err((campo, detalhe)) = exigir_igual(
+            "chaveAcesso",
+            &chave_retorno,
+            chave.as_str(),
+            format!("chave retornada difere da consultada: {chave_retorno}"),
+        ) {
+            return Ok(ConsultaNfseInterna::Divergente { campo, detalhe });
         }
         let Some(xml_b64) = texto(&objeto, "nfseXmlGZipB64") else {
             return Ok(ConsultaNfseInterna::Inconclusivo {
@@ -1022,14 +994,18 @@ fn extrair_xml_evento(
             };
         };
         let chave_item = texto(item, "chaveAcesso").unwrap_or_else(|| chave.to_owned());
-        if chave_item.trim() != chave {
-            return RespostaXmlEvento::Divergente {
-                campo: "chave".to_owned(),
-                detalhe: format!("chaveAcesso do evento difere da pedida: {chave_item}"),
-            };
+        if let Err((campo, detalhe)) = exigir_igual(
+            "chave",
+            &chave_item,
+            chave,
+            format!("chaveAcesso do evento difere da pedida: {chave_item}"),
+        ) {
+            return RespostaXmlEvento::Divergente { campo, detalhe };
         }
         let tipo_item = texto(item, "tipoEvento").unwrap_or_else(|| CODIGO_CANCELAMENTO.to_owned());
-        if !tipo_evento_corresponde(&tipo_item) {
+        let tipo_ok = tipo_item.trim() == CODIGO_CANCELAMENTO
+            || tipo_item.trim().strip_prefix('e') == Some(CODIGO_CANCELAMENTO);
+        if !tipo_ok {
             return RespostaXmlEvento::Divergente {
                 campo: "tipoEvento".to_owned(),
                 detalhe: format!("tipoEvento difere de {CODIGO_CANCELAMENTO}: {tipo_item}"),
@@ -1037,7 +1013,11 @@ fn extrair_xml_evento(
         }
         let sequencia_item =
             texto(item, "numeroSequencial").unwrap_or_else(|| numero_sequencial.to_string());
-        if !sequencia_corresponde(&sequencia_item, numero_sequencial) {
+        let sequencia_ok = sequencia_item
+            .trim()
+            .parse::<u16>()
+            .is_ok_and(|sequencia| sequencia == numero_sequencial);
+        if !sequencia_ok {
             return RespostaXmlEvento::Divergente {
                 campo: "numeroSequencial".to_owned(),
                 detalhe: format!("numeroSequencial difere do pedido: {sequencia_item}"),
@@ -1097,18 +1077,6 @@ fn xml_nao_vazio(xml: String) -> Option<String> {
     } else {
         Some(xml)
     }
-}
-
-fn tipo_evento_corresponde(valor: &str) -> bool {
-    let valor = valor.trim();
-    valor == CODIGO_CANCELAMENTO || valor.strip_prefix('e') == Some(CODIGO_CANCELAMENTO)
-}
-
-fn sequencia_corresponde(valor: &str, esperada: u16) -> bool {
-    valor
-        .trim()
-        .parse::<u16>()
-        .is_ok_and(|sequencia| sequencia == esperada)
 }
 
 fn json_erro(erro: serde_json::Error) -> ErroNfse {

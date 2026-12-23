@@ -353,38 +353,12 @@ fn reconciliar_emissao_de_emissor_cpf_corresponde() {
 }
 
 #[test]
-fn reconciliar_emissao_xml_corresponde_e_recusa_ambiente_local() {
+fn reconciliar_emissao_recusa_ambiente_local_sem_get() {
     let ambiente = TpAmb::Homologacao;
     let dps = dps(ambiente);
-    let id = dps.id().expect("Id");
-    let chave = chave(ambiente);
-    let xml = nfse_xml(&dps, &chave, &dps.prestador.inscricao);
-    let original = dps.para_xml().expect("XML original");
-    let executor = ExecutorFalso::com(vec![
-        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
-        Ok(resposta(200, corpo_nfse(&chave, &xml))),
-    ]);
-    let cliente = ClienteSefin::new(ambiente, &executor);
-    let resultado = cliente
-        .reconciliar_emissao_xml(&original)
-        .expect("reconciliação");
-    assert!(matches!(
-        resultado,
-        carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(_)
-    ));
-
-    let outro = ClienteSefin::new(TpAmb::Producao, &executor);
-    assert!(outro.reconciliar_emissao_xml(&original).is_err());
-    assert!(outro.reconciliar_emissao(&dps).is_err());
-    assert_eq!(executor.quantidade(), 2);
-}
-
-#[test]
-fn reconciliar_emissao_xml_recusa_xml_invalido_sem_get() {
-    let ambiente = TpAmb::Homologacao;
     let executor = ExecutorFalso::com(Vec::new());
-    let cliente = ClienteSefin::new(ambiente, &executor);
-    assert!(cliente.reconciliar_emissao_xml("<DPS>").is_err());
+    let outro = ClienteSefin::new(TpAmb::Producao, &executor);
+    assert!(outro.reconciliar_emissao(&dps).is_err());
     assert_eq!(executor.quantidade(), 0);
 }
 

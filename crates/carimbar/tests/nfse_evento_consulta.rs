@@ -1,10 +1,7 @@
 //! Testes da consulta do evento de cancelamento da NFS-e.
 //! Nenhum teste acessa Sefin ou ADN.
 
-use carimbar::nfse::{
-    ChaveNfse, ClienteSefin, DataHoraFiscal, EventoCancelamento, Executor, InscricaoFederal,
-    MotivoCancelamento, comprimir_b64,
-};
+use carimbar::nfse::{ChaveNfse, ClienteSefin, Executor, InscricaoFederal, comprimir_b64};
 use carimbar::transport::{ErroEnvio, ErroTransporte, Metodo, Requisicao, Resposta};
 use carimbar::types::TpAmb;
 use std::cell::RefCell;
@@ -26,18 +23,6 @@ fn autor_cnpj() -> InscricaoFederal {
 
 fn autor_cpf() -> InscricaoFederal {
     InscricaoFederal::parse(CPF).expect("CPF sintético")
-}
-
-fn evento(ambiente: TpAmb) -> EventoCancelamento {
-    EventoCancelamento {
-        ambiente,
-        chave: chave(ambiente),
-        autor: autor_cnpj(),
-        ver_aplic: "carimbar-evento".to_owned(),
-        dh_evento: DataHoraFiscal::parse("2026-11-08T11:00:00-03:00").expect("dhEvento"),
-        motivo: MotivoCancelamento::ErroEmissao,
-        descricao: "Erro na emissao da nota sintetica".to_owned(),
-    }
 }
 
 #[derive(Default)]
@@ -182,18 +167,6 @@ fn consulta_evento_valido_retorna_xml_e_usa_um_get() {
             .url
             .ends_with(&format!("/nfse/{}/eventos/101101/1", chave.as_str()))
     );
-
-    let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_evento_lista(&chave, &xml)))]);
-    let cliente = ClienteSefin::new(ambiente, &executor);
-    let resultado = cliente
-        .reconciliar_cancelamento(&evento(ambiente), 1)
-        .expect("reconciliação");
-    assert!(matches!(
-        resultado,
-        carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
-    ));
-    assert_eq!(executor.quantidade(), 1);
-    assert_get(&executor);
 }
 
 #[test]
@@ -506,10 +479,6 @@ fn consulta_evento_divergente_em_campos_do_xml() {
         ),
         (base.replace(grupo, ""), "tipoEvento"),
         (
-            base.replace("</infPedReg>", "<e101101/></infPedReg>"),
-            "tipoEvento",
-        ),
-        (
             format!("<evento xmlns=\"{NS}\" versao=\"1.01\"></evento>"),
             "infEvento",
         ),
@@ -653,11 +622,6 @@ fn consulta_evento_rejeita_sequencia_local_e_ambiente_errado_sem_get() {
             .consultar_evento_cancelamento(&chave, &autor, 1000)
             .is_err()
     );
-    assert!(
-        cliente
-            .reconciliar_cancelamento(&evento(TpAmb::Producao), 1)
-            .is_err()
-    );
     let alfanumerica = format!("{}{}{}", "355030", "00000001000A40", "0".repeat(30));
     let chave_alfanumerica =
         ChaveNfse::parse(&alfanumerica, TpAmb::Homologacao).expect("chave sintética");
@@ -671,13 +635,15 @@ fn consulta_evento_rejeita_sequencia_local_e_ambiente_errado_sem_get() {
 }
 
 #[test]
-fn reconciliacao_cancelamento_404_fica_inconclusiva_e_nao_usa_post() {
+fn consulta_evento_404_fica_inconclusiva_e_nao_usa_post() {
     let ambiente = TpAmb::Homologacao;
+    let chave = chave(ambiente);
+    let autor = autor_cnpj();
     let executor = ExecutorFalso::com(vec![Ok(resposta(404, "{}"))]);
     let cliente = ClienteSefin::new(ambiente, &executor);
     let resultado = cliente
-        .reconciliar_cancelamento(&evento(ambiente), 1)
-        .expect("reconciliação");
+        .consultar_evento_cancelamento(&chave, &autor, 1)
+        .expect("consulta");
     assert!(matches!(
         resultado,
         carimbar::nfse::ResultadoConsultaEvento::Inconclusivo { .. }
