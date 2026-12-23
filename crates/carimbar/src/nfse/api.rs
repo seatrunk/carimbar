@@ -571,9 +571,9 @@ impl<'a> ClienteSefin<'a> {
         if let Some((campo, detalhe)) = divergencia_ambiente_json(&objeto, self.ambiente) {
             return Ok(ConsultaNfseInterna::Divergente { campo, detalhe });
         }
-        if let Some(chave_retorno) = texto(&objeto, "chaveAcesso")
-            && chave_retorno.trim() != chave.as_str()
-        {
+        let chave_retorno =
+            texto(&objeto, "chaveAcesso").unwrap_or_else(|| chave.as_str().to_owned());
+        if chave_retorno.trim() != chave.as_str() {
             return Ok(ConsultaNfseInterna::Divergente {
                 campo: "chaveAcesso".to_owned(),
                 detalhe: format!("chave retornada difere da consultada: {chave_retorno}"),
@@ -592,11 +592,6 @@ impl<'a> ClienteSefin<'a> {
                 });
             }
         };
-        if xml.trim().is_empty() {
-            return Ok(ConsultaNfseInterna::Inconclusivo {
-                detalhe: "XML recuperado vazio".to_owned(),
-            });
-        }
         let documento = match Documento::parse(xml.as_bytes()) {
             Ok(documento) => documento,
             Err(erro) => {
@@ -1026,25 +1021,23 @@ fn extrair_xml_evento(
                 detalhe: "item de evento não é um objeto".to_owned(),
             };
         };
-        if let Some(chave_item) = texto(item, "chaveAcesso")
-            && chave_item.trim() != chave
-        {
+        let chave_item = texto(item, "chaveAcesso").unwrap_or_else(|| chave.to_owned());
+        if chave_item.trim() != chave {
             return RespostaXmlEvento::Divergente {
                 campo: "chave".to_owned(),
                 detalhe: format!("chaveAcesso do evento difere da pedida: {chave_item}"),
             };
         }
-        if let Some(tipo_item) = texto(item, "tipoEvento")
-            && !tipo_evento_corresponde(&tipo_item)
-        {
+        let tipo_item = texto(item, "tipoEvento").unwrap_or_else(|| CODIGO_CANCELAMENTO.to_owned());
+        if !tipo_evento_corresponde(&tipo_item) {
             return RespostaXmlEvento::Divergente {
                 campo: "tipoEvento".to_owned(),
                 detalhe: format!("tipoEvento difere de {CODIGO_CANCELAMENTO}: {tipo_item}"),
             };
         }
-        if let Some(sequencia_item) = texto(item, "numeroSequencial")
-            && !sequencia_corresponde(&sequencia_item, numero_sequencial)
-        {
+        let sequencia_item =
+            texto(item, "numeroSequencial").unwrap_or_else(|| numero_sequencial.to_string());
+        if !sequencia_corresponde(&sequencia_item, numero_sequencial) {
             return RespostaXmlEvento::Divergente {
                 campo: "numeroSequencial".to_owned(),
                 detalhe: format!("numeroSequencial difere do pedido: {sequencia_item}"),
@@ -1085,7 +1078,7 @@ fn decodificar_xml_evento(codificado: &str) -> Option<String> {
         return Some(texto.to_owned());
     }
     if let Ok(xml) = descomprimir_b64(texto)
-        && !xml.trim().is_empty()
+        && let Some(xml) = xml_nao_vazio(xml)
     {
         return Some(xml);
     }
@@ -1095,7 +1088,10 @@ fn decodificar_xml_evento(codificado: &str) -> Option<String> {
     if interno.starts_with('<') {
         return Some(interno.to_owned());
     }
-    let xml = descomprimir_b64(interno).ok()?;
+    xml_nao_vazio(descomprimir_b64(interno).ok()?)
+}
+
+fn xml_nao_vazio(xml: String) -> Option<String> {
     if xml.trim().is_empty() {
         None
     } else {
