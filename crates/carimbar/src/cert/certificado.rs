@@ -277,6 +277,7 @@ fn titular_validado(folha: &X509Certificate<'_>) -> Result<Cnpj, ErroCertificado
     Cnpj::parse(&texto).map_err(|_| ErroCertificado::CertificadoInvalido)
 }
 
+#[cfg(feature = "nfe-sha1")]
 pub(crate) fn cnpj_do_der(der: &[u8]) -> Result<Cnpj, ErroCertificado> {
     let (_, folha) = parse(der)?;
     titular_validado(&folha)

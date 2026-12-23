@@ -1222,13 +1222,6 @@ fn nfe_emite_filial_com_certificado_da_matriz_e_conserva_cnpj_completo() {
     assert!(corpo.contains(&format!("<CNPJ>{CNPJ_FILIAL}</CNPJ>")));
     assert!(corpo.contains(chave.as_str()));
     assert!(corpo.contains(&format!("<nNF>{numero}</nNF>")));
-    let verificacao = carimbar::nfe::verificar_xml(&xml).expect("verifica NF-e");
-    assert_eq!(
-        verificacao.certificado_der(),
-        certificado_matriz.certificado_der()
-    );
-    let id_esperado = format!("NFe{}", chave.as_str());
-    assert_eq!(verificacao.id(), id_esperado.as_str());
     let persistida = emissor.journal().operacao(operacao_id).expect("operação");
     assert_eq!(persistida.empresa, filial);
     assert_eq!(persistida.chave_operacao, chave.as_str());
@@ -1239,13 +1232,18 @@ fn nfe_emite_filial_com_certificado_da_matriz_e_conserva_cnpj_completo() {
             .xml_preparado
             .contains(&format!("<CNPJ>{CNPJ_FILIAL}</CNPJ>"))
     );
-    assert!(
-        persistida
-            .xml_enviado
-            .as_deref()
-            .unwrap_or_default()
-            .contains(&format!("<CNPJ>{CNPJ_FILIAL}</CNPJ>"))
+    let xml_enviado = persistida
+        .xml_enviado
+        .as_deref()
+        .expect("XML assinado enviado");
+    assert!(xml_enviado.contains(&format!("<CNPJ>{CNPJ_FILIAL}</CNPJ>")));
+    let verificacao = carimbar::nfe::verificar_xml(xml_enviado).expect("verifica NF-e");
+    assert_eq!(
+        verificacao.certificado_der(),
+        certificado_matriz.certificado_der()
     );
+    let id_esperado = format!("NFe{}", chave.as_str());
+    assert_eq!(verificacao.id(), id_esperado.as_str());
     assert_eq!(
         emissor
             .journal()
