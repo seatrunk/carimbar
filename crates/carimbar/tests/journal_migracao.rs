@@ -970,8 +970,10 @@ fn escrever_journal_1_completo_sem_tentativas(caminho: &Path) {
 
 fn contar_tentativas(caminho: &Path) -> i64 {
     let conn = Connection::open(caminho).expect("abre sqlite");
-    conn.query_row("SELECT COUNT(*) FROM tentativas_envio", [], |row| row.get(0))
-        .expect("conta tentativas")
+    conn.query_row("SELECT COUNT(*) FROM tentativas_envio", [], |row| {
+        row.get(0)
+    })
+    .expect("conta tentativas")
 }
 
 #[test]
@@ -1079,9 +1081,7 @@ fn migra_journal_1_sem_tentativas_preservando_tudo_e_reabertura_idempotente() {
         let mut journal = Journal::abrir(&caminho).expect("reabre");
         assert_eq!(user_version(&caminho), 1);
         assert_eq!(
-            journal
-                .situacao_envio(1, &chave_legada)
-                .expect("situação"),
+            journal.situacao_envio(1, &chave_legada).expect("situação"),
             SituacaoEnvio::PrimeiroEnvio
         );
         let resultado = journal
@@ -1099,12 +1099,13 @@ fn migra_journal_1_sem_tentativas_preservando_tudo_e_reabertura_idempotente() {
         assert_eq!(user_version(&caminho), 1);
         assert_eq!(fotografar_completo(&caminho), com_evidencia);
         assert_eq!(
-            journal
-                .situacao_envio(1, &chave_legada)
-                .expect("situação"),
+            journal.situacao_envio(1, &chave_legada).expect("situação"),
             SituacaoEnvio::PodeTerChegado
         );
-        assert_eq!(journal.operacao(1).expect("op").estado, EstadoOperacao::Enviada);
+        assert_eq!(
+            journal.operacao(1).expect("op").estado,
+            EstadoOperacao::Enviada
+        );
         assert_eq!(journal.saltos_dps(1).expect("saltos").len(), 1);
     }
 }

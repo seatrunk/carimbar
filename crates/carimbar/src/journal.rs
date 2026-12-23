@@ -885,9 +885,11 @@ impl Journal {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let dados =
-            dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
-        if !matches!(dados.tipo, TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse) {
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        if !matches!(
+            dados.tipo,
+            TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse
+        ) {
             return Err(ErroEmissor::Journal(
                 "reserva com prazo só se aplica a emissão e cancelamento de NFS-e".to_owned(),
             ));
@@ -906,31 +908,35 @@ impl Journal {
             });
         }
         materializar_evidencia_legada(&tx, id, &dados)?;
-        if let Some(tentativa) = ultima_tentativa_da_identidade(&tx, id, &dados.chave_operacao)? {
-            if tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao {
-                if agora < tentativa.reservada_em.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS) {
-                    tx.commit()?;
-                    return Ok(ReservaEnvioNfse::Pendente { operacao: id });
-                }
-                if tentativa.reconciliacao_em.is_some() {
-                    tx.commit()?;
-                    return Ok(ReservaEnvioNfse::Pendente { operacao: id });
-                }
-                tx.execute(
-                    "UPDATE tentativas_envio
-                     SET reconciliacao_em = ?2, estado = 'pode_ter_chegado', atualizada_em = ?2
-                     WHERE id = ?1",
-                    params![tentativa.id, agora],
-                )?;
-                let reconciliada = tentativa_por_id(&tx, tentativa.id)?.ok_or_else(|| {
-                    ErroEmissor::Journal("tentativa reservada não encontrada".to_owned())
-                })?;
+        if let Some(tentativa) = ultima_tentativa_da_identidade(&tx, id, &dados.chave_operacao)?
+            && tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao
+        {
+            if agora
+                < tentativa
+                    .reservada_em
+                    .saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+            {
                 tx.commit()?;
-                return Ok(ReservaEnvioNfse::Reconciliacao {
-                    operacao: id,
-                    tentativa: reconciliada,
-                });
+                return Ok(ReservaEnvioNfse::Pendente { operacao: id });
             }
+            if tentativa.reconciliacao_em.is_some() {
+                tx.commit()?;
+                return Ok(ReservaEnvioNfse::Pendente { operacao: id });
+            }
+            tx.execute(
+                "UPDATE tentativas_envio
+                 SET reconciliacao_em = ?2, estado = 'pode_ter_chegado', atualizada_em = ?2
+                 WHERE id = ?1",
+                params![tentativa.id, agora],
+            )?;
+            let reconciliada = tentativa_por_id(&tx, tentativa.id)?.ok_or_else(|| {
+                ErroEmissor::Journal("tentativa reservada não encontrada".to_owned())
+            })?;
+            tx.commit()?;
+            return Ok(ReservaEnvioNfse::Reconciliacao {
+                operacao: id,
+                tentativa: reconciliada,
+            });
         }
         let situacao_anterior = situacao_da_identidade(&tx, id, &dados.chave_operacao, &dados)?;
         let tentativa = inserir_tentativa(
@@ -976,13 +982,17 @@ impl Journal {
                 "tentativa de envio {tentativa_id} não encontrada"
             )));
         };
-        if ultima_tentativa(&tx, tentativa.operacao)?.map(|ultima| ultima.id) != Some(tentativa.id) {
+        if ultima_tentativa(&tx, tentativa.operacao)?.map(|ultima| ultima.id) != Some(tentativa.id)
+        {
             tx.commit()?;
             return Ok(false);
         }
         let dados = dados_operacao(&tx, tentativa.operacao)?
             .ok_or(ErroEmissor::OperacaoNaoEncontrada(tentativa.operacao))?;
-        if !matches!(dados.tipo, TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse) {
+        if !matches!(
+            dados.tipo,
+            TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse
+        ) {
             return Err(ErroEmissor::Journal(
                 "conclusão por tentativa só se aplica a NFS-e".to_owned(),
             ));
@@ -994,13 +1004,14 @@ impl Journal {
                     | EstadoOperacao::Desconhecida
                     | EstadoOperacao::NaoEncontrada
             ),
-            DesfechoTentativaNfse::Cancelada { .. }
-            | DesfechoTentativaNfse::Rejeitada { .. } => matches!(
-                dados.estado,
-                EstadoOperacao::Enviada
-                    | EstadoOperacao::Desconhecida
-                    | EstadoOperacao::NaoEncontrada
-            ),
+            DesfechoTentativaNfse::Cancelada { .. } | DesfechoTentativaNfse::Rejeitada { .. } => {
+                matches!(
+                    dados.estado,
+                    EstadoOperacao::Enviada
+                        | EstadoOperacao::Desconhecida
+                        | EstadoOperacao::NaoEncontrada
+                )
+            }
             DesfechoTentativaNfse::Desconhecida { .. }
             | DesfechoTentativaNfse::NaoEncontrada { .. }
             | DesfechoTentativaNfse::Denegada { .. } => {
@@ -1551,8 +1562,7 @@ impl Journal {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let dados =
-            dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
         if dados.estado != EstadoOperacao::Enviada {
             return Err(ErroEmissor::EstadoInvalido {
                 id,
@@ -1915,7 +1925,18 @@ fn schema_tentativas_completo(conn: &Connection) -> Result<bool, ErroEmissor> {
     Ok(tabela == 1 && indice == 1)
 }
 
-type LinhaTentativa = (i64, i64, String, i64, i64, String, i64, i64, Option<i64>, i64);
+type LinhaTentativa = (
+    i64,
+    i64,
+    String,
+    i64,
+    i64,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    i64,
+);
 
 struct DadosOperacao {
     chave_operacao: String,
@@ -2025,27 +2046,6 @@ fn tentativas_por_operacao(
     linhas.into_iter().map(converter_tentativa).collect()
 }
 
-fn tentativas_por_identidade(
-    conn: &Connection,
-    operacao: i64,
-    identidade_fiscal: &str,
-) -> Result<Vec<TentativaEnvio>, ErroEmissor> {
-    if !tabela_existe(conn, "tentativas_envio")? {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare(
-        "SELECT id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
-                reservada_em, prazo_em, reconciliacao_em, atualizada_em
-         FROM tentativas_envio
-         WHERE operacao = ?1 AND identidade_fiscal = ?2
-         ORDER BY numero_tentativa, id",
-    )?;
-    let linhas = stmt
-        .query_map(params![operacao, identidade_fiscal], ler_linha_tentativa)?
-        .collect::<Result<Vec<_>, _>>()?;
-    linhas.into_iter().map(converter_tentativa).collect()
-}
-
 fn ultima_tentativa(
     conn: &Connection,
     operacao: i64,
@@ -2119,11 +2119,7 @@ fn numero_dps_da_identidade(identidade: &str) -> Option<u64> {
     identidade.get(30..45)?.parse().ok()
 }
 
-fn salto_contem_numero(
-    conn: &Connection,
-    operacao: i64,
-    numero: u64,
-) -> Result<bool, ErroEmissor> {
+fn salto_contem_numero(conn: &Connection, operacao: i64, numero: u64) -> Result<bool, ErroEmissor> {
     if !tabela_existe(conn, "saltos_dps")? {
         return Ok(false);
     }
@@ -2240,9 +2236,8 @@ fn inserir_tentativa(
         ],
     )?;
     let id = conn.last_insert_rowid();
-    tentativa_por_id(conn, id)?.ok_or_else(|| {
-        ErroEmissor::Journal("tentativa inserida não encontrada".to_owned())
-    })
+    tentativa_por_id(conn, id)?
+        .ok_or_else(|| ErroEmissor::Journal("tentativa inserida não encontrada".to_owned()))
 }
 
 fn schema_pedido_completo(conn: &Connection) -> Result<bool, ErroEmissor> {

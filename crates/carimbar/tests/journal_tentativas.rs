@@ -6,8 +6,8 @@ use carimbar::{
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CNPJ: &str = "00000001000136";
@@ -42,12 +42,7 @@ fn chave_dps(numero: u64) -> String {
     format!("DPS355030810000000100013600001{numero:015}")
 }
 
-fn criar_operacao(
-    journal: &mut Journal,
-    tipo: TipoOperacao,
-    chave: &str,
-    xml: &str,
-) -> i64 {
+fn criar_operacao(journal: &mut Journal, tipo: TipoOperacao, chave: &str, xml: &str) -> i64 {
     journal.garantir_empresa(&empresa()).expect("empresa");
     let (operacao, _) = journal
         .criar(
@@ -67,7 +62,10 @@ fn reservar(journal: &mut Journal, id: i64, xml: &str, instante: i64) -> (i64, i
         .reservar_envio_nfse(id, xml, instante)
         .expect("reserva")
     {
-        ReservaEnvioNfse::Reservada { operacao, tentativa } => {
+        ReservaEnvioNfse::Reservada {
+            operacao,
+            tentativa,
+        } => {
             assert_eq!(operacao, id);
             (tentativa.id, i64::from(tentativa.numero_tentativa))
         }
@@ -383,12 +381,7 @@ fn reivindicar_envio_registra_primeiro_envio_uma_vez() {
         journal.situacao_envio_atual(id).expect("situação"),
         SituacaoEnvio::PrimeiroEnvio
     );
-    assert!(
-        journal
-            .tentativas_envio(id)
-            .expect("tentativas")
-            .is_empty()
-    );
+    assert!(journal.tentativas_envio(id).expect("tentativas").is_empty());
     assert_eq!(journal.tentativa_atual(id).expect("atual"), None);
     assert!(
         !journal
@@ -460,10 +453,7 @@ fn falha_antes_da_transmissao_permite_nova_tentativa() {
     let instante = 1_000_i64;
     let (tentativa_1, numero) = reservar(&mut journal, id, "<xml1/>", instante);
     assert_eq!(numero, 1);
-    let primeira = journal
-        .tentativa_atual(id)
-        .expect("atual")
-        .expect("existe");
+    let primeira = journal.tentativa_atual(id).expect("atual").expect("existe");
     assert_eq!(primeira.id, tentativa_1);
     assert!(primeira.primeiro_envio);
     assert_eq!(primeira.estado, EstadoTentativa::Reservada);
@@ -522,10 +512,7 @@ fn falha_antes_da_transmissao_permite_nova_tentativa() {
     let (tentativa_2, numero) = reservar(&mut journal, id, "<xml2/>", instante + 10);
     assert_ne!(tentativa_2, tentativa_1);
     assert_eq!(numero, 2);
-    let segunda = journal
-        .tentativa_atual(id)
-        .expect("atual")
-        .expect("existe");
+    let segunda = journal.tentativa_atual(id).expect("atual").expect("existe");
     assert!(!segunda.primeiro_envio);
     assert_eq!(segunda.estado, EstadoTentativa::Reservada);
     assert_eq!(segunda.reservada_em, instante + 10);
@@ -696,10 +683,7 @@ fn salto_dps_preserva_evidencia_do_numero_anterior_e_reserva_novo_numero() {
             journal.situacao_envio_atual(id).expect("atual"),
             SituacaoEnvio::PodeTerChegado
         );
-        assert_eq!(
-            journal.operacao(id).expect("op").chave_operacao,
-            nova
-        );
+        assert_eq!(journal.operacao(id).expect("op").chave_operacao, nova);
         assert!(
             !journal
                 .concluir_tentativa_nfse(
@@ -729,7 +713,11 @@ fn salto_dps_preserva_evidencia_do_numero_anterior_e_reserva_novo_numero() {
             SituacaoEnvio::PodeTerChegado
         );
         assert_eq!(
-            journal.tentativa_atual(id).expect("atual").expect("existe").id,
+            journal
+                .tentativa_atual(id)
+                .expect("atual")
+                .expect("existe")
+                .id,
             lista[1].id
         );
         assert_eq!(journal.saltos_dps(id).expect("saltos").len(), 1);
@@ -763,12 +751,7 @@ fn abrir_leitura_nao_migra_e_le_situacao_legada() {
                 .expect("situação sem saltos"),
             SituacaoEnvio::PrimeiroEnvio
         );
-        assert!(
-            journal
-                .tentativas_envio(1)
-                .expect("tentativas")
-                .is_empty()
-        );
+        assert!(journal.tentativas_envio(1).expect("tentativas").is_empty());
         assert_eq!(journal.tentativa_atual(1).expect("atual"), None);
     }
     let conn = Connection::open(&caminho).expect("abre sqlite");
@@ -962,12 +945,8 @@ fn legado_sem_evidencia_classifica_envio_e_salto_sem_migrar_dados() {
         SituacaoEnvio::PrimeiroEnvio
     );
 
-    let (tentativa_preparada, numero) = reservar(
-        &mut journal,
-        ids.preparada_sem_xml,
-        "<ass/>",
-        1001,
-    );
+    let (tentativa_preparada, numero) =
+        reservar(&mut journal, ids.preparada_sem_xml, "<ass/>", 1001);
     assert_eq!(numero, 1);
     let lista = journal
         .tentativas_envio(ids.preparada_sem_xml)
@@ -976,24 +955,17 @@ fn legado_sem_evidencia_classifica_envio_e_salto_sem_migrar_dados() {
     assert_eq!(lista[0].id, tentativa_preparada);
     assert!(lista[0].primeiro_envio);
     assert_eq!(
-        journal
-            .operacao(ids.preparada_sem_xml)
-            .expect("op")
-            .estado,
+        journal.operacao(ids.preparada_sem_xml).expect("op").estado,
         EstadoOperacao::Enviada
     );
 
-    let (_tentativa_falha, numero) =
-        reservar(&mut journal, ids.falha_sem_xml, "<ass/>", 1001);
+    let (_tentativa_falha, numero) = reservar(&mut journal, ids.falha_sem_xml, "<ass/>", 1001);
     assert_eq!(numero, 2);
     let lista = journal
         .tentativas_envio(ids.falha_sem_xml)
         .expect("tentativas");
     assert_eq!(lista.len(), 2);
-    assert_eq!(
-        lista[0].estado,
-        EstadoTentativa::FalhaAntesDaTransmissao
-    );
+    assert_eq!(lista[0].estado, EstadoTentativa::FalhaAntesDaTransmissao);
     assert_eq!(lista[0].numero_tentativa, 1);
     assert!(!lista[0].primeiro_envio);
     assert_eq!(lista[1].estado, EstadoTentativa::Reservada);
@@ -1012,12 +984,7 @@ fn legado_ambiguo_bloqueia_novo_envio_ate_reconciliacao_exclusiva() {
         journal.situacao_envio_atual(id).expect("situação"),
         SituacaoEnvio::PodeTerChegado
     );
-    assert!(
-        journal
-            .tentativas_envio(id)
-            .expect("tentativas")
-            .is_empty()
-    );
+    assert!(journal.tentativas_envio(id).expect("tentativas").is_empty());
     let resultado = journal
         .reservar_envio_nfse(id, "<novo/>", 1299)
         .expect("299 s");
@@ -1078,7 +1045,11 @@ fn duas_conexoes_concorrentes_no_prazo_de_300s() {
         let mut journal = Journal::abrir(&caminho).expect("journal");
         let (tentativa_id, _) = reservar(&mut journal, id, "<xml/>", 1_000);
         assert_eq!(
-            journal.tentativa_atual(id).expect("atual").expect("existe").id,
+            journal
+                .tentativa_atual(id)
+                .expect("atual")
+                .expect("existe")
+                .id,
             tentativa_id
         );
     }
@@ -1304,7 +1275,9 @@ fn autorizacao_tardia_da_mesma_tentativa_e_recuperavel_apos_reabertura() {
         assert_eq!(atual.id, tentativa_desconhecida);
         assert_eq!(atual.estado, EstadoTentativa::PodeTerChegado);
         assert_eq!(
-            journal.situacao_envio_atual(id_desconhecida).expect("situação"),
+            journal
+                .situacao_envio_atual(id_desconhecida)
+                .expect("situação"),
             SituacaoEnvio::PodeTerChegado
         );
         assert!(
@@ -1358,10 +1331,7 @@ fn autorizacao_tardia_da_mesma_tentativa_e_recuperavel_apos_reabertura() {
     {
         let mut journal = Journal::abrir(&caminho).expect("reabre final");
         assert_eq!(
-            journal
-                .operacao(id_nao_encontrada)
-                .expect("op")
-                .estado,
+            journal.operacao(id_nao_encontrada).expect("op").estado,
             EstadoOperacao::NaoEncontrada
         );
         assert!(
@@ -1604,11 +1574,7 @@ fn reservar_envio_nfse_recusa_tipo_e_estados_invalidos() {
             &chave_dps(600 + indice as u64),
             "<DPS/>",
         );
-        assert!(
-            journal
-                .reivindicar_envio(id, "<assinada/>")
-                .expect("envia")
-        );
+        assert!(journal.reivindicar_envio(id, "<assinada/>").expect("envia"));
         match estado {
             EstadoOperacao::Autorizada => journal
                 .marcar_autorizada(id, "chave", "<NFSe/>", None)
@@ -1619,9 +1585,9 @@ fn reservar_envio_nfse_recusa_tipo_e_estados_invalidos() {
             EstadoOperacao::Denegada => journal
                 .marcar_denegada(id, "chave", None, "110: denegada")
                 .expect("denega"),
-            EstadoOperacao::Cancelada => journal
-                .marcar_cancelada(id, "<evento/>")
-                .expect("cancela"),
+            EstadoOperacao::Cancelada => {
+                journal.marcar_cancelada(id, "<evento/>").expect("cancela")
+            }
             outro => panic!("estado inesperado: {outro:?}"),
         }
         let erro = journal
@@ -1746,7 +1712,6 @@ fn falha_de_persistencia_desfaz_reivindicacao_e_salto() {
     }
     let _ = std::fs::remove_file(&caminho);
 }
-
 
 #[test]
 fn salto_dps_legado_preserva_numero_anterior_como_possivel_envio() {
