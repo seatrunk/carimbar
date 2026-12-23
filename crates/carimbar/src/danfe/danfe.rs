@@ -404,10 +404,7 @@ impl Desenhista {
         for (indice, bit) in bits.iter().enumerate() {
             let anterior = bits[..indice].last().copied().unwrap_or(0);
             if *bit == 1 && anterior == 0 {
-                let comprimento = bits[indice..]
-                    .iter()
-                    .take_while(|bit| **bit == 1)
-                    .count();
+                let comprimento = bits[indice..].iter().take_while(|bit| **bit == 1).count();
                 let x = x0 + indice as f32 * largura;
                 let largura_barra = comprimento as f32 * largura;
                 self.ops.push(Op::DrawRectangle {
@@ -631,12 +628,11 @@ fn codificar_code128(chave: &str) -> Result<String, ErroDanfe> {
             continue;
         }
         if conjunto_c {
-            let mut pares = grupo.chunks_exact(2);
-            for par in &mut pares {
+            let (pares, sobra) = grupo.as_chunks::<2>();
+            for par in pares {
                 saida.push(par[0] as char);
                 saida.push(par[1] as char);
             }
-            let sobra = pares.remainder();
             if !sobra.is_empty() {
                 saida.push('\u{00C0}');
                 conjunto_c = false;
@@ -658,7 +654,8 @@ fn codificar_code128(chave: &str) -> Result<String, ErroDanfe> {
             digitos if digitos % 2 == 0 => {
                 saida.push('\u{0106}');
                 conjunto_c = true;
-                for par in grupo.chunks_exact(2) {
+                let (pares, _) = grupo.as_chunks::<2>();
+                for par in pares {
                     saida.push(par[0] as char);
                     saida.push(par[1] as char);
                 }
@@ -672,7 +669,8 @@ fn codificar_code128(chave: &str) -> Result<String, ErroDanfe> {
                 saida.push(primeiro[0] as char);
                 saida.push('\u{0106}');
                 conjunto_c = true;
-                for par in restantes.chunks_exact(2) {
+                let (pares, _) = restantes.as_chunks::<2>();
+                for par in pares {
                     saida.push(par[0] as char);
                     saida.push(par[1] as char);
                 }
