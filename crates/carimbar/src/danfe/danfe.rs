@@ -1,6 +1,6 @@
 //! Extração de dados e montagem do DANFE.
 
-use crate::danfe::danfse::{PessoaDanfse, evento_cancela};
+use crate::danfe::danfse::PessoaDanfse;
 use crate::danfe::erro::ErroDanfe;
 use crate::xml::{Documento, Elemento};
 use printpdf::{
@@ -104,7 +104,7 @@ pub struct OpcoesDanfe {
 pub fn extrair_dados_nfe(xml: &str) -> Result<DadosDanfe, ErroDanfe> {
     let documento = Documento::parse(xml.as_bytes())?;
     let raiz = documento.raiz();
-    let (nfe, protocolo) = if raiz.nome().local() == "nfeProc" {
+    let (nfe, inf_prot) = if raiz.nome().local() == "nfeProc" {
         let nfe = raiz
             .primeiro_filho("NFe")
             .ok_or_else(|| ErroDanfe::NaoAutorizada("nfeProc sem NFe".to_owned()))?;
@@ -115,12 +115,12 @@ pub fn extrair_dados_nfe(xml: &str) -> Result<DadosDanfe, ErroDanfe> {
             .primeiro_filho("infProt")
             .ok_or_else(|| ErroDanfe::NaoAutorizada("protNFe sem infProt".to_owned()))?;
         let cstat = texto(inf_prot, "cStat").unwrap_or_default();
-        if !matches!(cstat.as_str(), "100" | "101") {
+        if !matches!(cstat.as_str(), "100" | "150" | "101") {
             return Err(ErroDanfe::NaoAutorizada(format!(
                 "cStat {cstat} não indica NF-e autorizada"
             )));
         }
-        (nfe, Some(inf_prot))
+        (nfe, inf_prot)
     } else {
         return Err(ErroDanfe::NaoAutorizada(
             "XML sem nfeProc/protocolo de autorização".to_owned(),
@@ -134,6 +134,11 @@ pub fn extrair_dados_nfe(xml: &str) -> Result<DadosDanfe, ErroDanfe> {
         .and_then(|id| id.strip_prefix("NFe"))
         .ok_or(ErroDanfe::CampoAusente("infNFe/@Id"))?
         .to_owned();
+    if texto(inf_prot, "chNFe").as_deref() != Some(chave.as_str()) {
+        return Err(ErroDanfe::NaoAutorizada(
+            "protocolo não corresponde à chave da NF-e".to_owned(),
+        ));
+    }
     let ide = inf
         .primeiro_filho("ide")
         .ok_or(ErroDanfe::CampoAusente("ide"))?;
@@ -144,11 +149,8 @@ pub fn extrair_dados_nfe(xml: &str) -> Result<DadosDanfe, ErroDanfe> {
         .primeiro_filho("total")
         .and_then(|total| total.primeiro_filho("ICMSTot"))
         .ok_or(ErroDanfe::CampoAusente("total/ICMSTot"))?;
-    let cstat_protocolo = protocolo
-        .and_then(|inf| texto(inf, "cStat"))
-        .unwrap_or_default();
-    let cancelada = cstat_protocolo == "101"
-        || texto(inf, "xOutInf").is_some_and(|texto| texto.to_ascii_uppercase().contains("CANCEL"));
+    let cstat_protocolo = texto(inf_prot, "cStat").unwrap_or_default();
+    let cancelada = cstat_protocolo == "101";
     let itens = inf
         .filhos()
         .iter()
@@ -162,9 +164,7 @@ pub fn extrair_dados_nfe(xml: &str) -> Result<DadosDanfe, ErroDanfe> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(DadosDanfe {
         chave,
-        protocolo: protocolo
-            .and_then(|inf| texto(inf, "nProt"))
-            .unwrap_or_default(),
+        protocolo: texto(inf_prot, "nProt").unwrap_or_default(),
         numero: obrigatorio(ide, "nNF")?,
         serie: obrigatorio(ide, "serie")?,
         dh_emi: obrigatorio(ide, "dhEmi")?,
@@ -231,19 +231,34 @@ pub fn gerar_danfe(xml: &str, opcoes: &OpcoesDanfe) -> Result<Vec<u8>, ErroDanfe
     Ok(documento.save(&PdfSaveOptions::default(), &mut avisos))
 }
 
-/// `true` quando o XML de evento é de cancelamento.
-pub fn evento_cancela_nfe(xml: &str) -> bool {
-    evento_cancela(xml)
+/// `true` quando o XML contém retorno efetivo de cancelamento da chave.
+pub fn evento_cancela_nfe(xml: &str, chave: &str) -> bool {
+    let Ok(documento) = Documento::parse(xml.as_bytes()) else {
+        return false;
+    };
+    documento
+        .caminhos_por_local("retEvento")
+        .into_iter()
+        .filter_map(|caminho| documento.elemento_em(&caminho))
+        .filter_map(|ret_evento| ret_evento.primeiro_filho("infEvento"))
+        .any(|inf| {
+            matches!(texto(inf, "cStat").as_deref(), Some("135" | "136" | "155"))
+                && texto(inf, "tpEvento").as_deref() == Some("110111")
+                && texto(inf, "chNFe").as_deref() == Some(chave)
+        })
 }
 
 fn pessoa(elemento: &Elemento, emitente: bool) -> Result<PessoaDanfse, ErroDanfe> {
-    let inscricao = texto(elemento, "CNPJ")
-        .or_else(|| texto(elemento, "CPF"))
-        .ok_or(ErroDanfe::CampoAusente(if emitente {
-            "emit/CNPJ"
-        } else {
-            "dest/CNPJ"
-        }))?;
+    let inscricao = if emitente {
+        texto(elemento, "CNPJ")
+            .or_else(|| texto(elemento, "CPF"))
+            .ok_or(ErroDanfe::CampoAusente("emit/CNPJ"))?
+    } else {
+        texto(elemento, "CNPJ")
+            .or_else(|| texto(elemento, "CPF"))
+            .or_else(|| texto_estrangeiro(elemento))
+            .ok_or(ErroDanfe::CampoAusente("dest/CNPJ"))?
+    };
     let endereco = elemento
         .primeiro_filho(if emitente { "enderEmit" } else { "enderDest" })
         .map(|endereco| {
@@ -266,6 +281,15 @@ fn pessoa(elemento: &Elemento, emitente: bool) -> Result<PessoaDanfse, ErroDanfe
         nome: texto(elemento, "xNome").unwrap_or_default(),
         endereco,
     })
+}
+
+fn texto_estrangeiro(elemento: &Elemento) -> Option<String> {
+    let valor = elemento.primeiro_filho("idEstrangeiro")?.texto();
+    if valor.is_empty() {
+        Some("Estrangeiro sem identificação".to_owned())
+    } else {
+        Some(valor)
+    }
 }
 
 fn caminho_texto(elemento: &Elemento, caminho: &[&str]) -> Option<String> {
@@ -296,6 +320,7 @@ struct Desenhista {
     paginas: Vec<Vec<Op>>,
     ops: Vec<Op>,
     y: f32,
+    folha_cabecalho: Option<(usize, usize)>,
 }
 
 impl Desenhista {
@@ -304,6 +329,7 @@ impl Desenhista {
             paginas: Vec::new(),
             ops: Vec::new(),
             y: 0.0,
+            folha_cabecalho: None,
         }
     }
 
@@ -325,7 +351,9 @@ impl Desenhista {
         self.ops
             .extend(op_texto(80.0, 267.0, 7.0, false, &dados.serie));
         self.ops.extend(op_texto(105.0, 267.0, 7.0, true, "Folha"));
+        let inicio_folha = self.ops.len();
         self.ops.extend(op_texto(120.0, 267.0, 7.0, false, "1/1"));
+        self.folha_cabecalho = Some((inicio_folha, self.ops.len()));
         self.ops
             .extend(op_texto(15.0, 261.0, 7.0, true, "Chave de acesso"));
         self.ops
@@ -359,7 +387,8 @@ impl Desenhista {
     }
 
     fn codigo_barras(&mut self, chave: &str) -> Result<(), ErroDanfe> {
-        let codigo = barcoders::sym::code128::Code128::new(format!("\u{0106}{chave}"))
+        let entrada = codificar_code128(chave)?;
+        let codigo = barcoders::sym::code128::Code128::new(entrada)
             .map_err(|erro| ErroDanfe::Qr(erro.to_string()))?;
         let bits = codigo.encode();
         let largura = 0.22_f32;
@@ -374,17 +403,25 @@ impl Desenhista {
                 icc_profile: None,
             }),
         });
-        for (indice, bit) in bits.iter().enumerate() {
-            if *bit == 1 {
-                let x = x0 + indice as f32 * largura;
+        let mut indice = 0;
+        while indice < bits.len() {
+            if bits[indice] == 1 {
+                let inicio = indice;
+                while indice < bits.len() && bits[indice] == 1 {
+                    indice += 1;
+                }
+                let x = x0 + inicio as f32 * largura;
+                let largura_barra = (indice - inicio) as f32 * largura;
                 self.ops.push(Op::DrawRectangle {
                     rectangle: Rect::from_xywh(
                         Pt::from(Mm(x)),
                         Pt::from(Mm(y0)),
-                        Pt::from(Mm(largura)),
+                        Pt::from(Mm(largura_barra)),
                         Pt::from(Mm(altura)),
                     ),
                 });
+            } else {
+                indice += 1;
             }
         }
         self.y -= altura + 4.0;
@@ -539,6 +576,15 @@ impl Desenhista {
     fn finalizar(mut self) -> Vec<Vec<Op>> {
         self.paginas.push(self.ops);
         let total = self.paginas.len();
+        if let (Some((inicio, fim)), Some(ops)) = (self.folha_cabecalho, self.paginas.first_mut()) {
+            for op in &mut ops[inicio..fim] {
+                if let Op::ShowText { items } = op {
+                    if let Some(item) = items.first_mut() {
+                        *item = TextItem::Text(format!("1/{total}"));
+                    }
+                }
+            }
+        }
         for (indice, ops) in self.paginas.iter_mut().enumerate() {
             ops.extend(op_linha(15.0, 14.0, 180.0));
             ops.extend(op_texto(
@@ -558,6 +604,65 @@ impl Desenhista {
         }
         self.paginas
     }
+}
+
+fn codificar_code128(chave: &str) -> Result<String, ErroDanfe> {
+    let bytes = chave.as_bytes();
+    if bytes.len() != 44
+        || bytes
+            .iter()
+            .any(|byte| !(byte.is_ascii_digit() || byte.is_ascii_uppercase()))
+    {
+        return Err(ErroDanfe::Qr(
+            "chave da NF-e inválida para Code 128".to_owned(),
+        ));
+    }
+    let mut saida = String::from("\u{0106}");
+    let mut conjunto_c = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        if conjunto_c {
+            let mut run = 0;
+            while i + run < bytes.len() && bytes[i + run].is_ascii_digit() {
+                run += 1;
+            }
+            let pares = run / 2;
+            for par in 0..pares {
+                saida.push(bytes[i + par * 2] as char);
+                saida.push(bytes[i + par * 2 + 1] as char);
+            }
+            i += pares * 2;
+            if i < bytes.len() {
+                saida.push('\u{00C0}');
+                conjunto_c = false;
+            }
+        } else if bytes[i].is_ascii_digit() {
+            let mut run = 0;
+            while i + run < bytes.len() && bytes[i + run].is_ascii_digit() {
+                run += 1;
+            }
+            if run >= 4 {
+                if run % 2 == 0 {
+                    saida.push('\u{0106}');
+                    conjunto_c = true;
+                } else {
+                    saida.push(bytes[i] as char);
+                    i += 1;
+                    saida.push('\u{0106}');
+                    conjunto_c = true;
+                }
+            } else {
+                for _ in 0..run {
+                    saida.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+        } else {
+            saida.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    Ok(saida)
 }
 
 fn op_texto(x: f32, y: f32, tamanho: f32, negrito: bool, texto: &str) -> Vec<Op> {
