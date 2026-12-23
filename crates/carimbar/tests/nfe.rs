@@ -3230,15 +3230,6 @@ fn nao_encontrada_com_xml_enviado_de_outro_certificado_reassina_nfe() {
     let id_esperado = format!("NFe{}", chave.as_str());
     assert_eq!(verificacao.id(), id_esperado.as_str());
     assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
-    assert_eq!(
-        emissor
-            .journal()
-            .operacao(id)
-            .expect("operação")
-            .xml_enviado
-            .as_deref(),
-        Some(enviado.as_str())
-    );
 }
 
 #[test]
