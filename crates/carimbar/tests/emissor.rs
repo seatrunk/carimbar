@@ -1751,12 +1751,12 @@ fn nao_encontrada_retransmite_xml_enviado_legado_nfse() {
 fn nao_encontrada_com_xml_enviado_de_outro_certificado_reassina_nfse() {
     let nome = "nao-encontrada-nfse-outro-certificado";
     let dir = diretorio(nome);
-    let pki = pki(nome);
+    let pki_emissor = pki(nome);
     let empresa = empresa();
     let nome_outro = "nao-encontrada-nfse-certificado-outro";
     let dir_outro = diretorio(nome_outro);
     let pki_outro = pki(nome_outro);
-    let certificado = CertificadoA1::abrir(&pki.pfx, SENHA, &empresa).expect("A1");
+    let certificado = CertificadoA1::abrir(&pki_emissor.pfx, SENHA, &empresa).expect("A1");
     let certificado_outro =
         CertificadoA1::abrir(&pki_outro.pfx, SENHA, &empresa).expect("A1 outro");
     let documento_dps = dps(TpAmb::Homologacao);
@@ -1790,7 +1790,7 @@ fn nao_encontrada_com_xml_enviado_de_outro_certificado_reassina_nfse() {
     ))]);
     let journal = Journal::abrir(&caminho).expect("journal");
     let mut emissor = Emissor::novo(
-        cofre_com_certificado(&empresa, &pki),
+        cofre_com_certificado(&empresa, &pki_emissor),
         journal,
         empresa,
         &executor,
@@ -1882,7 +1882,7 @@ fn nao_encontrada_sem_xml_enviado_assinado_reassina_nfse() {
         let chave = documento_dps.id().expect("id");
         let caminho = dir.join("journal-nao-encontrada.db");
         let _ = std::fs::remove_file(&caminho);
-        let xml_enviado = if ausente {
+        let xml_enviado_anterior = if ausente {
             None
         } else {
             Some(xml_sem_assinatura.as_str())
@@ -1892,7 +1892,7 @@ fn nao_encontrada_sem_xml_enviado_assinado_reassina_nfse() {
             &empresa,
             chave.as_str(),
             &xml_sem_assinatura,
-            xml_enviado,
+            xml_enviado_anterior,
         );
         let executor = ExecutorFalso::com(vec![Ok(resposta(
             201,
