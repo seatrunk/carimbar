@@ -22,7 +22,7 @@ mod certificado;
 mod erro;
 mod legado;
 
-#[cfg(feature = "nfe-sha1")]
+#[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
 pub(crate) use certificado::cnpj_do_der;
 pub use certificado::{CertificadoA1, IdentidadeTls, OID_CNPJ_ICP_BRASIL};
 pub use erro::ErroCertificado;
