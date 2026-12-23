@@ -185,17 +185,6 @@ pub enum SituacaoEnvio {
     PodeTerChegado,
 }
 
-impl SituacaoEnvio {
-    /// Texto estável no banco e em diagnósticos.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PrimeiroEnvio => "primeiro_envio",
-            Self::FalhaAntesDaTransmissao => "falha_antes_transmissao",
-            Self::PodeTerChegado => "pode_ter_chegado",
-        }
-    }
-}
-
 /// Estado persistido de uma tentativa de envio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EstadoTentativa {

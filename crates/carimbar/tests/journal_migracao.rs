@@ -1,9 +1,7 @@
 //! Testes de transições protegidas e migração de schema do journal.
 
 use carimbar::types::{Cnpj, TpAmb};
-use carimbar::{
-    ErroEmissor, EstadoOperacao, Journal, ReservaEnvioNfse, SituacaoEnvio, TipoOperacao,
-};
+use carimbar::{ErroEmissor, EstadoOperacao, Journal, TipoOperacao};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1013,6 +1011,7 @@ fn journal_novo_cria_schema_de_tentativas() {
 
 #[test]
 fn migra_journal_1_sem_tentativas_preservando_tudo_e_reabertura_idempotente() {
+    use carimbar::{ReservaEnvioNfse, SituacaoEnvio};
     let caminho = copia_temporaria("migracao-v1-tentativas");
     escrever_journal_1_completo_sem_tentativas(&caminho);
     let antes = fotografar_completo(&caminho);
@@ -1112,6 +1111,7 @@ fn migra_journal_1_sem_tentativas_preservando_tudo_e_reabertura_idempotente() {
 
 #[test]
 fn reabertura_repetida_do_fixture_preserva_registros_e_situacao() {
+    use carimbar::SituacaoEnvio;
     let caminho = copia_temporaria("fixture-reabre");
     std::fs::copy(fixture_0_0_3(), &caminho).expect("copia fixture");
     let antes = fotografar(&caminho);
@@ -1152,6 +1152,7 @@ fn reabertura_repetida_do_fixture_preserva_registros_e_situacao() {
 
 #[test]
 fn migra_journal_1_com_tentativas_sem_indice_criando_indice() {
+    use carimbar::SituacaoEnvio;
     let caminho = copia_temporaria("migracao-indice-tentativas");
     escrever_journal_1_completo_sem_tentativas(&caminho);
     {

@@ -1,10 +1,7 @@
 //! Testes de evidência durável de envio e reserva com prazo no journal.
 
 use carimbar::types::{Cnpj, TpAmb};
-use carimbar::{
-    DesfechoTentativaNfse, ErroEmissor, EstadoOperacao, EstadoTentativa, Journal, ReservaEnvioNfse,
-    SituacaoEnvio, TipoOperacao, hash_conteudo,
-};
+use carimbar::{ErroEmissor, EstadoOperacao, Journal, TipoOperacao, hash_conteudo};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,6 +57,7 @@ fn criar_operacao(journal: &mut Journal, tipo: TipoOperacao, chave: &str, xml: &
 }
 
 fn reservar(journal: &mut Journal, id: i64, xml: &str, instante: i64) -> (i64, i64) {
+    use carimbar::ReservaEnvioNfse;
     match journal
         .reservar_envio_nfse(id, xml, instante)
         .expect("reserva")
@@ -371,6 +369,7 @@ fn rejeicao_fiscal_preserva_tentativa_e_permite_novo_pedido() {
 
 #[test]
 fn reivindicar_envio_registra_primeiro_envio_uma_vez() {
+    use carimbar::{EstadoTentativa, SituacaoEnvio};
     let mut journal = Journal::em_memoria().expect("journal");
     let chave = chave_dps(1);
     let id = criar_operacao(
@@ -444,6 +443,7 @@ fn reivindicar_envio_registra_primeiro_envio_uma_vez() {
 
 #[test]
 fn falha_antes_da_transmissao_permite_nova_tentativa() {
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa, SituacaoEnvio};
     let mut journal = Journal::em_memoria().expect("journal");
     let chave = chave_dps(2);
     let id = criar_operacao(
@@ -535,6 +535,7 @@ fn falha_antes_da_transmissao_permite_nova_tentativa() {
 
 #[test]
 fn evidencia_sobrevive_a_404_falha_local_e_reabertura() {
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa, SituacaoEnvio};
     let caminho = caminho_unico("evidencia-404");
     let chave = chave_dps(3);
     let (id, tentativa_id) = {
@@ -618,6 +619,7 @@ fn evidencia_sobrevive_a_404_falha_local_e_reabertura() {
 
 #[test]
 fn salto_dps_preserva_evidencia_do_numero_anterior_e_reserva_novo_numero() {
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa, SituacaoEnvio};
     let caminho = caminho_unico("salto-evidencia");
     let antiga = chave_dps(10);
     let nova = chave_dps(11);
@@ -729,6 +731,7 @@ fn salto_dps_preserva_evidencia_do_numero_anterior_e_reserva_novo_numero() {
 
 #[test]
 fn abrir_leitura_nao_migra_e_le_situacao_legada() {
+    use carimbar::SituacaoEnvio;
     let caminho = caminho_unico("fixture-leitura");
     std::fs::copy(fixture_0_0_3(), &caminho).expect("copia fixture");
     let chave_autorizada = "DPS-000000000000000000000000000000000000000000000000000001";
@@ -875,6 +878,7 @@ fn preparar_legado(caminho: &Path) -> Legado {
 
 #[test]
 fn legado_sem_evidencia_classifica_envio_e_salto_sem_migrar_dados() {
+    use carimbar::{EstadoTentativa, SituacaoEnvio};
     let caminho = caminho_unico("legado-estados");
     let ids = preparar_legado(&caminho);
     let mut journal = Journal::abrir(&caminho).expect("journal");
@@ -978,6 +982,7 @@ fn legado_sem_evidencia_classifica_envio_e_salto_sem_migrar_dados() {
 
 #[test]
 fn legado_ambiguo_bloqueia_novo_envio_ate_reconciliacao_exclusiva() {
+    use carimbar::{EstadoTentativa, ReservaEnvioNfse, SituacaoEnvio};
     let caminho = caminho_unico("legado-ambiguo");
     let ids = preparar_legado(&caminho);
     let mut journal = Journal::abrir(&caminho).expect("journal");
@@ -1033,6 +1038,7 @@ fn legado_ambiguo_bloqueia_novo_envio_ate_reconciliacao_exclusiva() {
 
 #[test]
 fn duas_conexoes_concorrentes_no_prazo_de_300s() {
+    use carimbar::ReservaEnvioNfse;
     let caminho = caminho_unico("concorrencia-300");
     let id = {
         let mut journal = Journal::abrir(&caminho).expect("journal");
@@ -1118,6 +1124,7 @@ fn duas_conexoes_concorrentes_no_prazo_de_300s() {
 
 #[test]
 fn resultado_atrasado_nao_sobrescreve_autorizacao_cancelamento_ou_evidencia_mais_nova() {
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa};
     let mut journal = Journal::em_memoria().expect("journal");
     let id = criar_operacao(
         &mut journal,
@@ -1243,6 +1250,7 @@ fn resultado_atrasado_nao_sobrescreve_autorizacao_cancelamento_ou_evidencia_mais
 
 #[test]
 fn autorizacao_tardia_da_mesma_tentativa_e_recuperavel_apos_reabertura() {
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa, SituacaoEnvio};
     let caminho = caminho_unico("autorizacao-tardia");
     let chave_a = chave_dps(400);
     let chave_b = chave_dps(401);
@@ -1358,6 +1366,7 @@ fn autorizacao_tardia_da_mesma_tentativa_e_recuperavel_apos_reabertura() {
 
 #[test]
 fn conclusao_por_tentativa_registra_cada_desfecho() {
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa};
     let mut journal = Journal::em_memoria().expect("journal");
     let id = criar_operacao(
         &mut journal,
@@ -1518,10 +1527,42 @@ fn conclusao_por_tentativa_registra_cada_desfecho() {
             )
             .expect("falha repetida")
     );
+    let id_estado_alterado = criar_operacao(
+        &mut journal,
+        TipoOperacao::EmitirNfse,
+        &chave_dps(503),
+        "<DPS>503</DPS>",
+    );
+    let (tentativa_reservada, _) = reservar(&mut journal, id_estado_alterado, "<xml/>", 7_100);
+    journal
+        .marcar_desconhecida(id_estado_alterado, "resultado incerto")
+        .expect("desconhecida legada");
+    assert!(
+        !journal
+            .concluir_tentativa_nfse(
+                tentativa_reservada,
+                DesfechoTentativaNfse::FalhaAntesDaTransmissao {
+                    erro: "não pode".to_owned(),
+                },
+                7_101,
+            )
+            .expect("falha em estado desconhecido")
+    );
+    let estado_alterado = journal.operacao(id_estado_alterado).expect("op");
+    assert_eq!(estado_alterado.estado, EstadoOperacao::Desconhecida);
+    assert_eq!(
+        journal
+            .tentativa_atual(id_estado_alterado)
+            .expect("atual")
+            .expect("existe")
+            .estado,
+        EstadoTentativa::Reservada
+    );
 }
 
 #[test]
 fn reservar_envio_nfse_recusa_tipo_e_estados_invalidos() {
+    use carimbar::DesfechoTentativaNfse;
     let mut journal = Journal::em_memoria().expect("journal");
     let id_nfe = criar_operacao(
         &mut journal,
@@ -1717,6 +1758,7 @@ fn falha_de_persistencia_desfaz_reivindicacao_e_salto() {
 
 #[test]
 fn salto_dps_legado_preserva_numero_anterior_como_possivel_envio() {
+    use carimbar::{EstadoTentativa, SituacaoEnvio};
     let caminho = caminho_unico("salto-legado");
     let antiga = chave_dps(800);
     let nova = chave_dps(801);
