@@ -154,6 +154,7 @@ impl ClassificarErro for ErroDsig {
         match self {
             Self::SemAssinatura
             | Self::MultiplasAssinaturas(_)
+            | Self::FormatoNamespaceNaoPadrao
             | Self::AssinaturaForaDaRaiz
             | Self::Estrutura(_)
             | Self::AlgoritmoNaoSuportado { .. }
@@ -497,6 +498,7 @@ mod tests {
         let casos_dsig = [
             (ErroDsig::SemAssinatura, CodigoErro::Validacao),
             (ErroDsig::MultiplasAssinaturas(2), CodigoErro::Validacao),
+            (ErroDsig::FormatoNamespaceNaoPadrao, CodigoErro::Validacao),
             (ErroDsig::AssinaturaForaDaRaiz, CodigoErro::Validacao),
             (ErroDsig::Estrutura("x".to_owned()), CodigoErro::Validacao),
             (

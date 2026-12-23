@@ -153,7 +153,7 @@ fn montar_assinatura(
     valor: Option<&str>,
     perfil: PerfilAssinatura,
 ) -> Elemento {
-    let ds = |local: &str| Nome::com_prefixo("ds", local);
+    let ds = |local: &str| Nome::new(local);
     let algoritmo =
         |local: &str, uri: &str| Elemento::new(ds(local)).com_atributo_texto("Algorithm", uri);
     let texto = |local: &str, conteudo: &str| Elemento::new(ds(local)).com_texto(conteudo);
@@ -184,7 +184,7 @@ fn montar_assinatura(
     ));
 
     Elemento::new(ds("Signature"))
-        .com_namespace(Some("ds"), NS_DSIG)
+        .com_namespace(None, NS_DSIG)
         .com_filho(No::Elemento(info))
         .com_filho(No::Elemento(valor_elemento))
         .com_filho(No::Elemento(chave))
