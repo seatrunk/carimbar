@@ -159,7 +159,7 @@ pub fn evento_cancela(xml: &str, chave: &str) -> bool {
     }
     ["e101101", "e105102", "e105104", "e305101"]
         .iter()
-        .any(|tipo| inf_pedido.primeiro_filho(*tipo).is_some())
+        .any(|tipo| inf_pedido.primeiro_filho(tipo).is_some())
 }
 
 /// Gera o PDF.
@@ -188,7 +188,12 @@ fn pessoa(elemento: &Elemento, emitente: bool) -> Result<PessoaDanfse, ErroDanfe
         texto(elemento, "CNPJ")
             .or_else(|| texto(elemento, "CPF"))
             .or_else(|| texto(elemento, "NIF"))
-            .or_else(|| motivo_sem_nif(elemento))
+            .or_else(|| match texto(elemento, "cNaoNIF")?.as_str() {
+                "0" => Some("Não informado na nota de origem".to_owned()),
+                "1" => Some("Dispensado do NIF".to_owned()),
+                "2" => Some("Não exigência do NIF".to_owned()),
+                _ => None,
+            })
             .ok_or(ErroDanfe::CampoAusente("toma/CNPJ"))?
     };
     let endereco = if emitente {
@@ -215,15 +220,6 @@ fn pessoa(elemento: &Elemento, emitente: bool) -> Result<PessoaDanfse, ErroDanfe
         nome: texto(elemento, "xNome").unwrap_or_default(),
         endereco,
     })
-}
-
-fn motivo_sem_nif(elemento: &Elemento) -> Option<String> {
-    match texto(elemento, "cNaoNIF")?.as_str() {
-        "0" => Some("Não informado na nota de origem".to_owned()),
-        "1" => Some("Dispensado do NIF".to_owned()),
-        "2" => Some("Não exigência do NIF".to_owned()),
-        _ => None,
-    }
 }
 
 fn caminho_texto(elemento: &Elemento, caminho: &[&str]) -> Option<String> {

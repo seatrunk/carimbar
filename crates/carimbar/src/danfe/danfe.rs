@@ -256,7 +256,14 @@ fn pessoa(elemento: &Elemento, emitente: bool) -> Result<PessoaDanfse, ErroDanfe
     } else {
         texto(elemento, "CNPJ")
             .or_else(|| texto(elemento, "CPF"))
-            .or_else(|| texto_estrangeiro(elemento))
+            .or_else(|| {
+                let valor = elemento.primeiro_filho("idEstrangeiro")?.texto();
+                Some(if valor.is_empty() {
+                    "Estrangeiro sem identificação".to_owned()
+                } else {
+                    valor
+                })
+            })
             .ok_or(ErroDanfe::CampoAusente("dest/CNPJ"))?
     };
     let endereco = elemento
@@ -281,15 +288,6 @@ fn pessoa(elemento: &Elemento, emitente: bool) -> Result<PessoaDanfse, ErroDanfe
         nome: texto(elemento, "xNome").unwrap_or_default(),
         endereco,
     })
-}
-
-fn texto_estrangeiro(elemento: &Elemento) -> Option<String> {
-    let valor = elemento.primeiro_filho("idEstrangeiro")?.texto();
-    if valor.is_empty() {
-        Some("Estrangeiro sem identificação".to_owned())
-    } else {
-        Some(valor)
-    }
 }
 
 fn caminho_texto(elemento: &Elemento, caminho: &[&str]) -> Option<String> {
@@ -578,10 +576,10 @@ impl Desenhista {
         let total = self.paginas.len();
         if let (Some((inicio, fim)), Some(ops)) = (self.folha_cabecalho, self.paginas.first_mut()) {
             for op in &mut ops[inicio..fim] {
-                if let Op::ShowText { items } = op {
-                    if let Some(item) = items.first_mut() {
-                        *item = TextItem::Text(format!("1/{total}"));
-                    }
+                if let Op::ShowText { items } = op
+                    && let Some(item) = items.first_mut()
+                {
+                    *item = TextItem::Text(format!("1/{total}"));
                 }
             }
         }
