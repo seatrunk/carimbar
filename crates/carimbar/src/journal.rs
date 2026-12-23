@@ -2041,9 +2041,12 @@ fn tentativas_por_operacao(
          FROM tentativas_envio WHERE operacao = ?1 ORDER BY id",
     )?;
     let linhas = stmt
-        .query_map([operacao], ler_linha_tentativa)?
+        .query_map([operacao], |linha| ler_linha_tentativa(linha))?
         .collect::<Result<Vec<_>, _>>()?;
-    linhas.into_iter().map(converter_tentativa).collect()
+    linhas
+        .into_iter()
+        .map(|linha| converter_tentativa(linha))
+        .collect()
 }
 
 fn ultima_tentativa(
@@ -2059,10 +2062,10 @@ fn ultima_tentativa(
                     reservada_em, prazo_em, reconciliacao_em, atualizada_em
              FROM tentativas_envio WHERE operacao = ?1 ORDER BY id DESC LIMIT 1",
             [operacao],
-            ler_linha_tentativa,
+            |linha| ler_linha_tentativa(linha),
         )
         .optional()?;
-    linha.map(converter_tentativa).transpose()
+    linha.map(|linha| converter_tentativa(linha)).transpose()
 }
 
 fn ultima_tentativa_da_identidade(
@@ -2081,10 +2084,10 @@ fn ultima_tentativa_da_identidade(
              WHERE operacao = ?1 AND identidade_fiscal = ?2
              ORDER BY numero_tentativa DESC, id DESC LIMIT 1",
             params![operacao, identidade_fiscal],
-            ler_linha_tentativa,
+            |linha| ler_linha_tentativa(linha),
         )
         .optional()?;
-    linha.map(converter_tentativa).transpose()
+    linha.map(|linha| converter_tentativa(linha)).transpose()
 }
 
 fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>, ErroEmissor> {
@@ -2097,10 +2100,10 @@ fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>
                     reservada_em, prazo_em, reconciliacao_em, atualizada_em
              FROM tentativas_envio WHERE id = ?1",
             [id],
-            ler_linha_tentativa,
+            |linha| ler_linha_tentativa(linha),
         )
         .optional()?;
-    linha.map(converter_tentativa).transpose()
+    linha.map(|linha| converter_tentativa(linha)).transpose()
 }
 
 fn situacao_de_tentativa(tentativa: &TentativaEnvio) -> SituacaoEnvio {
