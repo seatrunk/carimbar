@@ -17,7 +17,6 @@ fn nfe_proc_com(
     chave_protocolo: Option<&str>,
     emit_cnpj: &str,
     dest: &str,
-    inf_cpl: &str,
     extra_inf: &str,
 ) -> String {
     let mut det = String::new();
@@ -30,7 +29,7 @@ fn nfe_proc_com(
         .map(|valor| format!("<chNFe>{valor}</chNFe>"))
         .unwrap_or_default();
     format!(
-        r#"<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><NFe><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><natOp>Venda</natOp><mod>55</mod><serie>1</serie><nNF>1</nNF><dhEmi>2026-11-09T10:00:00-03:00</dhEmi><tpNF>1</tpNF><tpEmis>1</tpEmis><tpAmb>2</tpAmb></ide><emit><CNPJ>{emit_cnpj}</CNPJ><xNome>Empresa Sintetica</xNome><enderEmit><xLgr>Rua A</xLgr><nro>1</nro><xBairro>Centro</xBairro><cMun>3550308</cMun><xMun>Sao Paulo</xMun><UF>SP</UF><CEP>01001000</CEP></enderEmit><IE>123456789</IE></emit><dest>{dest}</dest>{det}<total><ICMSTot><vBC>0.00</vBC><vICMS>0.00</vICMS><vProd>10.00</vProd><vFrete>0.00</vFrete><vSeg>0.00</vSeg><vDesc>0.00</vDesc><vIPI>0.00</vIPI><vPIS>0.00</vPIS><vCOFINS>0.00</vCOFINS><vNF>10.00</vNF></ICMSTot></total><transp><modFrete>9</modFrete></transp><pag><detPag><tPag>01</tPag><vPag>10.00</vPag></detPag></pag><infAdic><infCpl>{inf_cpl}</infCpl></infAdic>{extra_inf}</infNFe></NFe><protNFe versao="4.00"><infProt>{chave_protocolo}<nProt>135260000000001</nProt><cStat>{cstat}</cStat><xMotivo>Autorizado</xMotivo></infProt></protNFe></nfeProc>"#
+        r#"<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><NFe><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><natOp>Venda</natOp><mod>55</mod><serie>1</serie><nNF>1</nNF><dhEmi>2026-11-09T10:00:00-03:00</dhEmi><tpNF>1</tpNF><tpEmis>1</tpEmis><tpAmb>2</tpAmb></ide><emit><CNPJ>{emit_cnpj}</CNPJ><xNome>Empresa Sintetica</xNome><enderEmit><xLgr>Rua A</xLgr><nro>1</nro><xBairro>Centro</xBairro><cMun>3550308</cMun><xMun>Sao Paulo</xMun><UF>SP</UF><CEP>01001000</CEP></enderEmit><IE>123456789</IE></emit><dest>{dest}</dest>{det}<total><ICMSTot><vBC>0.00</vBC><vICMS>0.00</vICMS><vProd>10.00</vProd><vFrete>0.00</vFrete><vSeg>0.00</vSeg><vDesc>0.00</vDesc><vIPI>0.00</vIPI><vPIS>0.00</vPIS><vCOFINS>0.00</vCOFINS><vNF>10.00</vNF></ICMSTot></total><transp><modFrete>9</modFrete></transp><pag><detPag><tPag>01</tPag><vPag>10.00</vPag></detPag></pag><infAdic><infCpl>Teste sintetico</infCpl></infAdic>{extra_inf}</infNFe></NFe><protNFe versao="4.00"><infProt>{chave_protocolo}<nProt>135260000000001</nProt><cStat>{cstat}</cStat><xMotivo>Autorizado</xMotivo></infProt></protNFe></nfeProc>"#
     )
 }
 
@@ -47,7 +46,6 @@ fn nfe_proc(cstat: &str, itens: usize, cancelada: bool) -> String {
         Some(CHAVE),
         "00000001000136",
         DEST_PADRAO,
-        "Teste sintetico",
         extra,
     )
 }
@@ -226,7 +224,6 @@ fn protocolo_de_chave_divergente_ou_ausente_e_rejeitado() {
                 chave_protocolo,
                 "00000001000136",
                 DEST_PADRAO,
-                "Teste sintetico",
                 "",
             );
             let erro = extrair_dados_nfe(&xml).expect_err("protocolo divergente");
@@ -244,8 +241,11 @@ fn texto_livre_prazo_de_cancelamento_nao_marca_danfe() {
         Some(CHAVE),
         "00000001000136",
         DEST_PADRAO,
-        "Prazo de cancelamento informado ao cliente",
         "<xOutInf>prazo de cancelamento</xOutInf>",
+    )
+    .replace(
+        "<infCpl>Teste sintetico</infCpl>",
+        "<infCpl>Prazo de cancelamento informado ao cliente</infCpl>",
     );
     let dados = extrair_dados_nfe(&xml).expect("dados");
     assert!(!dados.cancelada);
@@ -256,16 +256,7 @@ fn texto_livre_prazo_de_cancelamento_nao_marca_danfe() {
 #[test]
 fn aceita_destinatario_estrangeiro_por_id_estrangeiro_preservando_caracteres() {
     let dest = "<idEstrangeiro>00AB-12345</idEstrangeiro><xNome>Cliente Exterior</xNome><indIEDest>9</indIEDest>";
-    let xml = nfe_proc_com(
-        "100",
-        1,
-        CHAVE,
-        Some(CHAVE),
-        "00000001000136",
-        dest,
-        "Teste sintetico",
-        "",
-    );
+    let xml = nfe_proc_com("100", 1, CHAVE, Some(CHAVE), "00000001000136", dest, "");
     let dados = extrair_dados_nfe(&xml).expect("dados");
     let destinatario = dados.destinatario.expect("destinatário");
     assert_eq!(destinatario.inscricao, "00AB-12345");
@@ -279,16 +270,7 @@ fn aceita_destinatario_estrangeiro_por_id_estrangeiro_preservando_caracteres() {
 fn aceita_destinatario_estrangeiro_sem_identificacao() {
     let dest =
         "<idEstrangeiro></idEstrangeiro><xNome>Cliente Exterior</xNome><indIEDest>9</indIEDest>";
-    let xml = nfe_proc_com(
-        "100",
-        1,
-        CHAVE,
-        Some(CHAVE),
-        "00000001000136",
-        dest,
-        "Teste sintetico",
-        "",
-    );
+    let xml = nfe_proc_com("100", 1, CHAVE, Some(CHAVE), "00000001000136", dest, "");
     let dados = extrair_dados_nfe(&xml).expect("dados");
     let destinatario = dados.destinatario.expect("destinatário");
     assert_eq!(destinatario.inscricao, "Estrangeiro sem identificação");
@@ -309,7 +291,6 @@ fn destinatario_estrangeiro_nao_relaxa_emitente_nem_destinatario_nacional() {
         Some(CHAVE),
         "00000001000136",
         dest_estrangeiro,
-        "Teste sintetico",
         "",
     );
     assert_eq!(
@@ -334,22 +315,12 @@ fn destinatario_estrangeiro_nao_relaxa_emitente_nem_destinatario_nacional() {
         Some(CHAVE),
         "00000001000136",
         dest_sem_identificacao,
-        "Teste sintetico",
         "",
     );
     assert!(extrair_dados_nfe(&xml_sem_identificacao).is_err());
 
     let dest_cpf = "<CPF>00012345678</CPF><xNome>Cliente Pessoa Fisica</xNome>";
-    let xml_cpf = nfe_proc_com(
-        "100",
-        1,
-        CHAVE,
-        Some(CHAVE),
-        "00000001000136",
-        dest_cpf,
-        "Teste sintetico",
-        "",
-    );
+    let xml_cpf = nfe_proc_com("100", 1, CHAVE, Some(CHAVE), "00000001000136", dest_cpf, "");
     assert_eq!(
         extrair_dados_nfe(&xml_cpf)
             .expect("dados")

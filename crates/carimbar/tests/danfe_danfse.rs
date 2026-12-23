@@ -200,15 +200,9 @@ fn evento_efetivo_compativel_marca_e_os_demais_nao() {
         format!(
             r#"<pedRegEvento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infPedReg Id="PRE1"><chNFSe>{CHAVE_NFSE}</chNFSe><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></infPedReg></pedRegEvento>"#
         ),
-        format!(
-            r#"<evento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infEvento Id="EVT1"><pedRegEvento versao="1.01"><infPedReg Id="PRE1"><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></infPedReg></pedRegEvento></infEvento></evento>"#
-        ),
-        format!(
-            r#"<evento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infEvento Id="EVT1"><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></infEvento></evento>"#
-        ),
-        format!(
-            r#"<evento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infEvento Id="EVT1"><pedRegEvento versao="1.01"><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></pedRegEvento></infEvento></evento>"#
-        ),
+        r#"<evento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infEvento Id="EVT1"><pedRegEvento versao="1.01"><infPedReg Id="PRE1"><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></infPedReg></pedRegEvento></infEvento></evento>"#.to_owned(),
+        r#"<evento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infEvento Id="EVT1"><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></infEvento></evento>"#.to_owned(),
+        r#"<evento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infEvento Id="EVT1"><pedRegEvento versao="1.01"><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></pedRegEvento></infEvento></evento>"#.to_owned(),
         "<evento".to_owned(),
         "<evento/>".to_owned(),
     ];
