@@ -501,19 +501,16 @@ impl<'a> ClienteSefin<'a> {
             })
     }
 
-    fn executar_get_consulta(&self, url: &str) -> Result<Resposta, String> {
+    fn obter_objeto_consulta(&self, url: &str) -> Result<Map<String, Value>, String> {
         let requisicao = Requisicao::get_json(url);
-        self.executor
+        let resposta = self
+            .executor
             .executar(&requisicao)
             .map_err(|erro| match erro {
                 ErroEnvio::AntesDoEnvio(erro) | ErroEnvio::ResultadoDesconhecido(erro) => {
                     format!("falha de transporte: {erro}")
                 }
-            })
-    }
-
-    fn obter_objeto_consulta(&self, url: &str) -> Result<Map<String, Value>, String> {
-        let resposta = self.executar_get_consulta(url)?;
+            })?;
         if !resposta.sucesso() {
             return Err(format!(
                 "HTTP {}: {}",

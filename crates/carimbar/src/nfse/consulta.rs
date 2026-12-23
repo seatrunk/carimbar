@@ -8,7 +8,7 @@ use crate::nfse::evento::CODIGO_CANCELAMENTO;
 use crate::nfse::identificadores::{ChaveNfse, InscricaoFederal};
 use crate::types::TpAmb;
 use crate::xml::{Atributo, Documento, Elemento, No};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Resultado da consulta de uma NFS-e pela chave.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,102 +326,69 @@ type NomeExpandido = (String, String);
 pub(super) fn comparar_dps(original: &Elemento, recuperada: &Elemento) -> Option<Divergencia> {
     let mut escopo = Escopo::new();
     escopo.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
-    comparar_elementos(original, recuperada, &escopo, &escopo, "DPS")
+    let mut registros_originais = Vec::new();
+    let mut registros_recuperados = Vec::new();
+    normalizar_elemento(original, &escopo, "DPS", &mut registros_originais);
+    normalizar_elemento(recuperada, &escopo, "DPS", &mut registros_recuperados);
+    if registros_originais == registros_recuperados {
+        return None;
+    }
+    if let Some(indice) = registros_originais
+        .iter()
+        .zip(&registros_recuperados)
+        .position(|(a, b)| a != b)
+    {
+        let (campo, conteudo_original) = &registros_originais[indice];
+        let (_, conteudo_recuperado) = &registros_recuperados[indice];
+        return Some(divergencia(
+            campo.clone(),
+            format!(
+                "esperado {:?}, obtido {:?}",
+                conteudo_original, conteudo_recuperado
+            ),
+        ));
+    }
+    if registros_originais.len() < registros_recuperados.len() {
+        let (campo, conteudo) = &registros_recuperados[registros_originais.len()];
+        Some(divergencia(
+            campo.clone(),
+            format!("inesperado {:?}", conteudo),
+        ))
+    } else {
+        let (campo, conteudo) = &registros_originais[registros_recuperados.len()];
+        Some(divergencia(
+            campo.clone(),
+            format!("ausente {:?}", conteudo),
+        ))
+    }
 }
 
-fn comparar_elementos(
-    original: &Elemento,
-    recuperada: &Elemento,
-    escopo_original: &Escopo,
-    escopo_recuperado: &Escopo,
+fn normalizar_elemento(
+    elemento: &Elemento,
+    escopo_pai: &Escopo,
     caminho: &str,
-) -> Option<Divergencia> {
-    let escopo_original = escopo_com_filho(escopo_original, original);
-    let escopo_recuperado = escopo_com_filho(escopo_recuperado, recuperada);
-    let nome_original = nome_expandido(original, &escopo_original);
-    let nome_recuperado = nome_expandido(recuperada, &escopo_recuperado);
-    if nome_original != nome_recuperado {
-        return Some(divergencia(
-            caminho,
-            format!(
-                "nome expandido difere: esperado {:?}, obtido {:?}",
-                nome_original, nome_recuperado
-            ),
+    registros: &mut Vec<(String, String)>,
+) {
+    let escopo = escopo_com_filho(escopo_pai, elemento);
+    let nome = nome_expandido(elemento, &escopo);
+    registros.push((caminho.to_owned(), format!("nome {nome:?}")));
+    for (chave, valor) in atributos_relevantes(elemento, &escopo) {
+        registros.push((
+            format!("{caminho}/@{}", chave.1),
+            format!("atributo {valor:?}"),
         ));
     }
-    let atributos_original = atributos_relevantes(original, &escopo_original);
-    let atributos_recuperado = atributos_relevantes(recuperada, &escopo_recuperado);
-    let chaves: BTreeSet<&NomeExpandido> = atributos_original
-        .keys()
-        .chain(atributos_recuperado.keys())
-        .collect();
-    for chave in chaves {
-        let valor_original = atributos_original.get(chave);
-        let valor_recuperado = atributos_recuperado.get(chave);
-        if valor_original != valor_recuperado {
-            return Some(divergencia(
-                format!("{caminho}/@{}", chave.1),
-                format!(
-                    "atributo difere: esperado {:?}, obtido {:?}",
-                    valor_original, valor_recuperado
-                ),
-            ));
-        }
-    }
-    let filhos_original = filhos_visiveis(original);
-    let filhos_recuperado = filhos_visiveis(recuperada);
-    for (indice, (filho_original, filho_recuperado)) in filhos_original
-        .iter()
-        .zip(filhos_recuperado.iter())
-        .enumerate()
-    {
-        match (filho_original, filho_recuperado) {
-            (
-                FilhoVisto::Elemento(elemento_original),
-                FilhoVisto::Elemento(elemento_recuperado),
-            ) => {
-                let local = elemento_original.nome().local();
-                let caminho_filho = format!("{caminho}/{local}");
-                if let Some(divergencia) = comparar_elementos(
-                    elemento_original,
-                    elemento_recuperado,
-                    &escopo_original,
-                    &escopo_recuperado,
-                    &caminho_filho,
-                ) {
-                    return Some(divergencia);
-                }
+    for filho in filhos_visiveis(elemento) {
+        match filho {
+            FilhoVisto::Elemento(elemento_filho) => {
+                let caminho_filho = format!("{caminho}/{}", elemento_filho.nome().local());
+                normalizar_elemento(elemento_filho, &escopo, &caminho_filho, registros);
             }
-            (FilhoVisto::Texto(texto_original), FilhoVisto::Texto(texto_recuperado)) => {
-                if texto_original != texto_recuperado {
-                    return Some(divergencia(
-                        caminho,
-                        format!(
-                            "texto difere: esperado {:?}, obtido {:?}",
-                            texto_original, texto_recuperado
-                        ),
-                    ));
-                }
-            }
-            _ => {
-                return Some(divergencia(
-                    caminho,
-                    format!("tipo de nó difere na posição {indice}"),
-                ));
+            FilhoVisto::Texto(texto) => {
+                registros.push((caminho.to_owned(), format!("texto {texto:?}")));
             }
         }
     }
-    if filhos_original.len() != filhos_recuperado.len() {
-        return Some(divergencia(
-            caminho,
-            format!(
-                "estrutura difere: {} filhos no original e {} no recuperado",
-                filhos_original.len(),
-                filhos_recuperado.len()
-            ),
-        ));
-    }
-    None
 }
 
 fn escopo_com_filho(pai: &Escopo, elemento: &Elemento) -> Escopo {

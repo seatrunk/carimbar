@@ -727,7 +727,7 @@ fn reconciliar_emissao_diverge_no_conteudo_e_em_atributos_da_dps() {
         ),
         (
             dps_xml.replace("</infDPS>", "<extra>1</extra></infDPS>"),
-            "DPS/infDPS",
+            "DPS/infDPS/extra",
         ),
     ];
     for (dps_alterada, campo_esperado) in casos {
