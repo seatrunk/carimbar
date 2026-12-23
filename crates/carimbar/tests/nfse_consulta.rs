@@ -1390,3 +1390,32 @@ fn comparacao_dps_detalhe_indica_ausente_sem_valores() {
     assert_eq!(campo, "DPS/infDPS/valores/trib/totTrib");
     assert_eq!(detalhe, "ausente");
 }
+
+#[test]
+fn comparacao_dps_distingue_atributo_com_namespace_xml() {
+    let ambiente = TpAmb::Homologacao;
+    let original = dps(ambiente);
+    let id = original.id().expect("Id");
+    let chave = chave(ambiente);
+    let dps_xml = xml_dps_sem_declaracao(&original);
+    let original_xml = original
+        .para_xml()
+        .expect("XML da DPS")
+        .replace("<DPS ", "<DPS xml:lang=\"pt\" lang=\"en\" ");
+    let recuperado = dps_xml.replace("<DPS ", "<DPS lang=\"en\" ");
+    assert_ne!(original_xml, recuperado);
+    let emit = format!("<emit><CNPJ>{CNPJ}</CNPJ></emit>");
+    let xml = nfse_xml_com(&chave, &emit, &recuperado);
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .reconciliar_emissao_xml(&original_xml)
+        .expect("reconciliação");
+    assert!(matches!(
+        resultado,
+        carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { .. }
+    ));
+}
