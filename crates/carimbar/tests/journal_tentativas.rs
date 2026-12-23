@@ -1100,7 +1100,7 @@ fn duas_conexoes_concorrentes_no_prazo_de_300s() {
         .count();
     assert_eq!(reconciliacoes, 1);
     assert_eq!(pendentes, 1);
-    let journal = Journal::abrir(&caminho).expect("journal");
+    let mut journal = Journal::abrir(&caminho).expect("journal");
     let lista = journal.tentativas_envio(id).expect("tentativas");
     assert_eq!(lista.len(), 1);
     assert_eq!(lista[0].reconciliacao_em, Some(1_300));
