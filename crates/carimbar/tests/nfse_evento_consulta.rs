@@ -503,7 +503,6 @@ fn consulta_evento_divergente_em_campos_do_json() {
     let chave = chave(ambiente);
     let autor = autor_cnpj();
     let xml = evento_xml_valido(&chave);
-    let outra_chave = format!("{}1", &chave.as_str()[..49]);
     let item = |alteracao: serde_json::Value| {
         let mut valor = serde_json::json!({
             "tipoAmbiente": 2,
@@ -527,50 +526,6 @@ fn consulta_evento_divergente_em_campos_do_json() {
                 "tipoAmbiente": 1
             })),
             "ambiente",
-        ),
-        (
-            item(serde_json::json!({
-                "eventos": [{
-                    "chaveAcesso": outra_chave,
-                    "tipoEvento": 101101,
-                    "numeroSequencial": 1,
-                    "arquivoXml": comprimir_b64(&xml).expect("comprime")
-                }]
-            })),
-            "chave",
-        ),
-        (
-            item(serde_json::json!({
-                "eventos": [{
-                    "chaveAcesso": chave.as_str(),
-                    "tipoEvento": 105102,
-                    "numeroSequencial": 1,
-                    "arquivoXml": comprimir_b64(&xml).expect("comprime")
-                }]
-            })),
-            "tipoEvento",
-        ),
-        (
-            item(serde_json::json!({
-                "eventos": [{
-                    "chaveAcesso": chave.as_str(),
-                    "tipoEvento": 101101,
-                    "numeroSequencial": "abc",
-                    "arquivoXml": comprimir_b64(&xml).expect("comprime")
-                }]
-            })),
-            "numeroSequencial",
-        ),
-        (
-            item(serde_json::json!({
-                "eventos": [{
-                    "chaveAcesso": chave.as_str(),
-                    "tipoEvento": 101101,
-                    "numeroSequencial": 2,
-                    "arquivoXml": comprimir_b64(&xml).expect("comprime")
-                }]
-            })),
-            "numeroSequencial",
         ),
         (
             item(serde_json::json!({

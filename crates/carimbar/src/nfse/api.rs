@@ -403,7 +403,7 @@ impl<'a> ClienteSefin<'a> {
         if let Some((campo, detalhe)) = divergencia_ambiente_json(&objeto, self.ambiente) {
             return Ok(ResultadoConsultaEvento::Divergente { campo, detalhe });
         }
-        let xml_evento = match extrair_xml_evento(&objeto, chave.as_str(), numero_sequencial) {
+        let xml_evento = match extrair_xml_evento(&objeto) {
             RespostaXmlEvento::Xml(xml) => xml,
             RespostaXmlEvento::Divergente { campo, detalhe } => {
                 return Ok(ResultadoConsultaEvento::Divergente { campo, detalhe });
@@ -966,11 +966,7 @@ fn divergencia_ambiente_json(
     }
 }
 
-fn extrair_xml_evento(
-    objeto: &Map<String, Value>,
-    chave: &str,
-    numero_sequencial: u16,
-) -> RespostaXmlEvento {
+fn extrair_xml_evento(objeto: &Map<String, Value>) -> RespostaXmlEvento {
     if let Some(eventos) = objeto.get("eventos") {
         let Some(lista) = eventos.as_array() else {
             return RespostaXmlEvento::Inconclusivo {
@@ -993,36 +989,6 @@ fn extrair_xml_evento(
                 detalhe: "item de evento não é um objeto".to_owned(),
             };
         };
-        let chave_item = texto(item, "chaveAcesso").unwrap_or_else(|| chave.to_owned());
-        if let Err((campo, detalhe)) = exigir_igual(
-            "chave",
-            &chave_item,
-            chave,
-            format!("chaveAcesso do evento difere da pedida: {chave_item}"),
-        ) {
-            return RespostaXmlEvento::Divergente { campo, detalhe };
-        }
-        let tipo_item = texto(item, "tipoEvento").unwrap_or_else(|| CODIGO_CANCELAMENTO.to_owned());
-        let tipo_ok = tipo_item.trim() == CODIGO_CANCELAMENTO
-            || tipo_item.trim().strip_prefix('e') == Some(CODIGO_CANCELAMENTO);
-        if !tipo_ok {
-            return RespostaXmlEvento::Divergente {
-                campo: "tipoEvento".to_owned(),
-                detalhe: format!("tipoEvento difere de {CODIGO_CANCELAMENTO}: {tipo_item}"),
-            };
-        }
-        let sequencia_item =
-            texto(item, "numeroSequencial").unwrap_or_else(|| numero_sequencial.to_string());
-        let sequencia_ok = sequencia_item
-            .trim()
-            .parse::<u16>()
-            .is_ok_and(|sequencia| sequencia == numero_sequencial);
-        if !sequencia_ok {
-            return RespostaXmlEvento::Divergente {
-                campo: "numeroSequencial".to_owned(),
-                detalhe: format!("numeroSequencial difere do pedido: {sequencia_item}"),
-            };
-        }
         let codificado = texto(item, "arquivoXml").or_else(|| texto(item, "eventoXmlGZipB64"));
         return match codificado {
             Some(codificado) => decodificar_xml_evento_resposta(&codificado),
