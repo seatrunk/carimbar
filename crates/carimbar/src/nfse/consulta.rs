@@ -474,12 +474,8 @@ fn escopo_com_filho(pai: &Escopo, elemento: &Elemento) -> Escopo {
 }
 
 fn nome_expandido(elemento: &Elemento, escopo: &Escopo) -> NomeExpandido {
-    let uri = elemento
-        .nome()
-        .prefixo()
-        .and_then(|prefixo| escopo.get(prefixo))
-        .cloned()
-        .unwrap_or_default();
+    let chave = elemento.nome().prefixo().unwrap_or_default();
+    let uri = escopo.get(chave).cloned().unwrap_or_default();
     (uri, elemento.nome().local().to_owned())
 }
 
