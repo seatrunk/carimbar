@@ -5,7 +5,7 @@
 
 use crate::nfse::api::{DpsLocalizada, EventoRegistrado, NfseConsultada};
 use crate::nfse::evento::CODIGO_CANCELAMENTO;
-use crate::nfse::identificadores::{ChaveNfse, InscricaoFederal};
+use crate::nfse::identificadores::{ChaveNfse, InscricaoFederal, TipoInscricao};
 use crate::types::TpAmb;
 use crate::xml::{Atributo, Documento, Elemento, No};
 use std::collections::BTreeMap;
@@ -101,6 +101,11 @@ pub enum ResultadoConsultaEvento {
 pub(super) const GRUPO_CANCELAMENTO: &str = "e101101";
 
 type Divergencia = (String, String);
+type Escopo = BTreeMap<String, String>;
+type NomeExpandido = (String, String);
+
+const NS_NFSE: &str = crate::nfse::dps::NS_NFSE;
+const NS_XMLDSIG: &str = crate::dsig::NS_DSIG;
 
 pub(super) fn divergencia(campo: impl Into<String>, detalhe: impl Into<String>) -> Divergencia {
     (campo.into(), detalhe.into())
@@ -128,16 +133,31 @@ fn declaracao_namespace(atributo: &Atributo) -> Option<Option<&str>> {
     }
 }
 
+fn escopo_inicial() -> Escopo {
+    let mut escopo = Escopo::new();
+    escopo.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
+    escopo
+}
+
 pub(super) fn validar_nfse(
     documento: &Documento,
     chave: &ChaveNfse,
     ambiente: TpAmb,
-    emissor_esperado: Option<&InscricaoFederal>,
 ) -> Result<Elemento, Divergencia> {
-    let inf_nfse = documento
-        .raiz()
+    let raiz = documento.raiz();
+    let escopo_raiz = escopo_com_filho(&escopo_inicial(), raiz);
+    let uri_raiz = nome_expandido(raiz, &escopo_raiz).0;
+    if uri_raiz != NS_NFSE {
+        return Err(divergencia("NFSe", "raiz não está no namespace da NFS-e"));
+    }
+    let inf_nfse = raiz
         .primeiro_filho("infNFSe")
         .ok_or_else(|| divergencia("infNFSe", "NFS-e sem infNFSe"))?;
+    let escopo_inf_nfse = escopo_com_filho(&escopo_raiz, inf_nfse);
+    let uri_inf_nfse = nome_expandido(inf_nfse, &escopo_inf_nfse).0;
+    if uri_inf_nfse != NS_NFSE {
+        return Err(divergencia("infNFSe", "infNFSe fora do namespace da NFS-e"));
+    }
     let id_esperado = format!("NFS{}", chave.as_str());
     exigir_igual(
         "chaveAcesso",
@@ -160,29 +180,68 @@ pub(super) fn validar_nfse(
         "ambiente",
         &tp_amb,
         &ambiente_esperado,
-        format!("tpAmb do XML difere do cliente: {:?}", tp_amb.trim()),
+        "tpAmb do XML difere do cliente",
     )?;
+    let tp_emit = inf_dps
+        .primeiro_filho("tpEmit")
+        .map(|elemento| elemento.texto())
+        .unwrap_or_default();
+    let tp_emit = tp_emit.trim();
+    let grupo_emitente = if tp_emit == "1" {
+        "prest"
+    } else if tp_emit == "2" {
+        "toma"
+    } else if tp_emit == "3" {
+        "interm"
+    } else {
+        return Err(divergencia(
+            "DPS/infDPS/tpEmit",
+            "tpEmit ausente ou desconhecido",
+        ));
+    };
     let emit = inf_nfse
         .primeiro_filho("emit")
         .ok_or_else(|| divergencia("emit", "NFS-e sem emitente"))?;
-    let prest = inf_dps
-        .primeiro_filho("prest")
-        .ok_or_else(|| divergencia("DPS/infDPS/prest", "DPS sem prestador"))?;
-    let emit_ident =
-        identificacao(emit).ok_or_else(|| divergencia("emit", "emitente sem CNPJ ou CPF"))?;
-    let prest_ident = identificacao(prest)
-        .ok_or_else(|| divergencia("DPS/infDPS/prest", "prestador sem CNPJ ou CPF"))?;
-    let esperado = match emissor_esperado {
-        Some(inscricao) => identificacao_esperada(inscricao),
-        None => (prest_ident.0, prest_ident.1.as_str()),
-    };
-    if (emit_ident.0, emit_ident.1.as_str()) != esperado {
+    let emit_inscricao = inscricao_xml(emit, "emit")?;
+    let campo_grupo = format!("DPS/infDPS/{grupo_emitente}");
+    let grupo = inf_dps
+        .primeiro_filho(grupo_emitente)
+        .ok_or_else(|| divergencia(campo_grupo.clone(), "DPS sem grupo do emitente"))?;
+    let esperado = inscricao_xml(grupo, &campo_grupo)?;
+    if emit_inscricao != esperado {
         return Err(divergencia(
-            format!("emit/{}", esperado.0),
-            "emitente difere do emissor esperado",
+            format!("emit/{}", nome_tipo_inscricao(&esperado)),
+            "emitente difere do emissor indicado por tpEmit",
         ));
     }
+    if tp_emit == "1" {
+        let chave_texto = chave.as_str();
+        let tipo_esperado = esperado.tipo().codigo();
+        let inscricao_esperada = esperado.para_id();
+        let bytes = chave_texto.as_bytes();
+        if bytes[8] != tipo_esperado as u8 || &chave_texto[9..23] != inscricao_esperada.as_str() {
+            return Err(divergencia(
+                "chaveAcesso",
+                "inscrição do emissor difere da chave consultada",
+            ));
+        }
+    }
     Ok(dps.clone())
+}
+
+fn nome_tipo_inscricao(inscricao: &InscricaoFederal) -> &'static str {
+    match inscricao.tipo() {
+        TipoInscricao::Cnpj => "CNPJ",
+        TipoInscricao::Cpf => "CPF",
+    }
+}
+
+fn inscricao_xml(elemento: &Elemento, campo: &str) -> Result<InscricaoFederal, Divergencia> {
+    let Some((nome, valor)) = identificacao(elemento) else {
+        return Err(divergencia(campo, "sem CNPJ ou CPF"));
+    };
+    InscricaoFederal::parse(&valor)
+        .map_err(|_| divergencia(format!("{campo}/{nome}"), "inscrição federal inválida"))
 }
 
 fn identificacao_esperada(inscricao: &InscricaoFederal) -> (&'static str, &str) {
@@ -267,10 +326,7 @@ pub(super) fn validar_evento_cancelamento(
         "numeroSequencial",
         sequencia_xml.trim().trim_start_matches('0'),
         &sequencia_esperada,
-        format!(
-            "nSeqEvento do XML difere do pedido: {:?}",
-            sequencia_xml.trim()
-        ),
+        "nSeqEvento do XML difere do pedido",
     )?;
     let ped_reg = inf_evento
         .primeiro_filho("pedRegEvento")
@@ -287,7 +343,7 @@ pub(super) fn validar_evento_cancelamento(
         "ambiente",
         &tp_amb,
         &ambiente_esperado,
-        format!("tpAmb do evento difere do cliente: {:?}", tp_amb.trim()),
+        "tpAmb do evento difere do cliente",
     )?;
     let (nome_autor, valor_autor) = identificacao_esperada(autor);
     let elemento_autor = format!("{nome_autor}Autor");
@@ -320,12 +376,8 @@ pub(super) fn validar_evento_cancelamento(
     Ok(())
 }
 
-type Escopo = BTreeMap<String, String>;
-type NomeExpandido = (String, String);
-
 pub(super) fn comparar_dps(original: &Elemento, recuperada: &Elemento) -> Option<Divergencia> {
-    let mut escopo = Escopo::new();
-    escopo.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
+    let escopo = escopo_inicial();
     let mut registros_originais = Vec::new();
     let mut registros_recuperados = Vec::new();
     normalizar_elemento(original, &escopo, "DPS", &mut registros_originais);
@@ -338,27 +390,14 @@ pub(super) fn comparar_dps(original: &Elemento, recuperada: &Elemento) -> Option
         .zip(&registros_recuperados)
         .position(|(a, b)| a != b)
     {
-        let (campo, conteudo_original) = &registros_originais[indice];
-        let (_, conteudo_recuperado) = &registros_recuperados[indice];
-        return Some(divergencia(
-            campo.clone(),
-            format!(
-                "esperado {:?}, obtido {:?}",
-                conteudo_original, conteudo_recuperado
-            ),
-        ));
+        let (campo, _) = &registros_originais[indice];
+        return Some(divergencia(campo.clone(), "valor diferente"));
     }
-    if let Some((campo, conteudo)) = registros_originais.get(registros_recuperados.len()) {
-        Some(divergencia(
-            campo.clone(),
-            format!("ausente {:?}", conteudo),
-        ))
+    if let Some((campo, _)) = registros_originais.get(registros_recuperados.len()) {
+        Some(divergencia(campo.clone(), "ausente"))
     } else {
-        let (campo, conteudo) = &registros_recuperados[registros_originais.len()];
-        Some(divergencia(
-            campo.clone(),
-            format!("inesperado {:?}", conteudo),
-        ))
+        let (campo, _) = &registros_recuperados[registros_originais.len()];
+        Some(divergencia(campo.clone(), "inesperado"))
     }
 }
 
@@ -377,7 +416,7 @@ fn normalizar_elemento(
             format!("atributo {valor:?}"),
         ));
     }
-    for filho in filhos_visiveis(elemento) {
+    for filho in filhos_visiveis(elemento, &escopo) {
         match filho {
             FilhoVisto::Elemento(elemento_filho) => {
                 let caminho_filho = format!("{caminho}/{}", elemento_filho.nome().local());
@@ -432,15 +471,17 @@ enum FilhoVisto<'a> {
     Texto(String),
 }
 
-fn filhos_visiveis(elemento: &Elemento) -> Vec<FilhoVisto<'_>> {
+fn filhos_visiveis<'a>(elemento: &'a Elemento, escopo: &Escopo) -> Vec<FilhoVisto<'a>> {
     let mut filhos = Vec::new();
     for filho in elemento.filhos() {
         match filho {
-            No::Elemento(elemento) => {
-                if elemento.nome().local() == "Signature" {
+            No::Elemento(elemento_filho) => {
+                let escopo_filho = escopo_com_filho(escopo, elemento_filho);
+                let (uri, local) = nome_expandido(elemento_filho, &escopo_filho);
+                if uri == NS_XMLDSIG && local == "Signature" {
                     continue;
                 }
-                filhos.push(FilhoVisto::Elemento(elemento));
+                filhos.push(FilhoVisto::Elemento(elemento_filho));
             }
             No::Texto(texto) => {
                 if texto.trim().is_empty() {
@@ -453,6 +494,11 @@ fn filhos_visiveis(elemento: &Elemento) -> Vec<FilhoVisto<'_>> {
                 }
             }
             No::Comentario(_) | No::InstrucaoProcessamento { .. } => {}
+        }
+    }
+    for filho in &mut filhos {
+        if let FilhoVisto::Texto(texto) = filho {
+            *texto = texto.trim().to_owned();
         }
     }
     filhos

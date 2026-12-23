@@ -2,10 +2,10 @@
 //! Nenhum teste acessa Sefin ou ADN.
 
 use carimbar::nfse::{
-    ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, Executor,
-    InscricaoFederal, LocalPrestacao, NumeroDps, Prestador, RegimeTributario, SerieDps, Servico,
-    TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
-    comprimir_b64,
+    ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, EnderecoNacional,
+    Executor, InscricaoFederal, LocalPrestacao, MotivoEmissaoTi, NumeroDps, Pessoa, Prestador,
+    RegimeTributario, SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn,
+    TributoMunicipal, Valores, comprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Metodo, Requisicao, Resposta};
 use carimbar::types::{Dinheiro, TpAmb};
@@ -14,7 +14,9 @@ use std::collections::VecDeque;
 
 const CNPJ: &str = "00000001000136";
 const OUTRO_CNPJ: &str = "00000002000180";
+const TERCEIRO_CNPJ: &str = "00000003000125";
 const CPF: &str = "52998224725";
+const OUTRO_CPF: &str = "11144477735";
 const MUNICIPIO: &str = "3550308";
 const NS: &str = "http://www.sped.fazenda.gov.br/nfse";
 
@@ -76,11 +78,35 @@ fn dps_com_prestador(ambiente: TpAmb, inscricao: &str) -> Dps {
 }
 
 fn chave(ambiente: TpAmb) -> ChaveNfse {
-    chave_com_final(ambiente, '0')
+    chave_de(ambiente, '1', CNPJ)
+}
+
+fn chave_cpf(ambiente: TpAmb) -> ChaveNfse {
+    chave_de(ambiente, '2', &format!("000{CPF}"))
+}
+
+fn chave_de(ambiente: TpAmb, tipo: char, inscricao: &str) -> ChaveNfse {
+    let valor = format!(
+        "{}{}{}{}{}",
+        MUNICIPIO,
+        ambiente.codigo(),
+        tipo,
+        inscricao,
+        "0".repeat(27)
+    );
+    assert_eq!(valor.len(), 50);
+    ChaveNfse::parse(&valor, ambiente).expect("chave sintética")
 }
 
 fn chave_com_final(ambiente: TpAmb, final_digito: char) -> ChaveNfse {
-    let mut valor = format!("{}{}{}", "355030", CNPJ, "0".repeat(29));
+    let mut valor = format!(
+        "{}{}{}{}{}",
+        MUNICIPIO,
+        ambiente.codigo(),
+        '1',
+        CNPJ,
+        "0".repeat(26)
+    );
     valor.push(final_digito);
     assert_eq!(valor.len(), 50);
     ChaveNfse::parse(&valor, ambiente).expect("chave sintética")
@@ -171,6 +197,30 @@ fn nfse_xml(dps: &Dps, chave: &ChaveNfse, emissor: &InscricaoFederal) -> String 
     let (tag, valor) = identificacao(emissor);
     let emit = format!("<emit><{tag}>{valor}</{tag}></emit>");
     nfse_xml_com(chave, &emit, &xml_dps_sem_declaracao(dps))
+}
+
+fn pessoa(inscricao: &str) -> Pessoa {
+    Pessoa {
+        inscricao: InscricaoFederal::parse(inscricao).expect("inscrição sintética"),
+        inscricao_municipal: None,
+        nome: Some("Pessoa Sintetica".to_owned()),
+        endereco: None,
+        email: None,
+    }
+}
+
+fn dps_com_emitente(ambiente: TpAmb, tipo: TipoEmitente) -> Dps {
+    let mut dps = dps(ambiente);
+    dps.tp_emit = tipo;
+    dps.c_motivo_emis_ti = match tipo {
+        TipoEmitente::Prestador => None,
+        TipoEmitente::Tomador | TipoEmitente::Intermediario => {
+            Some(MotivoEmissaoTi::LegislacaoMunicipal)
+        }
+    };
+    dps.tomador = Some(pessoa(OUTRO_CNPJ));
+    dps.intermediario = Some(pessoa(TERCEIRO_CNPJ));
+    dps
 }
 
 fn nfse_xml_com_dps(dps_original: &Dps, chave: &ChaveNfse, dst: &str) -> String {
@@ -337,7 +387,7 @@ fn reconciliar_emissao_de_emissor_cpf_corresponde() {
     let ambiente = TpAmb::Homologacao;
     let dps = dps_com_prestador(ambiente, CPF);
     let id = dps.id().expect("Id");
-    let chave = chave(ambiente);
+    let chave = chave_cpf(ambiente);
     let xml = nfse_xml(&dps, &chave, &dps.prestador.inscricao);
     let executor = ExecutorFalso::com(vec![
         Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
@@ -680,7 +730,7 @@ fn reconciliar_emissao_diverge_em_emissor_alterado_com_dps_alterada() {
     let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
-    assert_eq!(campo, "emit/CNPJ");
+    assert_eq!(campo, "chaveAcesso");
 }
 
 #[test]
@@ -923,4 +973,420 @@ fn reconciliacao_emissao_chave_sem_xml_fica_inconclusiva_com_dois_get() {
         assert_eq!(executor.quantidade(), 2);
         assert_metodos_get(&executor);
     }
+}
+
+#[test]
+fn consulta_nfse_diverge_com_emit_e_prest_de_outro_cnpj_para_a_chave() {
+    let ambiente = TpAmb::Homologacao;
+    let chave = chave(ambiente);
+    let outro = dps_com_prestador(ambiente, OUTRO_CNPJ);
+    let dps_xml = xml_dps_sem_declaracao(&outro);
+    let emit = format!("<emit><CNPJ>{OUTRO_CNPJ}</CNPJ></emit>");
+    let xml = nfse_xml_com(&chave, &emit, &dps_xml);
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml)))]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, detalhe } = resultado else {
+        panic!("esperava divergência: {resultado:?}");
+    };
+    assert_eq!(campo, "chaveAcesso");
+    assert!(!detalhe.contains(OUTRO_CNPJ));
+    assert_eq!(executor.quantidade(), 1);
+    assert_metodos_get(&executor);
+}
+
+#[test]
+fn consulta_nfse_aceita_chave_cpf_e_recusa_tipo_diferente() {
+    let ambiente = TpAmb::Homologacao;
+    let dps = dps_com_prestador(ambiente, CPF);
+    let chave = chave_cpf(ambiente);
+    let xml = nfse_xml(&dps, &chave, &dps.prestador.inscricao);
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml)))]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
+    assert!(matches!(
+        resultado,
+        carimbar::nfse::ResultadoConsultaNfse::Correspondente(_)
+    ));
+
+    let chave_tipo_errado = chave_de(ambiente, '1', &format!("000{CPF}"));
+    let xml = nfse_xml(&dps, &chave_tipo_errado, &dps.prestador.inscricao);
+    let executor = ExecutorFalso::com(vec![Ok(resposta(
+        200,
+        corpo_nfse(&chave_tipo_errado, &xml),
+    ))]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .consultar_nfse_verificada(&chave_tipo_errado)
+        .expect("consulta");
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+        panic!("esperava divergência: {resultado:?}");
+    };
+    assert_eq!(campo, "chaveAcesso");
+}
+
+#[test]
+fn consulta_nfse_aceita_tomador_e_intermediario_e_recusa_emitente_terceiro() {
+    let ambiente = TpAmb::Homologacao;
+    let chave = chave(ambiente);
+    let casos = [
+        (TipoEmitente::Tomador, OUTRO_CNPJ, TERCEIRO_CNPJ),
+        (TipoEmitente::Intermediario, TERCEIRO_CNPJ, OUTRO_CNPJ),
+    ];
+    for (tipo, emitente, terceiro) in casos {
+        let dps = dps_com_emitente(ambiente, tipo);
+        let dps_xml = xml_dps_sem_declaracao(&dps);
+        let emit = format!("<emit><CNPJ>{emitente}</CNPJ></emit>");
+        let xml = nfse_xml_com(&chave, &emit, &dps_xml);
+        let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml)))]);
+        let cliente = ClienteSefin::new(ambiente, &executor);
+        let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
+        assert!(matches!(
+            resultado,
+            carimbar::nfse::ResultadoConsultaNfse::Correspondente(_)
+        ));
+
+        let emit_terceiro = format!("<emit><CNPJ>{terceiro}</CNPJ></emit>");
+        let xml = nfse_xml_com(&chave, &emit_terceiro, &dps_xml);
+        let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml)))]);
+        let cliente = ClienteSefin::new(ambiente, &executor);
+        let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
+        let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+            panic!("esperava divergência: {resultado:?}");
+        };
+        assert_eq!(campo, "emit/CNPJ");
+    }
+}
+
+#[test]
+fn consulta_nfse_diverge_com_tp_emit_ausente_ou_desconhecido() {
+    let ambiente = TpAmb::Homologacao;
+    let dps = dps(ambiente);
+    let chave = chave(ambiente);
+    let dps_xml = xml_dps_sem_declaracao(&dps);
+    let emit = format!("<emit><CNPJ>{CNPJ}</CNPJ></emit>");
+    let casos = [
+        dps_xml.replace("<tpEmit>1</tpEmit>", ""),
+        dps_xml.replace("<tpEmit>1</tpEmit>", "<tpEmit>9</tpEmit>"),
+    ];
+    for alterado in casos {
+        assert_ne!(alterado, dps_xml);
+        let xml = nfse_xml_com(&chave, &emit, &alterado);
+        let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml)))]);
+        let cliente = ClienteSefin::new(ambiente, &executor);
+        let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
+        let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+            panic!("esperava divergência: {resultado:?}");
+        };
+        assert_eq!(campo, "DPS/infDPS/tpEmit");
+    }
+}
+
+#[test]
+fn comparacao_dps_nao_expoe_cpf_nome_endereco_nem_descricao() {
+    let ambiente = TpAmb::Homologacao;
+    let nome = "Nome Sigiloso Tomador Alfa";
+    let endereco = "Rua Sigilosa Tomador Gama";
+    let descricao = "Descricao Sigilosa Servico Epsilon";
+    let nome_outro = "Nome Sigiloso Tomador Beta";
+    let endereco_outro = "Avenida Sigilosa Tomador Delta";
+    let descricao_outro = "Descricao Sigilosa Servico Zeta";
+    let mut original = dps(ambiente);
+    original.tomador = Some(Pessoa {
+        inscricao: InscricaoFederal::parse(CPF).expect("CPF sintético"),
+        inscricao_municipal: None,
+        nome: Some(nome.to_owned()),
+        endereco: Some(EnderecoNacional {
+            municipio: municipio(),
+            cep: "01001000".to_owned(),
+            logradouro: endereco.to_owned(),
+            numero: "100".to_owned(),
+            complemento: None,
+            bairro: "Centro".to_owned(),
+        }),
+        email: None,
+    });
+    original.servico.descricao = descricao.to_owned();
+    let id = original.id().expect("Id");
+    let chave = chave(ambiente);
+    let dps_xml = xml_dps_sem_declaracao(&original);
+    let emit = format!("<emit><CNPJ>{CNPJ}</CNPJ></emit>");
+    let casos = [
+        (
+            format!("<CPF>{CPF}</CPF>"),
+            format!("<CPF>{OUTRO_CPF}</CPF>"),
+            CPF,
+            OUTRO_CPF,
+        ),
+        (nome.to_owned(), nome_outro.to_owned(), nome, nome_outro),
+        (
+            endereco.to_owned(),
+            endereco_outro.to_owned(),
+            endereco,
+            endereco_outro,
+        ),
+        (
+            descricao.to_owned(),
+            descricao_outro.to_owned(),
+            descricao,
+            descricao_outro,
+        ),
+    ];
+    for (antigo, novo, valor_antigo, valor_novo) in casos {
+        let alterado = dps_xml.replace(&antigo, &novo);
+        assert_ne!(alterado, dps_xml);
+        let xml = nfse_xml_com(&chave, &emit, &alterado);
+        let executor = ExecutorFalso::com(vec![
+            Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+            Ok(resposta(200, corpo_nfse(&chave, &xml))),
+        ]);
+        let cliente = ClienteSefin::new(ambiente, &executor);
+        let resultado = cliente
+            .reconciliar_emissao(&original)
+            .expect("reconciliação");
+        let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, detalhe } =
+            resultado
+        else {
+            panic!("esperava divergência: {resultado:?}");
+        };
+        assert_eq!(detalhe, "valor diferente", "campo: {campo}");
+        assert!(!campo.contains(valor_antigo));
+        assert!(!campo.contains(valor_novo));
+        assert!(!detalhe.contains(valor_antigo));
+        assert!(!detalhe.contains(valor_novo));
+    }
+}
+
+#[test]
+fn reconciliar_emissao_xml_com_prefixo_espacos_e_assinatura_corresponde() {
+    let ambiente = TpAmb::Homologacao;
+    let dps = dps(ambiente);
+    let id = dps.id().expect("Id");
+    let chave = chave(ambiente);
+    let bruto = dps.para_xml().expect("XML da DPS");
+    let corpo = bruto
+        .split_once("?>")
+        .map(|(_, resto)| resto.trim())
+        .unwrap_or(&bruto)
+        .to_owned();
+    let prefixado = corpo
+        .replace(
+            "<DPS ",
+            "<n:DPS xmlns:n=\"http://www.sped.fazenda.gov.br/nfse\" ",
+        )
+        .replace("</DPS>", "</n:DPS>")
+        .replace("<infDPS", "<n:infDPS")
+        .replace("</infDPS>", "</n:infDPS>");
+    let espacado = prefixado
+        .replace("><", ">\n  <")
+        .replace("<vServ>10.00</vServ>", "<vServ>  10.00  </vServ>");
+    let assinado = espacado.replace(
+        "</n:DPS>",
+        "<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\"><SignatureValue/></Signature></n:DPS>",
+    );
+    let dps_original = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{assinado}");
+    let xml = nfse_xml_com_dps(&dps, &chave, &assinado);
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .reconciliar_emissao_xml(&dps_original)
+        .expect("reconciliação");
+    let carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(nfse) = resultado else {
+        panic!("esperava correspondência: {resultado:?}");
+    };
+    assert_eq!(nfse.xml_nfse, xml);
+    assert_eq!(executor.quantidade(), 2);
+    assert_metodos_get(&executor);
+}
+
+#[test]
+fn reconciliar_emissao_xml_diverge_no_conteudo_e_no_documento_recebido() {
+    let ambiente = TpAmb::Homologacao;
+    let dps = dps(ambiente);
+    let id = dps.id().expect("Id");
+    let chave = chave(ambiente);
+    let xml_nfse = nfse_xml(&dps, &chave, &dps.prestador.inscricao);
+    let bruto = dps.para_xml().expect("XML da DPS");
+    let casos = [
+        (
+            bruto.replace("<vServ>10.00</vServ>", "<vServ>11.00</vServ>"),
+            "DPS/infDPS/valores/vServPrest/vServ",
+        ),
+        (
+            bruto.replace("versao=\"1.01\"", "versao=\"9.99\""),
+            "DPS/@versao",
+        ),
+    ];
+    for (dps_original, campo_esperado) in casos {
+        assert_ne!(dps_original, bruto);
+        let executor = ExecutorFalso::com(vec![
+            Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+            Ok(resposta(200, corpo_nfse(&chave, &xml_nfse))),
+        ]);
+        let cliente = ClienteSefin::new(ambiente, &executor);
+        let resultado = cliente
+            .reconciliar_emissao_xml(&dps_original)
+            .expect("reconciliação");
+        let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado
+        else {
+            panic!("esperava divergência em {campo_esperado}: {resultado:?}");
+        };
+        assert_eq!(campo, campo_esperado);
+        assert_eq!(executor.quantidade(), 2);
+        assert_metodos_get(&executor);
+    }
+}
+
+#[test]
+fn reconciliar_emissao_xml_recusa_ambiente_e_xml_invalido_sem_get() {
+    let ambiente = TpAmb::Homologacao;
+    let executor = ExecutorFalso::com(Vec::new());
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    assert!(cliente.reconciliar_emissao_xml("<DPS>").is_err());
+    assert!(cliente.reconciliar_emissao_xml("").is_err());
+    let xml = dps(ambiente).para_xml().expect("XML da DPS");
+    let outro = ClienteSefin::new(TpAmb::Producao, &executor);
+    assert!(outro.reconciliar_emissao_xml(&xml).is_err());
+    assert_eq!(executor.quantidade(), 0);
+}
+
+#[test]
+fn comparacao_dps_ignora_espacos_nas_bordas_e_detecta_diferenca_interna() {
+    let ambiente = TpAmb::Homologacao;
+    let original = dps(ambiente);
+    let id = original.id().expect("Id");
+    let chave = chave(ambiente);
+    let dps_xml = xml_dps_sem_declaracao(&original);
+    let emit = format!("<emit><CNPJ>{CNPJ}</CNPJ></emit>");
+
+    let com_bordas = dps_xml.replace("<vServ>10.00</vServ>", "<vServ>  10.00  </vServ>");
+    assert_ne!(com_bordas, dps_xml);
+    let xml = nfse_xml_com(&chave, &emit, &com_bordas);
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .reconciliar_emissao(&original)
+        .expect("reconciliação");
+    assert!(matches!(
+        resultado,
+        carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(_)
+    ));
+
+    let bruto = original.para_xml().expect("XML da DPS");
+    let original_bordas = bruto.replace("<vServ>10.00</vServ>", "<vServ> 10.00 </vServ>");
+    let xml = nfse_xml_com(&chave, &emit, &dps_xml);
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .reconciliar_emissao_xml(&original_bordas)
+        .expect("reconciliação");
+    assert!(matches!(
+        resultado,
+        carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(_)
+    ));
+
+    let interno = dps_xml.replace("<vServ>10.00</vServ>", "<vServ>10. 00</vServ>");
+    let xml = nfse_xml_com(&chave, &emit, &interno);
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .reconciliar_emissao(&original)
+        .expect("reconciliação");
+    let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado else {
+        panic!("esperava divergência: {resultado:?}");
+    };
+    assert_eq!(campo, "DPS/infDPS/valores/vServPrest/vServ");
+}
+
+#[test]
+fn comparacao_dps_nao_ignora_signature_fora_do_xmldsig() {
+    let ambiente = TpAmb::Homologacao;
+    let original = dps(ambiente);
+    let id = original.id().expect("Id");
+    let chave = chave(ambiente);
+    let dps_xml = xml_dps_sem_declaracao(&original);
+    let invasor = dps_xml.replace("</DPS>", "<Signature>fiscal</Signature></DPS>");
+    assert_ne!(invasor, dps_xml);
+    let emit = format!("<emit><CNPJ>{CNPJ}</CNPJ></emit>");
+    let xml = nfse_xml_com(&chave, &emit, &invasor);
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .reconciliar_emissao(&original)
+        .expect("reconciliação");
+    let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, detalhe } = resultado
+    else {
+        panic!("esperava divergência: {resultado:?}");
+    };
+    assert_eq!(campo, "DPS/Signature");
+    assert_eq!(detalhe, "inesperado");
+}
+
+#[test]
+fn consulta_nfse_recusa_raiz_e_inf_nfse_fora_do_namespace() {
+    let ambiente = TpAmb::Homologacao;
+    let dps = dps(ambiente);
+    let chave = chave(ambiente);
+    let xml = nfse_xml(&dps, &chave, &dps.prestador.inscricao);
+    let raiz_errada = xml.replace(
+        &format!("<NFSe xmlns=\"{NS}\""),
+        "<NFSe xmlns=\"urn:outro\"",
+    );
+    assert_ne!(raiz_errada, xml);
+    let inf_errada = xml.replace(
+        &format!("<infNFSe Id=\"NFS{}\"", chave.as_str()),
+        &format!("<infNFSe xmlns=\"urn:outro\" Id=\"NFS{}\"", chave.as_str()),
+    );
+    assert_ne!(inf_errada, xml);
+    for (xml, campo_esperado) in [(raiz_errada, "NFSe"), (inf_errada, "infNFSe")] {
+        let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml)))]);
+        let cliente = ClienteSefin::new(ambiente, &executor);
+        let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
+        let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+            panic!("esperava divergência em {campo_esperado}: {resultado:?}");
+        };
+        assert_eq!(campo, campo_esperado);
+    }
+}
+
+#[test]
+fn comparacao_dps_detalhe_indica_ausente_sem_valores() {
+    let ambiente = TpAmb::Homologacao;
+    let original = dps(ambiente);
+    let id = original.id().expect("Id");
+    let chave = chave(ambiente);
+    let dps_xml = xml_dps_sem_declaracao(&original);
+    let sem_total = dps_xml.replace("<totTrib><indTotTrib>0</indTotTrib></totTrib>", "");
+    assert_ne!(sem_total, dps_xml);
+    let emit = format!("<emit><CNPJ>{CNPJ}</CNPJ></emit>");
+    let xml = nfse_xml_com(&chave, &emit, &sem_total);
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .reconciliar_emissao(&original)
+        .expect("reconciliação");
+    let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, detalhe } = resultado
+    else {
+        panic!("esperava divergência: {resultado:?}");
+    };
+    assert_eq!(campo, "DPS/infDPS/valores/trib/totTrib");
+    assert_eq!(detalhe, "ausente");
 }

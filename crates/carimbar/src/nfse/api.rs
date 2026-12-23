@@ -295,7 +295,7 @@ impl<'a> ClienteSefin<'a> {
         &self,
         chave: &ChaveNfse,
     ) -> Result<ResultadoConsultaNfse, ErroNfse> {
-        match self.consultar_nfse_detalhada(chave, None)? {
+        match self.consultar_nfse_detalhada(chave)? {
             ConsultaNfseInterna::Correspondente { nfse, .. } => {
                 Ok(ResultadoConsultaNfse::Correspondente(nfse))
             }
@@ -329,7 +329,7 @@ impl<'a> ClienteSefin<'a> {
             "idDps",
             &id_retornado,
             id.as_str(),
-            format!("idDps retornado difere do pedido: {id_retornado}"),
+            "idDps retornado difere do pedido",
         ) {
             return Ok(ResultadoConsultaDps::Divergente { campo, detalhe });
         }
@@ -340,10 +340,10 @@ impl<'a> ClienteSefin<'a> {
         };
         let chave = match ChaveNfse::parse(&chave_texto, self.ambiente) {
             Ok(chave) => chave,
-            Err(erro) => {
+            Err(_) => {
                 return Ok(ResultadoConsultaDps::Divergente {
                     campo: "chaveAcesso".to_owned(),
-                    detalhe: format!("chaveAcesso inválida: {erro}"),
+                    detalhe: "chaveAcesso inválida".to_owned(),
                 });
             }
         };
@@ -368,7 +368,24 @@ impl<'a> ClienteSefin<'a> {
         }
         let original = dps.documento()?;
         let id = dps.id()?;
-        self.reconciliar_emissao_documento(&id, &original, &dps.prestador.inscricao)
+        self.reconciliar_emissao_documento(&id, &original)
+    }
+
+    /// Reconcilia uma emissão a partir do XML original da DPS.
+    pub fn reconciliar_emissao_xml(
+        &self,
+        dps_original: &str,
+    ) -> Result<ResultadoReconciliacaoEmissao, ErroNfse> {
+        let original = Documento::parse(dps_original.as_bytes())?;
+        let dps = Dps::ler(&original)?;
+        if dps.ambiente != self.ambiente {
+            return Err(ErroNfse::campo(
+                "dps.tpAmb",
+                "a DPS não pertence ao ambiente do cliente",
+            ));
+        }
+        let id = dps.id()?;
+        self.reconciliar_emissao_documento(&id, &original)
     }
 
     /// Consulta o evento de cancelamento `101101` de uma chave, validando
@@ -521,11 +538,7 @@ impl<'a> ClienteSefin<'a> {
         objeto_consulta(&resposta)
     }
 
-    fn consultar_nfse_detalhada(
-        &self,
-        chave: &ChaveNfse,
-        emissor_esperado: Option<&InscricaoFederal>,
-    ) -> Result<ConsultaNfseInterna, ErroNfse> {
+    fn consultar_nfse_detalhada(&self, chave: &ChaveNfse) -> Result<ConsultaNfseInterna, ErroNfse> {
         let endpoint = resolver_nfse(&ConsultaNfse::new(
             ServicoNfse::ConsultarNfse,
             self.ambiente,
@@ -544,7 +557,7 @@ impl<'a> ClienteSefin<'a> {
             "chaveAcesso",
             &chave_retorno,
             chave.as_str(),
-            format!("chave retornada difere da consultada: {chave_retorno}"),
+            "chave retornada difere da consultada",
         ) {
             return Ok(ConsultaNfseInterna::Divergente { campo, detalhe });
         }
@@ -574,7 +587,7 @@ impl<'a> ClienteSefin<'a> {
                 detalhe: "XML recuperado não tem raiz NFSe".to_owned(),
             });
         }
-        let dps_embutida = match validar_nfse(&documento, chave, self.ambiente, emissor_esperado) {
+        let dps_embutida = match validar_nfse(&documento, chave, self.ambiente) {
             Ok(dps) => dps,
             Err((campo, detalhe)) => return Ok(ConsultaNfseInterna::Divergente { campo, detalhe }),
         };
@@ -591,7 +604,6 @@ impl<'a> ClienteSefin<'a> {
         &self,
         id: &IdDps,
         original: &Documento,
-        emissor: &InscricaoFederal,
     ) -> Result<ResultadoReconciliacaoEmissao, ErroNfse> {
         let localizada = match self.consultar_dps_verificado(id)? {
             ResultadoConsultaDps::Correspondente(localizada) => localizada,
@@ -602,16 +614,15 @@ impl<'a> ClienteSefin<'a> {
                 return Ok(ResultadoReconciliacaoEmissao::Inconclusivo { detalhe });
             }
         };
-        let (nfse, dps_embutida) =
-            match self.consultar_nfse_detalhada(&localizada.chave, Some(emissor))? {
-                ConsultaNfseInterna::Correspondente { nfse, dps_embutida } => (nfse, dps_embutida),
-                ConsultaNfseInterna::Divergente { campo, detalhe } => {
-                    return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
-                }
-                ConsultaNfseInterna::Inconclusivo { detalhe } => {
-                    return Ok(ResultadoReconciliacaoEmissao::Inconclusivo { detalhe });
-                }
-            };
+        let (nfse, dps_embutida) = match self.consultar_nfse_detalhada(&localizada.chave)? {
+            ConsultaNfseInterna::Correspondente { nfse, dps_embutida } => (nfse, dps_embutida),
+            ConsultaNfseInterna::Divergente { campo, detalhe } => {
+                return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
+            }
+            ConsultaNfseInterna::Inconclusivo { detalhe } => {
+                return Ok(ResultadoReconciliacaoEmissao::Inconclusivo { detalhe });
+            }
+        };
         if let Some((campo, detalhe)) = comparar_dps(original.raiz(), &dps_embutida) {
             return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
         }
@@ -958,7 +969,7 @@ fn divergencia_ambiente_json(
     } else {
         Some((
             "ambiente".to_owned(),
-            format!("ambiente retornado difere do cliente: {retornado}"),
+            "ambiente retornado difere do cliente".to_owned(),
         ))
     }
 }
