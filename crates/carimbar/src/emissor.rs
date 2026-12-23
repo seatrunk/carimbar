@@ -40,12 +40,6 @@ use crate::types::{Ambiente, ChaveAcesso, Cnpj, ConfirmacaoProducao, ModeloDocum
 use crate::vault::{Cofre, MetadadosCertificado};
 use crate::xml::Documento;
 use std::time::SystemTime;
-#[cfg(feature = "nfe-sha1")]
-use x509_parser::der_parser::{self, asn1_rs::FromDer};
-#[cfg(feature = "nfe-sha1")]
-use x509_parser::extensions::{GeneralName, ParsedExtension};
-#[cfg(feature = "nfe-sha1")]
-use x509_parser::prelude::X509Certificate;
 
 /// Política do kill switch de produção.
 pub trait KillSwitch: Send + Sync {
@@ -362,8 +356,9 @@ impl<'a> Emissor<'a> {
         mut self,
         assinante: &'a dyn crate::dsig::Signer,
     ) -> Result<Self, ErroEmissor> {
-        let cnpj = cnpj_do_certificado_der(assinante.certificado_der())?;
-        if cnpj != self.empresa {
+        let cnpj = crate::cert::cnpj_do_der(assinante.certificado_der())
+            .map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
+        if !cnpj.mesma_raiz(&self.empresa) {
             return Err(ErroEmissor::CertificadoDeOutraEmpresa);
         }
         self.assinante = Some(assinante);
@@ -503,7 +498,7 @@ impl<'a> Emissor<'a> {
             return Err(ErroEmissor::ProducaoBloqueada);
         }
         let certificado = self.cofre.certificado(&self.empresa, certificado_id)?;
-        if certificado.cnpj() != &self.empresa {
+        if !certificado.cnpj().mesma_raiz(&self.empresa) {
             return Err(ErroEmissor::CertificadoDeOutraEmpresa);
         }
         self.journal
@@ -2317,7 +2312,7 @@ impl<'a> Emissor<'a> {
             self.certificado_id.as_deref(),
         )?;
         let certificado = self.cofre.certificado(&self.empresa, &id)?;
-        if certificado.cnpj() != &self.empresa {
+        if !certificado.cnpj().mesma_raiz(&self.empresa) {
             return Err(ErroEmissor::CertificadoDeOutraEmpresa);
         }
         Ok(certificado)
@@ -2459,42 +2454,6 @@ fn codigo_e_motivo_evento_nfe(xml: &str) -> (u16, String) {
         .unwrap_or(0);
     let motivo = motivo_do_evento_nfe(xml).unwrap_or_default();
     (codigo, motivo)
-}
-
-#[cfg(feature = "nfe-sha1")]
-fn cnpj_do_certificado_der(der: &[u8]) -> Result<Cnpj, ErroEmissor> {
-    let (_, folha) =
-        X509Certificate::from_der(der).map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
-    for extensao in folha.extensions() {
-        let ParsedExtension::SubjectAlternativeName(san) = extensao.parsed_extension() else {
-            continue;
-        };
-        for nome in &san.general_names {
-            let GeneralName::OtherName(oid, valor) = nome else {
-                continue;
-            };
-            if oid.to_id_string() != crate::cert::OID_CNPJ_ICP_BRASIL {
-                continue;
-            }
-            let valor: &[u8] = valor;
-            let (_, externo) =
-                der_parser::parse_der(valor).map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
-            let interno = if externo.header.is_contextspecific()
-                && let der_parser::ber::BerObjectContent::Unknown(any) = &externo.content
-            {
-                any.data
-            } else {
-                valor
-            };
-            let (_, texto) = der_parser::parse_der(interno)
-                .map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
-            let texto = texto
-                .as_str()
-                .map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa)?;
-            return Cnpj::parse(texto).map_err(|_| ErroEmissor::CertificadoDeOutraEmpresa);
-        }
-    }
-    Err(ErroEmissor::CertificadoDeOutraEmpresa)
 }
 
 #[cfg(feature = "nfe-sha1")]
