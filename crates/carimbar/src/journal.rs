@@ -864,7 +864,9 @@ impl Journal {
     /// reserva uma segunda chamada recebe [`ReservaEnvioNfse::Pendente`] com o
     /// id da operação, sem criar tentativa nova. A partir de 300 s, uma única
     /// chamada recebe [`ReservaEnvioNfse::Reconciliacao`]; as demais continuam
-    /// pendentes. Evidência legada ambígua conta como possível envio.
+    /// pendentes. A concessão de reconciliação também expira após 300 s, quando
+    /// uma única chamada pode receber outra reconciliação exclusiva, sem criar
+    /// tentativa. Evidência legada ambígua conta como possível envio.
     pub fn reservar_envio_nfse(
         &mut self,
         id: i64,
@@ -897,9 +899,12 @@ impl Journal {
             });
         }
         materializar_evidencia_legada(&tx, id, &dados)?;
-        if let Some(tentativa) = ultima_tentativa_da_identidade(&tx, id, &dados.chave_operacao)?
-            && tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao
-        {
+        let tentativas = tentativas_da_identidade(&tx, id, &dados.chave_operacao)?;
+        let tentativa_possivel = tentativas
+            .iter()
+            .rev()
+            .find(|tentativa| tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao);
+        if let Some(tentativa) = tentativa_possivel {
             if agora
                 < tentativa
                     .reservada_em
@@ -908,7 +913,9 @@ impl Journal {
                 tx.commit()?;
                 return Ok(ReservaEnvioNfse::Pendente { operacao: id });
             }
-            if tentativa.reconciliacao_em.is_some() {
+            if let Some(reconciliacao_em) = tentativa.reconciliacao_em
+                && agora < reconciliacao_em.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+            {
                 tx.commit()?;
                 return Ok(ReservaEnvioNfse::Pendente { operacao: id });
             }
@@ -2063,29 +2070,29 @@ fn ultima_tentativa(
     }
 }
 
-fn ultima_tentativa_da_identidade(
+fn tentativas_da_identidade(
     conn: &Connection,
     operacao: i64,
     identidade_fiscal: &str,
-) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+) -> Result<Vec<TentativaEnvio>, ErroEmissor> {
     if !tabela_existe(conn, "tentativas_envio")? {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let linha = conn
-        .query_row(
-            "SELECT id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
-                    reservada_em, prazo_em, reconciliacao_em, atualizada_em
-             FROM tentativas_envio
-             WHERE operacao = ?1 AND identidade_fiscal = ?2
-             ORDER BY numero_tentativa DESC, id DESC LIMIT 1",
-            params![operacao, identidade_fiscal],
-            |linha| ler_linha_tentativa!(linha),
-        )
-        .optional()?;
-    match linha {
-        Some(linha) => Ok(Some(converter_tentativa(linha)?)),
-        None => Ok(None),
+    let mut stmt = conn.prepare(
+        "SELECT id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+                reservada_em, prazo_em, reconciliacao_em, atualizada_em
+         FROM tentativas_envio
+         WHERE operacao = ?1 AND identidade_fiscal = ?2
+         ORDER BY numero_tentativa, id",
+    )?;
+    let linhas = stmt
+        .query_map(params![operacao, identidade_fiscal], |linha| ler_linha_tentativa!(linha))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut saida = Vec::with_capacity(linhas.len());
+    for linha in linhas {
+        saida.push(converter_tentativa(linha)?);
     }
+    Ok(saida)
 }
 
 fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>, ErroEmissor> {
@@ -2104,15 +2111,6 @@ fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>
     match linha {
         Some(linha) => Ok(Some(converter_tentativa(linha)?)),
         None => Ok(None),
-    }
-}
-
-fn situacao_de_tentativa(tentativa: &TentativaEnvio) -> SituacaoEnvio {
-    match tentativa.estado {
-        EstadoTentativa::FalhaAntesDaTransmissao => SituacaoEnvio::FalhaAntesDaTransmissao,
-        EstadoTentativa::Reservada | EstadoTentativa::PodeTerChegado => {
-            SituacaoEnvio::PodeTerChegado
-        }
     }
 }
 
@@ -2165,8 +2163,19 @@ fn situacao_da_identidade(
     identidade_fiscal: &str,
     dados: &DadosOperacao,
 ) -> Result<SituacaoEnvio, ErroEmissor> {
-    if let Some(ultima) = ultima_tentativa_da_identidade(conn, operacao, identidade_fiscal)? {
-        return Ok(situacao_de_tentativa(&ultima));
+    let tentativas = tentativas_da_identidade(conn, operacao, identidade_fiscal)?;
+    if !tentativas.is_empty() {
+        let pode_ter_chegado = tentativas.iter().any(|tentativa| {
+            matches!(
+                tentativa.estado,
+                EstadoTentativa::Reservada | EstadoTentativa::PodeTerChegado
+            )
+        });
+        return Ok(if pode_ter_chegado {
+            SituacaoEnvio::PodeTerChegado
+        } else {
+            SituacaoEnvio::FalhaAntesDaTransmissao
+        });
     }
     situacao_legada(conn, operacao, identidade_fiscal, dados)
 }
