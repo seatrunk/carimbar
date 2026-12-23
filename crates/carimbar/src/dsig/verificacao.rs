@@ -1,6 +1,6 @@
 use crate::dsig::erro::ErroDsig;
 use crate::dsig::{ALG_C14N, ALG_ENVELOPED, NS_DSIG, PerfilAssinatura};
-use crate::xml::{Caminho, Documento};
+use crate::xml::{Caminho, Documento, Elemento, No};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::signature::UnparsedPublicKey;
@@ -177,6 +177,40 @@ pub fn verificar_com_perfil(
     })
 }
 
+pub(crate) fn exigir_formato_transmissao(documento: &Documento) -> Result<(), ErroDsig> {
+    conferir_assinaturas(documento.raiz())
+}
+
+fn conferir_assinaturas(elemento: &Elemento) -> Result<(), ErroDsig> {
+    if elemento.nome().local() == "Signature" {
+        if elemento.atributo("xmlns") != Some(NS_DSIG) {
+            return Err(ErroDsig::FormatoNamespaceNaoPadrao);
+        }
+        conferir_sem_prefixo(elemento)?;
+    }
+    for filho in elemento.filhos() {
+        if let No::Elemento(filho) = filho {
+            conferir_assinaturas(filho)?;
+        }
+    }
+    Ok(())
+}
+
+fn conferir_sem_prefixo(elemento: &Elemento) -> Result<(), ErroDsig> {
+    if elemento.nome().prefixo().is_some() {
+        return Err(ErroDsig::FormatoNamespaceNaoPadrao);
+    }
+    if elemento.atributo("xmlns").is_some_and(|uri| uri != NS_DSIG) {
+        return Err(ErroDsig::FormatoNamespaceNaoPadrao);
+    }
+    for filho in elemento.filhos() {
+        if let No::Elemento(filho) = filho {
+            conferir_sem_prefixo(filho)?;
+        }
+    }
+    Ok(())
+}
+
 fn filhos(documento: &Documento, pai: &[usize], local: &str) -> Result<Vec<Caminho>, ErroDsig> {
     let elemento = documento
         .elemento_em(pai)
@@ -271,4 +305,66 @@ fn exigir_filhos(
 fn decodificar(texto: &str, campo: &'static str) -> Result<Vec<u8>, ErroDsig> {
     let limpo: String = texto.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     STANDARD.decode(limpo).map_err(|_| ErroDsig::Base64(campo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xml::Documento;
+
+    fn documento(xml: &str) -> Documento {
+        Documento::parse(xml.as_bytes()).expect("XML sintético")
+    }
+
+    #[test]
+    fn formato_de_transmissao_aceita_namespace_padrao_sem_prefixo() {
+        let documento = documento(
+            r##"<r xmlns="urn:fiscal"><x Id="1"/><Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo><Reference URI="#1"/></SignedInfo></Signature></r>"##,
+        );
+        assert_eq!(exigir_formato_transmissao(&documento), Ok(()));
+    }
+
+    #[test]
+    fn formato_de_transmissao_recusa_signature_com_prefixo() {
+        let documento = documento(
+            r#"<r xmlns="urn:fiscal"><x Id="1"/><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo/></ds:Signature></r>"#,
+        );
+        assert_eq!(
+            exigir_formato_transmissao(&documento),
+            Err(ErroDsig::FormatoNamespaceNaoPadrao)
+        );
+    }
+
+    #[test]
+    fn formato_de_transmissao_recusa_filho_prefixado() {
+        let documento = documento(
+            r#"<r xmlns="urn:fiscal"><x Id="1"/><Signature xmlns="http://www.w3.org/2000/09/xmldsig#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo/></Signature></r>"#,
+        );
+        assert_eq!(
+            exigir_formato_transmissao(&documento),
+            Err(ErroDsig::FormatoNamespaceNaoPadrao)
+        );
+    }
+
+    #[test]
+    fn formato_de_transmissao_recusa_signature_sem_declaracao_propria() {
+        let documento = documento(
+            r#"<r xmlns="http://www.w3.org/2000/09/xmldsig#"><Signature><SignedInfo/></Signature></r>"#,
+        );
+        assert_eq!(
+            exigir_formato_transmissao(&documento),
+            Err(ErroDsig::FormatoNamespaceNaoPadrao)
+        );
+    }
+
+    #[test]
+    fn formato_de_transmissao_recusa_namespace_padrao_diferente_em_filho() {
+        let documento = documento(
+            r#"<r xmlns="urn:fiscal"><x Id="1"/><Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo xmlns="urn:outro"/></Signature></r>"#,
+        );
+        assert_eq!(
+            exigir_formato_transmissao(&documento),
+            Err(ErroDsig::FormatoNamespaceNaoPadrao)
+        );
+    }
 }

@@ -3,9 +3,9 @@
 
 use base64::Engine;
 use carimbar::cert::CertificadoA1;
-use carimbar::dsig::{ErroDsig, assinar, verificar};
+use carimbar::dsig::{ErroDsig, NS_DSIG, assinar, verificar};
 use carimbar::types::Cnpj;
-use carimbar::xml::Documento;
+use carimbar::xml::{Documento, No};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -108,7 +108,110 @@ fn trocar(xml: &str, antigo: &str, novo: &str) -> String {
         1,
         "trecho não encontrado: {antigo}"
     );
-    xml.replacen(antigo, novo, 1)
+    let trocado = xml.replacen(antigo, novo, 1);
+    assert_ne!(xml, trocado);
+    trocado
+}
+
+fn conferir_namespaces_da_assinatura(documento: &Documento, caminho: &[usize]) {
+    assert_eq!(
+        documento.namespace_do_elemento(caminho).as_deref(),
+        Some(NS_DSIG)
+    );
+    let elemento = documento.elemento_em(caminho).expect("elemento");
+    assert_eq!(
+        elemento.nome().prefixo(),
+        None,
+        "elemento XMLDSig com prefixo: {}",
+        elemento.nome().qualificado()
+    );
+    for (indice, filho) in elemento.filhos().iter().enumerate() {
+        if matches!(filho, No::Elemento(_)) {
+            let mut filho_caminho = caminho.to_vec();
+            filho_caminho.push(indice);
+            conferir_namespaces_da_assinatura(documento, &filho_caminho);
+        }
+    }
+}
+
+fn conferir_assinatura_padrao(
+    xml: &str,
+    local_raiz: &str,
+    ns_fiscal: &str,
+    local_assinado: &str,
+) -> Documento {
+    assert!(!xml.contains("ds:"));
+    let documento = Documento::parse(xml.as_bytes()).expect("XML válido");
+    assert_eq!(documento.raiz().nome().local(), local_raiz);
+    assert_eq!(
+        documento.namespace_do_elemento(&[]).as_deref(),
+        Some(ns_fiscal)
+    );
+    let filhos = documento.raiz().filhos();
+    let ultimo = filhos.last().expect("filhos da raiz");
+    let No::Elemento(assinatura) = ultimo else {
+        panic!("último filho da raiz não é a Signature");
+    };
+    assert_eq!(assinatura.nome().local(), "Signature");
+    assert_eq!(assinatura.nome().prefixo(), None);
+    assert_eq!(assinatura.atributo("xmlns"), Some(NS_DSIG));
+    let caminho_assinatura = vec![filhos.len() - 1];
+    conferir_namespaces_da_assinatura(&documento, &caminho_assinatura);
+    assert!(
+        filhos.len() >= 2,
+        "elemento assinado deve anteceder a Signature"
+    );
+    let No::Elemento(assinado) = &filhos[filhos.len() - 2] else {
+        panic!("elemento assinado não antecede a Signature");
+    };
+    assert_eq!(assinado.nome().local(), local_assinado);
+    assert_eq!(
+        documento
+            .namespace_do_elemento(&[filhos.len() - 2])
+            .as_deref(),
+        Some(ns_fiscal)
+    );
+    let id = assinado.atributo("Id").expect("Id do elemento assinado");
+    let signed_info = documento
+        .elemento_em(&[filhos.len() - 1, 0])
+        .expect("SignedInfo");
+    assert_eq!(signed_info.nome().local(), "SignedInfo");
+    let signed_info_canonico = documento
+        .canonicalizar_subarvore(&[filhos.len() - 1, 0])
+        .expect("C14N do SignedInfo");
+    assert!(
+        signed_info_canonico
+            .starts_with("<SignedInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\">"),
+        "SignedInfo canônico sem namespace padrão: {signed_info_canonico}"
+    );
+    let locais_assinatura: Vec<&str> = assinatura
+        .filhos()
+        .iter()
+        .filter_map(|no| match no {
+            No::Elemento(elemento) => Some(elemento.nome().local()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        locais_assinatura,
+        vec!["SignedInfo", "SignatureValue", "KeyInfo"]
+    );
+    let locais_info: Vec<&str> = signed_info
+        .filhos()
+        .iter()
+        .filter_map(|no| match no {
+            No::Elemento(elemento) => Some(elemento.nome().local()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        locais_info,
+        vec!["CanonicalizationMethod", "SignatureMethod", "Reference"]
+    );
+    let referencia = signed_info.primeiro_filho("Reference").expect("Reference");
+    let uri = format!("#{id}");
+    assert_eq!(referencia.atributo("URI"), Some(uri.as_str()));
+    documento
 }
 
 fn assinada(nome: &str) -> (A1Sintetico, String) {
@@ -135,6 +238,23 @@ fn assina_e_verifica_o_elemento_com_o_certificado_do_a1() {
     assert_eq!(
         verificacao.certificado_der(),
         a1.certificado.certificado_der()
+    );
+}
+
+#[test]
+fn assinatura_usa_namespace_padrao_sem_prefixo() {
+    let (_a1, xml) = assinada("namespace-padrao");
+    let documento =
+        conferir_assinatura_padrao(&xml, "DPS", "http://www.sped.fazenda.gov.br/nfse", "infDPS");
+    verificar(&documento).expect("verifica assinatura padrão");
+    let original = dps(ID);
+    assert_eq!(
+        documento
+            .canonicalizar_subarvore(&[0])
+            .expect("C14N do alvo assinado"),
+        original
+            .canonicalizar_subarvore(&[0])
+            .expect("C14N do alvo original")
     );
 }
 
@@ -173,11 +293,11 @@ fn alteracao_do_conteudo_assinado_e_rejeitada() {
 #[test]
 fn assinatura_adulterada_e_rejeitada() {
     let (_a1, xml) = assinada("adulterada");
-    let inicio =
-        xml.find("<ds:SignatureValue>").expect("SignatureValue") + "<ds:SignatureValue>".len();
+    let inicio = xml.find("<SignatureValue>").expect("SignatureValue") + "<SignatureValue>".len();
     let trecho = &xml[inicio..inicio + 1];
     let trocado = if trecho == "A" { "B" } else { "A" };
     let adulterado = format!("{}{trocado}{}", &xml[..inicio], &xml[inicio + 1..]);
+    assert_ne!(xml, adulterado);
     let relido = Documento::parse(adulterado.as_bytes()).expect("relê");
     assert_eq!(verificar(&relido), Err(ErroDsig::AssinaturaInvalida));
 }
@@ -241,8 +361,8 @@ fn c14n_com_comentarios_e_rejeitada() {
     let (_a1, xml) = assinada("c14n");
     let trocado = trocar(
         &xml,
-        "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>",
-        "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments\"/>",
+        "<CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>",
+        "<CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments\"/>",
     );
     let relido = Documento::parse(trocado.as_bytes()).expect("relê");
     assert!(matches!(
@@ -262,9 +382,10 @@ fn documento_sem_assinatura_e_rejeitado() {
 #[test]
 fn duas_assinaturas_sao_rejeitadas() {
     let (_a1, xml) = assinada("duas");
-    let inicio = xml.find("<ds:Signature ").expect("Signature");
+    let inicio = xml.find("<Signature ").expect("Signature");
     let assinatura = &xml[inicio..xml.find("</DPS>").expect("DPS")];
     let duplicado = xml.replace("</DPS>", &format!("{assinatura}</DPS>"));
+    assert_ne!(xml, duplicado);
     let relido = Documento::parse(duplicado.as_bytes()).expect("relê");
     assert_eq!(verificar(&relido), Err(ErroDsig::MultiplasAssinaturas(2)));
 }
@@ -306,62 +427,82 @@ fn xml_assinado_nao_contem_a_chave_privada() {
 #[test]
 fn certificado_com_bytes_excedentes_no_key_info_e_rejeitado() {
     let (_a1, xml) = assinada("der-excedente");
-    let tag = "<ds:X509Certificate>";
+    let tag = "<X509Certificate>";
     let inicio = xml.find(tag).expect("certificado") + tag.len();
-    let fim = xml
-        .find("</ds:X509Certificate>")
-        .expect("fim do certificado");
+    let fim = xml.find("</X509Certificate>").expect("fim do certificado");
     let base64 = base64::engine::general_purpose::STANDARD;
     let mut der = base64.decode(&xml[inicio..fim]).expect("DER base64");
     der.extend_from_slice(b"conteudo-excedente");
-    // KeyInfo não é assinado: a assinatura continua válida, mas o DER é inválido.
     let alterado = format!("{}{}{}", &xml[..inicio], base64.encode(der), &xml[fim..]);
+    assert_ne!(xml, alterado);
     let documento = Documento::parse(alterado.as_bytes()).expect("XML válido");
     assert_eq!(verificar(&documento), Err(ErroDsig::CertificadoInvalido));
+}
+
+#[test]
+fn alteracao_do_certificado_e_rejeitada() {
+    let (_a1, xml) = assinada("certificado-alterado");
+    let outro = a1("certificado-outro");
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let tag = "<X509Certificate>";
+    let inicio = xml.find(tag).expect("certificado") + tag.len();
+    let fim = xml.find("</X509Certificate>").expect("fim do certificado");
+    let original = base64.decode(&xml[inicio..fim]).expect("DER base64");
+    let outro_der = outro.certificado.certificado_der();
+    assert_ne!(original.as_slice(), outro_der);
+    let alterado = format!(
+        "{}{}{}",
+        &xml[..inicio],
+        base64.encode(outro_der),
+        &xml[fim..]
+    );
+    assert_ne!(xml, alterado);
+    let documento = Documento::parse(alterado.as_bytes()).expect("XML válido");
+    assert_eq!(verificar(&documento), Err(ErroDsig::AssinaturaInvalida));
 }
 
 #[test]
 fn estrutura_e_transformadas_fora_do_perfil_sao_rejeitadas() {
     let (_a1, xml) = assinada("estrutura");
     let enveloped = format!(
-        "<ds:Transform Algorithm=\"{}\"/>",
+        "<Transform Algorithm=\"{}\"/>",
         carimbar::dsig::ALG_ENVELOPED
     );
-    let c14n = format!("<ds:Transform Algorithm=\"{}\"/>", carimbar::dsig::ALG_C14N);
-    let cadeia = format!("<ds:Transforms>{enveloped}{c14n}</ds:Transforms>");
+    let c14n = format!("<Transform Algorithm=\"{}\"/>", carimbar::dsig::ALG_C14N);
+    let cadeia = format!("<Transforms>{enveloped}{c14n}</Transforms>");
     let variantes = [
         trocar(&xml, &cadeia, ""),
-        trocar(&xml, &cadeia, "<ds:Transforms/>"),
+        trocar(&xml, &cadeia, "<Transforms/>"),
         trocar(
             &xml,
             &cadeia,
-            &format!("<ds:Transforms>{enveloped}</ds:Transforms>"),
+            &format!("<Transforms>{enveloped}</Transforms>"),
         ),
         trocar(
             &xml,
             &cadeia,
-            &format!("<ds:Transforms>{c14n}{enveloped}</ds:Transforms>"),
+            &format!("<Transforms>{c14n}{enveloped}</Transforms>"),
         ),
         trocar(
             &xml,
             &cadeia,
-            &format!("<ds:Transforms>{enveloped}{enveloped}</ds:Transforms>"),
+            &format!("<Transforms>{enveloped}{enveloped}</Transforms>"),
         ),
         trocar(&xml, &cadeia, &format!("{cadeia}{cadeia}")),
         trocar(
             &xml,
             &enveloped,
             &format!(
-                "<ds:Transform Algorithm=\"{}\"><ds:XPath>1</ds:XPath></ds:Transform>",
+                "<Transform Algorithm=\"{}\"><XPath>1</XPath></Transform>",
                 carimbar::dsig::ALG_ENVELOPED
             ),
         ),
         trocar(
             &xml,
-            "<ds:SignedInfo>",
-            "<ds:SignedInfo><externo xmlns=\"urn:outro\"/>",
+            "<SignedInfo>",
+            "<SignedInfo><externo xmlns=\"urn:outro\"/>",
         ),
-        trocar(&xml, "<ds:DigestValue>", "<ds:DigestValue><ds:Inesperado/>"),
+        trocar(&xml, "<DigestValue>", "<DigestValue><Inesperado/>"),
     ];
     for variante in variantes {
         let documento = Documento::parse(variante.as_bytes()).expect("XML bem formado");
@@ -375,9 +516,11 @@ fn estrutura_e_transformadas_fora_do_perfil_sao_rejeitadas() {
 #[test]
 fn alvo_movido_para_dentro_de_outro_elemento_e_rejeitado() {
     let (_a1, xml) = assinada("alvo-movido");
+    assert!(!xml.contains("ds:"));
     let alterado = xml
         .replace("<infDPS ", "<embrulho><infDPS ")
         .replace("</infDPS>", "</infDPS></embrulho>");
+    assert_ne!(xml, alterado);
     let documento = Documento::parse(alterado.as_bytes()).expect("XML bem formado");
     assert!(matches!(verificar(&documento), Err(ErroDsig::Estrutura(_))));
     let a1 = a1("alvo-movido-assina");
@@ -465,10 +608,22 @@ fn verifica_assinatura_gerada_pelo_xmlsec1() {
         String::from_utf8_lossy(&saida.stderr)
     );
 
-    let documento = Documento::parse(&std::fs::read(assinado).expect("lê XML do xmlsec1"))
-        .expect("XML do xmlsec1 é válido");
-    let verificacao = verificar(&documento).expect("verifica assinatura do xmlsec1");
+    let bytes = std::fs::read(&assinado).expect("lê XML do xmlsec1");
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("<ds:Signature"),
+        "o modelo legado deve usar prefixo"
+    );
+    let documento = Documento::parse(&bytes).expect("XML do xmlsec1 é válido");
+    let verificacao = verificar(&documento).expect("verifica assinatura legada do xmlsec1");
     assert_eq!(verificacao.id(), ID);
+    let nova = assinar(&dps(ID), ID, &a1.certificado).expect("assina no formato atual");
+    let nova_xml = nova.to_xml().expect("serializa");
+    conferir_assinatura_padrao(
+        &nova_xml,
+        "DPS",
+        "http://www.sped.fazenda.gov.br/nfse",
+        "infDPS",
+    );
 }
 
 /// Template XMLDSig com placeholder de certificado, que o `xmlsec1` preenche.
@@ -500,6 +655,14 @@ mod nfe {
         let documento =
             assinar_com_perfil(&nfe(), ID_NFE, &a1.certificado, PERFIL).expect("assina NF-e");
         (a1, documento.to_xml().expect("serializa"))
+    }
+
+    #[test]
+    fn assinatura_nfe_usa_namespace_padrao_sem_prefixo() {
+        let (_a1, xml) = assinada("nfe-namespace");
+        let documento =
+            conferir_assinatura_padrao(&xml, "NFe", "http://www.portalfiscal.inf.br/nfe", "infNFe");
+        verificar_com_perfil(&documento, PERFIL).expect("verifica NF-e no padrão");
     }
 
     #[test]
@@ -654,13 +817,14 @@ mod nfe {
             Err(ErroDsig::ReferenciaAmbigua { ocorrencias: 2, .. })
         ));
         let inicio =
-            xml.find("<ds:SignatureValue>").expect("SignatureValue") + "<ds:SignatureValue>".len();
+            xml.find("<SignatureValue>").expect("SignatureValue") + "<SignatureValue>".len();
         let novo = if &xml[inicio..inicio + 1] == "A" {
             "B"
         } else {
             "A"
         };
         let invalido = format!("{}{novo}{}", &xml[..inicio], &xml[inicio + 1..]);
+        assert_ne!(xml, invalido);
         assert_eq!(
             verificar_com_perfil(
                 &Documento::parse(invalido.as_bytes()).expect("XML válido"),

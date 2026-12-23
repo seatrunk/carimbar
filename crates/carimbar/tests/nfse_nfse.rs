@@ -420,8 +420,10 @@ fn dps_assinada_contem_signature() {
     let assinada = dps(TpAmb::Homologacao)
         .para_xml_assinado(&AssinanteFalso)
         .expect("assinada");
-    assert!(assinada.contains("<ds:Signature"));
-    assert!(assinada.contains("<ds:SignatureValue>"));
+    assert!(assinada.contains("<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\">"));
+    assert!(assinada.contains("<SignedInfo>"));
+    assert!(assinada.contains("<SignatureValue>"));
+    assert!(!assinada.contains("ds:"));
 }
 
 #[test]
@@ -454,7 +456,8 @@ fn emitir_assina_envia_e_interpreta_autorizacao() {
     let corpo: serde_json::Value = serde_json::from_slice(&pedido.corpo).expect("JSON do pedido");
     let b64 = corpo["dpsXmlGZipB64"].as_str().expect("dpsXmlGZipB64");
     let xml = descomprimir_b64(b64).expect("descomprime DPS");
-    assert!(xml.contains("<ds:Signature"));
+    assert!(xml.contains("<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\">"));
+    assert!(!xml.contains("ds:"));
 }
 
 #[test]
@@ -713,7 +716,9 @@ fn registrar_cancelamento_envia_pedido_assinado() {
         .as_str()
         .expect("pedidoRegistroEventoXmlGZipB64");
     let xml = descomprimir_b64(b64).expect("descomprime evento");
-    assert!(xml.contains("<ds:Signature"));
+    assert!(xml.contains("<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\">"));
+    assert!(xml.contains("<SignedInfo>"));
+    assert!(!xml.contains("ds:"));
     assert!(xml.contains("Cancelamento de NFS-e"));
 }
 

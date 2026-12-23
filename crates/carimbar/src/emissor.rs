@@ -724,6 +724,7 @@ impl<'a> Emissor<'a> {
         let xml = if documento.caminhos_por_local("Signature").is_empty() {
             assinar(&documento, &operacao.chave_operacao, &certificado)?.to_xml()?
         } else {
+            crate::dsig::exigir_formato_transmissao(&documento)?;
             let verificacao = verificar(&documento)?;
             if verificacao.id() != operacao.chave_operacao {
                 return Err(ErroEmissor::Divergencia {
@@ -1005,6 +1006,7 @@ impl<'a> Emissor<'a> {
         let xml = if documento.caminhos_por_local("Signature").is_empty() {
             assinar(&documento, &operacao.chave_operacao, &certificado)?.to_xml()?
         } else {
+            crate::dsig::exigir_formato_transmissao(&documento)?;
             let verificacao = verificar(&documento)?;
             if verificacao.id() != operacao.chave_operacao {
                 return Err(ErroEmissor::Divergencia {
@@ -1257,6 +1259,17 @@ impl<'a> Emissor<'a> {
         let (serie, numero) = validar_serie_numero_nfe(&documento, &chave)?;
         let uf = uf_da_nfe(&operacao.xml_preparado)?;
         let contingencia = contingencia_da_nfe(&operacao.xml_preparado);
+        let xml_externo = if documento.caminhos_por_local("Signature").is_empty() {
+            None
+        } else {
+            crate::dsig::exigir_formato_transmissao(&documento)?;
+            let certificado = self.certificado_atual()?;
+            let verificacao = crate::nfe::verificar_xml(&operacao.xml_preparado)?;
+            if verificacao.certificado_der() != certificado.certificado_der() {
+                return Err(ErroEmissor::CertificadoDeOutraEmpresa);
+            }
+            Some(operacao.xml_preparado.clone())
+        };
         let estado_anterior = operacao.estado;
         if !self
             .journal
@@ -1278,24 +1291,22 @@ impl<'a> Emissor<'a> {
                 | EstadoOperacao::NaoEncontrada => Err(ErroEmissor::EmAndamento(id)),
             };
         }
-        let preparo = (|| -> Result<String, ErroEmissor> {
-            let certificado = self.certificado_atual()?;
-            let assinante: &dyn crate::dsig::Signer = self.assinante.unwrap_or(&certificado);
-            if documento.caminhos_por_local("Signature").is_empty() {
-                Ok(crate::nfe::assinar_xml(&operacao.xml_preparado, assinante)?)
-            } else {
-                let verificacao = crate::nfe::verificar_xml(&operacao.xml_preparado)?;
-                if verificacao.certificado_der() != certificado.certificado_der() {
-                    return Err(ErroEmissor::CertificadoDeOutraEmpresa);
+        let xml = match xml_externo {
+            Some(xml) => xml,
+            None => {
+                let preparo = (|| -> Result<String, ErroEmissor> {
+                    let certificado = self.certificado_atual()?;
+                    let assinante: &dyn crate::dsig::Signer =
+                        self.assinante.unwrap_or(&certificado);
+                    Ok(crate::nfe::assinar_xml(&operacao.xml_preparado, assinante)?)
+                })();
+                match preparo {
+                    Ok(xml) => xml,
+                    Err(erro) => {
+                        let _ = self.journal.abortar_reivindicacao_nfe(id, estado_anterior);
+                        return Err(erro);
+                    }
                 }
-                Ok(operacao.xml_preparado.clone())
-            }
-        })();
-        let xml = match preparo {
-            Ok(xml) => xml,
-            Err(erro) => {
-                let _ = self.journal.abortar_reivindicacao_nfe(id, estado_anterior);
-                return Err(erro);
             }
         };
         if let Err(erro) = self.journal.registrar_xml_enviado_nfe(id, &xml) {
@@ -1715,6 +1726,7 @@ impl<'a> Emissor<'a> {
             )?
             .to_xml()?
         } else {
+            crate::dsig::exigir_formato_transmissao(&documento)?;
             let verificacao = crate::dsig::verificar_com_perfil(
                 &documento,
                 crate::dsig::PerfilAssinatura::NfeSha1,
