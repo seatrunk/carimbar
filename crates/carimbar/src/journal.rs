@@ -2086,7 +2086,9 @@ fn tentativas_da_identidade(
          ORDER BY numero_tentativa, id",
     )?;
     let linhas = stmt
-        .query_map(params![operacao, identidade_fiscal], |linha| ler_linha_tentativa!(linha))?
+        .query_map(params![operacao, identidade_fiscal], |linha| {
+            ler_linha_tentativa!(linha)
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut saida = Vec::with_capacity(linhas.len());
     for linha in linhas {

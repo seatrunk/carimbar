@@ -657,7 +657,11 @@ fn conclusao_por_tentativa_preserva_evidencia_anterior_em_emissao_e_cancelamento
         };
         let tentativa_2 = {
             let mut journal = Journal::abrir(&caminho).expect("reabre");
-            assert!(journal.reivindicar_envio(id, "<xml2/>").expect("reivindica"));
+            assert!(
+                journal
+                    .reivindicar_envio(id, "<xml2/>")
+                    .expect("reivindica")
+            );
             let tentativa_2 = journal
                 .tentativa_atual(id)
                 .expect("atual")
@@ -1378,10 +1382,7 @@ fn queda_entre_concessao_e_conclusao_preserva_reconciliacao_ate_o_prazo() {
     }
     {
         let mut journal = Journal::abrir(&caminho).expect("reabre após queda");
-        let tentativa = journal
-            .tentativa_atual(id)
-            .expect("atual")
-            .expect("existe");
+        let tentativa = journal.tentativa_atual(id).expect("atual").expect("existe");
         assert_eq!(tentativa.id, tentativa_id);
         assert_eq!(tentativa.estado, EstadoTentativa::PodeTerChegado);
         assert_eq!(tentativa.reconciliacao_em, Some(30_300));
@@ -1447,10 +1448,7 @@ fn queda_entre_concessao_e_conclusao_preserva_reconciliacao_ate_o_prazo() {
         let journal = Journal::abrir(&caminho).expect("reabre final");
         let operacao = journal.operacao(id).expect("op");
         assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
-        let tentativa = journal
-            .tentativa_atual(id)
-            .expect("atual")
-            .expect("existe");
+        let tentativa = journal.tentativa_atual(id).expect("atual").expect("existe");
         assert_eq!(tentativa.estado, EstadoTentativa::PodeTerChegado);
         assert_eq!(tentativa.reconciliacao_em, Some(30_600));
     }
@@ -1532,10 +1530,7 @@ fn resultado_atrasado_da_primeira_consulta_nao_sobrescreve_desfecho_terminal() {
             );
         }
         assert_eq!(journal.operacao(id).expect("op"), operacao);
-        let tentativa = journal
-            .tentativa_atual(id)
-            .expect("atual")
-            .expect("existe");
+        let tentativa = journal.tentativa_atual(id).expect("atual").expect("existe");
         assert_eq!(tentativa.estado, EstadoTentativa::PodeTerChegado);
         assert_eq!(tentativa.reconciliacao_em, Some(base + 600));
     }
