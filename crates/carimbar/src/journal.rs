@@ -1985,19 +1985,21 @@ fn tabela_existe(conn: &Connection, nome: &str) -> Result<bool, ErroEmissor> {
     Ok(total == 1)
 }
 
-fn ler_linha_tentativa(row: &rusqlite::Row<'_>) -> rusqlite::Result<LinhaTentativa> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-    ))
+macro_rules! ler_linha_tentativa {
+    ($row:expr) => {
+        Ok::<LinhaTentativa, rusqlite::Error>((
+            $row.get(0)?,
+            $row.get(1)?,
+            $row.get(2)?,
+            $row.get(3)?,
+            $row.get(4)?,
+            $row.get(5)?,
+            $row.get(6)?,
+            $row.get(7)?,
+            $row.get(8)?,
+            $row.get(9)?,
+        ))
+    };
 }
 
 fn converter_tentativa(linha: LinhaTentativa) -> Result<TentativaEnvio, ErroEmissor> {
@@ -2041,12 +2043,13 @@ fn tentativas_por_operacao(
          FROM tentativas_envio WHERE operacao = ?1 ORDER BY id",
     )?;
     let linhas = stmt
-        .query_map([operacao], |linha| ler_linha_tentativa(linha))?
+        .query_map([operacao], |linha| ler_linha_tentativa!(linha))?
         .collect::<Result<Vec<_>, _>>()?;
-    linhas
-        .into_iter()
-        .map(|linha| converter_tentativa(linha))
-        .collect()
+    let mut saida = Vec::with_capacity(linhas.len());
+    for linha in linhas {
+        saida.push(converter_tentativa(linha)?);
+    }
+    Ok(saida)
 }
 
 fn ultima_tentativa(
@@ -2062,10 +2065,13 @@ fn ultima_tentativa(
                     reservada_em, prazo_em, reconciliacao_em, atualizada_em
              FROM tentativas_envio WHERE operacao = ?1 ORDER BY id DESC LIMIT 1",
             [operacao],
-            |linha| ler_linha_tentativa(linha),
+            |linha| ler_linha_tentativa!(linha),
         )
         .optional()?;
-    linha.map(|linha| converter_tentativa(linha)).transpose()
+    match linha {
+        Some(linha) => Ok(Some(converter_tentativa(linha)?)),
+        None => Ok(None),
+    }
 }
 
 fn ultima_tentativa_da_identidade(
@@ -2084,10 +2090,13 @@ fn ultima_tentativa_da_identidade(
              WHERE operacao = ?1 AND identidade_fiscal = ?2
              ORDER BY numero_tentativa DESC, id DESC LIMIT 1",
             params![operacao, identidade_fiscal],
-            |linha| ler_linha_tentativa(linha),
+            |linha| ler_linha_tentativa!(linha),
         )
         .optional()?;
-    linha.map(|linha| converter_tentativa(linha)).transpose()
+    match linha {
+        Some(linha) => Ok(Some(converter_tentativa(linha)?)),
+        None => Ok(None),
+    }
 }
 
 fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>, ErroEmissor> {
@@ -2100,10 +2109,13 @@ fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>
                     reservada_em, prazo_em, reconciliacao_em, atualizada_em
              FROM tentativas_envio WHERE id = ?1",
             [id],
-            |linha| ler_linha_tentativa(linha),
+            |linha| ler_linha_tentativa!(linha),
         )
         .optional()?;
-    linha.map(|linha| converter_tentativa(linha)).transpose()
+    match linha {
+        Some(linha) => Ok(Some(converter_tentativa(linha)?)),
+        None => Ok(None),
+    }
 }
 
 fn situacao_de_tentativa(tentativa: &TentativaEnvio) -> SituacaoEnvio {
