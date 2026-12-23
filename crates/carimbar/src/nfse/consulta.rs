@@ -4,9 +4,10 @@
 //! resposta inconclusiva. Um 404 não é tratado como ausência definitiva.
 
 use crate::nfse::api::{DpsLocalizada, EventoRegistrado, NfseConsultada};
+use crate::nfse::evento::CODIGO_CANCELAMENTO;
 use crate::nfse::identificadores::{ChaveNfse, InscricaoFederal};
 use crate::types::TpAmb;
-use crate::xml::{Documento, Elemento, No};
+use crate::xml::{Atributo, Documento, Elemento, No};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Resultado da consulta de uma NFS-e pela chave.
@@ -105,6 +106,40 @@ pub(super) fn divergencia(campo: impl Into<String>, detalhe: impl Into<String>) 
     (campo.into(), detalhe.into())
 }
 
+fn exigir_igual(
+    campo: &str,
+    atual: &str,
+    esperado: &str,
+    detalhe: impl Into<String>,
+) -> Result<(), Divergencia> {
+    if atual.trim() == esperado {
+        Ok(())
+    } else {
+        Err(divergencia(campo, detalhe))
+    }
+}
+
+fn exigir_presente(
+    campo: &str,
+    valor: &str,
+    detalhe: impl Into<String>,
+) -> Result<(), Divergencia> {
+    if valor.trim().is_empty() {
+        Err(divergencia(campo, detalhe))
+    } else {
+        Ok(())
+    }
+}
+
+fn declaracao_namespace(atributo: &Atributo) -> Option<Option<&str>> {
+    let nome = atributo.nome();
+    match (nome.prefixo(), nome.local()) {
+        (Some("xmlns"), local) => Some(Some(local)),
+        (None, "xmlns") => Some(None),
+        _ => None,
+    }
+}
+
 pub(super) fn validar_nfse(
     documento: &Documento,
     chave: &ChaveNfse,
@@ -116,13 +151,12 @@ pub(super) fn validar_nfse(
         .primeiro_filho("infNFSe")
         .ok_or_else(|| divergencia("infNFSe", "NFS-e sem infNFSe"))?;
     let id_esperado = format!("NFS{}", chave.as_str());
-    let id_nfse = inf_nfse.atributo("Id").map(str::trim);
-    if id_nfse != Some(id_esperado.as_str()) {
-        return Err(divergencia(
-            "chaveAcesso",
-            "chave do XML difere da consultada",
-        ));
-    }
+    exigir_igual(
+        "chaveAcesso",
+        inf_nfse.atributo("Id").unwrap_or_default(),
+        &id_esperado,
+        "chave do XML difere da consultada",
+    )?;
     let dps = inf_nfse
         .primeiro_filho("DPS")
         .ok_or_else(|| divergencia("DPS", "NFS-e sem DPS embutida"))?;
@@ -134,12 +168,12 @@ pub(super) fn validar_nfse(
         .map(|elemento| elemento.texto())
         .unwrap_or_default();
     let ambiente_esperado = ambiente.codigo().to_string();
-    if tp_amb.trim() != ambiente_esperado.as_str() {
-        return Err(divergencia(
-            "ambiente",
-            format!("tpAmb do XML difere do cliente: {:?}", tp_amb.trim()),
-        ));
-    }
+    exigir_igual(
+        "ambiente",
+        &tp_amb,
+        &ambiente_esperado,
+        format!("tpAmb do XML difere do cliente: {:?}", tp_amb.trim()),
+    )?;
     let emit = inf_nfse
         .primeiro_filho("emit")
         .ok_or_else(|| divergencia("emit", "NFS-e sem emitente"))?;
@@ -150,20 +184,15 @@ pub(super) fn validar_nfse(
         identificacao(emit).ok_or_else(|| divergencia("emit", "emitente sem CNPJ ou CPF"))?;
     let prest_ident = identificacao(prest)
         .ok_or_else(|| divergencia("DPS/infDPS/prest", "prestador sem CNPJ ou CPF"))?;
-    if emit_ident != prest_ident {
+    let esperado = match emissor_esperado {
+        Some(inscricao) => identificacao_esperada(inscricao),
+        None => (prest_ident.0, prest_ident.1.as_str()),
+    };
+    if (emit_ident.0, emit_ident.1.as_str()) != esperado {
         return Err(divergencia(
-            format!("emit/{}", prest_ident.0),
-            "emitente difere do prestador da DPS",
+            format!("emit/{}", esperado.0),
+            "emitente difere do emissor esperado",
         ));
-    }
-    if let Some(esperado) = emissor_esperado {
-        let (tipo, valor) = identificacao_esperada(esperado);
-        if emit_ident.0 != tipo || emit_ident.1.as_str() != valor {
-            return Err(divergencia(
-                format!("emit/{tipo}"),
-                "emitente difere da DPS original",
-            ));
-        }
     }
     Ok(dps.clone())
 }
@@ -196,9 +225,12 @@ pub(super) fn validar_evento_cancelamento(
     sequencia: u16,
     ambiente: TpAmb,
 ) -> Result<(), Divergencia> {
-    if documento.raiz().nome().local() != "evento" {
-        return Err(divergencia("evento", "XML de evento sem raiz evento"));
-    }
+    exigir_igual(
+        "evento",
+        documento.raiz().nome().local(),
+        "evento",
+        "XML de evento sem raiz evento",
+    )?;
     let inf_evento = documento
         .raiz()
         .primeiro_filho("infEvento")
@@ -207,33 +239,31 @@ pub(super) fn validar_evento_cancelamento(
         .atributo("Id")
         .map(str::trim)
         .ok_or_else(|| divergencia("infEvento/@Id", "evento sem identificador gerado"))?;
-    let bytes_id = id_evento.as_bytes();
-    let chave_ok = bytes_id
-        .get(3..53)
-        .is_some_and(|parte| parte == chave.as_str().as_bytes());
-    let tipo_ok = bytes_id.get(53..59).is_some_and(|parte| parte == b"101101");
-    if !bytes_id.starts_with(b"EVT") || bytes_id.len() != 62 || !chave_ok || !tipo_ok {
+    let prefixo_id = format!("EVT{}{CODIGO_CANCELAMENTO}", chave.as_str());
+    let id_corresponde = id_evento.len() == 62 && id_evento.starts_with(&prefixo_id);
+    if !id_corresponde {
         return Err(divergencia(
             "infEvento/@Id",
             "identificador de evento não corresponde à chave e ao tipo pedidos",
         ));
     }
-    let dh_proc = inf_evento
-        .primeiro_filho("dhProc")
-        .map(|elemento| elemento.texto())
-        .unwrap_or_default();
-    if dh_proc.trim().is_empty() {
-        return Err(divergencia(
+    for (campo, valor) in [
+        (
             "dhProc",
-            "evento sem data e hora de processamento",
-        ));
-    }
-    let ndfse = inf_evento
-        .primeiro_filho("nDFSe")
-        .map(|elemento| elemento.texto())
-        .unwrap_or_default();
-    if ndfse.trim().is_empty() {
-        return Err(divergencia("nDFSe", "evento sem número do DFSe"));
+            inf_evento
+                .primeiro_filho("dhProc")
+                .map(|elemento| elemento.texto())
+                .unwrap_or_default(),
+        ),
+        (
+            "nDFSe",
+            inf_evento
+                .primeiro_filho("nDFSe")
+                .map(|elemento| elemento.texto())
+                .unwrap_or_default(),
+        ),
+    ] {
+        exigir_presente(campo, &valor, "evento sem campo obrigatório de registro")?;
     }
     let sequencia_xml = inf_evento
         .primeiro_filho("nSeqEvento")
@@ -263,12 +293,12 @@ pub(super) fn validar_evento_cancelamento(
         .map(|elemento| elemento.texto())
         .unwrap_or_default();
     let ambiente_esperado = ambiente.codigo().to_string();
-    if tp_amb.trim() != ambiente_esperado.as_str() {
-        return Err(divergencia(
-            "ambiente",
-            format!("tpAmb do evento difere do cliente: {:?}", tp_amb.trim()),
-        ));
-    }
+    exigir_igual(
+        "ambiente",
+        &tp_amb,
+        &ambiente_esperado,
+        format!("tpAmb do evento difere do cliente: {:?}", tp_amb.trim()),
+    )?;
     let (nome_autor, valor_autor) = identificacao_esperada(autor);
     let autor_xml = inf_ped
         .primeiro_filho(match autor {
@@ -277,22 +307,22 @@ pub(super) fn validar_evento_cancelamento(
         })
         .map(|elemento| elemento.texto())
         .unwrap_or_default();
-    if autor_xml.trim() != valor_autor {
-        return Err(divergencia(
-            "autor",
-            format!("{nome_autor} do evento difere do autor pedido"),
-        ));
-    }
+    exigir_igual(
+        "autor",
+        &autor_xml,
+        valor_autor,
+        format!("{nome_autor} do evento difere do autor pedido"),
+    )?;
     let chave_xml = inf_ped
         .primeiro_filho("chNFSe")
         .map(|elemento| elemento.texto())
         .unwrap_or_default();
-    if chave_xml.trim() != chave.as_str() {
-        return Err(divergencia(
-            "chave",
-            "chNFSe do evento difere da chave pedida",
-        ));
-    }
+    exigir_igual(
+        "chave",
+        &chave_xml,
+        chave.as_str(),
+        "chNFSe do evento difere da chave pedida",
+    )?;
     let mut grupo = None;
     for filho in inf_ped.filhos() {
         let No::Elemento(elemento) = filho else {
@@ -319,9 +349,9 @@ pub(super) fn validar_evento_cancelamento(
 }
 
 fn eh_grupo_evento(local: &str) -> bool {
-    local.len() == 7
-        && local.starts_with('e')
-        && local.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+    local
+        .strip_prefix('e')
+        .is_some_and(|resto| resto.len() == 6 && resto.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 type Escopo = BTreeMap<String, String>;
@@ -432,12 +462,13 @@ fn comparar_elementos(
 fn escopo_com_filho(pai: &Escopo, elemento: &Elemento) -> Escopo {
     let mut escopo = pai.clone();
     for atributo in elemento.atributos() {
-        let nome = atributo.nome();
-        if nome.prefixo() == Some("xmlns") {
-            escopo.insert(nome.local().to_owned(), atributo.valor().to_owned());
-        } else if nome.prefixo().is_none() && nome.local() == "xmlns" {
-            escopo.insert(String::new(), atributo.valor().to_owned());
-        }
+        let Some(prefixo) = declaracao_namespace(atributo) else {
+            continue;
+        };
+        escopo.insert(
+            prefixo.unwrap_or_default().to_owned(),
+            atributo.valor().to_owned(),
+        );
     }
     escopo
 }
@@ -455,11 +486,10 @@ fn nome_expandido(elemento: &Elemento, escopo: &Escopo) -> NomeExpandido {
 fn atributos_relevantes(elemento: &Elemento, escopo: &Escopo) -> BTreeMap<NomeExpandido, String> {
     let mut atributos = BTreeMap::new();
     for atributo in elemento.atributos() {
-        let nome = atributo.nome();
-        if nome.prefixo() == Some("xmlns") || (nome.prefixo().is_none() && nome.local() == "xmlns")
-        {
+        if declaracao_namespace(atributo).is_some() {
             continue;
         }
+        let nome = atributo.nome();
         let uri = nome
             .prefixo()
             .and_then(|prefixo| escopo.get(prefixo))

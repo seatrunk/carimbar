@@ -237,6 +237,18 @@ fn consulta_nfse_aceita_prefixos_espacos_comentario_e_assinatura() {
         resultado,
         carimbar::nfse::ResultadoConsultaNfse::Correspondente(_)
     ));
+
+    let id = dps.id().expect("Id");
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente.reconciliar_emissao(&dps).expect("reconciliação");
+    assert!(matches!(
+        resultado,
+        carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(_)
+    ));
 }
 
 #[test]
@@ -255,6 +267,18 @@ fn consulta_nfse_aceita_texto_dividido_por_comentario() {
     assert!(matches!(
         resultado,
         carimbar::nfse::ResultadoConsultaNfse::Correspondente(_)
+    ));
+
+    let id = dps.id().expect("Id");
+    let executor = ExecutorFalso::com(vec![
+        Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+        Ok(resposta(200, corpo_nfse(&chave, &xml))),
+    ]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente.reconciliar_emissao(&dps).expect("reconciliação");
+    assert!(matches!(
+        resultado,
+        carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(_)
     ));
 }
 

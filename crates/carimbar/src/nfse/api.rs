@@ -312,16 +312,7 @@ impl<'a> ClienteSefin<'a> {
     pub fn consultar_dps_verificado(&self, id: &IdDps) -> Result<ResultadoConsultaDps, ErroNfse> {
         let endpoint = resolver_nfse(&ConsultaNfse::new(ServicoNfse::ConsultarDps, self.ambiente))?;
         let url = endpoint.preencher(&[("idDps", id.as_str())])?;
-        let resposta = match self.executar_get_consulta(&url) {
-            Ok(resposta) => resposta,
-            Err(detalhe) => return Ok(ResultadoConsultaDps::Inconclusivo { detalhe }),
-        };
-        if !resposta.sucesso() {
-            return Ok(ResultadoConsultaDps::Inconclusivo {
-                detalhe: format!("HTTP {}: {}", resposta.status, corpo_texto(&resposta)),
-            });
-        }
-        let objeto = match objeto_consulta(&resposta) {
+        let objeto = match self.obter_objeto_consulta(&url) {
             Ok(objeto) => objeto,
             Err(detalhe) => return Ok(ResultadoConsultaDps::Inconclusivo { detalhe }),
         };
@@ -419,16 +410,7 @@ impl<'a> ClienteSefin<'a> {
             ("tipoEvento", CODIGO_CANCELAMENTO),
             ("numeroSequencial", &sequencia),
         ])?;
-        let resposta = match self.executar_get_consulta(&url) {
-            Ok(resposta) => resposta,
-            Err(detalhe) => return Ok(ResultadoConsultaEvento::Inconclusivo { detalhe }),
-        };
-        if !resposta.sucesso() {
-            return Ok(ResultadoConsultaEvento::Inconclusivo {
-                detalhe: format!("HTTP {}: {}", resposta.status, corpo_texto(&resposta)),
-            });
-        }
-        let objeto = match objeto_consulta(&resposta) {
+        let objeto = match self.obter_objeto_consulta(&url) {
             Ok(objeto) => objeto,
             Err(detalhe) => return Ok(ResultadoConsultaEvento::Inconclusivo { detalhe }),
         };
@@ -560,6 +542,18 @@ impl<'a> ClienteSefin<'a> {
             })
     }
 
+    fn obter_objeto_consulta(&self, url: &str) -> Result<Map<String, Value>, String> {
+        let resposta = self.executar_get_consulta(url)?;
+        if !resposta.sucesso() {
+            return Err(format!(
+                "HTTP {}: {}",
+                resposta.status,
+                corpo_texto(&resposta)
+            ));
+        }
+        objeto_consulta(&resposta)
+    }
+
     fn consultar_nfse_detalhada(
         &self,
         chave: &ChaveNfse,
@@ -570,16 +564,7 @@ impl<'a> ClienteSefin<'a> {
             self.ambiente,
         ))?;
         let url = endpoint.preencher(&[("chave", chave.as_str())])?;
-        let resposta = match self.executar_get_consulta(&url) {
-            Ok(resposta) => resposta,
-            Err(detalhe) => return Ok(ConsultaNfseInterna::Inconclusivo { detalhe }),
-        };
-        if !resposta.sucesso() {
-            return Ok(ConsultaNfseInterna::Inconclusivo {
-                detalhe: format!("HTTP {}: {}", resposta.status, corpo_texto(&resposta)),
-            });
-        }
-        let objeto = match objeto_consulta(&resposta) {
+        let objeto = match self.obter_objeto_consulta(&url) {
             Ok(objeto) => objeto,
             Err(detalhe) => return Ok(ConsultaNfseInterna::Inconclusivo { detalhe }),
         };
@@ -1025,18 +1010,18 @@ fn extrair_xml_evento(
                 detalhe: "campo eventos não é uma lista".to_owned(),
             };
         };
-        if lista.is_empty() {
+        let Some(item) = lista.first() else {
             return RespostaXmlEvento::Inconclusivo {
                 detalhe: "resposta de eventos vazia".to_owned(),
             };
-        }
-        if lista.len() != 1 {
+        };
+        if lista.len() > 1 {
             return RespostaXmlEvento::Divergente {
                 campo: "eventos".to_owned(),
                 detalhe: format!("resposta com {} eventos", lista.len()),
             };
         }
-        let Some(item) = lista[0].as_object() else {
+        let Some(item) = item.as_object() else {
             return RespostaXmlEvento::Inconclusivo {
                 detalhe: "item de evento não é um objeto".to_owned(),
             };
