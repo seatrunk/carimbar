@@ -12,6 +12,9 @@ pub enum ErroDsig {
     /// O documento tem mais de uma assinatura, ou assinaturas fora do perfil.
     #[error("documento com {0} assinaturas XMLDSig; o perfil aceita exatamente uma")]
     MultiplasAssinaturas(usize),
+    /// A assinatura não usa o namespace padrão sem prefixo exigido na transmissão.
+    #[error("assinatura XMLDSig fora do formato de namespace padrão sem prefixo")]
+    FormatoNamespaceNaoPadrao,
     /// A assinatura não é filha do elemento raiz, que é o único lugar do perfil.
     #[error("assinatura XMLDSig fora do elemento raiz")]
     AssinaturaForaDaRaiz,
