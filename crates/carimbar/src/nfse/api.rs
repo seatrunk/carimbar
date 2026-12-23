@@ -10,13 +10,20 @@
 
 use crate::dsig::Signer;
 use crate::endpoints::{ConsultaNfse, ServicoNfse, resolver_nfse};
+use crate::nfse::consulta::{
+    NfseCorrespondente, ResultadoConsultaDps, ResultadoConsultaEvento, ResultadoConsultaNfse,
+    ResultadoReconciliacaoEmissao, comparar_dps, validar_evento_cancelamento, validar_nfse,
+};
 use crate::nfse::dps::Dps;
 use crate::nfse::erro::ErroNfse;
-use crate::nfse::evento::EventoCancelamento;
+use crate::nfse::evento::{CODIGO_CANCELAMENTO, EventoCancelamento};
 use crate::nfse::gzip::{comprimir_b64, descomprimir_b64};
-use crate::nfse::identificadores::{ChaveNfse, IdDps};
+use crate::nfse::identificadores::{ChaveNfse, IdDps, InscricaoFederal};
 use crate::transport::{ClienteMtls, ErroEnvio, Requisicao, Resposta};
 use crate::types::TpAmb;
+use crate::xml::{Documento, Elemento};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -142,6 +149,26 @@ pub struct ClienteSefin<'a> {
     executor: &'a dyn Executor,
 }
 
+enum ConsultaNfseInterna {
+    Correspondente {
+        nfse: NfseConsultada,
+        dps_embutida: Elemento,
+    },
+    Divergente {
+        campo: String,
+        detalhe: String,
+    },
+    Inconclusivo {
+        detalhe: String,
+    },
+}
+
+enum RespostaXmlEvento {
+    Xml(String),
+    Divergente { campo: String, detalhe: String },
+    Inconclusivo { detalhe: String },
+}
+
 impl<'a> ClienteSefin<'a> {
     /// Cria o cliente para o ambiente e o executor informados.
     pub fn new(ambiente: TpAmb, executor: &'a dyn Executor) -> Self {
@@ -261,6 +288,196 @@ impl<'a> ClienteSefin<'a> {
         })
     }
 
+    /// Consulta uma NFS-e pela chave exigindo correspondência de chave,
+    /// ambiente e emissor.
+    pub fn consultar_nfse_verificada(
+        &self,
+        chave: &ChaveNfse,
+    ) -> Result<ResultadoConsultaNfse, ErroNfse> {
+        match self.consultar_nfse_detalhada(chave, None)? {
+            ConsultaNfseInterna::Correspondente { nfse, .. } => {
+                Ok(ResultadoConsultaNfse::Correspondente(nfse))
+            }
+            ConsultaNfseInterna::Divergente { campo, detalhe } => {
+                Ok(ResultadoConsultaNfse::Divergente { campo, detalhe })
+            }
+            ConsultaNfseInterna::Inconclusivo { detalhe } => {
+                Ok(ResultadoConsultaNfse::Inconclusivo { detalhe })
+            }
+        }
+    }
+
+    /// Consulta uma DPS pelo identificador exigindo que o `idDps` devolvido
+    /// seja o pedido e que a chave seja válida no ambiente.
+    pub fn consultar_dps_verificado(&self, id: &IdDps) -> Result<ResultadoConsultaDps, ErroNfse> {
+        let endpoint = resolver_nfse(&ConsultaNfse::new(ServicoNfse::ConsultarDps, self.ambiente))?;
+        let url = endpoint.preencher(&[("idDps", id.as_str())])?;
+        let resposta = match self.executar_get_consulta(&url) {
+            Ok(resposta) => resposta,
+            Err(detalhe) => return Ok(ResultadoConsultaDps::Inconclusivo { detalhe }),
+        };
+        if !resposta.sucesso() {
+            return Ok(ResultadoConsultaDps::Inconclusivo {
+                detalhe: format!("HTTP {}: {}", resposta.status, corpo_texto(&resposta)),
+            });
+        }
+        let objeto = match objeto_consulta(&resposta) {
+            Ok(objeto) => objeto,
+            Err(detalhe) => return Ok(ResultadoConsultaDps::Inconclusivo { detalhe }),
+        };
+        if let Some((campo, detalhe)) = divergencia_ambiente_json(&objeto, self.ambiente) {
+            return Ok(ResultadoConsultaDps::Divergente { campo, detalhe });
+        }
+        let Some(id_retornado) = texto(&objeto, "idDps") else {
+            return Ok(ResultadoConsultaDps::Inconclusivo {
+                detalhe: "resposta de consulta de DPS sem idDps".to_owned(),
+            });
+        };
+        if id_retornado != id.as_str() {
+            return Ok(ResultadoConsultaDps::Divergente {
+                campo: "idDps".to_owned(),
+                detalhe: format!("idDps retornado difere do pedido: {id_retornado}"),
+            });
+        }
+        let Some(chave_texto) = texto(&objeto, "chaveAcesso") else {
+            return Ok(ResultadoConsultaDps::Inconclusivo {
+                detalhe: "resposta de consulta de DPS sem chaveAcesso".to_owned(),
+            });
+        };
+        let chave = match ChaveNfse::parse(&chave_texto, self.ambiente) {
+            Ok(chave) => chave,
+            Err(erro) => {
+                return Ok(ResultadoConsultaDps::Divergente {
+                    campo: "chaveAcesso".to_owned(),
+                    detalhe: format!("chaveAcesso inválida: {erro}"),
+                });
+            }
+        };
+        Ok(ResultadoConsultaDps::Correspondente(DpsLocalizada {
+            id_dps: id_retornado,
+            chave,
+        }))
+    }
+
+    /// Reconcilia uma emissão: consulta a DPS uma vez e, somente com chave
+    /// correspondente, recupera a NFS-e uma vez e confere o documento contra
+    /// a DPS original.
+    pub fn reconciliar_emissao(
+        &self,
+        dps: &Dps,
+    ) -> Result<ResultadoReconciliacaoEmissao, ErroNfse> {
+        if dps.ambiente != self.ambiente {
+            return Err(ErroNfse::campo(
+                "dps.tpAmb",
+                "a DPS não pertence ao ambiente do cliente",
+            ));
+        }
+        let original = dps.documento()?;
+        let id = dps.id()?;
+        self.reconciliar_emissao_documento(&id, &original, &dps.prestador.inscricao)
+    }
+
+    /// Reconcilia uma emissão a partir do XML original da DPS.
+    pub fn reconciliar_emissao_xml(
+        &self,
+        dps_original: &str,
+    ) -> Result<ResultadoReconciliacaoEmissao, ErroNfse> {
+        let original = Documento::parse(dps_original.as_bytes())?;
+        let dps = Dps::ler(&original)?;
+        if dps.ambiente != self.ambiente {
+            return Err(ErroNfse::campo(
+                "dps.tpAmb",
+                "a DPS não pertence ao ambiente do cliente",
+            ));
+        }
+        let id = dps.id()?;
+        self.reconciliar_emissao_documento(&id, &original, &dps.prestador.inscricao)
+    }
+
+    /// Consulta o evento de cancelamento `101101` de uma chave, validando
+    /// ambiente, autor, vínculo à nota, sequência e registro efetivo.
+    pub fn consultar_evento_cancelamento(
+        &self,
+        chave: &ChaveNfse,
+        autor: &InscricaoFederal,
+        numero_sequencial: u16,
+    ) -> Result<ResultadoConsultaEvento, ErroNfse> {
+        let chave = ChaveNfse::parse(chave.as_str(), self.ambiente)?;
+        if !(1..=999).contains(&numero_sequencial) {
+            return Err(ErroNfse::campo(
+                "numeroSequencial",
+                "esperado sequência de 1 a 999",
+            ));
+        }
+        let endpoint = resolver_nfse(&ConsultaNfse::new(
+            ServicoNfse::ConsultarEvento,
+            self.ambiente,
+        ))?;
+        let sequencia = numero_sequencial.to_string();
+        let url = endpoint.preencher(&[
+            ("chave", chave.as_str()),
+            ("tipoEvento", CODIGO_CANCELAMENTO),
+            ("numeroSequencial", &sequencia),
+        ])?;
+        let resposta = match self.executar_get_consulta(&url) {
+            Ok(resposta) => resposta,
+            Err(detalhe) => return Ok(ResultadoConsultaEvento::Inconclusivo { detalhe }),
+        };
+        if !resposta.sucesso() {
+            return Ok(ResultadoConsultaEvento::Inconclusivo {
+                detalhe: format!("HTTP {}: {}", resposta.status, corpo_texto(&resposta)),
+            });
+        }
+        let objeto = match objeto_consulta(&resposta) {
+            Ok(objeto) => objeto,
+            Err(detalhe) => return Ok(ResultadoConsultaEvento::Inconclusivo { detalhe }),
+        };
+        if let Some((campo, detalhe)) = divergencia_ambiente_json(&objeto, self.ambiente) {
+            return Ok(ResultadoConsultaEvento::Divergente { campo, detalhe });
+        }
+        let xml_evento = match extrair_xml_evento(&objeto, chave.as_str(), numero_sequencial) {
+            RespostaXmlEvento::Xml(xml) => xml,
+            RespostaXmlEvento::Divergente { campo, detalhe } => {
+                return Ok(ResultadoConsultaEvento::Divergente { campo, detalhe });
+            }
+            RespostaXmlEvento::Inconclusivo { detalhe } => {
+                return Ok(ResultadoConsultaEvento::Inconclusivo { detalhe });
+            }
+        };
+        let documento = match Documento::parse(xml_evento.as_bytes()) {
+            Ok(documento) => documento,
+            Err(erro) => {
+                return Ok(ResultadoConsultaEvento::Inconclusivo {
+                    detalhe: format!("XML de evento inválido: {erro}"),
+                });
+            }
+        };
+        if let Err((campo, detalhe)) =
+            validar_evento_cancelamento(&documento, &chave, autor, numero_sequencial, self.ambiente)
+        {
+            return Ok(ResultadoConsultaEvento::Divergente { campo, detalhe });
+        }
+        Ok(ResultadoConsultaEvento::Correspondente(EventoRegistrado {
+            xml_evento,
+        }))
+    }
+
+    /// Reconcilia o cancelamento a partir do pedido que originou o resultado
+    /// incerto.
+    pub fn reconciliar_cancelamento(
+        &self,
+        evento: &EventoCancelamento,
+        numero_sequencial: u16,
+    ) -> Result<ResultadoConsultaEvento, ErroNfse> {
+        if evento.ambiente != self.ambiente {
+            return Err(ErroNfse::campo(
+                "evento.tpAmb",
+                "o evento não pertence ao ambiente do cliente",
+            ));
+        }
+        self.consultar_evento_cancelamento(&evento.chave, &evento.autor, numero_sequencial)
+    }
+
     /// Assina e registra o evento de cancelamento.
     pub fn registrar_cancelamento(
         &self,
@@ -330,6 +547,132 @@ impl<'a> ClienteSefin<'a> {
                     ErroNfse::ResultadoDesconhecido(erro)
                 }
             })
+    }
+
+    fn executar_get_consulta(&self, url: &str) -> Result<Resposta, String> {
+        let requisicao = Requisicao::get_json(url);
+        self.executor
+            .executar(&requisicao)
+            .map_err(|erro| match erro {
+                ErroEnvio::AntesDoEnvio(erro) | ErroEnvio::ResultadoDesconhecido(erro) => {
+                    format!("falha de transporte: {erro}")
+                }
+            })
+    }
+
+    fn consultar_nfse_detalhada(
+        &self,
+        chave: &ChaveNfse,
+        emissor_esperado: Option<&InscricaoFederal>,
+    ) -> Result<ConsultaNfseInterna, ErroNfse> {
+        let endpoint = resolver_nfse(&ConsultaNfse::new(
+            ServicoNfse::ConsultarNfse,
+            self.ambiente,
+        ))?;
+        let url = endpoint.preencher(&[("chave", chave.as_str())])?;
+        let resposta = match self.executar_get_consulta(&url) {
+            Ok(resposta) => resposta,
+            Err(detalhe) => return Ok(ConsultaNfseInterna::Inconclusivo { detalhe }),
+        };
+        if !resposta.sucesso() {
+            return Ok(ConsultaNfseInterna::Inconclusivo {
+                detalhe: format!("HTTP {}: {}", resposta.status, corpo_texto(&resposta)),
+            });
+        }
+        let objeto = match objeto_consulta(&resposta) {
+            Ok(objeto) => objeto,
+            Err(detalhe) => return Ok(ConsultaNfseInterna::Inconclusivo { detalhe }),
+        };
+        if let Some((campo, detalhe)) = divergencia_ambiente_json(&objeto, self.ambiente) {
+            return Ok(ConsultaNfseInterna::Divergente { campo, detalhe });
+        }
+        if let Some(chave_retorno) = texto(&objeto, "chaveAcesso")
+            && chave_retorno.trim() != chave.as_str()
+        {
+            return Ok(ConsultaNfseInterna::Divergente {
+                campo: "chaveAcesso".to_owned(),
+                detalhe: format!("chave retornada difere da consultada: {chave_retorno}"),
+            });
+        }
+        let Some(xml_b64) = texto(&objeto, "nfseXmlGZipB64") else {
+            return Ok(ConsultaNfseInterna::Inconclusivo {
+                detalhe: "resposta de consulta sem nfseXmlGZipB64".to_owned(),
+            });
+        };
+        let xml = match descomprimir_b64(&xml_b64) {
+            Ok(xml) => xml,
+            Err(erro) => {
+                return Ok(ConsultaNfseInterna::Inconclusivo {
+                    detalhe: format!("XML recuperado ilegível: {erro}"),
+                });
+            }
+        };
+        if xml.trim().is_empty() {
+            return Ok(ConsultaNfseInterna::Inconclusivo {
+                detalhe: "XML recuperado vazio".to_owned(),
+            });
+        }
+        let documento = match Documento::parse(xml.as_bytes()) {
+            Ok(documento) => documento,
+            Err(erro) => {
+                return Ok(ConsultaNfseInterna::Inconclusivo {
+                    detalhe: format!("XML recuperado inválido: {erro}"),
+                });
+            }
+        };
+        if documento.raiz().nome().local() != "NFSe" {
+            return Ok(ConsultaNfseInterna::Inconclusivo {
+                detalhe: "XML recuperado não tem raiz NFSe".to_owned(),
+            });
+        }
+        let dps_embutida = match validar_nfse(&documento, chave, self.ambiente, emissor_esperado) {
+            Ok(dps) => dps,
+            Err((campo, detalhe)) => return Ok(ConsultaNfseInterna::Divergente { campo, detalhe }),
+        };
+        Ok(ConsultaNfseInterna::Correspondente {
+            nfse: NfseConsultada {
+                chave: chave.clone(),
+                xml_nfse: xml,
+            },
+            dps_embutida,
+        })
+    }
+
+    fn reconciliar_emissao_documento(
+        &self,
+        id: &IdDps,
+        original: &Documento,
+        emissor: &InscricaoFederal,
+    ) -> Result<ResultadoReconciliacaoEmissao, ErroNfse> {
+        let localizada = match self.consultar_dps_verificado(id)? {
+            ResultadoConsultaDps::Correspondente(localizada) => localizada,
+            ResultadoConsultaDps::Divergente { campo, detalhe } => {
+                return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
+            }
+            ResultadoConsultaDps::Inconclusivo { detalhe } => {
+                return Ok(ResultadoReconciliacaoEmissao::Inconclusivo { detalhe });
+            }
+        };
+        let (nfse, dps_embutida) =
+            match self.consultar_nfse_detalhada(&localizada.chave, Some(emissor))? {
+                ConsultaNfseInterna::Correspondente { nfse, dps_embutida } => (nfse, dps_embutida),
+                ConsultaNfseInterna::Divergente { campo, detalhe } => {
+                    return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
+                }
+                ConsultaNfseInterna::Inconclusivo { detalhe } => {
+                    return Ok(ResultadoReconciliacaoEmissao::Inconclusivo { detalhe });
+                }
+            };
+        if let Some((campo, detalhe)) = comparar_dps(original.raiz(), &dps_embutida) {
+            return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
+        }
+        Ok(ResultadoReconciliacaoEmissao::Correspondente(
+            NfseCorrespondente {
+                id_dps: localizada.id_dps,
+                chave: nfse.chave,
+                xml_nfse: nfse.xml_nfse,
+            },
+        ))
     }
 
     fn interpretar_emissao(&self, resposta: &Resposta) -> Result<ResultadoEmissao, ErroNfse> {
@@ -639,6 +982,152 @@ fn texto(objeto: &Map<String, Value>, campo: &str) -> Option<String> {
 fn corpo_texto(resposta: &Resposta) -> String {
     let texto = String::from_utf8_lossy(&resposta.corpo);
     texto.chars().take(512).collect()
+}
+
+fn objeto_consulta(resposta: &Resposta) -> Result<Map<String, Value>, String> {
+    let valor: Value = serde_json::from_slice(&resposta.corpo)
+        .map_err(|erro| format!("corpo JSON inválido: {erro}"))?;
+    let objeto = valor
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "corpo JSON não é um objeto".to_owned())?;
+    if tem_erros(&objeto) {
+        return Err("consulta negada pela Sefin".to_owned());
+    }
+    Ok(objeto)
+}
+
+fn divergencia_ambiente_json(
+    objeto: &Map<String, Value>,
+    ambiente: TpAmb,
+) -> Option<(String, String)> {
+    let valor = objeto.get("tipoAmbiente")?;
+    let esperado = ambiente.codigo().to_string();
+    let retornado = texto(objeto, "tipoAmbiente").unwrap_or_else(|| valor.to_string());
+    if retornado.trim() == esperado.as_str() {
+        None
+    } else {
+        Some((
+            "ambiente".to_owned(),
+            format!("ambiente retornado difere do cliente: {retornado}"),
+        ))
+    }
+}
+
+fn extrair_xml_evento(
+    objeto: &Map<String, Value>,
+    chave: &str,
+    numero_sequencial: u16,
+) -> RespostaXmlEvento {
+    if let Some(eventos) = objeto.get("eventos") {
+        let Some(lista) = eventos.as_array() else {
+            return RespostaXmlEvento::Inconclusivo {
+                detalhe: "campo eventos não é uma lista".to_owned(),
+            };
+        };
+        if lista.is_empty() {
+            return RespostaXmlEvento::Inconclusivo {
+                detalhe: "resposta de eventos vazia".to_owned(),
+            };
+        }
+        if lista.len() != 1 {
+            return RespostaXmlEvento::Divergente {
+                campo: "eventos".to_owned(),
+                detalhe: format!("resposta com {} eventos", lista.len()),
+            };
+        }
+        let Some(item) = lista[0].as_object() else {
+            return RespostaXmlEvento::Inconclusivo {
+                detalhe: "item de evento não é um objeto".to_owned(),
+            };
+        };
+        if let Some(chave_item) = texto(item, "chaveAcesso")
+            && chave_item.trim() != chave
+        {
+            return RespostaXmlEvento::Divergente {
+                campo: "chave".to_owned(),
+                detalhe: format!("chaveAcesso do evento difere da pedida: {chave_item}"),
+            };
+        }
+        if let Some(tipo_item) = texto(item, "tipoEvento")
+            && !tipo_evento_corresponde(&tipo_item)
+        {
+            return RespostaXmlEvento::Divergente {
+                campo: "tipoEvento".to_owned(),
+                detalhe: format!("tipoEvento difere de {CODIGO_CANCELAMENTO}: {tipo_item}"),
+            };
+        }
+        if let Some(sequencia_item) = texto(item, "numeroSequencial")
+            && !sequencia_corresponde(&sequencia_item, numero_sequencial)
+        {
+            return RespostaXmlEvento::Divergente {
+                campo: "numeroSequencial".to_owned(),
+                detalhe: format!("numeroSequencial difere do pedido: {sequencia_item}"),
+            };
+        }
+        let codificado = texto(item, "arquivoXml").or_else(|| texto(item, "eventoXmlGZipB64"));
+        return match codificado {
+            Some(codificado) => decodificar_xml_evento_resposta(&codificado),
+            None => RespostaXmlEvento::Inconclusivo {
+                detalhe: "evento da lista sem XML".to_owned(),
+            },
+        };
+    }
+    let codificado = texto(objeto, "eventoXmlGZipB64").or_else(|| texto(objeto, "arquivoXml"));
+    match codificado {
+        Some(codificado) => decodificar_xml_evento_resposta(&codificado),
+        None => RespostaXmlEvento::Inconclusivo {
+            detalhe: "resposta de consulta de evento sem XML".to_owned(),
+        },
+    }
+}
+
+fn decodificar_xml_evento_resposta(codificado: &str) -> RespostaXmlEvento {
+    match decodificar_xml_evento(codificado) {
+        Some(xml) => RespostaXmlEvento::Xml(xml),
+        None => RespostaXmlEvento::Inconclusivo {
+            detalhe: "evento sem XML recuperável".to_owned(),
+        },
+    }
+}
+
+fn decodificar_xml_evento(codificado: &str) -> Option<String> {
+    let texto = codificado.trim();
+    if texto.is_empty() {
+        return None;
+    }
+    if texto.starts_with('<') {
+        return Some(texto.to_owned());
+    }
+    if let Ok(xml) = descomprimir_b64(texto)
+        && !xml.trim().is_empty()
+    {
+        return Some(xml);
+    }
+    let bytes = STANDARD.decode(texto).ok()?;
+    let interno = String::from_utf8(bytes).ok()?;
+    let interno = interno.trim();
+    if interno.starts_with('<') {
+        return Some(interno.to_owned());
+    }
+    let xml = descomprimir_b64(interno).ok()?;
+    if xml.trim().is_empty() {
+        None
+    } else {
+        Some(xml)
+    }
+}
+
+fn tipo_evento_corresponde(valor: &str) -> bool {
+    let valor = valor.trim();
+    valor == CODIGO_CANCELAMENTO || valor.strip_prefix('e') == Some(CODIGO_CANCELAMENTO)
+}
+
+fn sequencia_corresponde(valor: &str, esperada: u16) -> bool {
+    valor
+        .trim()
+        .parse::<u16>()
+        .is_ok_and(|sequencia| sequencia == esperada)
 }
 
 fn json_erro(erro: serde_json::Error) -> ErroNfse {

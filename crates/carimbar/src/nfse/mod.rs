@@ -87,6 +87,7 @@
 
 mod adn;
 mod api;
+mod consulta;
 mod dps;
 mod erro;
 mod evento;
@@ -103,6 +104,10 @@ pub use adn::{
 pub use api::{
     ClienteSefin, DpsLocalizada, EmissaoAutorizada, ErroFiscal, EventoRegistrado, Executor,
     NfseConsultada, Rejeicao, ResultadoEmissao, ResultadoEvento,
+};
+pub use consulta::{
+    NfseCorrespondente, ResultadoConsultaDps, ResultadoConsultaEvento, ResultadoConsultaNfse,
+    ResultadoReconciliacaoEmissao,
 };
 pub use dps::{
     Destinatario, Dps, EnderecoNacional, IbsCbs, LocalPrestacao, MotivoEmissaoTi,
