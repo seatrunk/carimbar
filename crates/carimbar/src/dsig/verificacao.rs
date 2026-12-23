@@ -1,6 +1,8 @@
 use crate::dsig::erro::ErroDsig;
 use crate::dsig::{ALG_C14N, ALG_ENVELOPED, NS_DSIG, PerfilAssinatura};
-use crate::xml::{Caminho, Documento, Elemento, No};
+use crate::xml::{Caminho, Documento};
+#[cfg(feature = "fachada")]
+use crate::xml::{Elemento, No};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::signature::UnparsedPublicKey;
@@ -177,10 +179,12 @@ pub fn verificar_com_perfil(
     })
 }
 
+#[cfg(feature = "fachada")]
 pub(crate) fn exigir_formato_transmissao(documento: &Documento) -> Result<(), ErroDsig> {
     conferir_assinaturas(documento.raiz())
 }
 
+#[cfg(feature = "fachada")]
 fn conferir_assinaturas(elemento: &Elemento) -> Result<(), ErroDsig> {
     if elemento.nome().local() == "Signature" {
         if elemento.atributo("xmlns") != Some(NS_DSIG) {
@@ -196,6 +200,7 @@ fn conferir_assinaturas(elemento: &Elemento) -> Result<(), ErroDsig> {
     Ok(())
 }
 
+#[cfg(feature = "fachada")]
 fn conferir_sem_prefixo(elemento: &Elemento) -> Result<(), ErroDsig> {
     if elemento.nome().prefixo().is_some() {
         return Err(ErroDsig::FormatoNamespaceNaoPadrao);
@@ -307,7 +312,7 @@ fn decodificar(texto: &str, campo: &'static str) -> Result<Vec<u8>, ErroDsig> {
     STANDARD.decode(limpo).map_err(|_| ErroDsig::Base64(campo))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fachada"))]
 mod tests {
     use super::*;
     use crate::xml::Documento;
