@@ -611,14 +611,6 @@ fn consulta_nfse_diverge_no_emissor_e_estrutura_da_nfse() {
             ),
             "DPS/infDPS",
         ),
-        (
-            nfse_xml_com(
-                &chave,
-                &format!("<emit><CNPJ>{CNPJ}</CNPJ></emit>"),
-                &dps_xml.replace("</infDPS>", "<extra>1</extra></infDPS>"),
-            ),
-            "DPS/infDPS",
-        ),
         (nfse_xml_com(&chave, "", &dps_xml), "emit"),
         (
             nfse_xml_com(&chave, "<emit><CNPJ> </CNPJ></emit>", &dps_xml),
@@ -731,7 +723,14 @@ fn reconciliar_emissao_diverge_no_conteudo_e_em_atributos_da_dps() {
                 .replace("</DPS>", "</n:DPS>"),
             "DPS",
         ),
-        (dps_xml.replace("<tpEmit>1</tpEmit>", ""), "DPS/infDPS"),
+        (
+            dps_xml.replace("<tpEmit>1</tpEmit>", ""),
+            "DPS/infDPS/tpEmit",
+        ),
+        (
+            dps_xml.replace("</infDPS>", "<extra>1</extra></infDPS>"),
+            "DPS/infDPS",
+        ),
     ];
     for (dps_alterada, campo_esperado) in casos {
         let xml = nfse_xml_com_dps(&original, &chave, &dps_alterada);
