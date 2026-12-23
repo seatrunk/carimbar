@@ -3,7 +3,7 @@
 
 use carimbar::nfse::{
     ChaveNfse, ClienteSefin, DataHoraFiscal, EventoCancelamento, Executor, InscricaoFederal,
-    MotivoCancelamento, ResultadoConsultaEvento, comprimir_b64,
+    MotivoCancelamento, comprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Metodo, Requisicao, Resposta};
 use carimbar::types::TpAmb;
@@ -170,10 +170,10 @@ fn consulta_evento_valido_retorna_xml_e_usa_um_get() {
     let resultado = cliente
         .consultar_evento_cancelamento(&chave, &autor, 1)
         .expect("consulta");
-    let ResultadoConsultaEvento::Correspondente(evento) = resultado else {
+    let carimbar::nfse::ResultadoConsultaEvento::Correspondente(registrado) = resultado else {
         panic!("esperava correspondência: {resultado:?}");
     };
-    assert_eq!(evento.xml_evento, xml);
+    assert_eq!(registrado.xml_evento, xml);
     assert_eq!(executor.quantidade(), 1);
     assert_get(&executor);
     assert!(
@@ -190,7 +190,7 @@ fn consulta_evento_valido_retorna_xml_e_usa_um_get() {
         .expect("reconciliação");
     assert!(matches!(
         resultado,
-        ResultadoConsultaEvento::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
     ));
     assert_eq!(executor.quantidade(), 1);
     assert_get(&executor);
@@ -216,7 +216,7 @@ fn consulta_evento_aceita_sequencia_formatada_prefixos_e_envelope_direto() {
         .expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaEvento::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
     ));
 
     let executor = ExecutorFalso::com(vec![Ok(resposta(
@@ -232,7 +232,7 @@ fn consulta_evento_aceita_sequencia_formatada_prefixos_e_envelope_direto() {
         .expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaEvento::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
     ));
 
     let executor = ExecutorFalso::com(vec![Ok(resposta(
@@ -253,7 +253,7 @@ fn consulta_evento_aceita_sequencia_formatada_prefixos_e_envelope_direto() {
         .expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaEvento::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
     ));
 }
 
@@ -280,7 +280,7 @@ fn consulta_evento_aceita_xml_direto_em_base64_e_fallback_da_lista() {
         .expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaEvento::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
     ));
 
     let executor = ExecutorFalso::com(vec![Ok(resposta(
@@ -299,7 +299,7 @@ fn consulta_evento_aceita_xml_direto_em_base64_e_fallback_da_lista() {
         .expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaEvento::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
     ));
 }
 
@@ -316,7 +316,7 @@ fn consulta_evento_com_autor_cpf_corresponde() {
         .expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaEvento::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
     ));
 }
 
@@ -418,7 +418,7 @@ fn consulta_evento_inconclusiva_em_404_corpo_invalido_e_transporte() {
         let resultado = cliente
             .consultar_evento_cancelamento(&chave, &autor, 1)
             .expect("consulta");
-        let ResultadoConsultaEvento::Inconclusivo { detalhe } = resultado else {
+        let carimbar::nfse::ResultadoConsultaEvento::Inconclusivo { detalhe } = resultado else {
             panic!("esperava inconclusivo: {resultado:?}");
         };
         assert!(!detalhe.is_empty());
@@ -521,7 +521,7 @@ fn consulta_evento_divergente_em_campos_do_xml() {
         let resultado = cliente
             .consultar_evento_cancelamento(&chave, &autor, 1)
             .expect("consulta");
-        let ResultadoConsultaEvento::Divergente { campo, .. } = resultado else {
+        let carimbar::nfse::ResultadoConsultaEvento::Divergente { campo, .. } = resultado else {
             panic!("esperava divergência em {campo_esperado}: {resultado:?}");
         };
         assert_eq!(campo, campo_esperado);
@@ -629,7 +629,7 @@ fn consulta_evento_divergente_em_campos_do_json() {
         let resultado = cliente
             .consultar_evento_cancelamento(&chave, &autor, 1)
             .expect("consulta");
-        let ResultadoConsultaEvento::Divergente { campo, .. } = resultado else {
+        let carimbar::nfse::ResultadoConsultaEvento::Divergente { campo, .. } = resultado else {
             panic!("esperava divergência em {campo_esperado}: {resultado:?}");
         };
         assert_eq!(campo, campo_esperado);
@@ -680,7 +680,7 @@ fn reconciliacao_cancelamento_404_fica_inconclusiva_e_nao_usa_post() {
         .expect("reconciliação");
     assert!(matches!(
         resultado,
-        ResultadoConsultaEvento::Inconclusivo { .. }
+        carimbar::nfse::ResultadoConsultaEvento::Inconclusivo { .. }
     ));
     assert_eq!(executor.quantidade(), 1);
     assert_get(&executor);

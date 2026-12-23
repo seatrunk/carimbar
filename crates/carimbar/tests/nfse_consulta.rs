@@ -3,9 +3,9 @@
 
 use carimbar::nfse::{
     ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, Executor,
-    InscricaoFederal, LocalPrestacao, NumeroDps, Prestador, RegimeTributario, ResultadoConsultaDps,
-    ResultadoConsultaNfse, ResultadoReconciliacaoEmissao, SerieDps, Servico, TipoEmitente,
-    TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores, comprimir_b64,
+    InscricaoFederal, LocalPrestacao, NumeroDps, Prestador, RegimeTributario, SerieDps, Servico,
+    TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal, Valores,
+    comprimir_b64,
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Metodo, Requisicao, Resposta};
 use carimbar::types::{Dinheiro, TpAmb};
@@ -195,7 +195,7 @@ fn consulta_nfse_correspondente_devolve_chave_e_xml() {
     let cliente = ClienteSefin::new(ambiente, &executor);
 
     let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
-    let ResultadoConsultaNfse::Correspondente(nfse) = resultado else {
+    let carimbar::nfse::ResultadoConsultaNfse::Correspondente(nfse) = resultado else {
         panic!("esperava correspondência: {resultado:?}");
     };
     assert_eq!(nfse.chave, chave);
@@ -235,7 +235,7 @@ fn consulta_nfse_aceita_prefixos_espacos_comentario_e_assinatura() {
     let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaNfse::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaNfse::Correspondente(_)
     ));
 }
 
@@ -254,7 +254,7 @@ fn consulta_nfse_aceita_texto_dividido_por_comentario() {
     let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaNfse::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaNfse::Correspondente(_)
     ));
 }
 
@@ -267,7 +267,7 @@ fn consulta_dps_verificada_corresponde_ao_id_e_a_chave() {
     let cliente = ClienteSefin::new(ambiente, &executor);
 
     let resultado = cliente.consultar_dps_verificado(&id).expect("consulta DPS");
-    let ResultadoConsultaDps::Correspondente(localizada) = resultado else {
+    let carimbar::nfse::ResultadoConsultaDps::Correspondente(localizada) = resultado else {
         panic!("esperava DPS localizada: {resultado:?}");
     };
     assert_eq!(localizada.id_dps, id.as_str());
@@ -296,7 +296,7 @@ fn reconciliar_emissao_correspondente_usa_dois_get_e_zero_post() {
     let cliente = ClienteSefin::new(ambiente, &executor);
 
     let resultado = cliente.reconciliar_emissao(&dps).expect("reconciliação");
-    let ResultadoReconciliacaoEmissao::Correspondente(nfse) = resultado else {
+    let carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(nfse) = resultado else {
         panic!("esperava correspondência: {resultado:?}");
     };
     assert_eq!(nfse.id_dps, id.as_str());
@@ -324,7 +324,7 @@ fn reconciliar_emissao_de_emissor_cpf_corresponde() {
     let resultado = cliente.reconciliar_emissao(&dps).expect("reconciliação");
     assert!(matches!(
         resultado,
-        ResultadoReconciliacaoEmissao::Correspondente(_)
+        carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(_)
     ));
 }
 
@@ -346,7 +346,7 @@ fn reconciliar_emissao_xml_corresponde_e_recusa_ambiente_local() {
         .expect("reconciliação");
     assert!(matches!(
         resultado,
-        ResultadoReconciliacaoEmissao::Correspondente(_)
+        carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(_)
     ));
 
     let outro = ClienteSefin::new(TpAmb::Producao, &executor);
@@ -380,7 +380,7 @@ fn reconciliar_emissao_diverge_no_id_dps_sem_buscar_nota() {
     let cliente = ClienteSefin::new(ambiente, &executor);
 
     let resultado = cliente.consultar_dps_verificado(&id).expect("consulta DPS");
-    let ResultadoConsultaDps::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoConsultaDps::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "idDps");
@@ -391,7 +391,7 @@ fn reconciliar_emissao_diverge_no_id_dps_sem_buscar_nota() {
     ))]);
     let cliente = ClienteSefin::new(ambiente, &executor);
     let resultado = cliente.reconciliar_emissao(&dps).expect("reconciliação");
-    let ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "idDps");
@@ -414,7 +414,7 @@ fn reconciliar_emissao_diverge_na_chave_retornada_sem_buscar_nota() {
     ))]);
     let cliente = ClienteSefin::new(ambiente, &executor);
     let resultado = cliente.reconciliar_emissao(&dps).expect("reconciliação");
-    let ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "chaveAcesso");
@@ -457,7 +457,7 @@ fn consulta_dps_diverge_no_ambiente_e_no_id_ausente_e_chave_ausente() {
         let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo))]);
         let cliente = ClienteSefin::new(ambiente, &executor);
         let resultado = cliente.consultar_dps_verificado(&id).expect("consulta");
-        let ResultadoConsultaDps::Divergente { campo, .. } = resultado else {
+        let carimbar::nfse::ResultadoConsultaDps::Divergente { campo, .. } = resultado else {
             panic!("esperava divergência: {resultado:?}");
         };
         assert_eq!(campo, campo_esperado);
@@ -471,7 +471,7 @@ fn consulta_dps_diverge_no_ambiente_e_no_id_ausente_e_chave_ausente() {
         let resultado = cliente.consultar_dps_verificado(&id).expect("consulta");
         assert!(matches!(
             resultado,
-            ResultadoConsultaDps::Inconclusivo { .. }
+            carimbar::nfse::ResultadoConsultaDps::Inconclusivo { .. }
         ));
     }
 }
@@ -489,7 +489,7 @@ fn consulta_nfse_diverge_na_chave_do_json_e_na_chave_do_xml() {
     let resultado = cliente
         .consultar_nfse_verificada(&chave_a)
         .expect("consulta");
-    let ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "chaveAcesso");
@@ -507,7 +507,7 @@ fn consulta_nfse_diverge_na_chave_do_json_e_na_chave_do_xml() {
     let resultado = cliente
         .consultar_nfse_verificada(&chave_a)
         .expect("consulta");
-    let ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "chaveAcesso");
@@ -526,7 +526,7 @@ fn consulta_nfse_diverge_na_chave_do_json_e_na_chave_do_xml() {
         .expect("consulta");
     assert!(matches!(
         resultado,
-        ResultadoConsultaNfse::Correspondente(_)
+        carimbar::nfse::ResultadoConsultaNfse::Correspondente(_)
     ));
 }
 
@@ -545,7 +545,7 @@ fn consulta_nfse_diverge_no_ambiente_json_e_no_ambiente_xml() {
     let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_ambiente))]);
     let cliente = ClienteSefin::new(ambiente, &executor);
     let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
-    let ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "ambiente");
@@ -557,7 +557,7 @@ fn consulta_nfse_diverge_no_ambiente_json_e_no_ambiente_xml() {
     ))]);
     let cliente = ClienteSefin::new(ambiente, &executor);
     let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
-    let ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "ambiente");
@@ -569,7 +569,7 @@ fn consulta_nfse_diverge_no_ambiente_json_e_no_ambiente_xml() {
     ))]);
     let cliente = ClienteSefin::new(ambiente, &executor);
     let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
-    let ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "ambiente");
@@ -586,7 +586,7 @@ fn consulta_nfse_diverge_no_emissor_e_estrutura_da_nfse() {
     let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml_emit)))]);
     let cliente = ClienteSefin::new(ambiente, &executor);
     let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
-    let ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "emit/CNPJ");
@@ -637,7 +637,7 @@ fn consulta_nfse_diverge_no_emissor_e_estrutura_da_nfse() {
         let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml)))]);
         let cliente = ClienteSefin::new(ambiente, &executor);
         let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
-        let ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+        let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
             panic!("esperava divergência para {campo_esperado}: {resultado:?}");
         };
         assert_eq!(campo, campo_esperado);
@@ -665,7 +665,7 @@ fn consulta_nfse_sem_prestador_ou_com_emitente_vazio_diverge() {
     let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_nfse(&chave, &xml)))]);
     let cliente = ClienteSefin::new(ambiente, &executor);
     let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
-    let ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoConsultaNfse::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "DPS/infDPS/prest");
@@ -687,7 +687,7 @@ fn reconciliar_emissao_diverge_em_emissor_alterado_com_dps_alterada() {
     let resultado = cliente
         .reconciliar_emissao(&original)
         .expect("reconciliação");
-    let ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado else {
+    let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, .. } = resultado else {
         panic!("esperava divergência: {resultado:?}");
     };
     assert_eq!(campo, "emit/CNPJ");
@@ -743,7 +743,9 @@ fn reconciliar_emissao_diverge_no_conteudo_e_em_atributos_da_dps() {
         let resultado = cliente
             .reconciliar_emissao(&original)
             .expect("reconciliação");
-        let ResultadoReconciliacaoEmissao::Divergente { campo, detalhe } = resultado else {
+        let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, detalhe } =
+            resultado
+        else {
             panic!("esperava divergência em {campo_esperado}: {resultado:?}");
         };
         assert_eq!(campo, campo_esperado, "detalhe: {detalhe}");
@@ -811,7 +813,7 @@ fn consulta_nfse_inconclusiva_em_404_corpo_invalido_e_transporte() {
         let executor = ExecutorFalso::com(vec![caso]);
         let cliente = ClienteSefin::new(ambiente, &executor);
         let resultado = cliente.consultar_nfse_verificada(&chave).expect("consulta");
-        let ResultadoConsultaNfse::Inconclusivo { detalhe } = resultado else {
+        let carimbar::nfse::ResultadoConsultaNfse::Inconclusivo { detalhe } = resultado else {
             panic!("esperava inconclusivo: {resultado:?}");
         };
         assert!(!detalhe.is_empty());
@@ -857,7 +859,7 @@ fn consulta_dps_inconclusiva_em_404_corpo_invalido_e_transporte() {
         let executor = ExecutorFalso::com(vec![caso]);
         let cliente = ClienteSefin::new(ambiente, &executor);
         let resultado = cliente.consultar_dps_verificado(&id).expect("consulta");
-        let ResultadoConsultaDps::Inconclusivo { detalhe } = resultado else {
+        let carimbar::nfse::ResultadoConsultaDps::Inconclusivo { detalhe } = resultado else {
             panic!("esperava inconclusivo: {resultado:?}");
         };
         assert!(!detalhe.is_empty());
@@ -881,7 +883,7 @@ fn reconciliacao_emissao_404_nao_consulta_nota_nem_trata_como_ausencia() {
         let resultado = cliente.reconciliar_emissao(&dps).expect("reconciliação");
         assert!(matches!(
             resultado,
-            ResultadoReconciliacaoEmissao::Inconclusivo { .. }
+            carimbar::nfse::ResultadoReconciliacaoEmissao::Inconclusivo { .. }
         ));
         assert_eq!(executor.quantidade(), 1);
         assert_metodos_get(&executor);
@@ -919,7 +921,7 @@ fn reconciliacao_emissao_chave_sem_xml_fica_inconclusiva_com_dois_get() {
         let resultado = cliente.reconciliar_emissao(&dps).expect("reconciliação");
         assert!(matches!(
             resultado,
-            ResultadoReconciliacaoEmissao::Inconclusivo { .. }
+            carimbar::nfse::ResultadoReconciliacaoEmissao::Inconclusivo { .. }
         ));
         assert_eq!(executor.quantidade(), 2);
         assert_metodos_get(&executor);
