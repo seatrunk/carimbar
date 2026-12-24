@@ -251,9 +251,7 @@ impl<'a> ClienteNfe<'a> {
         let chave_externa = texto(ret, "chNFe");
         let ambiente_externo = texto(ret, "tpAmb");
         let ambiente_pedido = self.ambiente.codigo().to_string();
-        let chave_externa_divergente = chave_externa
-            .as_deref()
-            .is_some_and(|valor| valor != chave);
+        let chave_externa_divergente = chave_externa.as_deref().is_some_and(|valor| valor != chave);
         let ambiente_externo_divergente = ambiente_externo
             .as_deref()
             .is_some_and(|valor| valor != ambiente_pedido);
@@ -572,11 +570,7 @@ fn evento_consulta_invalido(documento: &Documento, chave: &str, ambiente: TpAmb)
         .any(|proc| proc_evento_cancela_proprio(proc, chave, ambiente))
 }
 
-fn proc_evento_cancela_proprio(
-    proc: &Elemento,
-    chave: &str,
-    ambiente: TpAmb,
-) -> bool {
+fn proc_evento_cancela_proprio(proc: &Elemento, chave: &str, ambiente: TpAmb) -> bool {
     let Some(ret) = proc.primeiro_filho("retEvento") else {
         return false;
     };
@@ -601,10 +595,16 @@ fn proc_evento_cancela_proprio(
     if let Some(evento) = proc.primeiro_filho("evento")
         && let Some(inf_evento) = evento.primeiro_filho("infEvento")
     {
-        if texto(inf_evento, "tpEvento").as_deref().is_some_and(|valor| valor != "110111") {
+        if texto(inf_evento, "tpEvento")
+            .as_deref()
+            .is_some_and(|valor| valor != "110111")
+        {
             return false;
         }
-        if texto(inf_evento, "chNFe").as_deref().is_some_and(|valor| valor != chave) {
+        if texto(inf_evento, "chNFe")
+            .as_deref()
+            .is_some_and(|valor| valor != chave)
+        {
             return false;
         }
         if ambiente_evento_divergente(inf_evento, ambiente) {
@@ -615,8 +615,7 @@ fn proc_evento_cancela_proprio(
 }
 
 fn ambiente_evento_divergente(inf: &Elemento, ambiente: TpAmb) -> bool {
-    texto(inf, "tpAmb")
-        .is_some_and(|valor| valor != ambiente.codigo().to_string())
+    texto(inf, "tpAmb").is_some_and(|valor| valor != ambiente.codigo().to_string())
 }
 
 fn montar_nfe_proc(xml_assinado: &str, prot: &Elemento) -> Result<String, ErroNfe> {

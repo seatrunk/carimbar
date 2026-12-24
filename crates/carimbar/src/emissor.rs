@@ -2274,7 +2274,11 @@ impl<'a> Emissor<'a> {
             EstadoOperacao::Autorizada => return self.resultado_evento_nfe(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada_evento_nfe(&operacao)),
             EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {}
-            _ => {
+            EstadoOperacao::Preparada
+            | EstadoOperacao::FalhaAntesDoEnvio
+            | EstadoOperacao::Denegada
+            | EstadoOperacao::NaoEncontrada
+            | EstadoOperacao::Cancelada => {
                 return Err(ErroEmissor::EstadoInvalido {
                     id,
                     estado: operacao.estado.as_str(),
@@ -2351,14 +2355,7 @@ impl<'a> Emissor<'a> {
                     motivo,
                     protocolo,
                     xml,
-                }) => self.concluir_evento_nfe(
-                    id,
-                    operacao,
-                    codigo,
-                    motivo,
-                    protocolo,
-                    Some(xml),
-                ),
+                }) => self.concluir_evento_nfe(id, operacao, codigo, motivo, protocolo, Some(xml)),
                 Ok(ResultadoInutilizacaoNfe::Rejeitada {
                     codigo,
                     motivo,
@@ -2387,9 +2384,7 @@ impl<'a> Emissor<'a> {
                 let motivo = motivo_do_evento_nfe(&xml).unwrap_or_default();
                 let provado = identidade_evento_do_pedido_nfe(&operacao.xml_preparado)
                     .zip(identidade_evento_do_retorno_nfe(&xml))
-                    .is_some_and(|(pedido, retorno)| {
-                        vinculo_evento_nfe(&pedido, &retorno, false)
-                    });
+                    .is_some_and(|(pedido, retorno)| vinculo_evento_nfe(&pedido, &retorno, false));
                 if !provado {
                     let detalhe = format!("{codigo}: {motivo}");
                     return self.marcar_desconhecida_nfe(id, &detalhe);
@@ -2410,8 +2405,7 @@ impl<'a> Emissor<'a> {
                             vinculo_evento_nfe(&pedido, &retorno, sequencia_obrigatoria)
                         });
                     if provado {
-                        return self
-                            .concluir_evento_nfe(id, operacao, codigo, motivo, None, None);
+                        return self.concluir_evento_nfe(id, operacao, codigo, motivo, None, None);
                     }
                     let detalhe = format!("{codigo}: {motivo}");
                     return self.marcar_desconhecida_nfe(id, &detalhe);

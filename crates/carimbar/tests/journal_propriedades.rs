@@ -1997,17 +1997,7 @@ fn cstat_generico() -> impl Strategy<Value = String> {
         let texto = numero.to_string();
         if matches!(
             texto.as_str(),
-            "100"
-                | "150"
-                | "101"
-                | "135"
-                | "151"
-                | "155"
-                | "110"
-                | "301"
-                | "302"
-                | "204"
-                | "217"
+            "100" | "150" | "101" | "135" | "151" | "155" | "110" | "301" | "302" | "204" | "217"
         ) {
             "999".to_owned()
         } else {

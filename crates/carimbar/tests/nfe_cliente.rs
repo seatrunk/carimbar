@@ -500,13 +500,8 @@ fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
                 false,
             ),
         ] {
-            let extras = proc_evento_consulta_cliente(
-                chave,
-                tp_evento,
-                amb_evento,
-                amb_retorno,
-                "135",
-            );
+            let extras =
+                proc_evento_consulta_cliente(chave, tp_evento, amb_evento, amb_retorno, "135");
             let corpo = envelope(&format!(
                 r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Situacao</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{extras}</retConsSitNFe>"#
             ));
@@ -515,11 +510,7 @@ fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
             let resultado = cliente.consultar(CHAVE).expect("consulta");
             assert_eq!(resultado.codigo, cstat);
             if cancela {
-                assert_eq!(
-                    resultado.estado.as_str(),
-                    "cancelada",
-                    "{cstat} {rotulo}"
-                );
+                assert_eq!(resultado.estado.as_str(), "cancelada", "{cstat} {rotulo}");
             } else {
                 assert_eq!(
                     resultado.estado.as_str(),
