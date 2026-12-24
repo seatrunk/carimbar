@@ -536,7 +536,15 @@ fn a1_filial_expirado_e_ainda_nao_valido_sao_recusados_pela_validade() {
     let certificado = CertificadoA1::abrir(&pfx_filial_valido, SENHA, &matriz)
         .expect("filial válida abre na matriz da mesma raiz");
     assert_eq!(certificado.cnpj(), &filial);
+    let inicio = certificado.valido_desde();
+    let fim = certificado.valido_ate();
     for empresa in [&filial, &matriz] {
+        let no_inicio = CertificadoA1::abrir_em(&pfx_filial_valido, SENHA, empresa, inicio)
+            .expect("início da validade é inclusivo");
+        assert_eq!(no_inicio.cnpj(), &filial);
+        let no_fim = CertificadoA1::abrir_em(&pfx_filial_valido, SENHA, empresa, fim)
+            .expect("fim da validade é inclusivo");
+        assert_eq!(no_fim.cnpj(), &filial);
         let erro = CertificadoA1::abrir(&pfx_filial_expirado, SENHA, empresa)
             .expect_err("certificado expirado da filial");
         assert!(matches!(erro, ErroCertificado::Expirado(_)), "{erro}");
