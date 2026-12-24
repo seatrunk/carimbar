@@ -171,7 +171,7 @@ class TestTravaWorkflow(unittest.TestCase):
             sha = criar_repo(repo, {"README.md": "x\n"})
             artefatos = os.path.join(repo, "artefatos")
             os.makedirs(artefatos)
-            for shard in (1, 2, 3):
+            for shard in range(1, 8):
                 escrever(
                     repo,
                     f"artefatos/mutantes-shard-{shard}.json",
@@ -189,7 +189,22 @@ class TestTravaWorkflow(unittest.TestCase):
                 repo, sha, artefatos, "success", [], ""
             )
             self.assertFalse(ok)
-            self.assertIn("shard 4/4: sem resultado", "\n".join(linhas))
+            self.assertIn("shard 8/8: sem resultado", "\n".join(linhas))
+
+    def test_matriz_mutantes_shard_tem_8_partes_e_dirigido_4(self):
+        self.assertEqual(mutantes.TOTAL_SHARDS, 8)
+
+        def matriz(nome):
+            bloco = self.bloco_job(nome)
+            m = re.search(r"(?m)^\s+shard:\s*\[([^\]]*)\]", bloco)
+            self.assertIsNotNone(m, nome)
+            return [int(valor.strip()) for valor in m.group(1).split(",") if valor.strip()]
+
+        self.assertEqual(
+            matriz("mutantes-shard"),
+            list(range(1, mutantes.TOTAL_SHARDS + 1)),
+        )
+        self.assertEqual(matriz("mutantes-dirigido-shard"), [1, 2, 3, 4])
 
     def test_exclusao_migrada_por_nome_de_funcao_com_mesmo_motivo(self):
         config = (self.raiz / ".cargo" / "mutants.toml").read_text(encoding="utf-8")
