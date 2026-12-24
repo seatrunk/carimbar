@@ -471,7 +471,14 @@ fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
             ("cancelamento_proprio", CHAVE, "110111", None, "135", true),
             ("cce", CHAVE, "110110", None, "135", false),
             ("outra_chave", OUTRA_CHAVE, "110111", None, "135", false),
-            ("outro_ambiente_retorno", CHAVE, "110111", Some("1"), "135", false),
+            (
+                "outro_ambiente_retorno",
+                CHAVE,
+                "110111",
+                Some("1"),
+                "135",
+                false,
+            ),
             ("retorno_rejeitado", CHAVE, "110111", None, "573", false),
         ] {
             let extras = proc_evento_consulta_cliente(chave, tp_evento, amb_retorno, cstat_retorno);

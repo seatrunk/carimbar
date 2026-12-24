@@ -8287,7 +8287,11 @@ fn cancelamento_nfe_legado_avalia_evento_valido_e_duplicidade_com_tipo_e_chave()
         ("duplicidade_outra_chave", duplicidade_outra_chave, false),
         ("duplicidade_sem_chave", duplicidade_sem_chave, false),
         ("duplicidade_sem_tipo", duplicidade_sem_tipo, false),
-        ("duplicidade_cstat_nao_registrado", duplicidade_cstat_nao_registrado, false),
+        (
+            "duplicidade_cstat_nao_registrado",
+            duplicidade_cstat_nao_registrado,
+            false,
+        ),
         ("duplicidade_cstat_539", duplicidade_cstat_539, false),
     ]
     .into_iter()

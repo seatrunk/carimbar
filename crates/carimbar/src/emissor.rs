@@ -3132,8 +3132,8 @@ fn vinculo_nfe_xml(
     ) else {
         return false;
     };
-    let pedido = crate::journal::inf_evento_nfe(&pedido_doc)
-        .or_else(|| inf_inutilizacao_nfe(&pedido_doc));
+    let pedido =
+        crate::journal::inf_evento_nfe(&pedido_doc).or_else(|| inf_inutilizacao_nfe(&pedido_doc));
     let retorno = elemento_por_local(&retorno_doc, "retEvento")
         .and_then(|retorno| retorno.primeiro_filho("infEvento"))
         .or_else(|| inf_inutilizacao_nfe(&retorno_doc));
@@ -3144,11 +3144,7 @@ fn vinculo_nfe_xml(
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn vinculo_evento_nfe_xml(
-    pedido_xml: &str,
-    retorno_xml: &str,
-    n_seq_obrigatorio: bool,
-) -> bool {
+fn vinculo_evento_nfe_xml(pedido_xml: &str, retorno_xml: &str, n_seq_obrigatorio: bool) -> bool {
     let campos = ["chNFe", "tpEvento", "nSeqEvento", "tpAmb"];
     let corte = if n_seq_obrigatorio { 3 } else { 2 };
     vinculo_nfe_xml(pedido_xml, retorno_xml, &campos[..corte], &campos[corte..])

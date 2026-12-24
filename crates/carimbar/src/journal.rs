@@ -2844,6 +2844,7 @@ fn duplicidade_cancelamento_nfe(xml: &str, chave: &str) -> bool {
         })
 }
 
+#[cfg(feature = "nfe-sha1")]
 pub(crate) fn codigo_retorno_nfe(xml: &str) -> Option<u16> {
     let documento = Documento::parse(xml.as_bytes()).ok()?;
     let inf = inf_evento_nfe(&documento).or_else(|| elemento_local(&documento, "infInut"));
