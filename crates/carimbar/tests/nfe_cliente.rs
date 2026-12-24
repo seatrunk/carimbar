@@ -394,7 +394,7 @@ fn consulta_com_protocolo_incoerente_nao_devolve_dados_de_outra_nota() {
 
 #[test]
 fn consulta_de_cancelamento_com_chave_propria_aceita_inf_prot_sem_cstat() {
-    for cstat in ["101", "135", "155"] {
+    for cstat in ["101", "135", "151", "155"] {
         let protocolo = prot_nfe_custom(Some(CHAVE), "135", None, "Cancelamento");
         let corpo = envelope(&format!(
             r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Cancelamento</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
@@ -410,6 +410,125 @@ fn consulta_de_cancelamento_com_chave_propria_aceita_inf_prot_sem_cstat() {
         assert_eq!(protocolo.chave, CHAVE);
         assert_eq!(protocolo.numero, "135");
         assert!(!protocolo.protnfe().contains("<cStat>"));
+    }
+}
+
+#[test]
+fn consulta_com_chave_ou_ambiente_externo_divergente_resulta_desconhecida() {
+    for cstat in ["100", "101", "217"] {
+        for divergencia in ["chave", "ambiente"] {
+            let chave_externa = if divergencia == "chave" {
+                OUTRA_CHAVE
+            } else {
+                CHAVE
+            };
+            let ambiente = if divergencia == "ambiente" { "1" } else { "2" };
+            let protocolo = if cstat == "100" {
+                prot_nfe("100")
+            } else {
+                String::new()
+            };
+            let corpo = envelope(&format!(
+                r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>{ambiente}</tpAmb><verAplic>teste</verAplic><chNFe>{chave_externa}</chNFe><cStat>{cstat}</cStat><xMotivo>Situacao</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
+            ));
+            let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+            let cliente = cliente_homologacao(&executor);
+            let resultado = cliente.consultar(CHAVE).expect("consulta");
+            assert_eq!(resultado.codigo, cstat);
+            assert_eq!(
+                resultado.estado.as_str(),
+                "desconhecida",
+                "{cstat} {divergencia}"
+            );
+            assert!(resultado.protocolo.is_none(), "{cstat} {divergencia}");
+            assert!(
+                !resultado.motivo.contains(OUTRA_CHAVE),
+                "{cstat} {divergencia}: {}",
+                resultado.motivo
+            );
+        }
+    }
+}
+
+fn proc_evento_consulta_cliente(
+    chave: &str,
+    tp_evento: &str,
+    tp_amb_evento: Option<&str>,
+    tp_amb_retorno: Option<&str>,
+    cstat: &str,
+) -> String {
+    let campo = |nome: &str, valor: Option<&str>| {
+        valor
+            .map(|valor| format!("<{nome}>{valor}</{nome}>"))
+            .unwrap_or_default()
+    };
+    let amb_evento = campo("tpAmb", tp_amb_evento);
+    let amb_retorno = campo("tpAmb", tp_amb_retorno);
+    format!(
+        r#"<procEventoNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><evento versao="1.00"><infEvento Id="ID{tp_evento}{chave}01"><cOrgao>35</cOrgao>{amb_evento}<CNPJ>00000001000136</CNPJ><chNFe>{chave}</chNFe><tpEvento>{tp_evento}</tpEvento></infEvento></evento><retEvento versao="1.00"><infEvento>{amb_retorno}<cStat>{cstat}</cStat><xMotivo>Motivo {cstat}</xMotivo><chNFe>{chave}</chNFe><tpEvento>{tp_evento}</tpEvento><nProt>135</nProt></infEvento></retEvento></procEventoNFe>"#
+    )
+}
+
+#[test]
+fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
+    for cstat in ["135", "155"] {
+        for (rotulo, chave, tp_evento, amb_evento, amb_retorno, cancela) in [
+            (
+                "cancelamento_proprio",
+                CHAVE,
+                "110111",
+                Some("2"),
+                None,
+                true,
+            ),
+            ("cce", CHAVE, "110110", Some("2"), None, false),
+            ("outra_chave", OUTRA_CHAVE, "110111", Some("2"), None, false),
+            (
+                "outro_ambiente_evento",
+                CHAVE,
+                "110111",
+                Some("1"),
+                None,
+                false,
+            ),
+            (
+                "outro_ambiente_retorno",
+                CHAVE,
+                "110111",
+                None,
+                Some("1"),
+                false,
+            ),
+        ] {
+            let extras = proc_evento_consulta_cliente(
+                chave,
+                tp_evento,
+                amb_evento,
+                amb_retorno,
+                "135",
+            );
+            let corpo = envelope(&format!(
+                r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Situacao</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{extras}</retConsSitNFe>"#
+            ));
+            let executor = ExecutorFalso::com(vec![resposta(corpo)]);
+            let cliente = cliente_homologacao(&executor);
+            let resultado = cliente.consultar(CHAVE).expect("consulta");
+            assert_eq!(resultado.codigo, cstat);
+            if cancela {
+                assert_eq!(
+                    resultado.estado.as_str(),
+                    "cancelada",
+                    "{cstat} {rotulo}"
+                );
+            } else {
+                assert_eq!(
+                    resultado.estado.as_str(),
+                    "desconhecida",
+                    "{cstat} {rotulo}"
+                );
+                assert!(resultado.protocolo.is_none(), "{cstat} {rotulo}");
+            }
+        }
     }
 }
 

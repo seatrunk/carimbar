@@ -16,6 +16,9 @@ pub use crate::nfse::Executor;
 
 const PROTOCOLO_DIVERGENTE: &str = "protocolo com chave divergente da operação";
 const CONSULTA_INCOERENTE: &str = "protocolo incoerente com a consulta";
+const CONSULTA_OUTRA_CHAVE: &str = "chave da consulta divergente da operação";
+const CONSULTA_OUTRO_AMBIENTE: &str = "ambiente da consulta divergente da operação";
+const CONSULTA_EVENTO_INCOERENTE: &str = "evento da consulta incoerente com a nota";
 
 /// Contingência da NF-e.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,17 +248,32 @@ impl<'a> ClienteNfe<'a> {
             .ok_or_else(|| ErroNfe::Resposta("retConsSitNFe ausente".to_owned()))?;
         let codigo = texto(ret, "cStat").unwrap_or_default();
         let motivo_externo = texto(ret, "xMotivo").unwrap_or_default();
+        let chave_externa = texto(ret, "chNFe");
+        let ambiente_externo = texto(ret, "tpAmb");
+        let ambiente_pedido = self.ambiente.codigo().to_string();
+        let chave_externa_divergente = chave_externa
+            .as_deref()
+            .is_some_and(|valor| valor != chave);
+        let ambiente_externo_divergente = ambiente_externo
+            .as_deref()
+            .is_some_and(|valor| valor != ambiente_pedido);
         let prot = ret.primeiro_filho("protNFe");
         let tem_prot_nfe = prot.is_some();
         let inf = prot.and_then(|prot| prot.primeiro_filho("infProt"));
         let chave_recebida = inf.and_then(|inf| texto(inf, "chNFe"));
         let cstat_protocolo = inf.and_then(|inf| texto(inf, "cStat"));
         let chave_coerente = chave_recebida.as_deref() == Some(chave);
-        let interno_ok = matches!(codigo.as_str(), "101" | "135" | "155")
+        let interno_ok = codigo_cancelamento(&codigo)
             || cstat_protocolo
                 .as_deref()
                 .is_some_and(|interno| protocolo_compativel(&codigo, interno));
-        let incoerente = tem_prot_nfe && !(chave_coerente && interno_ok);
+        let protocolo_incoerente = tem_prot_nfe && !(chave_coerente && interno_ok);
+        let evento_invalido = matches!(codigo.as_str(), "135" | "155")
+            && evento_consulta_invalido(&documento, chave, self.ambiente);
+        let incoerente = protocolo_incoerente
+            || chave_externa_divergente
+            || ambiente_externo_divergente
+            || evento_invalido;
         let protocolo = match (incoerente, prot, inf) {
             (false, Some(prot), Some(inf)) => {
                 let numero = texto(inf, "nProt").unwrap_or_default();
@@ -270,8 +288,14 @@ impl<'a> ClienteNfe<'a> {
         };
         let motivo = if !incoerente {
             motivo_externo
-        } else if !chave_coerente {
+        } else if protocolo_incoerente && !chave_coerente {
             PROTOCOLO_DIVERGENTE.to_owned()
+        } else if chave_externa_divergente {
+            CONSULTA_OUTRA_CHAVE.to_owned()
+        } else if ambiente_externo_divergente {
+            CONSULTA_OUTRO_AMBIENTE.to_owned()
+        } else if evento_invalido {
+            CONSULTA_EVENTO_INCOERENTE.to_owned()
         } else {
             CONSULTA_INCOERENTE.to_owned()
         };
@@ -512,21 +536,87 @@ fn protocolo_compativel(cstat_externo: &str, cstat_interno: &str) -> bool {
     }
 }
 
+fn codigo_cancelamento(cstat: &str) -> bool {
+    matches!(cstat, "101" | "135" | "151" | "155")
+}
+
 fn estado_do_cstat(cstat: &str) -> SituacaoConsulta {
+    if codigo_cancelamento(cstat) {
+        return SituacaoConsulta::Cancelada;
+    }
     match cstat {
         "100" | "150" => SituacaoConsulta::Autorizada,
         "110" | "301" | "302" => SituacaoConsulta::Denegada,
-        "101" | "135" | "155" => SituacaoConsulta::Cancelada,
         _ => SituacaoConsulta::Desconhecida,
     }
 }
 
 fn estado_sem_protocolo(cstat: &str) -> SituacaoConsulta {
+    if codigo_cancelamento(cstat) {
+        return SituacaoConsulta::Cancelada;
+    }
     match cstat {
-        "101" | "135" | "155" => SituacaoConsulta::Cancelada,
         "217" => SituacaoConsulta::NaoEncontrada,
         _ => SituacaoConsulta::Desconhecida,
     }
+}
+
+fn evento_consulta_invalido(documento: &Documento, chave: &str, ambiente: TpAmb) -> bool {
+    let caminhos = documento.caminhos_por_local("procEventoNFe");
+    if caminhos.is_empty() {
+        return false;
+    }
+    !caminhos
+        .into_iter()
+        .filter_map(|caminho| documento.elemento_em(&caminho))
+        .any(|proc| proc_evento_cancela_proprio(proc, chave, ambiente))
+}
+
+fn proc_evento_cancela_proprio(
+    proc: &Elemento,
+    chave: &str,
+    ambiente: TpAmb,
+) -> bool {
+    let Some(ret) = proc.primeiro_filho("retEvento") else {
+        return false;
+    };
+    let Some(inf_ret) = ret.primeiro_filho("infEvento") else {
+        return false;
+    };
+    if !matches!(
+        texto(inf_ret, "cStat").as_deref(),
+        Some("135" | "136" | "155")
+    ) {
+        return false;
+    }
+    if texto(inf_ret, "tpEvento").as_deref() != Some("110111") {
+        return false;
+    }
+    if texto(inf_ret, "chNFe").as_deref() != Some(chave) {
+        return false;
+    }
+    if ambiente_evento_divergente(inf_ret, ambiente) {
+        return false;
+    }
+    if let Some(evento) = proc.primeiro_filho("evento")
+        && let Some(inf_evento) = evento.primeiro_filho("infEvento")
+    {
+        if texto(inf_evento, "tpEvento").as_deref().is_some_and(|valor| valor != "110111") {
+            return false;
+        }
+        if texto(inf_evento, "chNFe").as_deref().is_some_and(|valor| valor != chave) {
+            return false;
+        }
+        if ambiente_evento_divergente(inf_evento, ambiente) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ambiente_evento_divergente(inf: &Elemento, ambiente: TpAmb) -> bool {
+    texto(inf, "tpAmb")
+        .is_some_and(|valor| valor != ambiente.codigo().to_string())
 }
 
 fn montar_nfe_proc(xml_assinado: &str, prot: &Elemento) -> Result<String, ErroNfe> {

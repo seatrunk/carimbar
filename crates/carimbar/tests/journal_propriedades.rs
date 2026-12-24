@@ -1975,9 +1975,13 @@ fn cstat_categorias() -> impl Strategy<Value = String> {
         3 => Just("110".to_owned()),
         3 => Just("301".to_owned()),
         3 => Just("302".to_owned()),
+        1 => Just("204".to_owned()),
         1 => (0u16..=999).prop_map(|numero| {
             let texto = numero.to_string();
-            if matches!(texto.as_str(), "100" | "150" | "110" | "301" | "302") {
+            if matches!(
+                texto.as_str(),
+                "100" | "150" | "110" | "301" | "302" | "204"
+            ) {
                 "999".to_owned()
             } else {
                 texto
@@ -1993,7 +1997,17 @@ fn cstat_generico() -> impl Strategy<Value = String> {
         let texto = numero.to_string();
         if matches!(
             texto.as_str(),
-            "100" | "150" | "101" | "135" | "155" | "110" | "301" | "302" | "217"
+            "100"
+                | "150"
+                | "101"
+                | "135"
+                | "151"
+                | "155"
+                | "110"
+                | "301"
+                | "302"
+                | "204"
+                | "217"
         ) {
             "999".to_owned()
         } else {
@@ -2109,6 +2123,15 @@ fn esperado_protocolo(cstat: &str) -> EstadoOperacao {
 }
 
 #[cfg(feature = "nfe-sha1")]
+fn esperado_protocolo_fachada(cstat: &str) -> EstadoOperacao {
+    if cstat == "204" {
+        EstadoOperacao::Desconhecida
+    } else {
+        esperado_protocolo(cstat)
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
 fn preparar_e_confirmar_nfe(
     emissor: &mut Emissor<'_>,
     executor: &ExecutorFalso,
@@ -2139,7 +2162,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
         Contingencia::Normal,
         &executor,
     );
-    let especiais = ["100", "150", "110", "301", "302"];
+    let especiais = ["100", "150", "110", "301", "302", "204"];
     for cstat in especiais
         .into_iter()
         .map(str::to_owned)
@@ -2188,7 +2211,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
         },
     );
     numero += 1;
-    let esperado = esperado_protocolo(&caso.cstat_protocolo);
+    let esperado = esperado_protocolo_fachada(&caso.cstat_protocolo);
     assert_eq!(
         emissor.journal().operacao(id).expect("op").estado,
         esperado,
@@ -2199,6 +2222,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
         (EstadoOperacao::Autorizada, Ok(ResultadoNfe::Autorizada { .. })) => {}
         (EstadoOperacao::Denegada, Ok(ResultadoNfe::Denegada { .. })) => {}
         (EstadoOperacao::Rejeitada, Ok(ResultadoNfe::Rejeitada { .. })) => {}
+        (EstadoOperacao::Desconhecida, Ok(ResultadoNfe::Desconhecida { .. })) => {}
         (_, outro) => panic!(
             "P5: resultado inesperado para protocolo {}: {outro:?}",
             caso.cstat_protocolo
@@ -2237,7 +2261,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
                 },
             );
             numero += 1;
-            let esperado = esperado_protocolo(cstat);
+            let esperado = esperado_protocolo_fachada(cstat);
             assert_eq!(
                 emissor.journal().operacao(id).expect("op").estado,
                 esperado,
@@ -2247,6 +2271,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
                 (EstadoOperacao::Autorizada, Ok(ResultadoNfe::Autorizada { .. })) => {}
                 (EstadoOperacao::Denegada, Ok(ResultadoNfe::Denegada { .. })) => {}
                 (EstadoOperacao::Rejeitada, Ok(ResultadoNfe::Rejeitada { .. })) => {}
+                (EstadoOperacao::Desconhecida, Ok(ResultadoNfe::Desconhecida { .. })) => {}
                 (_, outro) => panic!("P5: resultado inesperado para protocolo {cstat}: {outro:?}"),
             }
         }
@@ -2287,7 +2312,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
             ]);
             let resultado = emissor.confirmar_nfe(id);
             numero += 1;
-            let esperado = esperado_protocolo(cstat);
+            let esperado = esperado_protocolo_fachada(cstat);
             assert_eq!(
                 emissor.journal().operacao(id).expect("op").estado,
                 esperado,
@@ -2297,6 +2322,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
                 (EstadoOperacao::Autorizada, Ok(ResultadoNfe::Autorizada { .. })) => {}
                 (EstadoOperacao::Denegada, Ok(ResultadoNfe::Denegada { .. })) => {}
                 (EstadoOperacao::Rejeitada, Ok(ResultadoNfe::Rejeitada { .. })) => {}
+                (EstadoOperacao::Desconhecida, Ok(ResultadoNfe::Desconhecida { .. })) => {}
                 (_, outro) => panic!("P5: resultado inesperado no recibo {cstat}: {outro:?}"),
             }
         }
@@ -2352,7 +2378,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
                 },
             );
             numero += 1;
-            let esperado = if matches!(cstat.as_str(), "108" | "109" | "656" | "999") {
+            let esperado = if matches!(cstat.as_str(), "108" | "109" | "656" | "999" | "204") {
                 EstadoOperacao::Desconhecida
             } else {
                 EstadoOperacao::Rejeitada
@@ -2376,7 +2402,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
         }
     }
 
-    for cstat in ["108", "109", "656", "999", "225"] {
+    for cstat in ["108", "109", "656", "999", "204", "225"] {
         let (id, resultado) = preparar_e_confirmar_nfe(
             &mut emissor,
             &executor,
@@ -2496,7 +2522,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
     criar_operacao(&mut journal, "100", caso.variacao_consulta.clone(), false);
     criar_operacao(&mut journal, "302", caso.variacao_consulta.clone(), false);
     criar_operacao(&mut journal, "110", caso.variacao_consulta.clone(), false);
-    for cstat in ["101", "135", "155"] {
+    for cstat in ["101", "135", "151", "155"] {
         criar_operacao(&mut journal, cstat, caso.variacao_consulta.clone(), false);
     }
     criar_operacao(&mut journal, "217", caso.variacao_consulta.clone(), false);
@@ -2577,7 +2603,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
                     outro => panic!("P5: {cstat} deveria denegar: {outro:?}"),
                 }
             }
-            ("101" | "135" | "155", _, _) => {
+            ("101" | "135" | "151" | "155", _, _) => {
                 assert_eq!(depois.estado, EstadoOperacao::Cancelada, "P5: {cstat}");
                 assert!(matches!(resultado, Ok(ResultadoNfe::Cancelada { .. })));
             }
