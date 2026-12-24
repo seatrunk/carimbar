@@ -3462,7 +3462,7 @@ mod testes_emissao_prazos {
             .conn
             .execute(
                 "UPDATE operacoes
-                 SET estado = 'enviada', xml_enviado = '<antigo/>', atualizado_em = 1000
+                 SET estado = 'nao_encontrada', xml_enviado = '<antigo/>', atualizado_em = 1000
                  WHERE id = ?1",
                 [id],
             )
@@ -3499,7 +3499,7 @@ mod testes_emissao_prazos {
             .conn
             .execute(
                 "UPDATE operacoes
-                 SET estado = 'enviada', xml_enviado = '<antigo/>', atualizado_em = 100
+                 SET estado = 'nao_encontrada', xml_enviado = '<antigo/>', atualizado_em = 100
                  WHERE id = ?1",
                 [outro],
             )
