@@ -3526,6 +3526,7 @@ fn resposta_evento_nf(cstat_lote: u16, cstat_inf: u16, chave: &str) -> Resposta 
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resposta_inutilizacao_nf_com(
     cstat: u16,
     cnpj: Option<&str>,
@@ -6995,7 +6996,7 @@ fn consulta_com_chave_ou_ambiente_externo_divergente_e_inconclusiva() {
             let resposta = match divergencia {
                 "chave" => resposta_consulta_campos(
                     cstat,
-                    &motivo_consulta(cstat),
+                    motivo_consulta(cstat),
                     "2",
                     Some(OUTRA_CHAVE_EVENTO),
                     &protocolo,
@@ -7003,7 +7004,7 @@ fn consulta_com_chave_ou_ambiente_externo_divergente_e_inconclusiva() {
                 ),
                 "ambiente" => resposta_consulta_campos(
                     cstat,
-                    &motivo_consulta(cstat),
+                    motivo_consulta(cstat),
                     "1",
                     Some(chave.as_str()),
                     &protocolo,
@@ -7092,7 +7093,7 @@ fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
             let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
             let executor = ExecutorFalso::com(vec![resposta_consulta_campos(
                 cstat,
-                &motivo_consulta(cstat),
+                motivo_consulta(cstat),
                 "2",
                 None,
                 "",
