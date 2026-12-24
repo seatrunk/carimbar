@@ -3325,6 +3325,14 @@ mod testes_emissao_prazos {
         operacao.id
     }
 
+    fn marcar_legado(journal: &Journal, id: i64, instante: i64) {
+        let sql = format!(
+            "UPDATE operacoes SET estado = 'nao_encontrada', xml_enviado = '<antigo/>',
+                 atualizado_em = {instante} WHERE id = {id};"
+        );
+        journal.conn.execute_batch(&sql).expect("marca legado");
+    }
+
     fn reservar(journal: &mut Journal, id: i64, instante: i64) -> TentativaEnvio {
         match journal
             .reservar_envio_nfse(id, "<xml/>", instante)
@@ -3458,15 +3466,7 @@ mod testes_emissao_prazos {
     fn reenvio_legado_respeita_prazo_e_nao_e_primeiro_envio() {
         let mut journal = Journal::em_memoria().expect("journal");
         let id = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS10");
-        journal
-            .conn
-            .execute(
-                "UPDATE operacoes
-                 SET estado = 'nao_encontrada', xml_enviado = '<antigo/>', atualizado_em = 1000
-                 WHERE id = ?1",
-                [id],
-            )
-            .expect("marca legado");
+        marcar_legado(&journal, id, 1_000);
         assert!(matches!(
             journal.reservar_reenvio_nao_encontrada_nfse(id, "<novo/>", 1_299),
             Ok(ReservaEnvioNfse::Pendente { .. })
@@ -3495,15 +3495,7 @@ mod testes_emissao_prazos {
         ));
 
         let outro = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS11");
-        journal
-            .conn
-            .execute(
-                "UPDATE operacoes
-                 SET estado = 'nao_encontrada', xml_enviado = '<antigo/>', atualizado_em = 100
-                 WHERE id = ?1",
-                [outro],
-            )
-            .expect("marca legado");
+        marcar_legado(&journal, outro, 100);
         assert!(
             journal
                 .conceder_reconciliacao_nfse(outro, 400)
@@ -3665,5 +3657,23 @@ mod testes_emissao_prazos {
                 .is_none()
         );
         assert!(journal.saltos_dps(com_consulta).expect("saltos").is_empty());
+
+        let nfe = criar_pedido(&mut journal, "DPS-nfe", "venda-nfe");
+        let tn = reservar(&mut journal, nfe, 5_000);
+        let outro = criar_pedido(&mut journal, "DPS-estado", "venda-estado");
+        let to = reservar(&mut journal, outro, 5_100);
+        journal
+            .conn
+            .execute_batch(&format!(
+                "UPDATE operacoes SET tipo = 'nfe:emitir' WHERE id = {nfe};
+                 UPDATE tentativas_envio SET estado = 'pode_ter_chegado' WHERE id = {};",
+                to.id
+            ))
+            .expect("ajusta condicoes do salto");
+        assert!(!journal.pode_saltar_inicial_dps(nfe, tn.id).expect("tipo"));
+        let pode_estado = journal
+            .pode_saltar_inicial_dps(outro, to.id)
+            .expect("estado");
+        assert!(!pode_estado);
     }
 }

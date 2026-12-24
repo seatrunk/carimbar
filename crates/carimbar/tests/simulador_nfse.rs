@@ -1379,6 +1379,33 @@ fn salto_usa_relogio_do_momento_da_reserva_apos_post_pausado() {
 }
 
 #[test]
+fn confirmacao_que_perde_para_nao_encontrada_devolve_persistido() {
+    let cenario = Cenario::novo("resultado-nao-encontrada");
+    cenario.simulador.falhar_proximo_envio_antes();
+    let (id, _, _) = cenario.preparar_pedido(0, "venda-nao-encontrada");
+    {
+        let conn = rusqlite::Connection::open(&cenario.journal_path).expect("sqlite");
+        conn.execute_batch(
+            "CREATE TRIGGER derruba_estado AFTER INSERT ON tentativas_envio
+             BEGIN
+               UPDATE operacoes SET estado = 'nao_encontrada', erro = 'legado'
+               WHERE id = NEW.operacao AND estado = 'enviada';
+             END;",
+        )
+        .expect("trigger");
+    }
+    {
+        let mut emissor = cenario.emissor(0);
+        let resultado = emissor.confirmar_nfse(id).expect("confirma");
+        let ResultadoNfse::NaoEncontrada { operacao, detalhe } = resultado else {
+            panic!("esperava não encontrada persistida: {resultado:?}");
+        };
+        assert_eq!(operacao, id);
+        assert_eq!(detalhe, "legado");
+    }
+}
+
+#[test]
 fn legado_nao_encontrada_consulta_inconclusiva_mantem_estado() {
     let cenario = Cenario::novo("legado-consulta");
     let original = dps_numero(1, TpAmb::Homologacao);
