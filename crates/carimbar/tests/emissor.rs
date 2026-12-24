@@ -3887,15 +3887,21 @@ enum CorrupcaoAmbiente {
     TabelaIlegivel,
 }
 
-impl CorrupcaoAmbiente {
-    fn sql(self) -> &'static str {
-        match self {
-            Self::TextoDesconhecido => {
+macro_rules! sql_corrupcao {
+    ($corrupcao:expr) => {
+        match $corrupcao {
+            CorrupcaoAmbiente::TextoDesconhecido => {
                 "PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'"
             }
-            Self::LinhaApagada => "DELETE FROM empresas",
-            Self::TabelaIlegivel => "DROP TABLE empresas",
+            CorrupcaoAmbiente::LinhaApagada => "DELETE FROM empresas",
+            CorrupcaoAmbiente::TabelaIlegivel => "DROP TABLE empresas",
         }
+    };
+}
+
+impl CorrupcaoAmbiente {
+    fn sql(self) -> &'static str {
+        sql_corrupcao!(self)
     }
 }
 
@@ -4225,7 +4231,7 @@ fn ambiente_ilegivel_bloqueia_acoes_e_diagnostico_sem_rede_nem_gravacao() {
             .expect("pedido")
             .id();
         let conn = rusqlite::Connection::open(&caminho).expect("segunda conexão");
-        conn.execute_batch(corrupcao.sql())
+        conn.execute_batch(sql_corrupcao!(corrupcao))
             .expect("corrompe ambiente");
         drop(conn);
         assert!(emissor.ambiente().eh_producao());

@@ -5247,15 +5247,21 @@ enum CorrupcaoAmbienteNfe {
     TabelaIlegivel,
 }
 
-impl CorrupcaoAmbienteNfe {
-    fn sql(self) -> &'static str {
-        match self {
-            Self::TextoDesconhecido => {
+macro_rules! sql_corrupcao_nfe {
+    ($corrupcao:expr) => {
+        match $corrupcao {
+            CorrupcaoAmbienteNfe::TextoDesconhecido => {
                 "PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'"
             }
-            Self::LinhaApagada => "DELETE FROM empresas",
-            Self::TabelaIlegivel => "DROP TABLE empresas",
+            CorrupcaoAmbienteNfe::LinhaApagada => "DELETE FROM empresas",
+            CorrupcaoAmbienteNfe::TabelaIlegivel => "DROP TABLE empresas",
         }
+    };
+}
+
+impl CorrupcaoAmbienteNfe {
+    fn sql(self) -> &'static str {
+        sql_corrupcao_nfe!(self)
     }
 }
 
@@ -5637,7 +5643,7 @@ fn ambiente_ilegivel_bloqueia_nfe_sem_rede_nem_gravacao() {
             .expect("operação de evento")
             .id();
         let conn = rusqlite::Connection::open(&caminho).expect("segunda conexão");
-        conn.execute_batch(corrupcao.sql())
+        conn.execute_batch(sql_corrupcao_nfe!(corrupcao))
             .expect("corrompe ambiente");
         drop(conn);
         let antes = snapshot_banco_nfe(&caminho, true);
