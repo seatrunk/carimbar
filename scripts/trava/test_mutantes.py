@@ -938,7 +938,11 @@ class TestMutantes(unittest.TestCase):
             self.assertIn("crates/carimbar/src/emissor.rs", chamadas[0])
             self.assertIn("--re", chamadas[0])
             self.assertIn("confirmar_nfse", " ".join(chamadas[0]))
-            self.assertEqual(chamadas[0][-4:], ["--sharding", "round-robin", "--shard", "0/8"])
+            indice = chamadas[0].index("--sharding")
+            self.assertEqual(
+                chamadas[0][indice:indice + 4],
+                ["--sharding", "round-robin", "--shard", "0/8"],
+            )
 
         with tempfile.TemporaryDirectory() as repo:
             base = {
