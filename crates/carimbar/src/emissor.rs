@@ -783,11 +783,10 @@ impl<'a> Emissor<'a> {
                 self.relogio_epoch(),
             )?)
         } else if operacao.estado == EstadoOperacao::FalhaAntesDoEnvio {
-            match self.journal.reservar_reenvio_nao_encontrada_nfse(
-                id,
-                &xml,
-                self.relogio_epoch(),
-            ) {
+            match self
+                .journal
+                .reservar_reenvio_nao_encontrada_nfse(id, &xml, self.relogio_epoch())
+            {
                 Ok(reserva) => Some(reserva),
                 Err(ErroEmissor::EstadoInvalido { .. }) => None,
                 Err(erro) => return Err(erro),
@@ -863,9 +862,9 @@ impl<'a> Emissor<'a> {
                     }
                     return self.estado_persistido_nfse_por_id(id);
                 }
-                Ok(ResultadoEmissao::Rejeitada(rejeicao) | ResultadoEmissao::Duplicidade(rejeicao))
-                    if rejeicao_e0014(&rejeicao) =>
-                {
+                Ok(
+                    ResultadoEmissao::Rejeitada(rejeicao) | ResultadoEmissao::Duplicidade(rejeicao),
+                ) if rejeicao_e0014(&rejeicao) => {
                     match self.tratar_e0014(id, &tentativa, &rejeicao, &certificado)? {
                         DecisaoColisao::Reenviar {
                             tentativa: nova,
@@ -1094,11 +1093,10 @@ impl<'a> Emissor<'a> {
         tentativa_id: i64,
         detalhe: &str,
     ) -> Result<ResultadoNfse, ErroEmissor> {
-        if let Some(concedida) = self.journal.conceder_consulta_imediata_nfse(
-            id,
-            tentativa_id,
-            self.relogio_epoch(),
-        )? {
+        if let Some(concedida) =
+            self.journal
+                .conceder_consulta_imediata_nfse(id, tentativa_id, self.relogio_epoch())?
+        {
             return self.reconciliar_com_concessao(id, concedida);
         }
         let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
@@ -1136,9 +1134,9 @@ impl<'a> Emissor<'a> {
                 acao: "reconciliar",
             });
         }
-        if let Some(tentativa) =
-            self.journal
-                .conceder_reconciliacao_nfse(id, self.relogio_epoch())?
+        if let Some(tentativa) = self
+            .journal
+            .conceder_reconciliacao_nfse(id, self.relogio_epoch())?
         {
             return self.reconciliar_com_concessao(id, tentativa);
         }

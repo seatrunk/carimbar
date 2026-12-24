@@ -6,7 +6,7 @@ use carimbar::nfse::{
     ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Destinatario, Dps,
     EnderecoNacional, ErroFiscal, ErroNfse, EventoCancelamento, Executor, IbsCbs, InscricaoFederal,
     LocalPrestacao, MotivoCancelamento, NumeroDps, OpSimplesNacional, Pedido, PerfilFiscalPedido,
-    Pessoa, Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao, RegimeTributario, Rejeicao,
+    Pessoa, Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao, RegimeTributario,
     ResultadoEmissao, ResultadoEvento, SerieDps, Servico, ServicoPadraoPedido, TipoEmitente,
     TipoRetencaoIssqn, TotalTributos, TotalTributosPercentual, TotalTributosValor, TribIssqn,
     TributoMunicipal, VERSAO_APLIC, Valores, comprimir_b64, descomprimir_b64,

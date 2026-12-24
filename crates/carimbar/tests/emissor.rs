@@ -24,8 +24,8 @@ use carimbar::vault::{
 };
 use carimbar::xml::{Documento, No};
 use carimbar::{
-    Emissor, ErroEmissor, EstadoOperacao, Journal, KillSwitch, KillSwitchAmbiente, KillSwitchFixo,
-    ResultadoNfse,
+    Emissor, ErroEmissor, EstadoOperacao, EstadoTentativa, Journal, KillSwitch, KillSwitchAmbiente,
+    KillSwitchFixo, ResultadoNfse,
 };
 use std::collections::VecDeque;
 use std::fmt::Debug;
@@ -2871,6 +2871,9 @@ fn falha_ao_registrar_salto_inicial_apos_e0014_marca_operacao_rejeitada() {
     assert_eq!(depois.chave_operacao, antes.chave_operacao);
     let persistido = depois.erro.as_deref().expect("erro persistido");
     assert!(persistido.contains("E0014"), "{persistido}");
+    let tentativas = emissor.journal().tentativas_envio(id).expect("tentativas");
+    assert_eq!(tentativas.len(), 1);
+    assert_eq!(tentativas[0].estado, EstadoTentativa::PodeTerChegado);
     assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
     assert_eq!(executor.pedidos().len(), 1);
 }

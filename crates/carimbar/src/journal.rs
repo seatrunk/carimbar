@@ -2439,8 +2439,8 @@ fn reenvio_apos_falha_repetida(
     let Some((ultima, anteriores)) = tentativas.split_last() else {
         return Ok(false);
     };
-    let ultima_falha = ultima.estado == EstadoTentativa::FalhaAntesDaTransmissao
-        && !ultima.primeiro_envio;
+    let ultima_falha =
+        ultima.estado == EstadoTentativa::FalhaAntesDaTransmissao && !ultima.primeiro_envio;
     let anterior_possivel = anteriores.iter().any(|tentativa| {
         matches!(
             tentativa.estado,

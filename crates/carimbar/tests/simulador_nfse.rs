@@ -585,7 +585,9 @@ fn legado_reenvio_com_falha_antes_de_transmitir_reenvia_mesmo_numero_e_autoriza(
     cenario.simulador.falhar_proximo_envio_antes();
     {
         let mut emissor = cenario.emissor(300);
-        let erro = emissor.confirmar_nfse(id).expect_err("falha antes de transmitir");
+        let erro = emissor
+            .confirmar_nfse(id)
+            .expect_err("falha antes de transmitir");
         assert!(matches!(erro, ErroEmissor::Nfse(_)));
         let operacao = emissor.journal().operacao(id).expect("op");
         assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
@@ -670,7 +672,9 @@ fn legado_reenvio_com_falha_antes_e_e0014_consulta_sem_saltar_nem_reenviar() {
     cenario.simulador.falhar_proximo_envio_antes();
     {
         let mut emissor = cenario.emissor(300);
-        let erro = emissor.confirmar_nfse(id).expect_err("falha antes de transmitir");
+        let erro = emissor
+            .confirmar_nfse(id)
+            .expect_err("falha antes de transmitir");
         assert!(matches!(erro, ErroEmissor::Nfse(_)));
         assert_eq!(
             emissor.journal().operacao(id).expect("op").estado,
@@ -933,7 +937,10 @@ fn cinco_saltos_com_reabertura_e_sexta_colisao_rejeita_sem_setimo_envio() {
             assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
             let saltos = emissor.journal().saltos_dps(id).expect("saltos");
             assert_eq!(saltos.len(), salto);
-            assert_eq!(saltos[salto - 1].em, i64::try_from(INSTANTE).expect("instante"));
+            assert_eq!(
+                saltos[salto - 1].em,
+                i64::try_from(INSTANTE).expect("instante")
+            );
         }
         falha_no_post += 2;
     }
@@ -1234,17 +1241,18 @@ fn corrida_para_estado_terminal_entre_leitura_e_reserva_devolve_persistido() {
     };
     let mut emissor = cenario.emissor_com_kill(0, Box::new(kill));
     let resultado = emissor.confirmar_nfse(id).expect("recupera");
-    let ResultadoNfse::Rejeitada {
-        operacao, detalhe, ..
+    let ResultadoNfse::Cancelada {
+        operacao,
+        xml_evento,
     } = resultado
     else {
-        panic!("esperava rejeição persistida: {resultado:?}");
+        panic!("esperava cancelamento persistido: {resultado:?}");
     };
     assert_eq!(operacao, id);
-    assert_eq!(detalhe, "rejeitada em corrida");
+    assert_eq!(xml_evento, "<evento/>");
     assert_eq!(
         emissor.journal().operacao(id).expect("op").estado,
-        EstadoOperacao::Rejeitada
+        EstadoOperacao::Cancelada
     );
     assert!(cenario.simulador.submissoes().is_empty());
 }
@@ -1260,7 +1268,8 @@ impl KillSwitch for KillCorrida {
         if !self.feito.swap(true, Ordering::SeqCst) {
             let conn = rusqlite::Connection::open(&self.caminho).expect("sqlite");
             conn.execute(
-                "UPDATE operacoes SET estado = 'rejeitada', erro = 'rejeitada em corrida'
+                "UPDATE operacoes
+                 SET estado = 'cancelada', xml_retorno = '<evento/>'
                  WHERE id = ?1",
                 [self.id],
             )
@@ -1360,6 +1369,7 @@ fn salto_usa_relogio_do_momento_da_reserva_apos_post_pausado() {
     let emissor = cenario.emissor(0);
     let tentativas = emissor.journal().tentativas_envio(id).expect("tentativas");
     let nova = tentativas.last().expect("tentativa nova");
+    assert_eq!(nova.estado, EstadoTentativa::PodeTerChegado);
     assert!(
         nova.reservada_em > i64::try_from(segundo_antes).expect("segundo"),
         "{} <= {}",
