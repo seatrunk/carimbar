@@ -584,7 +584,7 @@ fn isolamento_por_empresa_ambiente_tipo_e_id_no_core() {
         )
         .expect("emissor principal");
         let conn = rusqlite::Connection::open(&fixture.caminho).expect("sqlite");
-        conn.execute_batch("UPDATE empresas SET ambiente = 'ambiente-invalido'")
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'")
             .expect("corrompe ambiente");
         drop(conn);
         for caso in &casos {
