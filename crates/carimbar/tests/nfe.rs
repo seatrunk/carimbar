@@ -5327,12 +5327,10 @@ fn snapshot_banco_nfe(caminho: &Path, incluir_empresas: bool) -> String {
                  WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
             )
             .expect("prepara tabelas");
-        let linhas = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+        stmt.query_map([], |row| row.get::<_, String>(0))
             .expect("consulta tabelas")
             .collect::<Result<Vec<_>, _>>()
-            .expect("lê tabelas");
-        linhas
+            .expect("lê tabelas")
     };
     let mut conteudo = Vec::new();
     for tabela in tabelas {

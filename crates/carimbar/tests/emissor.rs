@@ -28,6 +28,7 @@ use carimbar::{
     ResultadoNfse,
 };
 use std::collections::VecDeque;
+use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3869,6 +3870,16 @@ fn r5_r6_evento_classifica_e_estado_no_journal() {
     }
 }
 
+fn escrever_debug<T: Debug>(valor: &T) -> String {
+    struct Envolto<'a, T: Debug>(&'a T);
+    impl<T: Debug> std::fmt::Display for Envolto<'_, T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            Debug::fmt(self.0, f)
+        }
+    }
+    format!("{}", Envolto(valor))
+}
+
 #[derive(Debug, Clone, Copy)]
 enum CorrupcaoAmbiente {
     TextoDesconhecido,
@@ -3956,12 +3967,10 @@ fn snapshot_banco_journal(caminho: &Path, incluir_empresas: bool) -> String {
                  WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
             )
             .expect("prepara tabelas");
-        let linhas = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+        stmt.query_map([], |row| row.get::<_, String>(0))
             .expect("consulta tabelas")
             .collect::<Result<Vec<_>, _>>()
-            .expect("lê tabelas");
-        linhas
+            .expect("lê tabelas")
     };
     let mut conteudo = Vec::new();
     for tabela in tabelas {
@@ -4216,7 +4225,7 @@ fn ambiente_ilegivel_bloqueia_acoes_e_diagnostico_sem_rede_nem_gravacao() {
             .expect("corrompe ambiente");
         drop(conn);
         assert!(emissor.ambiente().eh_producao());
-        assert!(!format!("{emissor:?}").contains("Homologacao"));
+        assert!(!escrever_debug(&emissor).contains("Homologacao"));
         let antes = snapshot_banco_journal(&caminho, true);
         let erros = [
             emissor

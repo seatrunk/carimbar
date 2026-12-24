@@ -1696,7 +1696,12 @@ impl<'a> Emissor<'a> {
 
     #[cfg(feature = "nfe-sha1")]
     fn confirmar_evento_nfe_operacao(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.carregar_operacao(id, tipo_de_evento_nfe)?;
+        let operacao = self.carregar_operacao(id, |tipo| {
+            matches!(
+                tipo,
+                TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+            )
+        })?;
         match operacao.estado {
             EstadoOperacao::Autorizada => return self.resultado_evento_nfe(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada_evento_nfe(&operacao)),
@@ -1719,7 +1724,12 @@ impl<'a> Emissor<'a> {
         let xml_enviado = self.assinar_evento_nfe(&operacao, &certificado)?;
         self.exigir_producao_permitida(&operacao)?;
         if !self.journal.reivindicar_envio(id, &xml_enviado)? {
-            let atual = self.carregar_operacao(id, tipo_de_evento_nfe)?;
+            let atual = self.carregar_operacao(id, |tipo| {
+                matches!(
+                    tipo,
+                    TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+                )
+            })?;
             return match atual.estado {
                 EstadoOperacao::Autorizada => self.resultado_evento_nfe(&atual),
                 EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada_evento_nfe(&atual)),
@@ -1739,7 +1749,12 @@ impl<'a> Emissor<'a> {
 
     #[cfg(feature = "nfe-sha1")]
     fn reconciliar_evento_nfe_operacao(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.carregar_operacao(id, tipo_de_evento_nfe)?;
+        let operacao = self.carregar_operacao(id, |tipo| {
+            matches!(
+                tipo,
+                TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+            )
+        })?;
         if !matches!(
             operacao.estado,
             EstadoOperacao::Enviada | EstadoOperacao::Desconhecida
@@ -2329,6 +2344,7 @@ impl<'a> Emissor<'a> {
         }
     }
 
+    #[cfg(feature = "nfe-sha1")]
     fn exigir_producao_liberada(&self, ambiente: TpAmb) -> Result<(), ErroEmissor> {
         if ambiente == TpAmb::Producao && !self.kill_switch.producao_permitida() {
             return Err(ErroEmissor::ProducaoBloqueada);
@@ -2425,14 +2441,6 @@ fn xml_enviado_retransmitivel(
         return None;
     }
     Some(xml_enviado.to_owned())
-}
-
-#[cfg(feature = "nfe-sha1")]
-fn tipo_de_evento_nfe(tipo: TipoOperacao) -> bool {
-    matches!(
-        tipo,
-        TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
-    )
 }
 
 #[cfg(feature = "nfe-sha1")]
