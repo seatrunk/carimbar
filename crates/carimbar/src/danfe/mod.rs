@@ -30,6 +30,7 @@ mod danfe;
 mod danfse;
 mod erro;
 
+pub(crate) use danfe::evento_cancela_nfe;
 pub use danfe::{
     DadosDanfe as DadosDanfeNfe, ItemDanfe, OpcoesDanfe as OpcoesDanfeNfe, TotaisDanfe,
     extrair_dados_nfe,

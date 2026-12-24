@@ -254,7 +254,7 @@ fn identificacao(elemento: &Elemento) -> Option<(&'static str, String)> {
     None
 }
 
-pub(super) fn validar_evento_cancelamento(
+pub(crate) fn validar_evento_cancelamento(
     documento: &Documento,
     chave: &ChaveNfse,
     autor: &InscricaoFederal,

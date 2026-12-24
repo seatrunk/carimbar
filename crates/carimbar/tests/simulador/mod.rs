@@ -5,7 +5,10 @@ use carimbar::transport::{ErroEnvio, ErroTransporte, Metodo, Requisicao, Respost
 use carimbar::types::TpAmb;
 use carimbar::xml::Documento;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const PRAZO_PAUSA: Duration = Duration::from_secs(10);
 
 const NS_NFSE: &str = "http://www.sped.fazenda.gov.br/nfse";
 const CNPJ_OUTRO: &str = "00000002000180";
@@ -17,6 +20,13 @@ pub enum Divergencia {
     Cnpj,
     Ambiente,
     Conteudo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrocaEvento {
+    OutraChave,
+    OutroAutor,
+    OutroAmbiente,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,25 +62,87 @@ struct AutorizacaoSim {
     xml: String,
 }
 
+#[derive(Default)]
+struct EstadoBarreira {
+    chegadas: usize,
+    liberada: bool,
+    falha: bool,
+}
+
+struct BarreiraPausa {
+    estado: Mutex<EstadoBarreira>,
+    condvar: Condvar,
+}
+
+impl BarreiraPausa {
+    fn new() -> Self {
+        Self {
+            estado: Mutex::new(EstadoBarreira::default()),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn aguardar(&self, contexto: &str) {
+        let prazo = Instant::now() + PRAZO_PAUSA;
+        let mut estado = self.estado.lock().expect("pausa");
+        if estado.liberada {
+            return;
+        }
+        if estado.falha {
+            let mensagem = format!("{contexto}: tempo limite de 10 s esgotado na pausa");
+            drop(estado);
+            panic!("{mensagem}");
+        }
+        estado.chegadas += 1;
+        if estado.chegadas >= 2 {
+            estado.liberada = true;
+            self.condvar.notify_all();
+            return;
+        }
+        loop {
+            let restante = prazo.saturating_duration_since(Instant::now());
+            if restante.is_zero() {
+                estado.falha = true;
+                self.condvar.notify_all();
+                let mensagem = format!("{contexto}: tempo limite de 10 s esgotado na pausa");
+                drop(estado);
+                panic!("{mensagem}");
+            }
+            let (novo, resultado) = self.condvar.wait_timeout(estado, restante).expect("pausa");
+            estado = novo;
+            if estado.liberada {
+                return;
+            }
+            if estado.falha || resultado.timed_out() {
+                estado.falha = true;
+                self.condvar.notify_all();
+                let mensagem = format!("{contexto}: tempo limite de 10 s esgotado na pausa");
+                drop(estado);
+                panic!("{mensagem}");
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PausaInterna {
-    iniciou: Arc<Barrier>,
-    liberar: Arc<Barrier>,
+    iniciou: Arc<BarreiraPausa>,
+    liberar: Arc<BarreiraPausa>,
 }
 
 #[derive(Clone)]
 pub struct PausaEnvio {
-    iniciou: Arc<Barrier>,
-    liberar: Arc<Barrier>,
+    iniciou: Arc<BarreiraPausa>,
+    liberar: Arc<BarreiraPausa>,
 }
 
 impl PausaEnvio {
     pub fn aguardar_inicio(&self) {
-        self.iniciou.wait();
+        self.iniciou.aguardar("aguardar_inicio");
     }
 
     pub fn liberar(&self) {
-        self.liberar.wait();
+        self.liberar.aguardar("liberar");
     }
 }
 
@@ -99,6 +171,17 @@ struct EstadoSimulador {
     tentativas_post: u32,
     pausas: VecDeque<PausaInterna>,
     pausas_depois: VecDeque<PausaInterna>,
+    eventos: BTreeMap<String, Vec<String>>,
+    pedidos_evento: u32,
+    eventos_registrados: u32,
+    perder_resposta_evento: u32,
+    perder_resposta_evento_sem_registrar: u32,
+    atraso_visibilidade_evento: u32,
+    consultas_evento_visibilidade: BTreeMap<String, u32>,
+    troca_evento: Option<TrocaEvento>,
+    falhar_antes_evento: bool,
+    rejeitar_proximo_evento: bool,
+    pausas_evento: VecDeque<PausaInterna>,
 }
 
 #[derive(Clone, Default)]
@@ -167,8 +250,8 @@ impl Simulador {
     }
 
     pub fn pausar_proximo_envio(&self) -> PausaEnvio {
-        let iniciou = Arc::new(Barrier::new(2));
-        let liberar = Arc::new(Barrier::new(2));
+        let iniciou = Arc::new(BarreiraPausa::new());
+        let liberar = Arc::new(BarreiraPausa::new());
         self.estado
             .lock()
             .expect("estado")
@@ -180,9 +263,85 @@ impl Simulador {
         PausaEnvio { iniciou, liberar }
     }
 
+    pub fn perder_proxima_resposta_evento(&self) {
+        self.estado.lock().expect("estado").perder_resposta_evento += 1;
+    }
+
+    pub fn perder_proxima_resposta_evento_sem_registrar(&self) {
+        self.estado
+            .lock()
+            .expect("estado")
+            .perder_resposta_evento_sem_registrar += 1;
+    }
+
+    pub fn atrasar_visibilidade_evento(&self, consultas: u32) {
+        self.estado
+            .lock()
+            .expect("estado")
+            .atraso_visibilidade_evento = consultas;
+    }
+
+    pub fn devolver_evento_trocado(&self, troca: TrocaEvento) {
+        self.estado.lock().expect("estado").troca_evento = Some(troca);
+    }
+
+    pub fn limpar_evento_trocado(&self) {
+        self.estado.lock().expect("estado").troca_evento = None;
+    }
+
+    pub fn pausar_proxima_consulta_evento(&self) -> PausaEnvio {
+        let iniciou = Arc::new(BarreiraPausa::new());
+        let liberar = Arc::new(BarreiraPausa::new());
+        self.estado
+            .lock()
+            .expect("estado")
+            .pausas_evento
+            .push_back(PausaInterna {
+                iniciou: Arc::clone(&iniciou),
+                liberar: Arc::clone(&liberar),
+            });
+        PausaEnvio { iniciou, liberar }
+    }
+
+    pub fn falhar_proximo_evento_antes(&self) {
+        self.estado.lock().expect("estado").falhar_antes_evento = true;
+    }
+
+    pub fn rejeitar_proximo_evento(&self) {
+        self.estado.lock().expect("estado").rejeitar_proximo_evento = true;
+    }
+
+    pub fn pedidos_evento(&self) -> u32 {
+        self.estado.lock().expect("estado").pedidos_evento
+    }
+
+    pub fn eventos_registrados(&self) -> u32 {
+        self.estado.lock().expect("estado").eventos_registrados
+    }
+
+    pub fn eventos_da_chave(&self, chave: &str) -> Vec<String> {
+        self.estado
+            .lock()
+            .expect("estado")
+            .eventos
+            .get(chave)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn consultas_evento(&self) -> usize {
+        self.estado
+            .lock()
+            .expect("estado")
+            .consultas
+            .iter()
+            .filter(|consulta| consulta.tipo == "evento")
+            .count()
+    }
+
     pub fn pausar_proximo_envio_depois_de_autorizar(&self) -> PausaEnvio {
-        let iniciou = Arc::new(Barrier::new(2));
-        let liberar = Arc::new(Barrier::new(2));
+        let iniciou = Arc::new(BarreiraPausa::new());
+        let liberar = Arc::new(BarreiraPausa::new());
         self.estado
             .lock()
             .expect("estado")
@@ -276,6 +435,164 @@ impl Simulador {
             .count()
     }
 
+    fn tratar_registrar_evento(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
+        let corpo: serde_json::Value = serde_json::from_slice(&requisicao.corpo)
+            .map_err(|erro| ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo(erro.to_string())))?;
+        let b64 = corpo
+            .get("pedidoRegistroEventoXmlGZipB64")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo(
+                    "pedidoRegistroEventoXmlGZipB64 ausente".to_owned(),
+                ))
+            })?;
+        let pedido = descomprimir_b64(b64)
+            .map_err(|erro| ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo(erro.to_string())))?;
+        let chave = chave_do_pedido_evento(&pedido)?;
+        let evento = montar_evento(&pedido, &chave)?;
+        let mut estado = self.estado.lock().expect("estado");
+        estado.pedidos_evento += 1;
+        if estado.falhar_antes_evento {
+            estado.falhar_antes_evento = false;
+            return Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Url(
+                "https://exemplo.invalid".to_owned(),
+            )));
+        }
+        let pausa = estado.pausas.pop_front();
+        let rejeitar = estado.rejeitar_proximo_evento;
+        if rejeitar && pausa.is_none() {
+            estado.rejeitar_proximo_evento = false;
+            let corpo = serde_json::json!({
+                "tipoAmbiente": 2,
+                "erros": [{
+                    "codigo": "E0001",
+                    "descricao": "evento rejeitado sinteticamente",
+                    "complemento": null
+                }]
+            })
+            .to_string()
+            .into_bytes();
+            return Ok(resposta(422, corpo));
+        }
+        if rejeitar {
+            estado.rejeitar_proximo_evento = false;
+        }
+        if estado.perder_resposta_evento_sem_registrar > 0 {
+            estado.perder_resposta_evento_sem_registrar -= 1;
+            return Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                "resposta de evento perdida sem registro",
+            )));
+        }
+        estado.eventos_registrados += 1;
+        estado
+            .eventos
+            .entry(chave.clone())
+            .or_default()
+            .push(evento.clone());
+        let perder = if estado.perder_resposta_evento > 0 {
+            estado.perder_resposta_evento -= 1;
+            true
+        } else {
+            false
+        };
+        let troca = estado.troca_evento;
+        drop(estado);
+        if let Some(pausa) = pausa {
+            pausa.iniciou.aguardar("registro de evento");
+            pausa.liberar.aguardar("registro de evento");
+            if rejeitar {
+                let corpo = serde_json::json!({
+                    "tipoAmbiente": 2,
+                    "erros": [{
+                        "codigo": "E0001",
+                        "descricao": "evento rejeitado sinteticamente",
+                        "complemento": null
+                    }]
+                })
+                .to_string()
+                .into_bytes();
+                return Ok(resposta(422, corpo));
+            }
+        }
+        if perder {
+            return Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                "resposta de evento perdida",
+            )));
+        }
+        let resposta_evento = trocar_evento(evento, &chave, troca);
+        let corpo = serde_json::json!({
+            "tipoAmbiente": 2,
+            "eventoXmlGZipB64": carimbar::nfse::comprimir_b64(&resposta_evento).expect("comprime")
+        })
+        .to_string()
+        .into_bytes();
+        Ok(resposta(201, corpo))
+    }
+
+    fn tratar_consulta_evento(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
+        let chave = requisicao
+            .url
+            .split("/nfse/")
+            .nth(1)
+            .and_then(|resto| resto.split("/eventos").next())
+            .unwrap_or_default()
+            .to_owned();
+        let pausa = self
+            .estado
+            .lock()
+            .expect("estado")
+            .pausas_evento
+            .pop_front();
+        if let Some(pausa) = pausa {
+            pausa.iniciou.aguardar("consulta de evento");
+            pausa.liberar.aguardar("consulta de evento");
+        }
+        let mut estado = self.estado.lock().expect("estado");
+        let atraso = estado.atraso_visibilidade_evento;
+        let contador = estado
+            .consultas_evento_visibilidade
+            .entry(chave.clone())
+            .or_insert(0);
+        *contador += 1;
+        let visivel = *contador > atraso;
+        let evento = if visivel {
+            estado
+                .eventos
+                .get(&chave)
+                .and_then(|lista| lista.last())
+                .cloned()
+        } else {
+            None
+        };
+        let Some(evento) = evento else {
+            let corpo = estado.corpo_404.clone();
+            estado.consultas.push(RegistroConsulta {
+                tipo: "evento".to_owned(),
+                alvo: chave,
+                resultado: "404".to_owned(),
+            });
+            return Ok(resposta(404, corpo));
+        };
+        let evento = trocar_evento(evento, &chave, estado.troca_evento);
+        estado.consultas.push(RegistroConsulta {
+            tipo: "evento".to_owned(),
+            alvo: chave.clone(),
+            resultado: "200".to_owned(),
+        });
+        let corpo = serde_json::json!({
+            "tipoAmbiente": 2,
+            "eventos": [{
+                "chaveAcesso": chave,
+                "tipoEvento": 101101,
+                "numeroSequencial": 1,
+                "arquivoXml": evento
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        Ok(resposta(200, corpo))
+    }
+
     fn tratar_envio(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
         let corpo: serde_json::Value = serde_json::from_slice(&requisicao.corpo)
             .map_err(|erro| ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo(erro.to_string())))?;
@@ -309,8 +626,8 @@ impl Simulador {
             estado.pausas.pop_front()
         };
         if let Some(pausa) = pausa {
-            pausa.iniciou.wait();
-            pausa.liberar.wait();
+            pausa.iniciou.aguardar("envio de NFS-e");
+            pausa.liberar.aguardar("envio de NFS-e");
         }
         let mut estado = self.estado.lock().expect("estado");
         let numero = (dados.serie, dados.numero);
@@ -397,8 +714,8 @@ impl Simulador {
         let pausa_depois = estado.pausas_depois.pop_front();
         drop(estado);
         if let Some(pausa) = pausa_depois {
-            pausa.iniciou.wait();
-            pausa.liberar.wait();
+            pausa.iniciou.aguardar("resposta de NFS-e");
+            pausa.liberar.aguardar("resposta de NFS-e");
         }
         if perder {
             return Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
@@ -548,8 +865,14 @@ impl Simulador {
 
 impl Executor for Simulador {
     fn executar(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
+        if requisicao.metodo == Metodo::Post && requisicao.url.contains("/eventos") {
+            return self.tratar_registrar_evento(requisicao);
+        }
         if requisicao.metodo == Metodo::Post && requisicao.url.ends_with("/nfse") {
             return self.tratar_envio(requisicao);
+        }
+        if requisicao.metodo == Metodo::Get && requisicao.url.contains("/eventos/") {
+            return self.tratar_consulta_evento(requisicao);
         }
         if requisicao.metodo == Metodo::Get
             && (requisicao.url.contains("/dps/") || requisicao.url.contains("/nfse/"))
@@ -683,6 +1006,96 @@ fn chave_alternativa(chave: &str) -> String {
     let ultimo = nova.pop().unwrap_or('0');
     nova.push(if ultimo == '9' { '8' } else { '9' });
     nova
+}
+
+fn chave_do_pedido_evento(xml: &str) -> Result<String, ErroEnvio> {
+    let documento = Documento::parse(xml.as_bytes()).map_err(|erro| {
+        ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo(format!(
+            "evento inválido: {erro}"
+        )))
+    })?;
+    let inf = documento
+        .raiz()
+        .primeiro_filho("infPedReg")
+        .ok_or_else(|| {
+            ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo("infPedReg ausente".to_owned()))
+        })?;
+    inf.primeiro_filho("chNFSe")
+        .map(|elemento| elemento.texto().trim().to_owned())
+        .filter(|chave| !chave.is_empty())
+        .ok_or_else(|| {
+            ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo("chNFSe ausente".to_owned()))
+        })
+}
+
+fn trocar_evento(evento: String, chave: &str, troca: Option<TrocaEvento>) -> String {
+    match troca {
+        None => evento,
+        Some(TrocaEvento::OutraChave) => {
+            let alternativa = chave_alternativa(chave);
+            evento
+                .replacen(
+                    &format!("EVT{chave}101101"),
+                    &format!("EVT{alternativa}101101"),
+                    1,
+                )
+                .replacen(
+                    &format!("<chNFSe>{chave}</chNFSe>"),
+                    &format!("<chNFSe>{alternativa}</chNFSe>"),
+                    1,
+                )
+        }
+        Some(TrocaEvento::OutroAutor) => {
+            if evento.contains("<CNPJAutor>") {
+                trocar_conteudo_tag(&evento, "CNPJAutor", CNPJ_OUTRO)
+            } else {
+                trocar_conteudo_tag(&evento, "CPFAutor", CNPJ_OUTRO)
+            }
+        }
+        Some(TrocaEvento::OutroAmbiente) => {
+            let atual = if evento.contains("<tpAmb>2</tpAmb>") {
+                "2"
+            } else {
+                "1"
+            };
+            let outro = if atual == "2" { "1" } else { "2" };
+            trocar_conteudo_tag(&evento, "tpAmb", outro)
+        }
+    }
+}
+
+fn montar_evento(pedido: &str, chave: &str) -> Result<String, ErroEnvio> {
+    let documento = Documento::parse(pedido.as_bytes()).map_err(|erro| {
+        ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo(format!(
+            "evento inválido: {erro}"
+        )))
+    })?;
+    let inf = documento
+        .raiz()
+        .primeiro_filho("infPedReg")
+        .ok_or_else(|| {
+            ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo("infPedReg ausente".to_owned()))
+        })?;
+    let tp_amb = inf
+        .primeiro_filho("tpAmb")
+        .map(|elemento| elemento.texto().trim().to_owned())
+        .filter(|texto| !texto.is_empty())
+        .unwrap_or_else(|| "2".to_owned());
+    let inicio = pedido.find("<infPedReg").ok_or_else(|| {
+        ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo("infPedReg ilegível".to_owned()))
+    })?;
+    let fim = pedido[inicio..]
+        .find("</infPedReg>")
+        .map(|posicao| inicio + posicao + "</infPedReg>".len())
+        .ok_or_else(|| {
+            ErroEnvio::AntesDoEnvio(ErroTransporte::Protocolo(
+                "fim de infPedReg ausente".to_owned(),
+            ))
+        })?;
+    let inf_xml = &pedido[inicio..fim];
+    Ok(format!(
+        "<evento xmlns=\"{NS_NFSE}\" versao=\"1.01\"><infEvento Id=\"EVT{chave}101101001\"><verAplic>simulador</verAplic><ambGer>{tp_amb}</ambGer><nSeqEvento>1</nSeqEvento><dhProc>2026-11-08T11:00:01-03:00</dhProc><nDFSe>1</nDFSe><pedRegEvento versao=\"1.01\">{inf_xml}</pedRegEvento></infEvento></evento>"
+    ))
 }
 
 fn trocar_conteudo_tag(xml: &str, tag: &str, valor: &str) -> String {
