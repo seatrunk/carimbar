@@ -1953,6 +1953,7 @@ impl Journal {
 
     /// Persiste o cancelamento confirmado de NF-e e cancela a emissão local
     /// na mesma transação.
+    #[cfg(feature = "nfe-sha1")]
     pub(crate) fn marcar_cancelamento_nfe_confirmado(
         &mut self,
         id: i64,
@@ -2667,18 +2668,16 @@ fn chave_disponivel_cancelamento(
              WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
                AND substr(chave_operacao, 1, length(?4)) = ?4",
         )?;
-        let linhas = stmt
-            .query_map(
-                params![
-                    empresa.as_str(),
-                    ambiente_str(ambiente),
-                    tipo.as_str(),
-                    prefixo
-                ],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        linhas
+        stmt.query_map(
+            params![
+                empresa.as_str(),
+                ambiente_str(ambiente),
+                tipo.as_str(),
+                prefixo
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?
     };
     let maior = chaves
         .iter()
@@ -2783,19 +2782,17 @@ fn conferir_transmissao_unica_cancelamento(
              WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
                AND substr(chave_operacao, 1, length(?4)) = ?4 AND id != ?5",
         )?;
-        let linhas = stmt
-            .query_map(
-                params![
-                    dados.empresa.as_str(),
-                    ambiente_str(dados.ambiente),
-                    dados.tipo.as_str(),
-                    prefixo,
-                    id
-                ],
-                |row| row.get::<_, i64>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        linhas
+        stmt.query_map(
+            params![
+                dados.empresa.as_str(),
+                ambiente_str(dados.ambiente),
+                dados.tipo.as_str(),
+                prefixo,
+                id
+            ],
+            |row| row.get::<_, i64>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?
     };
     for outro in outros {
         if operacao_bloqueia_nova_transmissao(conn, outro)? {
@@ -2841,13 +2838,11 @@ fn cancelamento_nfse_confirmado(
                AND estado = 'cancelada' AND xml_retorno IS NOT NULL
                AND substr(chave_operacao, 1, length(?3)) = ?3",
         )?;
-        let linhas = stmt
-            .query_map(
-                params![empresa.as_str(), ambiente_str(ambiente), prefixo],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        linhas
+        stmt.query_map(
+            params![empresa.as_str(), ambiente_str(ambiente), prefixo],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?
     };
     let autor = InscricaoFederal::Cnpj(*empresa);
     for xml in xmls {
@@ -2877,13 +2872,11 @@ fn cancelamento_nfe_confirmado(
                AND estado IN ('autorizada','cancelada') AND xml_retorno IS NOT NULL
                AND substr(chave_operacao, 1, length(?3)) = ?3",
         )?;
-        let linhas = stmt
-            .query_map(
-                params![empresa.as_str(), ambiente_str(ambiente), prefixo],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        linhas
+        stmt.query_map(
+            params![empresa.as_str(), ambiente_str(ambiente), prefixo],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?
     };
     Ok(xmls.iter().any(|xml| evento_nfe_cancela_xml(xml, chave)))
 }
@@ -2900,17 +2893,15 @@ fn reconciliar_cancelamentos_nfse_legados(conn: &mut Connection) -> Result<(), E
              WHERE c.tipo = 'nfse:cancelar' AND c.estado = 'cancelada'
                AND c.xml_retorno IS NOT NULL",
         )?;
-        let linhas = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        linhas
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
     };
     if candidatos.is_empty() {
         return Ok(());
