@@ -1584,6 +1584,30 @@ fn preparar_nao_encontrada_nfse(
     id
 }
 
+fn exigir_em_andamento_antes_do_prazo(
+    caminho: &Path,
+    empresa: &Cnpj,
+    pki: &Pki,
+    executor: &ExecutorFalso,
+    id: i64,
+) {
+    let journal = Journal::abrir(caminho).expect("journal");
+    let mut emissor = Emissor::novo(
+        cofre_com_certificado(empresa, pki),
+        journal,
+        *empresa,
+        executor,
+    )
+    .expect("emissor")
+    .com_relogio(SystemTime::now());
+    let resultado = emissor.confirmar_nfse(id);
+    assert!(
+        matches!(resultado, Err(ErroEmissor::EmAndamento(alvo)) if alvo == id),
+        "{resultado:?}"
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
 #[test]
 fn dps_assinada_usa_namespace_padrao_sem_prefixo_e_verifica() {
     let nome = "dps-namespace-padrao";
@@ -1762,6 +1786,7 @@ fn nao_encontrada_retransmite_xml_enviado_legado_nfse() {
             201,
             corpo_autorizacao(TpAmb::Homologacao),
         ))]);
+        exigir_em_andamento_antes_do_prazo(&caminho, &empresa, &pki, &executor, id);
         let journal = Journal::abrir(&caminho).expect("journal");
         let mut emissor = Emissor::novo(
             cofre_com_certificado(&empresa, &pki),
@@ -1829,6 +1854,7 @@ fn nao_encontrada_com_xml_enviado_de_outro_certificado_reassina_nfse() {
         201,
         corpo_autorizacao(TpAmb::Homologacao),
     ))]);
+    exigir_em_andamento_antes_do_prazo(&caminho, &empresa, &pki_emissor, &executor, id);
     let journal = Journal::abrir(&caminho).expect("journal");
     let mut emissor = Emissor::novo(
         cofre_com_certificado(&empresa, &pki_emissor),
@@ -1889,6 +1915,7 @@ fn nao_encontrada_com_xml_enviado_de_outro_id_reassina_nfse() {
         201,
         corpo_autorizacao(TpAmb::Homologacao),
     ))]);
+    exigir_em_andamento_antes_do_prazo(&caminho, &empresa, &pki, &executor, id);
     let journal = Journal::abrir(&caminho).expect("journal");
     let mut emissor = Emissor::novo(
         cofre_com_certificado(&empresa, &pki),
@@ -1941,6 +1968,7 @@ fn nao_encontrada_sem_xml_enviado_assinado_reassina_nfse() {
             201,
             corpo_autorizacao(TpAmb::Homologacao),
         ))]);
+        exigir_em_andamento_antes_do_prazo(&caminho, &empresa, &pki, &executor, id);
         let journal = Journal::abrir(&caminho).expect("journal");
         let mut emissor = Emissor::novo(
             cofre_com_certificado(&empresa, &pki),
@@ -2361,6 +2389,16 @@ fn xml_cru_com_409_e0014_reconcilia_sem_renumerar() {
     assert_eq!(atual.estado, EstadoOperacao::Autorizada);
     assert_eq!(atual.chave_operacao, id_original);
     assert_eq!(numero_da_dps(&atual.xml_preparado), 1);
+    let tentativas = emissor
+        .journal()
+        .tentativas_envio(operacao)
+        .expect("tentativas");
+    assert!(!tentativas.is_empty());
+    assert!(
+        tentativas
+            .iter()
+            .any(|tentativa| tentativa.reconciliacao_em.is_some())
+    );
     assert!(atual.id_venda.is_none());
     assert!(
         emissor

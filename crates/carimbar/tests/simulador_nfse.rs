@@ -612,6 +612,12 @@ fn falha_antes_do_envio_seguida_de_colisao_inicial_salta() {
         let operacao = emissor.journal().operacao(id).expect("op");
         assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
         assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+        let tentativas = emissor.journal().tentativas_envio(id).expect("tentativas");
+        assert_eq!(tentativas.len(), 1);
+        assert_eq!(
+            tentativas[0].estado,
+            EstadoTentativa::FalhaAntesDaTransmissao
+        );
     }
     {
         let mut emissor = cenario.emissor(0);
@@ -666,6 +672,9 @@ fn cinco_saltos_com_reabertura_e_sexta_colisao_rejeita_sem_setimo_envio() {
             .map(|salto| (salto.numero_anterior, salto.numero_novo))
             .collect();
         assert_eq!(numeros, vec![(1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]);
+        for salto in &saltos {
+            assert_eq!(salto.em, i64::try_from(INSTANTE).expect("instante"));
+        }
     }
     assert_eq!(cenario.simulador.contar_post_numero(7), 0);
     assert_eq!(cenario.simulador.contar_post_numero(6), 1);
@@ -1017,9 +1026,8 @@ fn variantes_de_reivindicacao_e_salto_aceitam_instante_fixo() {
 
 #[test]
 fn simulador_autoriza_duas_dps_da_mesma_venda_e_conta_duas_autorizacoes() {
-    let simulador = Simulador::novo();
+    let cenario = Cenario::novo("simulador-duas");
     let xml_1 = dps_numero(1, TpAmb::Homologacao).para_xml().expect("xml 1");
-    let xml_2 = dps_numero(2, TpAmb::Homologacao).para_xml().expect("xml 2");
     let id_1 = dps_numero(1, TpAmb::Homologacao)
         .id()
         .expect("id 1")
@@ -1030,18 +1038,36 @@ fn simulador_autoriza_duas_dps_da_mesma_venda_e_conta_duas_autorizacoes() {
         .expect("id 2")
         .as_str()
         .to_owned();
-    simulador.vincular_venda("venda-unica", &id_1);
-    simulador.vincular_venda("venda-unica", &id_2);
-    let cliente = ClienteSefin::new(TpAmb::Homologacao, &simulador);
-    let primeira = cliente.emitir_xml(&xml_1).expect("emite 1");
-    let segunda = cliente.emitir_xml(&xml_2).expect("emite 2");
-    assert!(matches!(primeira, ResultadoEmissao::Autorizada(_)));
-    assert!(matches!(segunda, ResultadoEmissao::Autorizada(_)));
-    assert_eq!(simulador.autorizacoes(), 2);
-    assert_eq!(simulador.autorizacoes_da_venda("venda-unica"), 2);
-    assert_eq!(simulador.documentos_da_venda("venda-unica").len(), 2);
-    let documentos = simulador.documentos_da_venda("venda-unica");
+    cenario.simulador.vincular_venda("venda-unica", &id_1);
+    cenario.simulador.vincular_venda("venda-unica", &id_2);
+    {
+        let mut emissor = cenario.emissor(0);
+        let preparada = emissor
+            .preparar_nfse(&dps_numero(1, TpAmb::Homologacao))
+            .expect("prepara 1");
+        let resultado = emissor.confirmar_nfse(preparada.id()).expect("emite 1");
+        assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+        let preparada = emissor
+            .preparar_nfse(&dps_numero(2, TpAmb::Homologacao))
+            .expect("prepara 2");
+        let resultado = emissor.confirmar_nfse(preparada.id()).expect("emite 2");
+        assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+        let tentativa = emissor
+            .journal()
+            .tentativa_atual(preparada.id())
+            .expect("atual")
+            .expect("existe");
+        assert_eq!(tentativa.estado, EstadoTentativa::PodeTerChegado);
+    }
+    assert_eq!(cenario.simulador.autorizacoes(), 2);
+    assert_eq!(cenario.simulador.autorizacoes_da_venda("venda-unica"), 2);
+    assert_eq!(
+        cenario.simulador.documentos_da_venda("venda-unica").len(),
+        2
+    );
+    let documentos = cenario.simulador.documentos_da_venda("venda-unica");
     assert_ne!(documentos[0].chave, documentos[1].chave);
+    let cliente = ClienteSefin::new(TpAmb::Homologacao, &cenario.simulador);
     let repetida = cliente.emitir_xml(&xml_1).expect("repete numero");
     let (ResultadoEmissao::Duplicidade(rejeicao) | ResultadoEmissao::Rejeitada(rejeicao)) =
         repetida
@@ -1049,6 +1075,6 @@ fn simulador_autoriza_duas_dps_da_mesma_venda_e_conta_duas_autorizacoes() {
         panic!("esperava E0014: {repetida:?}");
     };
     assert!(rejeicao.contem_codigo("E0014"));
-    assert_eq!(simulador.autorizacoes(), 2);
-    assert_eq!(simulador.submissoes().len(), 3);
+    assert_eq!(cenario.simulador.autorizacoes(), 2);
+    assert_eq!(cenario.simulador.submissoes().len(), 3);
 }
