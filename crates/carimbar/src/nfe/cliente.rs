@@ -580,8 +580,10 @@ fn proc_evento_cancela_proprio(proc: &Elemento, chave: &str, ambiente: TpAmb) ->
     matches!(
         texto(inf_ret, "cStat").as_deref(),
         Some("135" | "136" | "155")
-    ) && texto(inf_ret, "tpEvento").as_deref() == Some("110111")
-        && texto(inf_ret, "chNFe").as_deref() == Some(chave)
+    ) && matches!(texto(inf_ret, "tpEvento").as_deref(), Some("110111"))
+        && texto(inf_ret, "chNFe")
+            .as_deref()
+            .is_some_and(|valor| valor.eq(chave))
         && !ambiente_evento_divergente(inf_ret, ambiente)
 }
 

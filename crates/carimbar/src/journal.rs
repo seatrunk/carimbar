@@ -2812,37 +2812,45 @@ fn cancelamento_nfe_confirmado(
         let evento_valido = xml
             .as_deref()
             .is_some_and(|xml| crate::danfe::evento_cancela_nfe(xml, chave));
-        let duplicidade = if protocolo.as_deref() == Some("") {
-            xml.as_deref()
-                .is_some_and(|xml| duplicidade_cancelamento_nfe(xml, chave))
-        } else {
-            xml.is_none()
-                && protocolo.is_none()
-                && matches!(
-                    codigo_e_motivo_erro_nfe(erro.as_deref().unwrap_or_default()).0,
-                    573
-                )
+        let duplicidade = match protocolo.as_deref() {
+            Some("") => xml
+                .as_deref()
+                .is_some_and(|xml| duplicidade_cancelamento_nfe(xml, chave)),
+            None => {
+                if xml.is_none() {
+                    matches!(
+                        codigo_e_motivo_erro_nfe(erro.as_deref().unwrap_or_default()).0,
+                        573
+                    )
+                } else {
+                    false
+                }
+            }
+            Some(_) => false,
         };
         evento_valido || duplicidade
     }))
 }
 
 fn duplicidade_cancelamento_nfe(xml: &str, chave: &str) -> bool {
-    if codigo_retorno_nfe(xml) != Some(573) {
-        return false;
+    if matches!(codigo_retorno_nfe(xml), Some(573)) {
+        let Ok(documento) = Documento::parse(xml.as_bytes()) else {
+            return false;
+        };
+        documento
+            .caminhos_por_local("retEvento")
+            .into_iter()
+            .filter_map(|caminho| documento.elemento_em(&caminho))
+            .filter_map(|ret| ret.primeiro_filho("infEvento"))
+            .any(|inf| {
+                matches!(texto_filho(inf, "tpEvento").as_deref(), Some("110111"))
+                    && texto_filho(inf, "chNFe")
+                        .as_deref()
+                        .is_some_and(|valor| valor.eq(chave))
+            })
+    } else {
+        false
     }
-    let Ok(documento) = Documento::parse(xml.as_bytes()) else {
-        return false;
-    };
-    documento
-        .caminhos_por_local("retEvento")
-        .into_iter()
-        .filter_map(|caminho| documento.elemento_em(&caminho))
-        .filter_map(|ret| ret.primeiro_filho("infEvento"))
-        .any(|inf| {
-            texto_filho(inf, "tpEvento").as_deref() == Some("110111")
-                && texto_filho(inf, "chNFe").as_deref() == Some(chave)
-        })
 }
 
 pub(crate) fn codigo_retorno_nfe(xml: &str) -> Option<u16> {
