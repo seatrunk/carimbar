@@ -4235,7 +4235,10 @@ fn ambiente_ilegivel_bloqueia_acoes_e_diagnostico_sem_rede_nem_gravacao() {
             .expect("corrompe ambiente");
         drop(conn);
         assert!(emissor.ambiente().eh_producao());
-        assert!(!escrever_debug(&emissor).contains("Homologacao"));
+        let debug = escrever_debug(&emissor);
+        assert!(debug.contains("Emissor"), "{debug}");
+        assert!(debug.contains("ambiente: None"), "{debug}");
+        assert!(!debug.contains("Homologacao"), "{debug}");
         let antes = snapshot_banco_journal(&caminho, true);
         let erros = [
             emissor
