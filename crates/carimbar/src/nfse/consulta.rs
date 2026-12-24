@@ -101,7 +101,7 @@ pub enum ResultadoConsultaEvento {
 pub(super) const GRUPO_CANCELAMENTO: &str = "e101101";
 
 type Divergencia = (String, String);
-type Escopo = BTreeMap<String, String>;
+pub(super) type Escopo = BTreeMap<String, String>;
 type NomeExpandido = (String, String);
 
 const NS_NFSE: &str = crate::nfse::dps::NS_NFSE;
@@ -137,7 +137,7 @@ pub(super) fn validar_nfse(
     documento: &Documento,
     chave: &ChaveNfse,
     ambiente: TpAmb,
-) -> Result<Elemento, Divergencia> {
+) -> Result<(Elemento, Escopo), Divergencia> {
     let mut escopo = Escopo::new();
     escopo.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
     let raiz = documento.raiz();
@@ -183,17 +183,17 @@ pub(super) fn validar_nfse(
         .map(|elemento| elemento.texto())
         .unwrap_or_default();
     let tp_emit = tp_emit.trim();
-    let codigos_emitente = ["1", "2", "3"];
-    let Some(indice_emitente) = codigos_emitente
-        .iter()
-        .position(|codigo| *codigo == tp_emit)
-    else {
-        return Err(divergencia(
-            "DPS/infDPS/tpEmit",
-            "tpEmit ausente ou desconhecido",
-        ));
+    let (grupo_emitente, conferir_inscricao_chave) = match tp_emit {
+        "1" => ("prest", true),
+        "2" => ("toma", false),
+        "3" => ("interm", false),
+        _ => {
+            return Err(divergencia(
+                "DPS/infDPS/tpEmit",
+                "tpEmit ausente ou desconhecido",
+            ));
+        }
     };
-    let grupo_emitente = ["prest", "toma", "interm"][indice_emitente];
     let emit = inf_nfse
         .primeiro_filho("emit")
         .ok_or_else(|| divergencia("emit", "NFS-e sem emitente"))?;
@@ -209,7 +209,7 @@ pub(super) fn validar_nfse(
             "emitente difere do emissor indicado por tpEmit",
         ));
     }
-    if indice_emitente == 0 {
+    if conferir_inscricao_chave {
         let chave_texto = chave.as_str();
         let tipo_esperado = esperado.tipo().codigo();
         let inscricao_esperada = esperado.para_id();
@@ -222,7 +222,7 @@ pub(super) fn validar_nfse(
             ));
         }
     }
-    Ok(dps.clone())
+    Ok((dps.clone(), escopo_inf_nfse))
 }
 
 fn inscricao_xml(elemento: &Elemento, campo: &str) -> Result<InscricaoFederal, Divergencia> {
@@ -365,13 +365,17 @@ pub(super) fn validar_evento_cancelamento(
     Ok(())
 }
 
-pub(super) fn comparar_dps(original: &Elemento, recuperada: &Elemento) -> Option<Divergencia> {
-    let mut escopo = Escopo::new();
-    escopo.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
+pub(super) fn comparar_dps(
+    original: &Elemento,
+    recuperada: &Elemento,
+    escopo_recuperada: &Escopo,
+) -> Option<Divergencia> {
+    let mut escopo_original = Escopo::new();
+    escopo_original.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
     let mut registros_originais = Vec::new();
     let mut registros_recuperados = Vec::new();
-    normalizar_elemento(original, &escopo, "DPS", &mut registros_originais);
-    normalizar_elemento(recuperada, &escopo, "DPS", &mut registros_recuperados);
+    normalizar_elemento(original, &escopo_original, "DPS", &mut registros_originais);
+    normalizar_elemento(recuperada, escopo_recuperada, "DPS", &mut registros_recuperados);
     if registros_originais == registros_recuperados {
         return None;
     }

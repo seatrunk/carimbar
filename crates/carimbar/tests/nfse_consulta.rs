@@ -229,6 +229,31 @@ fn nfse_xml_com_dps(dps_original: &Dps, chave: &ChaveNfse, dst: &str) -> String 
     nfse_xml_com(chave, &emit, dst)
 }
 
+fn prefixar_tags(xml: &str, prefixo: &str) -> String {
+    let mut saida = String::new();
+    let mut resto = xml;
+    while let Some(pos) = resto.find('<') {
+        saida.push_str(&resto[..pos]);
+        let tag_resto = &resto[pos..];
+        let fim = tag_resto.find('>').expect("tag XML fechada") + 1;
+        let tag = &tag_resto[..fim];
+        if let Some(nome) = tag.strip_prefix("</") {
+            saida.push_str("</");
+            saida.push_str(prefixo);
+            saida.push(':');
+            saida.push_str(nome);
+        } else {
+            saida.push('<');
+            saida.push_str(prefixo);
+            saida.push(':');
+            saida.push_str(&tag[1..]);
+        }
+        resto = &tag_resto[fim..];
+    }
+    saida.push_str(resto);
+    saida
+}
+
 fn assert_metodos_get(executor: &ExecutorFalso) {
     for pedido in executor.pedidos.borrow().iter() {
         assert_eq!(pedido.metodo, Metodo::Get);
@@ -1237,6 +1262,83 @@ fn reconciliar_emissao_xml_diverge_no_conteudo_e_no_documento_recebido() {
         assert_eq!(campo, campo_esperado);
         assert_eq!(executor.quantidade(), 2);
         assert_metodos_get(&executor);
+    }
+}
+
+#[test]
+fn reconciliacao_compara_dps_embutida_no_escopo_do_documento() {
+    let ambiente = TpAmb::Homologacao;
+    let original = dps(ambiente);
+    let id = original.id().expect("Id");
+    let chave = chave(ambiente);
+    let dps_xml = xml_dps_sem_declaracao(&original);
+    let sem_xmlns = dps_xml.replace(&format!(" xmlns=\"{NS}\""), "");
+    assert_ne!(sem_xmlns, dps_xml);
+    let emit = format!("<emit><CNPJ>{CNPJ}</CNPJ></emit>");
+    let herdando_nfse = nfse_xml_com(&chave, &emit, &sem_xmlns);
+
+    let herdando_inf = herdando_nfse
+        .replace(&format!("<NFSe xmlns=\"{NS}\""), &format!("<n:NFSe xmlns:n=\"{NS}\""))
+        .replace("</NFSe>", "</n:NFSe>")
+        .replace("<infNFSe Id=", &format!("<n:infNFSe xmlns=\"{NS}\" Id="))
+        .replace("</infNFSe>", "</n:infNFSe>");
+    assert_ne!(herdando_inf, herdando_nfse);
+
+    let sem_default = herdando_nfse.replace(&format!(" xmlns=\"{NS}\""), "");
+    assert_ne!(sem_default, herdando_nfse);
+    let prefixado_base = prefixar_tags(&sem_default, "n");
+    assert_ne!(prefixado_base, sem_default);
+    let prefixo_raiz = prefixado_base.replace("<n:NFSe ", &format!("<n:NFSe xmlns:n=\"{NS}\" "));
+    assert_ne!(prefixo_raiz, herdando_nfse);
+
+    let outra_uri = herdando_nfse
+        .replace(&format!("<NFSe xmlns=\"{NS}\""), &format!("<n:NFSe xmlns:n=\"{NS}\""))
+        .replace("</NFSe>", "</n:NFSe>")
+        .replace("<infNFSe Id=", "<n:infNFSe xmlns=\"urn:outro\" Id=")
+        .replace("</infNFSe>", "</n:infNFSe>");
+    assert_ne!(outra_uri, herdando_nfse);
+
+    let casos = [
+        ("herdando de NFSe", herdando_nfse, None),
+        ("herdando de infNFSe", herdando_inf, None),
+        ("prefixo declarado na raiz", prefixo_raiz, None),
+        ("outra URI herdada", outra_uri, Some("DPS")),
+    ];
+    let original_xml = original.para_xml().expect("XML da DPS");
+    for (nome, xml, divergencia) in casos {
+        for por_xml in [false, true] {
+            let executor = ExecutorFalso::com(vec![
+                Ok(resposta(200, corpo_dps(id.as_str(), &chave))),
+                Ok(resposta(200, corpo_nfse(&chave, &xml))),
+            ]);
+            let cliente = ClienteSefin::new(ambiente, &executor);
+            let resultado = if por_xml {
+                cliente
+                    .reconciliar_emissao_xml(&original_xml)
+                    .expect("reconciliação")
+            } else {
+                cliente
+                    .reconciliar_emissao(&original)
+                    .expect("reconciliação")
+            };
+            match divergencia {
+                None => assert!(
+                    matches!(
+                        resultado,
+                        carimbar::nfse::ResultadoReconciliacaoEmissao::Correspondente(_)
+                    ),
+                    "{nome}: {resultado:?}"
+                ),
+                Some(campo_esperado) => {
+                    let carimbar::nfse::ResultadoReconciliacaoEmissao::Divergente { campo, .. } =
+                        resultado
+                    else {
+                        panic!("{nome}: esperava divergência: {resultado:?}");
+                    };
+                    assert_eq!(campo, campo_esperado, "{nome}");
+                }
+            }
+        }
     }
 }
 

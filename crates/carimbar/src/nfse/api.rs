@@ -11,9 +11,9 @@
 use crate::dsig::Signer;
 use crate::endpoints::{ConsultaNfse, ServicoNfse, resolver_nfse};
 use crate::nfse::consulta::{
-    NfseCorrespondente, ResultadoConsultaDps, ResultadoConsultaEvento, ResultadoConsultaNfse,
-    ResultadoReconciliacaoEmissao, comparar_dps, exigir_igual, validar_evento_cancelamento,
-    validar_nfse,
+    Escopo, NfseCorrespondente, ResultadoConsultaDps, ResultadoConsultaEvento,
+    ResultadoConsultaNfse, ResultadoReconciliacaoEmissao, comparar_dps, exigir_igual,
+    validar_evento_cancelamento, validar_nfse,
 };
 use crate::nfse::dps::Dps;
 use crate::nfse::erro::ErroNfse;
@@ -154,6 +154,7 @@ enum ConsultaNfseInterna {
     Correspondente {
         nfse: NfseConsultada,
         dps_embutida: Elemento,
+        escopo_embutido: Escopo,
     },
     Divergente {
         campo: String,
@@ -587,8 +588,8 @@ impl<'a> ClienteSefin<'a> {
                 detalhe: "XML recuperado não tem raiz NFSe".to_owned(),
             });
         }
-        let dps_embutida = match validar_nfse(&documento, chave, self.ambiente) {
-            Ok(dps) => dps,
+        let (dps_embutida, escopo_embutido) = match validar_nfse(&documento, chave, self.ambiente) {
+            Ok(resultado) => resultado,
             Err((campo, detalhe)) => return Ok(ConsultaNfseInterna::Divergente { campo, detalhe }),
         };
         Ok(ConsultaNfseInterna::Correspondente {
@@ -597,6 +598,7 @@ impl<'a> ClienteSefin<'a> {
                 xml_nfse: xml,
             },
             dps_embutida,
+            escopo_embutido,
         })
     }
 
@@ -614,16 +616,23 @@ impl<'a> ClienteSefin<'a> {
                 return Ok(ResultadoReconciliacaoEmissao::Inconclusivo { detalhe });
             }
         };
-        let (nfse, dps_embutida) = match self.consultar_nfse_detalhada(&localizada.chave)? {
-            ConsultaNfseInterna::Correspondente { nfse, dps_embutida } => (nfse, dps_embutida),
-            ConsultaNfseInterna::Divergente { campo, detalhe } => {
-                return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
-            }
-            ConsultaNfseInterna::Inconclusivo { detalhe } => {
-                return Ok(ResultadoReconciliacaoEmissao::Inconclusivo { detalhe });
-            }
-        };
-        if let Some((campo, detalhe)) = comparar_dps(original.raiz(), &dps_embutida) {
+        let (nfse, dps_embutida, escopo_embutido) =
+            match self.consultar_nfse_detalhada(&localizada.chave)? {
+                ConsultaNfseInterna::Correspondente {
+                    nfse,
+                    dps_embutida,
+                    escopo_embutido,
+                } => (nfse, dps_embutida, escopo_embutido),
+                ConsultaNfseInterna::Divergente { campo, detalhe } => {
+                    return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
+                }
+                ConsultaNfseInterna::Inconclusivo { detalhe } => {
+                    return Ok(ResultadoReconciliacaoEmissao::Inconclusivo { detalhe });
+                }
+            };
+        if let Some((campo, detalhe)) =
+            comparar_dps(original.raiz(), &dps_embutida, &escopo_embutido)
+        {
             return Ok(ResultadoReconciliacaoEmissao::Divergente { campo, detalhe });
         }
         Ok(ResultadoReconciliacaoEmissao::Correspondente(
