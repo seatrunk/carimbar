@@ -353,6 +353,8 @@ pub struct Diagnostico<'a> {
     pub falha_cofre: Option<String>,
     /// Motivo da indisponibilidade do journal em leitura.
     pub falha_journal: Option<String>,
+    /// Motivo da leitura do ambiente persistido, quando ele não pôde ser lido.
+    pub falha_ambiente: Option<String>,
     /// Executor usado na consulta de convênio.
     pub executor: Option<&'a dyn Executor>,
     /// Motivo da indisponibilidade do executor de convênio.
@@ -386,6 +388,7 @@ impl<'a> Diagnostico<'a> {
             journal_caminho: None,
             falha_cofre: None,
             falha_journal: None,
+            falha_ambiente: None,
             executor: None,
             falha_executor: None,
             sonda: None,
@@ -607,6 +610,15 @@ impl<'a> Diagnostico<'a> {
     }
 
     fn verificar_ambiente(&self) -> VerificacaoDiagnostico {
+        if let Some(motivo) = &self.falha_ambiente {
+            return falha_com(
+                CHAVE_AMBIENTE,
+                format!("ambiente indeterminado: {motivo}"),
+                Some(comando_diagnostico(&self.empresa)),
+                None,
+                Vec::new(),
+            );
+        }
         let liberado = self.kill_switch.producao_permitida();
         let origem = if self.ambiente_forcado {
             "ambiente escolhido na linha de comando; ".to_owned()
@@ -646,6 +658,13 @@ impl<'a> Diagnostico<'a> {
         perfil_verificacao: &VerificacaoDiagnostico,
         certificado: &VerificacaoDiagnostico,
     ) -> VerificacaoDiagnostico {
+        if let Some(motivo) = &self.falha_ambiente {
+            return nao_verificado(
+                CHAVE_CONVENIO,
+                format!("ambiente indeterminado: {motivo}"),
+                comando_diagnostico(&self.empresa),
+            );
+        }
         let perfil = match perfil {
             EstadoPerfil::Valido(perfil) => perfil,
             EstadoPerfil::Ausente
@@ -723,6 +742,13 @@ impl<'a> Diagnostico<'a> {
     ) -> VerificacaoDiagnostico {
         let chave = alvo.chave();
         let orientacao = alvo.orientacao_externa();
+        if let Some(motivo) = &self.falha_ambiente {
+            return nao_verificado(
+                chave,
+                format!("ambiente indeterminado: {motivo}"),
+                comando_diagnostico(&self.empresa),
+            );
+        }
         let Some(sonda) = self.sonda else {
             let motivo = self
                 .falha_sonda
