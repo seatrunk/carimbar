@@ -6988,7 +6988,7 @@ fn consulta_com_chave_ou_ambiente_externo_divergente_e_inconclusiva() {
     for cstat in ["100", "101", "217"] {
         for divergencia in ["chave", "ambiente"] {
             let protocolo = if cstat == "100" {
-                protocolo_teste_xml(Some((Some(chave.as_str()), "100", numero)))
+                protocolo_teste_xml((Some(chave.as_str()), "100", numero))
             } else {
                 String::new()
             };
