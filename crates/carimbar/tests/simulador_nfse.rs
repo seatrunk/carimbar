@@ -932,6 +932,90 @@ impl KillSwitch for KillSwitchSequencia {
 }
 
 #[test]
+fn variantes_de_reivindicacao_e_salto_aceitam_instante_fixo() {
+    let mut journal = Journal::em_memoria().expect("journal");
+    let empresa = empresa();
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let (primeira, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            TipoOperacao::EmitirNfse,
+            "DPS100",
+            &hash_conteudo("<DPS100/>"),
+            "<DPS100/>",
+        )
+        .expect("cria");
+    assert!(
+        journal
+            .reivindicar_envio_em(primeira.id, "<xml100/>", 1_234)
+            .expect("reivindica")
+    );
+    let tentativa = journal
+        .tentativa_atual(primeira.id)
+        .expect("atual")
+        .expect("existe");
+    assert_eq!(tentativa.reservada_em, 1_234);
+    assert_eq!(tentativa.prazo_em, 1_534);
+    journal
+        .registrar_salto_dps(
+            primeira.id,
+            1,
+            100,
+            101,
+            "E0014",
+            "DPS101",
+            "<DPS101/>",
+            "<assinada101/>",
+        )
+        .expect("salto com relógio atual");
+    let saltos = journal.saltos_dps(primeira.id).expect("saltos");
+    assert_eq!(saltos.len(), 1);
+    assert!(saltos[0].em > 1_534);
+    assert_eq!(
+        journal.operacao(primeira.id).expect("op").chave_operacao,
+        "DPS101"
+    );
+
+    let (segunda, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            TipoOperacao::EmitirNfse,
+            "DPS200",
+            &hash_conteudo("<DPS200/>"),
+            "<DPS200/>",
+        )
+        .expect("cria");
+    assert!(
+        journal
+            .reivindicar_envio(segunda.id, "<xml200/>")
+            .expect("reivindica")
+    );
+    journal
+        .registrar_salto_dps_em(
+            segunda.id,
+            1,
+            200,
+            201,
+            "E0014",
+            "DPS201",
+            "<DPS201/>",
+            "<assinada201/>",
+            2_345,
+        )
+        .expect("salto com instante");
+    let saltos = journal.saltos_dps(segunda.id).expect("saltos");
+    assert_eq!(saltos[0].em, 2_345);
+    let ultima = journal
+        .tentativa_atual(segunda.id)
+        .expect("atual")
+        .expect("existe");
+    assert_eq!(ultima.reservada_em, 2_345);
+    assert_eq!(ultima.prazo_em, 2_645);
+}
+
+#[test]
 fn simulador_autoriza_duas_dps_da_mesma_venda_e_conta_duas_autorizacoes() {
     let simulador = Simulador::novo();
     let xml_1 = dps_numero(1, TpAmb::Homologacao).para_xml().expect("xml 1");
