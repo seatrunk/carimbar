@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 
 import comum
 
+TOTAL_SHARDS = 8
+
 
 @dataclass
 class EntradaMutante:
@@ -516,7 +518,7 @@ def avaliar_resultado_shard(repo, codigo, log_texto, diretorio_saida=None, audit
 
 
 def linhas_resultado_shard(shard, resultado):
-    linhas = [f"## mutantes shard {shard}/4"]
+    linhas = [f"## mutantes shard {shard}/{TOTAL_SHARDS}"]
     if resultado.passou:
         linhas.append(resultado.mensagem)
     else:
@@ -565,15 +567,15 @@ def consolidar(repo, base_ref, diretorio_artefatos, resultado_shards, labels, co
     missed_consolidados = []
     erros_auditoria = []
     avisos_auditoria = []
-    for shard in (1, 2, 3, 4):
+    for shard in range(1, TOTAL_SHARDS + 1):
         entrada = por_shard.get(str(shard))
         if entrada is None:
-            linhas.append(f"shard {shard}/4: sem resultado")
+            linhas.append(f"shard {shard}/{TOTAL_SHARDS}: sem resultado")
             todos_ok = False
             continue
         passou = bool(entrada.get("passou"))
         mensagem = str(entrada.get("mensagem") or "")
-        linhas.append(f"shard {shard}/4: {entrada.get('status', 'falhou')} - {mensagem}")
+        linhas.append(f"shard {shard}/{TOTAL_SHARDS}: {entrada.get('status', 'falhou')} - {mensagem}")
         if not passou:
             todos_ok = False
         for nome in entrada.get("missed") or []:
@@ -749,8 +751,10 @@ def _comando_base_shard(shard):
         "carimbar",
         "-p",
         "carimbar-cli",
+        "--sharding",
+        "round-robin",
         "--shard",
-        f"{int(shard) - 1}/4",
+        f"{int(shard) - 1}/{TOTAL_SHARDS}",
     ]
 
 
@@ -816,7 +820,7 @@ def executar_shard(
     comando_base, alvos = _montar_comando_shard(repo, diff_path, shard, base_ref)
     if comando_base is None:
         _anexar_log(log_path, "nada a mutar")
-        comum.escrever_resumo([f"## mutantes shard {shard}/4", "nada a mutar"])
+        comum.escrever_resumo([f"## mutantes shard {shard}/{TOTAL_SHARDS}", "nada a mutar"])
         return 0
 
     def restante_job():

@@ -111,7 +111,7 @@ class TestMutantes(unittest.TestCase):
                 codigo = mutantes.executar_shard(repo, "trava.diff", "3", "30m", log, runner=runner)
                 self.assertEqual(codigo, 0)
                 self.assertEqual(len(chamadas), 2)
-                self.assertEqual(chamadas[0][-2:], ["--shard", "2/4"])
+                self.assertEqual(chamadas[0][-4:], ["--sharding", "round-robin", "--shard", "2/8"])
                 with open(resumo, "r", encoding="utf-8") as arquivo:
                     texto_resumo = arquivo.read()
                 self.assertIn("repetição", texto_resumo)
@@ -153,6 +153,24 @@ class TestMutantes(unittest.TestCase):
                     os.environ.pop("GITHUB_STEP_SUMMARY", None)
                 else:
                     os.environ["GITHUB_STEP_SUMMARY"] = antigo
+
+    def test_comando_shard_parte_3_e_parte_8(self):
+        with tempfile.TemporaryDirectory() as repo:
+            log = os.path.join(repo, "shard.log")
+            chamadas = []
+
+            def runner(comando, cwd, log_path):
+                chamadas.append(comando)
+                return 0
+
+            codigo = mutantes.executar_shard(repo, "trava.diff", "3", "30m", log, runner=runner)
+            self.assertEqual(codigo, 0)
+            self.assertEqual(chamadas[0][-4:], ["--sharding", "round-robin", "--shard", "2/8"])
+
+            chamadas.clear()
+            codigo8 = mutantes.executar_shard(repo, "trava.diff", "8", "30m", log, runner=runner)
+            self.assertEqual(codigo8, 0)
+            self.assertEqual(chamadas[0][-4:], ["--sharding", "round-robin", "--shard", "7/8"])
 
     def test_config_conta_zero_um_e_mais_de_um_match(self):
         linhas = [
@@ -348,7 +366,7 @@ class TestMutantes(unittest.TestCase):
             sha = criar_repo(repo, base, head)
             artefatos = os.path.join(repo, "artefatos")
             os.makedirs(artefatos)
-            for shard in (1, 2, 3, 4):
+            for shard in range(1, 9):
                 dados = {
                     "shard": shard,
                     "status": "ok",
@@ -381,7 +399,7 @@ class TestMutantes(unittest.TestCase):
             self.assertIn(".github/workflows/x.yml", texto)
             self.assertIn("scripts/trava/a.py", texto)
 
-            for shard in (1, 2, 3, 4):
+            for shard in range(1, 9):
                 with open(os.path.join(artefatos, f"mutantes-shard-{shard}.json"), "w", encoding="utf-8") as arquivo:
                     json.dump(
                         {
@@ -480,7 +498,7 @@ class TestMutantes(unittest.TestCase):
                     dados_shard["avisos_auditoria"],
                     ["exclusão sem mutante correspondente: ^crates/x/src/lib[.]rs:.*: replace x with y in nao_casa$"],
                 )
-            for shard in (3, 4):
+            for shard in range(3, 9):
                 escrever(
                     repo,
                     f"artefatos/mutantes-shard-{shard}.json",
@@ -706,6 +724,43 @@ class TestMutantes(unittest.TestCase):
             self.assertTrue(zero.passou)
             self.assertEqual(zero.mensagem, "nada a mutar")
 
+    def test_shard_sem_mutantes_com_saida_real_passa_e_grava_json(self):
+        with tempfile.TemporaryDirectory() as repo:
+            saida = os.path.join(repo, "mutants.out")
+            os.makedirs(saida)
+            escrever(repo, "mutants.out/missed.txt", "")
+            escrever(repo, "mutants.out/caught.txt", "")
+            escrever(repo, "mutants.out/unviable.txt", "")
+            escrever(repo, "mutants.out/timeout.txt", "")
+            escrever(
+                repo,
+                "shard.log",
+                "Found 0 mutants to test\n"
+                "WARN cargo_mutants::lab: No mutants found under the active filters\n",
+            )
+            log = os.path.join(repo, "shard.log")
+            json_saida = os.path.join(repo, "shard.json")
+            resumo = os.path.join(repo, "summary.md")
+            antigo = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = resumo
+            try:
+                codigo = mutantes.resultado_shard_cli(
+                    repo, "8", log, 0, json_saida, teto="30m"
+                )
+            finally:
+                if antigo is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = antigo
+            self.assertEqual(codigo, 0)
+            with open(json_saida, "r", encoding="utf-8") as arquivo:
+                dados = json.load(arquivo)
+            self.assertTrue(dados["passou"])
+            self.assertTrue(dados["nada_a_mutar"])
+            self.assertEqual(dados["mensagem"], "nada a mutar")
+            with open(resumo, "r", encoding="utf-8") as arquivo:
+                self.assertIn("mutantes shard 8/8", arquivo.read())
+
     def test_decodificacao_invalida_usa_replace_em_cada_leitura(self):
         with tempfile.TemporaryDirectory() as repo:
             bin_dir = os.path.join(repo, "bin")
@@ -883,6 +938,7 @@ class TestMutantes(unittest.TestCase):
             self.assertIn("crates/carimbar/src/emissor.rs", chamadas[0])
             self.assertIn("--re", chamadas[0])
             self.assertIn("confirmar_nfse", " ".join(chamadas[0]))
+            self.assertEqual(chamadas[0][-4:], ["--sharding", "round-robin", "--shard", "0/8"])
 
         with tempfile.TemporaryDirectory() as repo:
             base = {
@@ -1000,7 +1056,7 @@ class TestMutantes(unittest.TestCase):
             sha = criar_repo(repo, {"README.md": "x\n"})
             artefatos = os.path.join(repo, "artefatos")
             os.makedirs(artefatos)
-            for shard in (1, 2, 3):
+            for shard in range(1, 8):
                 escrever(
                     repo,
                     f"artefatos/mutantes-shard-{shard}.json",
@@ -1018,7 +1074,50 @@ class TestMutantes(unittest.TestCase):
                 repo, sha, artefatos, "success", [], ""
             )
             self.assertFalse(ok)
-            self.assertIn("shard 4/4: sem resultado", "\n".join(linhas))
+            self.assertIn("shard 8/8: sem resultado", "\n".join(linhas))
+
+    def test_consolidar_8_partes_sucesso_ausencia_e_falha(self):
+        with tempfile.TemporaryDirectory() as repo:
+            sha = criar_repo(repo, {"README.md": "x\n"})
+            artefatos = os.path.join(repo, "artefatos")
+            os.makedirs(artefatos)
+
+            def montar(omitido=None, falho=None):
+                for shard in range(1, 9):
+                    caminho = os.path.join(artefatos, f"mutantes-shard-{shard}.json")
+                    if shard == omitido:
+                        if os.path.exists(caminho):
+                            os.remove(caminho)
+                        continue
+                    escrever(
+                        repo,
+                        f"artefatos/mutantes-shard-{shard}.json",
+                        json.dumps(
+                            {
+                                "shard": shard,
+                                "status": "falhou" if shard == falho else "ok",
+                                "passou": shard != falho,
+                                "mensagem": "mutantes missed" if shard == falho else "nada a mutar",
+                                "missed": [],
+                            }
+                        ),
+                    )
+
+            montar()
+            ok, linhas = mutantes.consolidar(repo, sha, artefatos, "success", [], "")
+            self.assertTrue(ok, "\n".join(linhas))
+
+            for omitido in range(5, 9):
+                montar(omitido=omitido)
+                ok, linhas = mutantes.consolidar(repo, sha, artefatos, "success", [], "")
+                self.assertFalse(ok, omitido)
+                self.assertIn(f"shard {omitido}/8: sem resultado", "\n".join(linhas))
+
+            for falho in range(5, 9):
+                montar(falho=falho)
+                ok, linhas = mutantes.consolidar(repo, sha, artefatos, "success", [], "")
+                self.assertFalse(ok, falho)
+                self.assertIn(f"shard {falho}/8: falhou - mutantes missed", "\n".join(linhas))
 
     def test_mutacao_dirigida_nao_trata_diff_misto_como_so_testes_ou_config(self):
         with tempfile.TemporaryDirectory() as repo:
