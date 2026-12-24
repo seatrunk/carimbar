@@ -779,7 +779,7 @@ fn duas_conexoes_em_299_e_300_e_resposta_tardia_do_dono() {
         );
     }
     assert_eq!(cenario.simulador.consultas().len(), 0);
-    assert_eq!(cenario.simulador.submissoes().len(), 1);
+    assert_eq!(cenario.simulador.submissoes().len(), 0);
     let cofre = cenario.cofre_path.clone();
     let journal = cenario.journal_path.clone();
     let empresa = cenario.empresa;
@@ -813,7 +813,7 @@ fn duas_conexoes_em_299_e_300_e_resposta_tardia_do_dono() {
     assert_eq!(consultas, 1, "{resultados:?}");
     assert_eq!(espera, 1, "{resultados:?}");
     assert_eq!(cenario.simulador.consultas().len(), 1);
-    assert_eq!(cenario.simulador.submissoes().len(), 1);
+    assert_eq!(cenario.simulador.submissoes().len(), 0);
     pausa.liberar();
     let resultado_dono = dono.join().expect("dono").expect("confirma");
     assert!(matches!(resultado_dono, ResultadoNfse::Autorizada { .. }));
