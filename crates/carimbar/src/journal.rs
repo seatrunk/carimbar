@@ -1445,8 +1445,11 @@ impl Journal {
                             |row| row.get(0),
                         )
                         .optional()?;
-                    if let Some(chave) = xml_preparado.as_deref().and_then(chave_evento_nfse_do_xml)
-                    {
+                    let chave = match xml_preparado.as_deref() {
+                        Some(xml) => chave_evento_nfse_do_xml(xml),
+                        None => None,
+                    };
+                    if let Some(chave) = chave {
                         let emissao = tx.execute(
                             "UPDATE operacoes
                              SET estado = 'cancelada', erro = NULL, atualizado_em = ?4
