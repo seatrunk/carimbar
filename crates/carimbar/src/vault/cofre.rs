@@ -187,9 +187,9 @@ impl Cofre {
 
     /// Importa um PKCS#12 A1 para a empresa.
     ///
-    /// O certificado é validado contra o CNPJ da empresa antes de qualquer
-    /// gravação. O PFX e a senha são cifrados com a DEK da empresa. Se a
-    /// empresa ainda não existir, ela é criada com uma DEK nova na mesma
+    /// O certificado é validado contra a raiz do CNPJ da empresa antes de
+    /// qualquer gravação. O PFX e a senha são cifrados com a DEK da empresa. Se
+    /// a empresa ainda não existir, ela é criada com uma DEK nova na mesma
     /// transação.
     ///
     /// # Errors
@@ -212,8 +212,8 @@ impl Cofre {
     /// Importa um PKCS#12 A1 para uso exclusivo de diagnóstico.
     ///
     /// Valida senha, chave, cadeia e presença do CNPJ do titular, mas aceita
-    /// certificado expirado ou com titular divergente do CNPJ da empresa. A
-    /// emissão e a assinatura continuam usando [`Cofre::certificado`], estrito.
+    /// certificado expirado ou com titular de outra raiz. A emissão e a
+    /// assinatura continuam usando [`Cofre::certificado`], estrito.
     ///
     /// # Errors
     ///
