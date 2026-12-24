@@ -133,19 +133,15 @@ fn declaracao_namespace(atributo: &Atributo) -> Option<Option<&str>> {
     }
 }
 
-fn escopo_inicial() -> Escopo {
-    let mut escopo = Escopo::new();
-    escopo.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
-    escopo
-}
-
 pub(super) fn validar_nfse(
     documento: &Documento,
     chave: &ChaveNfse,
     ambiente: TpAmb,
 ) -> Result<Elemento, Divergencia> {
+    let mut escopo = Escopo::new();
+    escopo.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
     let raiz = documento.raiz();
-    let escopo_raiz = escopo_com_filho(&escopo_inicial(), raiz);
+    let escopo_raiz = escopo_com_filho(&escopo, raiz);
     let uri_raiz = nome_expandido(raiz, &escopo_raiz).0;
     if uri_raiz != NS_NFSE {
         return Err(divergencia("NFSe", "raiz não está no namespace da NFS-e"));
@@ -187,18 +183,17 @@ pub(super) fn validar_nfse(
         .map(|elemento| elemento.texto())
         .unwrap_or_default();
     let tp_emit = tp_emit.trim();
-    let grupo_emitente = if tp_emit == "1" {
-        "prest"
-    } else if tp_emit == "2" {
-        "toma"
-    } else if tp_emit == "3" {
-        "interm"
-    } else {
+    let codigos_emitente = ["1", "2", "3"];
+    let Some(indice_emitente) = codigos_emitente
+        .iter()
+        .position(|codigo| *codigo == tp_emit)
+    else {
         return Err(divergencia(
             "DPS/infDPS/tpEmit",
             "tpEmit ausente ou desconhecido",
         ));
     };
+    let grupo_emitente = ["prest", "toma", "interm"][indice_emitente];
     let emit = inf_nfse
         .primeiro_filho("emit")
         .ok_or_else(|| divergencia("emit", "NFS-e sem emitente"))?;
@@ -214,7 +209,7 @@ pub(super) fn validar_nfse(
             "emitente difere do emissor indicado por tpEmit",
         ));
     }
-    if tp_emit == "1" {
+    if indice_emitente == 0 {
         let chave_texto = chave.as_str();
         let tipo_esperado = esperado.tipo().codigo();
         let inscricao_esperada = esperado.para_id();
@@ -371,7 +366,8 @@ pub(super) fn validar_evento_cancelamento(
 }
 
 pub(super) fn comparar_dps(original: &Elemento, recuperada: &Elemento) -> Option<Divergencia> {
-    let escopo = escopo_inicial();
+    let mut escopo = Escopo::new();
+    escopo.insert("xml".to_owned(), crate::xml::URI_XML.to_owned());
     let mut registros_originais = Vec::new();
     let mut registros_recuperados = Vec::new();
     normalizar_elemento(original, &escopo, "DPS", &mut registros_originais);
@@ -472,7 +468,7 @@ fn filhos_visiveis<'a>(elemento: &'a Elemento, escopo: &Escopo) -> Vec<FilhoVist
             No::Elemento(elemento_filho) => {
                 let escopo_filho = escopo_com_filho(escopo, elemento_filho);
                 let (uri, local) = nome_expandido(elemento_filho, &escopo_filho);
-                if uri == NS_XMLDSIG && local == "Signature" {
+                if (uri.as_str(), local.as_str()) == (NS_XMLDSIG, "Signature") {
                     continue;
                 }
                 filhos.push(FilhoVisto::Elemento(elemento_filho));
