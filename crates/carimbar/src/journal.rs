@@ -174,6 +174,147 @@ pub struct SaltoDps {
     pub em: i64,
 }
 
+/// Situação da evidência de envio de uma identidade fiscal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SituacaoEnvio {
+    /// Nenhuma tentativa anterior; o próximo envio é o primeiro.
+    PrimeiroEnvio,
+    /// A última tentativa falhou comprovadamente antes da transmissão.
+    FalhaAntesDaTransmissao,
+    /// Há tentativa que pode ter chegado ao servidor.
+    PodeTerChegado,
+}
+
+/// Estado persistido de uma tentativa de envio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EstadoTentativa {
+    /// Tentativa reservada antes da transmissão.
+    Reservada,
+    /// Falha comprovadamente anterior à transmissão.
+    FalhaAntesDaTransmissao,
+    /// Tentativa que pode ter chegado ao servidor.
+    PodeTerChegado,
+}
+
+impl EstadoTentativa {
+    /// Texto estável no banco.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reservada => "reservada",
+            Self::FalhaAntesDaTransmissao => "falha_antes_transmissao",
+            Self::PodeTerChegado => "pode_ter_chegado",
+        }
+    }
+
+    fn from_str(texto: &str) -> Result<Self, ErroEmissor> {
+        match texto {
+            "reservada" => Ok(Self::Reservada),
+            "falha_antes_transmissao" => Ok(Self::FalhaAntesDaTransmissao),
+            "pode_ter_chegado" => Ok(Self::PodeTerChegado),
+            outro => Err(ErroEmissor::Journal(format!(
+                "estado de tentativa desconhecido: {outro}"
+            ))),
+        }
+    }
+}
+
+/// Evidência durável de uma tentativa de envio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TentativaEnvio {
+    /// Identificador local da tentativa.
+    pub id: i64,
+    /// Operação dona da tentativa.
+    pub operacao: i64,
+    /// Identidade fiscal (Id da DPS ou Id do evento de cancelamento).
+    pub identidade_fiscal: String,
+    /// Sequência da tentativa para a mesma operação e identidade fiscal.
+    pub numero_tentativa: u32,
+    /// Indica que não havia evidência anterior para a identidade fiscal.
+    pub primeiro_envio: bool,
+    /// Estado persistido da tentativa.
+    pub estado: EstadoTentativa,
+    /// Instante da reserva, em segundos desde a época.
+    pub reservada_em: i64,
+    /// Prazo para admitir reconciliação, em segundos desde a época.
+    pub prazo_em: i64,
+    /// Instante em que a reconciliação exclusiva foi concedida.
+    pub reconciliacao_em: Option<i64>,
+    /// Última atualização da tentativa, em segundos desde a época.
+    pub atualizada_em: i64,
+}
+
+/// Resultado da tentativa de reservar o envio de NFS-e.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReservaEnvioNfse {
+    /// Nova tentativa reservada para transmissão.
+    Reservada {
+        /// Operação reservada.
+        operacao: i64,
+        /// Tentativa recém-criada.
+        tentativa: TentativaEnvio,
+    },
+    /// Há tentativa em curso ou reconciliação já concedida.
+    Pendente {
+        /// Operação existente.
+        operacao: i64,
+    },
+    /// Prazo cumprido; este chamador obteve a reconciliação exclusiva.
+    Reconciliacao {
+        /// Operação a reconciliar.
+        operacao: i64,
+        /// Tentativa reconciliada.
+        tentativa: TentativaEnvio,
+    },
+}
+
+/// Desfecho informado pelo dono de uma tentativa de NFS-e.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesfechoTentativaNfse {
+    /// Autorização da NFS-e.
+    Autorizada {
+        /// Chave da NFS-e.
+        chave_nfse: String,
+        /// XML autorizado.
+        xml_retorno: String,
+        /// Protocolo, quando houver.
+        protocolo: Option<String>,
+    },
+    /// Cancelamento registrado.
+    Cancelada {
+        /// XML do evento registrado.
+        xml_evento: String,
+    },
+    /// Rejeição fiscal.
+    Rejeitada {
+        /// Diagnóstico da rejeição.
+        erro: String,
+    },
+    /// Resultado desconhecido.
+    Desconhecida {
+        /// Diagnóstico da falha.
+        erro: String,
+    },
+    /// Reconciliação confirmou ausência da operação.
+    NaoEncontrada {
+        /// Diagnóstico da consulta.
+        detalhe: String,
+    },
+    /// Uso denegado.
+    Denegada {
+        /// Chave da NFS-e.
+        chave: String,
+        /// Protocolo, quando houver.
+        protocolo: Option<String>,
+        /// Diagnóstico da denegação.
+        erro: String,
+    },
+    /// Falha comprovadamente anterior à transmissão.
+    FalhaAntesDaTransmissao {
+        /// Diagnóstico da falha.
+        erro: String,
+    },
+}
+
 /// Documento do ADN persistido no journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentoAdnArmazenado {
@@ -193,6 +334,7 @@ pub struct DocumentoAdnArmazenado {
 
 const VERSAO_SCHEMA: i64 = 1;
 const PRAZO_REIVINDICACAO_NFE_SEGUNDOS: i64 = 300;
+const PRAZO_TENTATIVA_NFSE_SEGUNDOS: i64 = 300;
 
 /// Journal SQLite de operações e empresas.
 pub struct Journal {
@@ -257,12 +399,14 @@ impl Journal {
             if versao < VERSAO_SCHEMA {
                 criar_schema(&tx)?;
                 garantir_schema_pedido(&tx)?;
+                garantir_schema_tentativas(&tx)?;
                 tx.pragma_update(None, "user_version", VERSAO_SCHEMA)?;
             }
             tx.commit()?;
-        } else if !schema_pedido_completo(&conn)? {
+        } else if !schema_pedido_completo(&conn)? || !schema_tentativas_completo(&conn)? {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             garantir_schema_pedido(&tx)?;
+            garantir_schema_tentativas(&tx)?;
             tx.commit()?;
         }
         Ok(Self { conn })
@@ -545,6 +689,78 @@ impl Journal {
         Ok((operacao, true))
     }
 
+    /// Cria a operação de um pedido ou devolve a vigente com o mesmo conteúdo.
+    ///
+    /// A venda é identificada por empresa, ambiente e `id_venda`. Repetição
+    /// com a mesma identidade canônica, tipo e hash recupera a operação
+    /// vigente. Qualquer divergência de conteúdo durante pendência ou após
+    /// autorização, cancelamento ou denegação retorna conflito. Operações
+    /// rejeitadas permanecem no histórico e não bloqueiam uma nova tentativa.
+    #[allow(clippy::too_many_arguments)]
+    pub fn criar_pedido_com_conteudo(
+        &mut self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        tipo: TipoOperacao,
+        chave_operacao: &str,
+        id_venda: &str,
+        identidade_pedido: &str,
+        hash_conteudo: &str,
+        xml_preparado: &str,
+    ) -> Result<(Operacao, bool), ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existente = tx
+            .query_row(
+                "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+                        xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
+                        criado_em, atualizado_em, id_venda, identidade_pedido
+                 FROM operacoes
+                 WHERE empresa = ?1 AND ambiente = ?2 AND id_venda = ?3
+                   AND estado != 'rejeitada'
+                 LIMIT 1",
+                params![empresa.as_str(), ambiente_str(ambiente), id_venda],
+                ler_linha,
+            )
+            .optional()?;
+        if let Some(linha) = existente {
+            let operacao = linha?;
+            if operacao.identidade_pedido.as_deref() != Some(identidade_pedido)
+                || operacao.tipo != tipo
+                || operacao.hash_conteudo != hash_conteudo
+            {
+                return Err(ErroEmissor::ConflitoIdempotencia {
+                    chave: id_venda.to_owned(),
+                });
+            }
+            tx.commit()?;
+            return Ok((operacao, false));
+        }
+        let agora = agora();
+        tx.execute(
+            "INSERT INTO operacoes
+             (empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+              xml_preparado, criado_em, atualizado_em, id_venda, identidade_pedido)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'preparada', ?6, ?7, ?7, ?8, ?9)",
+            params![
+                empresa.as_str(),
+                ambiente_str(ambiente),
+                tipo.as_str(),
+                chave_operacao,
+                hash_conteudo,
+                xml_preparado,
+                agora,
+                id_venda,
+                identidade_pedido
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        let operacao = self.operacao(id)?;
+        Ok((operacao, true))
+    }
+
     /// Lê a operação pelo identificador local.
     pub fn operacao(&self, id: i64) -> Result<Operacao, ErroEmissor> {
         let linha = self
@@ -563,20 +779,347 @@ impl Journal {
             .ok_or(ErroEmissor::OperacaoNaoEncontrada(id))
     }
 
-    /// Reivindica o envio de forma atômica.
+    /// Reivindica o envio de forma atômica e reserva a evidência da tentativa.
     ///
     /// Só uma instância consegue mudar `preparada`, `falha_antes_envio` ou
     /// `nao_encontrada` para `enviada`. Retorna `false` se outra instância já
-    /// reivindicou ou se o estado não permite envio.
+    /// reivindicou ou se o estado não permite envio. A transição de estado e a
+    /// nova tentativa são gravadas na mesma transação; qualquer falha de
+    /// persistência desfaz ambas.
     pub fn reivindicar_envio(&mut self, id: i64, xml_enviado: &str) -> Result<bool, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(dados) = dados_operacao(&tx, id)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if !matches!(
+            dados.estado,
+            EstadoOperacao::Preparada
+                | EstadoOperacao::FalhaAntesDoEnvio
+                | EstadoOperacao::NaoEncontrada
+        ) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        materializar_evidencia_legada(&tx, id, &dados)?;
+        let situacao_anterior = situacao_da_identidade(&tx, id, &dados.chave_operacao, &dados)?;
         let agora = agora();
-        let alteradas = self.conn.execute(
+        let alteradas = tx.execute(
             "UPDATE operacoes
              SET estado = 'enviada', xml_enviado = ?2, erro = NULL, atualizado_em = ?3
              WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','nao_encontrada')",
             params![id, xml_enviado, agora],
         )?;
-        Ok(alteradas == 1)
+        if alteradas != 1 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        inserir_tentativa(
+            &tx,
+            id,
+            &dados.chave_operacao,
+            situacao_anterior == SituacaoEnvio::PrimeiroEnvio,
+            agora,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Situação da evidência de envio de uma identidade fiscal da operação.
+    ///
+    /// Lê também journals ainda não migrados, derivando a situação do estado
+    /// legado e dos saltos sem alterar o arquivo.
+    pub fn situacao_envio(
+        &self,
+        operacao: i64,
+        identidade_fiscal: &str,
+    ) -> Result<SituacaoEnvio, ErroEmissor> {
+        let dados = dados_operacao(&self.conn, operacao)?
+            .ok_or(ErroEmissor::OperacaoNaoEncontrada(operacao))?;
+        situacao_da_identidade(&self.conn, operacao, identidade_fiscal, &dados)
+    }
+
+    /// Situação da evidência de envio para a identidade fiscal vigente.
+    pub fn situacao_envio_atual(&self, operacao: i64) -> Result<SituacaoEnvio, ErroEmissor> {
+        let dados = dados_operacao(&self.conn, operacao)?
+            .ok_or(ErroEmissor::OperacaoNaoEncontrada(operacao))?;
+        situacao_da_identidade(&self.conn, operacao, &dados.chave_operacao, &dados)
+    }
+
+    /// Tentativas de envio persistidas da operação, em ordem de criação.
+    pub fn tentativas_envio(&self, operacao: i64) -> Result<Vec<TentativaEnvio>, ErroEmissor> {
+        tentativas_por_operacao(&self.conn, operacao)
+    }
+
+    /// Tentativa de envio mais recente da operação, se houver.
+    pub fn tentativa_atual(&self, operacao: i64) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+        ultima_tentativa(&self.conn, operacao)
+    }
+
+    /// Reserva de forma exclusiva a tentativa de envio de NFS-e.
+    ///
+    /// Para emissão e cancelamento de NFS-e, até completar 300 s desde a
+    /// reserva uma segunda chamada recebe [`ReservaEnvioNfse::Pendente`] com o
+    /// id da operação, sem criar tentativa nova. A partir de 300 s, uma única
+    /// chamada recebe [`ReservaEnvioNfse::Reconciliacao`]; as demais continuam
+    /// pendentes. A concessão de reconciliação também expira após 300 s, quando
+    /// uma única chamada pode receber outra reconciliação exclusiva, sem criar
+    /// tentativa. Evidência legada ambígua conta como possível envio.
+    pub fn reservar_envio_nfse(
+        &mut self,
+        id: i64,
+        xml_enviado: &str,
+        agora: i64,
+    ) -> Result<ReservaEnvioNfse, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        if !matches!(
+            dados.tipo,
+            TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse
+        ) {
+            return Err(ErroEmissor::Journal(
+                "reserva com prazo só se aplica a emissão e cancelamento de NFS-e".to_owned(),
+            ));
+        }
+        if matches!(
+            dados.estado,
+            EstadoOperacao::Autorizada
+                | EstadoOperacao::Rejeitada
+                | EstadoOperacao::Denegada
+                | EstadoOperacao::Cancelada
+        ) {
+            return Err(ErroEmissor::EstadoInvalido {
+                id,
+                estado: dados.estado.as_str(),
+                acao: "reservar envio de NFS-e",
+            });
+        }
+        materializar_evidencia_legada(&tx, id, &dados)?;
+        if let Some(tentativa) = tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)? {
+            if agora
+                < tentativa
+                    .reservada_em
+                    .saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+            {
+                tx.commit()?;
+                return Ok(ReservaEnvioNfse::Pendente { operacao: id });
+            }
+            if let Some(reconciliacao_em) = tentativa.reconciliacao_em
+                && agora < reconciliacao_em.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+            {
+                tx.commit()?;
+                return Ok(ReservaEnvioNfse::Pendente { operacao: id });
+            }
+            tx.execute(
+                "UPDATE tentativas_envio
+                 SET reconciliacao_em = ?2, estado = 'pode_ter_chegado', atualizada_em = ?2
+                 WHERE id = ?1",
+                params![tentativa.id, agora],
+            )?;
+            let reconciliada = tentativa_por_id(&tx, tentativa.id)?.ok_or_else(|| {
+                ErroEmissor::Journal("tentativa reservada não encontrada".to_owned())
+            })?;
+            tx.commit()?;
+            return Ok(ReservaEnvioNfse::Reconciliacao {
+                operacao: id,
+                tentativa: reconciliada,
+            });
+        }
+        let situacao_anterior = situacao_da_identidade(&tx, id, &dados.chave_operacao, &dados)?;
+        let tentativa = inserir_tentativa(
+            &tx,
+            id,
+            &dados.chave_operacao,
+            situacao_anterior == SituacaoEnvio::PrimeiroEnvio,
+            agora,
+        )?;
+        let alteradas = tx.execute(
+            "UPDATE operacoes
+             SET estado = 'enviada', xml_enviado = ?2, erro = NULL, atualizado_em = ?3
+             WHERE id = ?1",
+            params![id, xml_enviado, agora],
+        )?;
+        if alteradas != 1 {
+            return Err(ErroEmissor::OperacaoNaoEncontrada(id));
+        }
+        tx.commit()?;
+        Ok(ReservaEnvioNfse::Reservada {
+            operacao: id,
+            tentativa,
+        })
+    }
+
+    /// Conclui uma tentativa de NFS-e usando a identidade do dono.
+    ///
+    /// Retorna `false` sem alterar nada quando a tentativa não é a mais
+    /// recente da identidade fiscal vigente que pode ter chegado, quando há
+    /// estado mais novo incompatível ou quando o desfecho não é aceito no
+    /// estado atual. Autorização tardia da mesma tentativa é aceita a partir
+    /// de `desconhecida`, `nao_encontrada` e `falha_antes_envio`.
+    pub fn concluir_tentativa_nfse(
+        &mut self,
+        tentativa_id: i64,
+        desfecho: DesfechoTentativaNfse,
+        agora: i64,
+    ) -> Result<bool, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(tentativa) = tentativa_por_id(&tx, tentativa_id)? else {
+            return Err(ErroEmissor::Journal(format!(
+                "tentativa de envio {tentativa_id} não encontrada"
+            )));
+        };
+        let dados = dados_operacao(&tx, tentativa.operacao)?
+            .ok_or(ErroEmissor::OperacaoNaoEncontrada(tentativa.operacao))?;
+        if !matches!(
+            dados.tipo,
+            TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse
+        ) {
+            return Err(ErroEmissor::Journal(
+                "conclusão por tentativa só se aplica a NFS-e".to_owned(),
+            ));
+        }
+        if tentativa_possivel_da_identidade(&tx, tentativa.operacao, &dados.chave_operacao)?
+            .map(|vigente| vigente.id)
+            != Some(tentativa.id)
+        {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let permitido = match &desfecho {
+            DesfechoTentativaNfse::Autorizada { .. } => matches!(
+                dados.estado,
+                EstadoOperacao::Enviada
+                    | EstadoOperacao::Desconhecida
+                    | EstadoOperacao::NaoEncontrada
+                    | EstadoOperacao::FalhaAntesDoEnvio
+            ),
+            DesfechoTentativaNfse::Cancelada { .. } | DesfechoTentativaNfse::Rejeitada { .. } => {
+                matches!(
+                    dados.estado,
+                    EstadoOperacao::Enviada
+                        | EstadoOperacao::Desconhecida
+                        | EstadoOperacao::NaoEncontrada
+                        | EstadoOperacao::FalhaAntesDoEnvio
+                )
+            }
+            DesfechoTentativaNfse::Desconhecida { .. }
+            | DesfechoTentativaNfse::NaoEncontrada { .. } => matches!(
+                dados.estado,
+                EstadoOperacao::Enviada
+                    | EstadoOperacao::Desconhecida
+                    | EstadoOperacao::FalhaAntesDoEnvio
+            ),
+            DesfechoTentativaNfse::Denegada { .. } => matches!(
+                dados.estado,
+                EstadoOperacao::Enviada
+                    | EstadoOperacao::Desconhecida
+                    | EstadoOperacao::NaoEncontrada
+                    | EstadoOperacao::FalhaAntesDoEnvio
+            ),
+            DesfechoTentativaNfse::FalhaAntesDaTransmissao { .. } => {
+                dados.estado == EstadoOperacao::Enviada
+                    && tentativa.estado == EstadoTentativa::Reservada
+            }
+        };
+        if !permitido {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let falha_antes = matches!(
+            &desfecho,
+            DesfechoTentativaNfse::FalhaAntesDaTransmissao { .. }
+        );
+        match desfecho {
+            DesfechoTentativaNfse::Autorizada {
+                chave_nfse,
+                xml_retorno,
+                protocolo,
+            } => {
+                tx.execute(
+                    "UPDATE operacoes
+                     SET estado = 'autorizada', chave_nfse = ?2, xml_retorno = ?3,
+                         protocolo = ?4, erro = NULL, atualizado_em = ?5
+                     WHERE id = ?1",
+                    params![
+                        tentativa.operacao,
+                        chave_nfse,
+                        xml_retorno,
+                        protocolo,
+                        agora
+                    ],
+                )?;
+            }
+            DesfechoTentativaNfse::Cancelada { xml_evento } => {
+                tx.execute(
+                    "UPDATE operacoes
+                     SET estado = 'cancelada', xml_retorno = ?2, erro = NULL, atualizado_em = ?3
+                     WHERE id = ?1",
+                    params![tentativa.operacao, xml_evento, agora],
+                )?;
+            }
+            DesfechoTentativaNfse::Rejeitada { erro } => {
+                tx.execute(
+                    "UPDATE operacoes
+                     SET estado = 'rejeitada', erro = ?2, atualizado_em = ?3
+                     WHERE id = ?1",
+                    params![tentativa.operacao, erro, agora],
+                )?;
+            }
+            DesfechoTentativaNfse::Desconhecida { erro } => {
+                tx.execute(
+                    "UPDATE operacoes
+                     SET estado = 'desconhecida', erro = ?2, atualizado_em = ?3
+                     WHERE id = ?1",
+                    params![tentativa.operacao, erro, agora],
+                )?;
+            }
+            DesfechoTentativaNfse::NaoEncontrada { detalhe } => {
+                tx.execute(
+                    "UPDATE operacoes
+                     SET estado = 'nao_encontrada', erro = ?2, atualizado_em = ?3
+                     WHERE id = ?1",
+                    params![tentativa.operacao, detalhe, agora],
+                )?;
+            }
+            DesfechoTentativaNfse::Denegada {
+                chave,
+                protocolo,
+                erro,
+            } => {
+                tx.execute(
+                    "UPDATE operacoes
+                     SET estado = 'denegada', chave_nfse = ?2, protocolo = ?3,
+                         erro = ?4, atualizado_em = ?5
+                     WHERE id = ?1",
+                    params![tentativa.operacao, chave, protocolo, erro, agora],
+                )?;
+            }
+            DesfechoTentativaNfse::FalhaAntesDaTransmissao { erro } => {
+                tx.execute(
+                    "UPDATE operacoes
+                     SET estado = 'falha_antes_envio', erro = ?2, atualizado_em = ?3
+                     WHERE id = ?1",
+                    params![tentativa.operacao, erro, agora],
+                )?;
+            }
+        }
+        let estado_tentativa = if falha_antes {
+            EstadoTentativa::FalhaAntesDaTransmissao
+        } else {
+            EstadoTentativa::PodeTerChegado
+        };
+        tx.execute(
+            "UPDATE tentativas_envio SET estado = ?2, atualizada_em = ?3 WHERE id = ?1",
+            params![tentativa.id, estado_tentativa.as_str(), agora],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Reivindica o envio de NF-e e reserva a série e o número no journal.
@@ -1003,7 +1546,9 @@ impl Journal {
     /// na mesma transação.
     ///
     /// Só aceita a transição `enviada -> enviada`; qualquer outro estado falha
-    /// sem alterar a operação nem gravar o salto.
+    /// sem alterar a operação nem gravar o salto. A evidência do número
+    /// anterior é preservada e a nova tentativa do número novo é reservada na
+    /// mesma transação.
     #[allow(clippy::too_many_arguments)]
     pub fn registrar_salto_dps(
         &mut self,
@@ -1019,23 +1564,17 @@ impl Journal {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let estado: Option<String> = tx
-            .query_row("SELECT estado FROM operacoes WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        let Some(estado) = estado else {
-            return Err(ErroEmissor::OperacaoNaoEncontrada(id));
-        };
-        let estado = EstadoOperacao::from_str(&estado)?;
-        if estado != EstadoOperacao::Enviada {
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        if dados.estado != EstadoOperacao::Enviada {
             return Err(ErroEmissor::EstadoInvalido {
                 id,
-                estado: estado.as_str(),
+                estado: dados.estado.as_str(),
                 acao: "registrar salto de DPS",
             });
         }
+        materializar_evidencia_legada(&tx, id, &dados)?;
         let agora = agora();
+        let situacao_nova = situacao_da_identidade(&tx, id, chave_operacao, &dados)?;
         let hash = hash_conteudo(xml_preparado);
         let alteradas = tx.execute(
             "UPDATE operacoes
@@ -1047,7 +1586,7 @@ impl Journal {
         if alteradas != 1 {
             return Err(ErroEmissor::EstadoInvalido {
                 id,
-                estado: estado.as_str(),
+                estado: dados.estado.as_str(),
                 acao: "registrar salto de DPS",
             });
         }
@@ -1066,6 +1605,13 @@ impl Journal {
                 motivo,
                 agora
             ],
+        )?;
+        inserir_tentativa(
+            &tx,
+            id,
+            chave_operacao,
+            situacao_nova == SituacaoEnvio::PrimeiroEnvio,
+            agora,
         )?;
         tx.commit()?;
         Ok(())
@@ -1341,6 +1887,390 @@ fn garantir_schema_pedido(conn: &Connection) -> Result<(), ErroEmissor> {
          );",
     )?;
     Ok(())
+}
+
+fn garantir_schema_tentativas(conn: &Connection) -> Result<(), ErroEmissor> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tentativas_envio (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             operacao INTEGER NOT NULL,
+             identidade_fiscal TEXT NOT NULL,
+             numero_tentativa INTEGER NOT NULL,
+             primeiro_envio INTEGER NOT NULL CHECK (primeiro_envio IN (0,1)),
+             estado TEXT NOT NULL CHECK (
+                 estado IN ('reservada','falha_antes_transmissao','pode_ter_chegado')
+             ),
+             reservada_em INTEGER NOT NULL,
+             prazo_em INTEGER NOT NULL,
+             reconciliacao_em INTEGER,
+             atualizada_em INTEGER NOT NULL,
+             UNIQUE (operacao, identidade_fiscal, numero_tentativa)
+         );
+         CREATE INDEX IF NOT EXISTS tentativas_envio_operacao
+             ON tentativas_envio (operacao, id);",
+    )?;
+    Ok(())
+}
+
+fn schema_tentativas_completo(conn: &Connection) -> Result<bool, ErroEmissor> {
+    let tabela: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'tentativas_envio'",
+        [],
+        |row| row.get(0),
+    )?;
+    let indice: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'index' AND name = 'tentativas_envio_operacao'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(tabela == 1 && indice == 1)
+}
+
+type LinhaTentativa = (
+    i64,
+    i64,
+    String,
+    i64,
+    i64,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    i64,
+);
+
+struct DadosOperacao {
+    chave_operacao: String,
+    tipo: TipoOperacao,
+    estado: EstadoOperacao,
+    tem_xml_enviado: bool,
+    atualizado_em: i64,
+}
+
+fn dados_operacao(conn: &Connection, id: i64) -> Result<Option<DadosOperacao>, ErroEmissor> {
+    let linha = conn
+        .query_row(
+            "SELECT chave_operacao, tipo, estado,
+                    CASE WHEN xml_enviado IS NULL THEN 0 ELSE 1 END, atualizado_em
+             FROM operacoes WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((chave, tipo, estado, tem_xml, atualizado_em)) = linha else {
+        return Ok(None);
+    };
+    Ok(Some(DadosOperacao {
+        chave_operacao: chave,
+        tipo: TipoOperacao::from_str(&tipo)?,
+        estado: EstadoOperacao::from_str(&estado)?,
+        tem_xml_enviado: tem_xml != 0,
+        atualizado_em,
+    }))
+}
+
+fn tabela_existe(conn: &Connection, nome: &str) -> Result<bool, ErroEmissor> {
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [nome],
+        |row| row.get(0),
+    )?;
+    Ok(total == 1)
+}
+
+macro_rules! ler_linha_tentativa {
+    ($row:expr) => {
+        Ok::<LinhaTentativa, rusqlite::Error>((
+            $row.get(0)?,
+            $row.get(1)?,
+            $row.get(2)?,
+            $row.get(3)?,
+            $row.get(4)?,
+            $row.get(5)?,
+            $row.get(6)?,
+            $row.get(7)?,
+            $row.get(8)?,
+            $row.get(9)?,
+        ))
+    };
+}
+
+fn converter_tentativa(linha: LinhaTentativa) -> Result<TentativaEnvio, ErroEmissor> {
+    let (
+        id,
+        operacao,
+        identidade_fiscal,
+        numero_tentativa,
+        primeiro_envio,
+        estado,
+        reservada_em,
+        prazo_em,
+        reconciliacao_em,
+        atualizada_em,
+    ) = linha;
+    Ok(TentativaEnvio {
+        id,
+        operacao,
+        identidade_fiscal,
+        numero_tentativa: u32::try_from(numero_tentativa)
+            .map_err(|_| ErroEmissor::Journal("número de tentativa inválido".to_owned()))?,
+        primeiro_envio: primeiro_envio != 0,
+        estado: EstadoTentativa::from_str(&estado)?,
+        reservada_em,
+        prazo_em,
+        reconciliacao_em,
+        atualizada_em,
+    })
+}
+
+fn tentativas_por_operacao(
+    conn: &Connection,
+    operacao: i64,
+) -> Result<Vec<TentativaEnvio>, ErroEmissor> {
+    if !tabela_existe(conn, "tentativas_envio")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+                reservada_em, prazo_em, reconciliacao_em, atualizada_em
+         FROM tentativas_envio WHERE operacao = ?1 ORDER BY id",
+    )?;
+    let linhas = stmt
+        .query_map([operacao], |linha| ler_linha_tentativa!(linha))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut saida = Vec::with_capacity(linhas.len());
+    for linha in linhas {
+        saida.push(converter_tentativa(linha)?);
+    }
+    Ok(saida)
+}
+
+fn ultima_tentativa(
+    conn: &Connection,
+    operacao: i64,
+) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+    if !tabela_existe(conn, "tentativas_envio")? {
+        return Ok(None);
+    }
+    let linha = conn
+        .query_row(
+            "SELECT id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+                    reservada_em, prazo_em, reconciliacao_em, atualizada_em
+             FROM tentativas_envio WHERE operacao = ?1 ORDER BY id DESC LIMIT 1",
+            [operacao],
+            |linha| ler_linha_tentativa!(linha),
+        )
+        .optional()?;
+    match linha {
+        Some(linha) => Ok(Some(converter_tentativa(linha)?)),
+        None => Ok(None),
+    }
+}
+
+fn tentativas_da_identidade(
+    conn: &Connection,
+    operacao: i64,
+    identidade_fiscal: &str,
+) -> Result<Vec<TentativaEnvio>, ErroEmissor> {
+    if !tabela_existe(conn, "tentativas_envio")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+                reservada_em, prazo_em, reconciliacao_em, atualizada_em
+         FROM tentativas_envio
+         WHERE operacao = ?1 AND identidade_fiscal = ?2
+         ORDER BY numero_tentativa, id",
+    )?;
+    let linhas = stmt
+        .query_map(params![operacao, identidade_fiscal], |linha| {
+            ler_linha_tentativa!(linha)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut saida = Vec::with_capacity(linhas.len());
+    for linha in linhas {
+        saida.push(converter_tentativa(linha)?);
+    }
+    Ok(saida)
+}
+
+fn tentativa_possivel_da_identidade(
+    conn: &Connection,
+    operacao: i64,
+    identidade_fiscal: &str,
+) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+    let tentativas = tentativas_da_identidade(conn, operacao, identidade_fiscal)?;
+    Ok(tentativas
+        .into_iter()
+        .rev()
+        .find(|tentativa| tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao))
+}
+
+fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+    if !tabela_existe(conn, "tentativas_envio")? {
+        return Ok(None);
+    }
+    let linha = conn
+        .query_row(
+            "SELECT id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+                    reservada_em, prazo_em, reconciliacao_em, atualizada_em
+             FROM tentativas_envio WHERE id = ?1",
+            [id],
+            |linha| ler_linha_tentativa!(linha),
+        )
+        .optional()?;
+    match linha {
+        Some(linha) => Ok(Some(converter_tentativa(linha)?)),
+        None => Ok(None),
+    }
+}
+
+fn numero_dps_da_identidade(identidade: &str) -> Option<u64> {
+    if identidade.len() != 45 || !identidade.starts_with("DPS") {
+        return None;
+    }
+    identidade.get(30..45)?.parse().ok()
+}
+
+fn salto_contem_numero(conn: &Connection, operacao: i64, numero: u64) -> Result<bool, ErroEmissor> {
+    if !tabela_existe(conn, "saltos_dps")? {
+        return Ok(false);
+    }
+    let numero = i64::try_from(numero)
+        .map_err(|_| ErroEmissor::Journal("número de DPS fora de i64".to_owned()))?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM saltos_dps
+         WHERE operacao = ?1 AND (numero_anterior = ?2 OR numero_novo = ?2)",
+        params![operacao, numero],
+        |row| row.get(0),
+    )?;
+    Ok(total != 0)
+}
+
+fn situacao_legada(
+    conn: &Connection,
+    operacao: i64,
+    identidade_fiscal: &str,
+    dados: &DadosOperacao,
+) -> Result<SituacaoEnvio, ErroEmissor> {
+    if let Some(numero) = numero_dps_da_identidade(identidade_fiscal)
+        && salto_contem_numero(conn, operacao, numero)?
+    {
+        return Ok(SituacaoEnvio::PodeTerChegado);
+    }
+    if identidade_fiscal != dados.chave_operacao {
+        return Ok(SituacaoEnvio::PrimeiroEnvio);
+    }
+    Ok(match (dados.estado, dados.tem_xml_enviado) {
+        (EstadoOperacao::Preparada, false) => SituacaoEnvio::PrimeiroEnvio,
+        (EstadoOperacao::FalhaAntesDoEnvio, false) => SituacaoEnvio::FalhaAntesDaTransmissao,
+        _ => SituacaoEnvio::PodeTerChegado,
+    })
+}
+
+fn situacao_da_identidade(
+    conn: &Connection,
+    operacao: i64,
+    identidade_fiscal: &str,
+    dados: &DadosOperacao,
+) -> Result<SituacaoEnvio, ErroEmissor> {
+    let tentativas = tentativas_da_identidade(conn, operacao, identidade_fiscal)?;
+    if !tentativas.is_empty() {
+        let pode_ter_chegado = tentativas.iter().any(|tentativa| {
+            matches!(
+                tentativa.estado,
+                EstadoTentativa::Reservada | EstadoTentativa::PodeTerChegado
+            )
+        });
+        return Ok(if pode_ter_chegado {
+            SituacaoEnvio::PodeTerChegado
+        } else {
+            SituacaoEnvio::FalhaAntesDaTransmissao
+        });
+    }
+    situacao_legada(conn, operacao, identidade_fiscal, dados)
+}
+
+fn materializar_evidencia_legada(
+    conn: &Connection,
+    operacao: i64,
+    dados: &DadosOperacao,
+) -> Result<(), ErroEmissor> {
+    let existentes: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM tentativas_envio
+         WHERE operacao = ?1 AND identidade_fiscal = ?2",
+        params![operacao, dados.chave_operacao],
+        |row| row.get(0),
+    )?;
+    if existentes != 0 {
+        return Ok(());
+    }
+    let situacao = situacao_legada(conn, operacao, &dados.chave_operacao, dados)?;
+    let estado = match situacao {
+        SituacaoEnvio::PrimeiroEnvio => return Ok(()),
+        SituacaoEnvio::FalhaAntesDaTransmissao => EstadoTentativa::FalhaAntesDaTransmissao,
+        SituacaoEnvio::PodeTerChegado => EstadoTentativa::PodeTerChegado,
+    };
+    conn.execute(
+        "INSERT INTO tentativas_envio
+         (operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+          reservada_em, prazo_em, reconciliacao_em, atualizada_em)
+         VALUES (?1, ?2, 1, 0, ?3, ?4, ?5, NULL, ?4)",
+        params![
+            operacao,
+            dados.chave_operacao,
+            estado.as_str(),
+            dados.atualizado_em,
+            dados
+                .atualizado_em
+                .saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+        ],
+    )?;
+    Ok(())
+}
+
+fn inserir_tentativa(
+    conn: &Connection,
+    operacao: i64,
+    identidade_fiscal: &str,
+    primeiro_envio: bool,
+    instante: i64,
+) -> Result<TentativaEnvio, ErroEmissor> {
+    let maximo: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(numero_tentativa), 0) FROM tentativas_envio
+         WHERE operacao = ?1 AND identidade_fiscal = ?2",
+        params![operacao, identidade_fiscal],
+        |row| row.get(0),
+    )?;
+    let numero = u32::try_from(maximo + 1)
+        .map_err(|_| ErroEmissor::Journal("número de tentativa acima do limite".to_owned()))?;
+    let prazo = instante.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS);
+    conn.execute(
+        "INSERT INTO tentativas_envio
+         (operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+          reservada_em, prazo_em, reconciliacao_em, atualizada_em)
+         VALUES (?1, ?2, ?3, ?4, 'reservada', ?5, ?6, NULL, ?5)",
+        params![
+            operacao,
+            identidade_fiscal,
+            i64::from(numero),
+            if primeiro_envio { 1_i64 } else { 0_i64 },
+            instante,
+            prazo
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    tentativa_por_id(conn, id)?
+        .ok_or_else(|| ErroEmissor::Journal("tentativa inserida não encontrada".to_owned()))
 }
 
 fn schema_pedido_completo(conn: &Connection) -> Result<bool, ErroEmissor> {
