@@ -2054,7 +2054,6 @@ enum EsperadoNfse {
     Rejeitada(Vec<ErroFiscal>),
     Http(u16),
     Json,
-    NaoEncontrada,
     Desconhecido,
     Autorizada,
 }
@@ -2090,7 +2089,6 @@ fn conferir_resultado_nfse(
         (EsperadoNfse::Rejeitada(esperados), Ok(ResultadoNfse::Rejeitada { erros, .. })) => {
             assert_eq!(erros, esperados, "{nome}")
         }
-        (EsperadoNfse::NaoEncontrada, Ok(ResultadoNfse::NaoEncontrada { .. })) => {}
         (EsperadoNfse::Desconhecido, Ok(ResultadoNfse::Desconhecido { .. })) => {}
         (EsperadoNfse::Autorizada, Ok(ResultadoNfse::Autorizada { .. })) => {}
         (EsperadoNfse::Json, Err(ErroEmissor::Nfse(ErroNfse::Json(_)))) => {}
