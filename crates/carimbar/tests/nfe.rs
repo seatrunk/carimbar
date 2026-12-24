@@ -8936,6 +8936,71 @@ fn emissao_autorizada_depois_de_573_provado_termina_cancelada() {
         EstadoOperacao::Cancelada
     );
     assert_eq!(executor.pedidos().len(), 3);
+    let caminho_conflito = dir.join("journal-573-erro-com-comprovante.db");
+    let cancelar_id = {
+        let mut journal = Journal::abrir(&caminho_conflito).expect("journal conflito");
+        journal
+            .garantir_empresa(&empresa)
+            .expect("empresa conflito");
+        let id_evento = format!("ID110111{OUTRA_CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &id_evento,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("cancelamento conflito");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<evento/>")
+                .expect("reivindica conflito")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &id_evento, "<evento/>", Some("135"))
+            .expect("autoriza evento conflito");
+        operacao.id
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho_conflito).expect("sqlite conflito");
+        conn.execute(
+            "UPDATE operacoes SET erro = ?2 WHERE id = ?1",
+            rusqlite::params![cancelar_id, "573: Motivo 573"],
+        )
+        .expect("grava erro conflito");
+    }
+    let emissao_conflito = {
+        let mut journal = Journal::abrir(&caminho_conflito).expect("journal emissao conflito");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::EmitirNfe,
+                OUTRA_CHAVE_EVENTO,
+                &carimbar::hash_conteudo("<NFe/>"),
+                "<NFe/>",
+            )
+            .expect("emissao conflito");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<NFe/>")
+                .expect("reivindica emissao conflito")
+        );
+        journal
+            .marcar_autorizada(operacao.id, OUTRA_CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+            .expect("autoriza emissao conflito");
+        operacao.id
+    };
+    let journal = Journal::abrir(&caminho_conflito).expect("journal resultado conflito");
+    assert_eq!(
+        journal
+            .operacao(emissao_conflito)
+            .expect("emissao conflito estado")
+            .estado,
+        EstadoOperacao::Autorizada
+    );
 }
 
 #[test]
