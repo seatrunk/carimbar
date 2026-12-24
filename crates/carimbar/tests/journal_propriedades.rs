@@ -2152,7 +2152,7 @@ fn verificar_p5(caso: &CasoP5, numero_base: u64) {
         Contingencia::Normal,
         &executor,
     );
-    let especiais = ["100", "150", "110", "301", "302", "204"];
+    let especiais = ["100", "150", "110", "301", "302", "204", "999"];
     for cstat in especiais
         .into_iter()
         .map(str::to_owned)

@@ -1746,15 +1746,16 @@ impl Journal {
         xml_retorno: &str,
         protocolo: Option<&str>,
     ) -> Result<(), ErroEmissor> {
-        self.marcar_autorizada_em(id, chave_nfse, xml_retorno, protocolo, agora())
+        self.marcar_autorizada_em(id, chave_nfse, Some(xml_retorno), protocolo, None, agora())
     }
 
     pub(crate) fn marcar_autorizada_em(
         &mut self,
         id: i64,
         chave_nfse: &str,
-        xml_retorno: &str,
+        xml_retorno: Option<&str>,
         protocolo: Option<&str>,
+        erro: Option<&str>,
         instante: i64,
     ) -> Result<(), ErroEmissor> {
         let tx = self
@@ -1782,14 +1783,17 @@ impl Journal {
         let alteradas = tx.execute(
             "UPDATE operacoes
              SET estado = ?2, chave_nfse = ?3, xml_retorno = ?4, protocolo = ?5,
-                 erro = NULL, atualizado_em = ?6
-             WHERE id = ?1 AND estado IN ('preparada','enviada','desconhecida')",
+                 erro = ?6, atualizado_em = ?7
+             WHERE id = ?1
+               AND (estado IN ('enviada','desconhecida')
+                    OR (estado = 'preparada' AND ?4 IS NOT NULL))",
             params![
                 id,
                 estado_final,
                 chave_nfse,
                 xml_retorno,
                 protocolo,
+                erro,
                 instante
             ],
         )?;
@@ -2047,25 +2051,6 @@ impl Journal {
         atualizar_tentativa_evento_nfe(&tx, id, "pode_ter_chegado", instante)?;
         tx.commit()?;
         Ok(())
-    }
-
-    /// Persiste a duplicidade provada de evento de NF-e sem comprovante.
-    #[cfg(feature = "nfe-sha1")]
-    pub(crate) fn marcar_duplicidade_nfe_confirmada(
-        &mut self,
-        id: i64,
-        chave_operacao: &str,
-        erro: &str,
-        instante: i64,
-    ) -> Result<(), ErroEmissor> {
-        let alteradas = self.conn.execute(
-            "UPDATE operacoes
-             SET estado = 'autorizada', chave_nfse = ?2, xml_retorno = NULL, protocolo = NULL,
-                 erro = ?3, atualizado_em = ?4
-             WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
-            params![id, chave_operacao, erro, instante],
-        )?;
-        self.exigir_transicao(id, alteradas, "marcar duplicidade de NF-e")
     }
 
     /// XML do evento de cancelamento confirmado de uma NFS-e, se houver.
@@ -2824,24 +2809,40 @@ fn cancelamento_nfe_confirmado(
         .collect::<Result<Vec<_>, _>>()?
     };
     Ok(linhas.into_iter().any(|(xml, protocolo, erro)| {
-        if protocolo.as_deref() == Some("") {
-            return xml
-                .as_deref()
-                .is_some_and(|xml| codigo_retorno_nfe(xml) == Some(573));
-        }
-        if xml
+        let evento_valido = xml
             .as_deref()
-            .is_some_and(|xml| crate::danfe::evento_cancela_nfe(xml, chave))
-        {
-            return true;
-        }
-        xml.is_none()
-            && protocolo.is_none()
-            && codigo_erro_duplicidade_nfe(erro.as_deref()) == Some(573)
+            .is_some_and(|xml| crate::danfe::evento_cancela_nfe(xml, chave));
+        let duplicidade = if protocolo.as_deref() == Some("") {
+            xml.as_deref()
+                .is_some_and(|xml| duplicidade_cancelamento_nfe(xml, chave))
+        } else {
+            xml.is_none()
+                && protocolo.is_none()
+                && codigo_e_motivo_erro_nfe(erro.as_deref().unwrap_or_default()).0 == 573
+        };
+        evento_valido || duplicidade
     }))
 }
 
-fn codigo_retorno_nfe(xml: &str) -> Option<u16> {
+fn duplicidade_cancelamento_nfe(xml: &str, chave: &str) -> bool {
+    if codigo_retorno_nfe(xml) != Some(573) {
+        return false;
+    }
+    let Ok(documento) = Documento::parse(xml.as_bytes()) else {
+        return false;
+    };
+    documento
+        .caminhos_por_local("retEvento")
+        .into_iter()
+        .filter_map(|caminho| documento.elemento_em(&caminho))
+        .filter_map(|ret| ret.primeiro_filho("infEvento"))
+        .any(|inf| {
+            texto_filho(inf, "tpEvento").as_deref() == Some("110111")
+                && texto_filho(inf, "chNFe").as_deref() == Some(chave)
+        })
+}
+
+pub(crate) fn codigo_retorno_nfe(xml: &str) -> Option<u16> {
     let documento = Documento::parse(xml.as_bytes()).ok()?;
     let inf = inf_evento_nfe(&documento).or_else(|| elemento_local(&documento, "infInut"));
     let valor = inf
@@ -2851,9 +2852,11 @@ fn codigo_retorno_nfe(xml: &str) -> Option<u16> {
     valor.trim().parse().ok()
 }
 
-fn codigo_erro_duplicidade_nfe(erro: Option<&str>) -> Option<u16> {
-    let (codigo, _) = erro?.split_once(": ")?;
-    codigo.trim().parse().ok()
+pub(crate) fn codigo_e_motivo_erro_nfe(detalhe: &str) -> (u16, String) {
+    match detalhe.split_once(": ") {
+        Some((codigo, motivo)) => (codigo.trim().parse().unwrap_or(0), motivo.to_owned()),
+        None => (0, detalhe.to_owned()),
+    }
 }
 
 fn reconciliar_cancelamentos_nfse_legados(conn: &mut Connection) -> Result<(), ErroEmissor> {

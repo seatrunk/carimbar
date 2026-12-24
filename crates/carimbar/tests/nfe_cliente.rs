@@ -453,55 +453,27 @@ fn consulta_com_chave_ou_ambiente_externo_divergente_resulta_desconhecida() {
 fn proc_evento_consulta_cliente(
     chave: &str,
     tp_evento: &str,
-    tp_amb_evento: Option<&str>,
     tp_amb_retorno: Option<&str>,
     cstat: &str,
 ) -> String {
-    let campo = |nome: &str, valor: Option<&str>| {
-        valor
-            .map(|valor| format!("<{nome}>{valor}</{nome}>"))
-            .unwrap_or_default()
-    };
-    let amb_evento = campo("tpAmb", tp_amb_evento);
-    let amb_retorno = campo("tpAmb", tp_amb_retorno);
+    let amb_retorno = tp_amb_retorno
+        .map(|valor| format!("<tpAmb>{valor}</tpAmb>"))
+        .unwrap_or_default();
     format!(
-        r#"<procEventoNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><evento versao="1.00"><infEvento Id="ID{tp_evento}{chave}01"><cOrgao>35</cOrgao>{amb_evento}<CNPJ>00000001000136</CNPJ><chNFe>{chave}</chNFe><tpEvento>{tp_evento}</tpEvento></infEvento></evento><retEvento versao="1.00"><infEvento>{amb_retorno}<cStat>{cstat}</cStat><xMotivo>Motivo {cstat}</xMotivo><chNFe>{chave}</chNFe><tpEvento>{tp_evento}</tpEvento><nProt>135</nProt></infEvento></retEvento></procEventoNFe>"#
+        r#"<procEventoNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><evento versao="1.00"><infEvento Id="ID{tp_evento}{chave}01"><cOrgao>35</cOrgao><CNPJ>00000001000136</CNPJ><chNFe>{chave}</chNFe><tpEvento>{tp_evento}</tpEvento></infEvento></evento><retEvento versao="1.00"><infEvento>{amb_retorno}<cStat>{cstat}</cStat><xMotivo>Motivo {cstat}</xMotivo><chNFe>{chave}</chNFe><tpEvento>{tp_evento}</tpEvento><nProt>135</nProt></infEvento></retEvento></procEventoNFe>"#
     )
 }
 
 #[test]
 fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
     for cstat in ["135", "155"] {
-        for (rotulo, chave, tp_evento, amb_evento, amb_retorno, cancela) in [
-            (
-                "cancelamento_proprio",
-                CHAVE,
-                "110111",
-                Some("2"),
-                None,
-                true,
-            ),
-            ("cce", CHAVE, "110110", Some("2"), None, false),
-            ("outra_chave", OUTRA_CHAVE, "110111", Some("2"), None, false),
-            (
-                "outro_ambiente_evento",
-                CHAVE,
-                "110111",
-                Some("1"),
-                None,
-                false,
-            ),
-            (
-                "outro_ambiente_retorno",
-                CHAVE,
-                "110111",
-                None,
-                Some("1"),
-                false,
-            ),
+        for (rotulo, chave, tp_evento, amb_retorno, cancela) in [
+            ("cancelamento_proprio", CHAVE, "110111", None, true),
+            ("cce", CHAVE, "110110", None, false),
+            ("outra_chave", OUTRA_CHAVE, "110111", None, false),
+            ("outro_ambiente_retorno", CHAVE, "110111", Some("1"), false),
         ] {
-            let extras =
-                proc_evento_consulta_cliente(chave, tp_evento, amb_evento, amb_retorno, "135");
+            let extras = proc_evento_consulta_cliente(chave, tp_evento, amb_retorno, "135");
             let corpo = envelope(&format!(
                 r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Situacao</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{extras}</retConsSitNFe>"#
             ));

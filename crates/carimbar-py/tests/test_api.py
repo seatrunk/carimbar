@@ -280,14 +280,16 @@ def test_dps_invalida_falha(tmp_path, monkeypatch):
     assert preparada["operacao"] == 1
 
 
-def replay_evento_nfe(diretorio: Path, status: int = 200, cstat: int = 135) -> Path:
+def replay_evento_nfe(
+    diretorio: Path, status: int = 200, cstat: int = 135, tp_evento: str = "110111"
+) -> Path:
     protocolo = "<nProt>135260000000001</nProt>" if cstat in (135, 136, 155) else ""
     corpo = (
         f'<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00">'
         f'<idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo>'
         f'<retEvento versao="1.00"><infEvento><cStat>{cstat}</cStat>'
         f'<xMotivo>Motivo {cstat}</xMotivo><chNFe>{CHAVE_NFE}</chNFe>'
-        f'<tpEvento>110111</tpEvento>{protocolo}</infEvento></retEvento></retEnvEvento>'
+        f'<tpEvento>{tp_evento}</tpEvento>{protocolo}</infEvento></retEvento></retEnvEvento>'
     )
     caminho = diretorio / "replay-evento-nfe.json"
     caminho.write_text(
@@ -364,6 +366,7 @@ def test_nfe_eventos_e_inutilizacao_com_replay(tmp_path, monkeypatch):
         emissor.estado_operacao(cancelamento["operacao"])["estado"]
         == "autorizada"
     )
+    replay_evento_nfe(tmp_path, tp_evento="110110")
     cce = emissor.cce_nfe(CHAVE_NFE, "Correcao sintetica de teste", seq_evento=3)
     assert cce["estado"] == "autorizada"
     assert cce["codigo"] == 135

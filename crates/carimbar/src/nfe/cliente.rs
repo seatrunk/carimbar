@@ -577,41 +577,12 @@ fn proc_evento_cancela_proprio(proc: &Elemento, chave: &str, ambiente: TpAmb) ->
     let Some(inf_ret) = ret.primeiro_filho("infEvento") else {
         return false;
     };
-    if !matches!(
+    matches!(
         texto(inf_ret, "cStat").as_deref(),
         Some("135" | "136" | "155")
-    ) {
-        return false;
-    }
-    if texto(inf_ret, "tpEvento").as_deref() != Some("110111") {
-        return false;
-    }
-    if texto(inf_ret, "chNFe").as_deref() != Some(chave) {
-        return false;
-    }
-    if ambiente_evento_divergente(inf_ret, ambiente) {
-        return false;
-    }
-    if let Some(evento) = proc.primeiro_filho("evento")
-        && let Some(inf_evento) = evento.primeiro_filho("infEvento")
-    {
-        if texto(inf_evento, "tpEvento")
-            .as_deref()
-            .is_some_and(|valor| valor != "110111")
-        {
-            return false;
-        }
-        if texto(inf_evento, "chNFe")
-            .as_deref()
-            .is_some_and(|valor| valor != chave)
-        {
-            return false;
-        }
-        if ambiente_evento_divergente(inf_evento, ambiente) {
-            return false;
-        }
-    }
-    true
+    ) && texto(inf_ret, "tpEvento").as_deref() == Some("110111")
+        && texto(inf_ret, "chNFe").as_deref() == Some(chave)
+        && !ambiente_evento_divergente(inf_ret, ambiente)
 }
 
 fn ambiente_evento_divergente(inf: &Elemento, ambiente: TpAmb) -> bool {
