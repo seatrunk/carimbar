@@ -182,7 +182,6 @@ struct EstadoSimulador {
     falhar_antes_evento: bool,
     rejeitar_proximo_evento: bool,
     pausas_evento: VecDeque<PausaInterna>,
-    pausas_evento_post: VecDeque<(PausaInterna, bool)>,
 }
 
 #[derive(Clone, Default)]
@@ -301,31 +300,6 @@ impl Simulador {
                 iniciou: Arc::clone(&iniciou),
                 liberar: Arc::clone(&liberar),
             });
-        PausaEnvio { iniciou, liberar }
-    }
-
-    pub fn pausar_proximo_registro_evento(&self) -> PausaEnvio {
-        self.agendar_pausa_registro_evento(false)
-    }
-
-    pub fn pausar_proximo_registro_evento_com_rejeicao(&self) -> PausaEnvio {
-        self.agendar_pausa_registro_evento(true)
-    }
-
-    fn agendar_pausa_registro_evento(&self, rejeitar: bool) -> PausaEnvio {
-        let iniciou = Arc::new(BarreiraPausa::new());
-        let liberar = Arc::new(BarreiraPausa::new());
-        self.estado
-            .lock()
-            .expect("estado")
-            .pausas_evento_post
-            .push_back((
-                PausaInterna {
-                    iniciou: Arc::clone(&iniciou),
-                    liberar: Arc::clone(&liberar),
-                },
-                rejeitar,
-            ));
         PausaEnvio { iniciou, liberar }
     }
 
@@ -484,7 +458,9 @@ impl Simulador {
                 "https://exemplo.invalid".to_owned(),
             )));
         }
-        if estado.rejeitar_proximo_evento {
+        let pausa = estado.pausas.pop_front();
+        let rejeitar = estado.rejeitar_proximo_evento;
+        if rejeitar && pausa.is_none() {
             estado.rejeitar_proximo_evento = false;
             let corpo = serde_json::json!({
                 "tipoAmbiente": 2,
@@ -497,6 +473,9 @@ impl Simulador {
             .to_string()
             .into_bytes();
             return Ok(resposta(422, corpo));
+        }
+        if rejeitar {
+            estado.rejeitar_proximo_evento = false;
         }
         if estado.perder_resposta_evento_sem_registrar > 0 {
             estado.perder_resposta_evento_sem_registrar -= 1;
@@ -516,10 +495,9 @@ impl Simulador {
         } else {
             false
         };
-        let pausa = estado.pausas_evento_post.pop_front();
         let troca = estado.troca_evento;
         drop(estado);
-        if let Some((pausa, rejeitar)) = pausa {
+        if let Some(pausa) = pausa {
             pausa.iniciou.aguardar("registro de evento");
             pausa.liberar.aguardar("registro de evento");
             if rejeitar {

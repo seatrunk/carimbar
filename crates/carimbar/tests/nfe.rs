@@ -3646,12 +3646,16 @@ fn cce_135_autoriza_operacao_de_evento() {
         .confirmar_cce_nfe(preparada.id())
         .expect("confirma CC-e");
     let ResultadoNfe::EventoRegistrado {
-        codigo, protocolo, ..
+        codigo,
+        motivo,
+        protocolo,
+        ..
     } = resultado
     else {
         panic!("CC-e autorizada: {resultado:?}");
     };
     assert_eq!(codigo, 135);
+    assert_eq!(motivo, "Motivo 135");
     assert_eq!(protocolo.as_deref(), Some("135260000000001"));
     let operacao = emissor.journal().operacao(preparada.id()).expect("op");
     assert_eq!(operacao.tipo, carimbar::TipoOperacao::CceNfe);
@@ -3663,6 +3667,21 @@ fn cce_135_autoriza_operacao_de_evento() {
             .unwrap_or_default()
             .contains("<retEnvEvento")
     );
+    let repetida = emissor
+        .confirmar_cce_nfe(preparada.id())
+        .expect("repete CC-e");
+    let ResultadoNfe::EventoRegistrado { codigo, motivo, .. } = repetida else {
+        panic!("CC-e repetida: {repetida:?}");
+    };
+    assert_eq!(codigo, 135);
+    assert_eq!(motivo, "Motivo 135");
+    let erro = emissor
+        .reconciliar_cancelamento(preparada.id())
+        .expect_err("reconciliação de NFS-e recusa CC-e");
+    assert!(matches!(
+        erro,
+        ErroEmissor::OperacaoDeOutraEmpresa(alvo) if alvo == preparada.id()
+    ));
 }
 
 #[test]
@@ -5994,6 +6013,18 @@ fn cancelamento_nfe_rejeicao_permite_corrigida_e_mesma_intencao_nao_reenvia() {
             .estado,
         EstadoOperacao::Rejeitada
     );
+    let repetida_corrigida = emissor
+        .preparar_cancelamento_nfe(&corrigido)
+        .expect("mesma intenção confirmada");
+    assert!(!repetida_corrigida.nova);
+    assert_eq!(repetida_corrigida.id(), id_corrigido);
+    let mut outra = evento.clone();
+    outra.justificativa = "Outra justificativa sintetica de cancelamento".to_owned();
+    let erro = emissor
+        .preparar_cancelamento_nfe(&outra)
+        .expect_err("intenção divergente após confirmado");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert_eq!(executor.pedidos().len(), 2);
 }
 
 #[test]

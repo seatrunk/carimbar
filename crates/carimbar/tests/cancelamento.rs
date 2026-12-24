@@ -667,11 +667,10 @@ fn dono_atrasado_recebe_cancelada_persistido_sem_alterar() {
                 .expect("prepara")
                 .id()
         };
-        let pausa = if rejeitar {
-            simulador.pausar_proximo_registro_evento_com_rejeicao()
-        } else {
-            simulador.pausar_proximo_registro_evento()
-        };
+        if rejeitar {
+            simulador.rejeitar_proximo_evento();
+        }
+        let pausa = simulador.pausar_proximo_envio();
         let caminho_dono = caminho.clone();
         let simulador_dono = simulador.clone();
         let dono = std::thread::spawn(move || {
@@ -727,6 +726,170 @@ fn dono_atrasado_recebe_cancelada_persistido_sem_alterar() {
 }
 
 #[test]
+fn preparar_cancelamento_separa_chaves_diferentes() {
+    let caminho = caminho_unico("chaves-diferentes");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let chave_a = chave_sintetica();
+    let chave_b = ChaveNfse::parse(&chave_alternativa(&chave_a), TpAmb::Homologacao)
+        .expect("chave alternativa");
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+    let id_a = emissor
+        .preparar_cancelamento(&evento(&chave_a))
+        .expect("prepara chave A")
+        .id();
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(id_a)
+            .expect("operação A")
+            .chave_operacao,
+        format!("PRE{}101101", chave_a.as_str())
+    );
+    let segunda = emissor
+        .preparar_cancelamento(&evento(&chave_b))
+        .expect("prepara chave B");
+    assert!(segunda.nova);
+    assert_ne!(segunda.id(), id_a);
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(segunda.id())
+            .expect("operação B")
+            .chave_operacao,
+        format!("PRE{}101101", chave_b.as_str())
+    );
+    assert_eq!(simulador.pedidos_evento(), 0);
+    let erro = emissor
+        .reconciliar_cancelamento(id_a)
+        .expect_err("preparação não reconcilia");
+    assert!(matches!(
+        erro,
+        ErroEmissor::EstadoInvalido {
+            id: alvo,
+            estado: "preparada",
+            ..
+        } if alvo == id_a
+    ));
+}
+
+#[test]
+fn reconciliar_cancelamento_recusa_falha_antes_do_envio_sem_evidencia() {
+    let caminho = caminho_unico("reconciliar-falha-sem-evidencia");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let chave = chave_sintetica();
+    let pedido = evento(&chave).para_xml().expect("pedido");
+    let natural = format!("PRE{}101101", chave.as_str());
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (cancelamento, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::CancelarNfse,
+                &natural,
+                &hash_conteudo(&pedido),
+                &pedido,
+            )
+            .expect("cria cancelamento");
+        let conn = Connection::open(&caminho).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET estado = 'falha_antes_envio' WHERE id = ?1",
+            [cancelamento.id],
+        )
+        .expect("deixa falha");
+        cancelamento.id
+    };
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+    let erro = emissor
+        .reconciliar_cancelamento(id)
+        .expect_err("falha sem evidência não reconcilia");
+    assert!(matches!(
+        erro,
+        ErroEmissor::EstadoInvalido {
+            id: alvo,
+            estado: "falha_antes_envio",
+            ..
+        } if alvo == id
+    ));
+    assert_eq!(simulador.consultas_evento(), 0);
+    assert_eq!(simulador.pedidos_evento(), 0);
+}
+
+#[test]
+fn confirmar_cancelamento_sufixado_confere_operacao_anterior_da_mesma_chave() {
+    let caminho = caminho_unico("sufixado-conferencia");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let chave = chave_sintetica();
+    let pedido = evento(&chave).para_xml().expect("pedido");
+    let natural = format!("PRE{}101101", chave.as_str());
+    let sufixada = format!("{natural}-2");
+    let id_sufixada = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (anterior, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::CancelarNfse,
+                &natural,
+                &hash_conteudo(&pedido),
+                &pedido,
+            )
+            .expect("cria anterior");
+        let conn = Connection::open(&caminho).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET estado = 'desconhecida', erro = 'incerta' WHERE id = ?1",
+            [anterior.id],
+        )
+        .expect("deixa anterior pendente");
+        drop(conn);
+        let (sufixada, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::CancelarNfse,
+                &sufixada,
+                &hash_conteudo(&pedido),
+                &pedido,
+            )
+            .expect("cria sufixada");
+        sufixada.id
+    };
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+    let erro = emissor
+        .confirmar_cancelamento(id_sufixada)
+        .expect_err("anterior pendente bloqueia");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert_eq!(simulador.pedidos_evento(), 0);
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(id_sufixada)
+            .expect("operação")
+            .estado,
+        EstadoOperacao::Preparada
+    );
+    let erro = emissor
+        .reconciliar_cancelamento(id_sufixada)
+        .expect_err("preparação não reconcilia");
+    assert!(matches!(
+        erro,
+        ErroEmissor::EstadoInvalido {
+            id: alvo,
+            estado: "preparada",
+            ..
+        } if alvo == id_sufixada
+    ));
+}
+
+#[test]
 fn rejeicao_permite_intencao_corrigida_e_mesma_intencao_nao_reenvia() {
     let caminho = caminho_unico("rejeicao");
     let _ = std::fs::remove_file(&caminho);
@@ -774,6 +937,14 @@ fn rejeicao_permite_intencao_corrigida_e_mesma_intencao_nao_reenvia() {
     assert!(nova.nova);
     let id_corrigido = nova.id();
     assert_ne!(id_corrigido, id_original);
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(id_corrigido)
+            .expect("corrigido")
+            .chave_operacao,
+        format!("PRE{}101101-2", chave.as_str())
+    );
     let original_depois = emissor
         .journal()
         .operacao(id_original)
