@@ -98,6 +98,7 @@ struct EstadoSimulador {
     falhar_antes_no_post: Option<u32>,
     tentativas_post: u32,
     pausas: VecDeque<PausaInterna>,
+    pausas_depois: VecDeque<PausaInterna>,
 }
 
 #[derive(Clone, Default)]
@@ -172,6 +173,20 @@ impl Simulador {
             .lock()
             .expect("estado")
             .pausas
+            .push_back(PausaInterna {
+                iniciou: Arc::clone(&iniciou),
+                liberar: Arc::clone(&liberar),
+            });
+        PausaEnvio { iniciou, liberar }
+    }
+
+    pub fn pausar_proximo_envio_depois_de_autorizar(&self) -> PausaEnvio {
+        let iniciou = Arc::new(Barrier::new(2));
+        let liberar = Arc::new(Barrier::new(2));
+        self.estado
+            .lock()
+            .expect("estado")
+            .pausas_depois
             .push_back(PausaInterna {
                 iniciou: Arc::clone(&iniciou),
                 liberar: Arc::clone(&liberar),
@@ -370,11 +385,6 @@ impl Simulador {
             e0014: false,
             resposta_perdida: perder,
         });
-        if perder {
-            return Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
-                "resposta perdida",
-            )));
-        }
         let corpo = serde_json::json!({
             "idDps": dados.id,
             "chaveAcesso": chave,
@@ -384,6 +394,17 @@ impl Simulador {
         })
         .to_string()
         .into_bytes();
+        let pausa_depois = estado.pausas_depois.pop_front();
+        drop(estado);
+        if let Some(pausa) = pausa_depois {
+            pausa.iniciou.wait();
+            pausa.liberar.wait();
+        }
+        if perder {
+            return Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                "resposta perdida",
+            )));
+        }
         Ok(resposta(201, corpo))
     }
 

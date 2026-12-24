@@ -941,6 +941,239 @@ impl KillSwitch for KillSwitchSequencia {
 }
 
 #[test]
+fn resposta_tardia_do_dono_apos_autorizacao_nao_sobrescreve() {
+    let cenario = Cenario::novo("dono-tardio");
+    let (id, _, _) = cenario.preparar_pedido(0, "venda-tardia");
+    let pausa = cenario.simulador.pausar_proximo_envio_depois_de_autorizar();
+    let cofre = cenario.cofre_path.clone();
+    let journal = cenario.journal_path.clone();
+    let empresa = cenario.empresa;
+    let simulador = cenario.simulador.clone();
+    let instante_0 = cenario.relogio(0);
+    let dono = std::thread::spawn(move || {
+        abrir_em_thread(cofre, journal, empresa, simulador, instante_0, id)
+    });
+    pausa.aguardar_inicio();
+    {
+        let mut emissor = cenario.emissor(300);
+        let resultado = emissor.reconciliar_nfse(id).expect("reconcilia");
+        assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Autorizada
+        );
+    }
+    pausa.liberar();
+    let resultado_dono = dono.join().expect("dono").expect("dono");
+    assert!(matches!(resultado_dono, ResultadoNfse::Autorizada { .. }));
+    let emissor = cenario.emissor(301);
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::Autorizada
+    );
+    assert_eq!(cenario.simulador.submissoes().len(), 1);
+    assert_eq!(cenario.simulador.autorizacoes(), 1);
+}
+
+#[test]
+fn legado_nao_encontrada_consulta_inconclusiva_mantem_estado() {
+    let cenario = Cenario::novo("legado-consulta");
+    let original = dps_numero(1, TpAmb::Homologacao);
+    let xml = original.para_xml().expect("xml");
+    let chave = original.id().expect("Id").as_str().to_owned();
+    let id = {
+        let mut journal = Journal::abrir(&cenario.journal_path).expect("journal");
+        journal.garantir_empresa(&cenario.empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &cenario.empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                &chave,
+                &hash_conteudo(&xml),
+                &xml,
+            )
+            .expect("cria");
+        assert!(
+            journal
+                .reivindicar_envio_em(operacao.id, &xml, 1_000)
+                .expect("reivindica")
+        );
+        journal
+            .marcar_nao_encontrada(operacao.id, "DPS não encontrada")
+            .expect("marca");
+        let conn = rusqlite::Connection::open(&cenario.journal_path).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET atualizado_em = 1000 WHERE id = ?1",
+            [operacao.id],
+        )
+        .expect("atualiza legado");
+        operacao.id
+    };
+    let mut emissor = cenario.emissor(300);
+    let resultado = emissor.reconciliar_nfse(id).expect("reconcilia");
+    assert!(matches!(resultado, ResultadoNfse::Desconhecido { .. }));
+    let operacao = emissor.journal().operacao(id).expect("op");
+    assert_eq!(operacao.estado, EstadoOperacao::NaoEncontrada);
+    assert!(operacao.chave_nfse.is_none());
+    assert!(operacao.xml_retorno.is_none());
+    assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+    assert_eq!(cenario.simulador.submissoes().len(), 0);
+}
+
+#[test]
+fn journal_legado_sem_id_venda_recusa_salto_sem_erro() {
+    let caminho = caminho_unico("legado-sem-id-venda.db");
+    let _ = std::fs::remove_file(&caminho);
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch(
+            "CREATE TABLE operacoes (
+                 id INTEGER PRIMARY KEY,
+                 chave_operacao TEXT NOT NULL,
+                 tipo TEXT NOT NULL,
+                 estado TEXT NOT NULL,
+                 xml_enviado TEXT,
+                 atualizado_em INTEGER NOT NULL
+             );
+             CREATE TABLE tentativas_envio (
+                 id INTEGER PRIMARY KEY,
+                 operacao INTEGER NOT NULL,
+                 identidade_fiscal TEXT NOT NULL,
+                 numero_tentativa INTEGER NOT NULL,
+                 primeiro_envio INTEGER NOT NULL,
+                 estado TEXT NOT NULL,
+                 reservada_em INTEGER NOT NULL,
+                 prazo_em INTEGER NOT NULL,
+                 reconciliacao_em INTEGER,
+                 atualizada_em INTEGER NOT NULL
+             );
+             INSERT INTO operacoes
+                 (id, chave_operacao, tipo, estado, xml_enviado, atualizado_em)
+             VALUES (1, 'DPS-base', 'nfse:emitir', 'enviada', '<legado/>', 1000);
+             INSERT INTO tentativas_envio
+                 (id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio,
+                  estado, reservada_em, prazo_em, reconciliacao_em, atualizada_em)
+             VALUES (1, 1, 'DPS-base', 1, 1, 'reservada', 1000, 1300, NULL, 1000);",
+        )
+        .expect("schema legado");
+    }
+    let journal = Journal::abrir_leitura(&caminho).expect("abre leitura");
+    let pode = journal.pode_saltar_inicial_dps(1, 1).expect("avalia salto");
+    assert!(!pode);
+    let _ = std::fs::remove_file(&caminho);
+}
+
+#[test]
+fn salto_inicial_recusa_condicoes_individuais() {
+    let caminho = caminho_unico("condicoes-salto.db");
+    let _ = std::fs::remove_file(&caminho);
+    let mut journal = Journal::abrir(&caminho).expect("journal");
+    let empresa = empresa();
+    journal.garantir_empresa(&empresa).expect("empresa");
+
+    let (nfe, _) = journal
+        .criar_pedido_com_conteudo(
+            &empresa,
+            TpAmb::Homologacao,
+            TipoOperacao::EmitirNfe,
+            "NFe-chave",
+            "venda-nfe",
+            "ident-nfe",
+            &hash_conteudo("<NFe/>"),
+            "<NFe/>",
+        )
+        .expect("cria NFe");
+    assert!(
+        journal
+            .reivindicar_envio_em(nfe.id, "<assinada/>", 1_000)
+            .expect("envia NFe")
+    );
+    let tentativa_nfe = journal
+        .tentativa_atual(nfe.id)
+        .expect("atual")
+        .expect("existe");
+    assert!(
+        !journal
+            .pode_saltar_inicial_dps(nfe.id, tentativa_nfe.id)
+            .expect("avalia NFe")
+    );
+
+    let (legado, _) = journal
+        .criar_pedido_com_conteudo(
+            &empresa,
+            TpAmb::Homologacao,
+            TipoOperacao::EmitirNfse,
+            "DPS-legado",
+            "venda-legado-salto",
+            "ident-legado",
+            &hash_conteudo("<DPS-legado/>"),
+            "<DPS-legado/>",
+        )
+        .expect("cria legado");
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes
+             SET estado = 'enviada', xml_enviado = '<legado/>', atualizado_em = 1000
+             WHERE id = ?1",
+            [legado.id],
+        )
+        .expect("marca legado");
+    }
+    assert!(matches!(
+        journal
+            .reservar_envio_nfse(legado.id, "<novo/>", 1_000)
+            .expect("reserva legado"),
+        carimbar::ReservaEnvioNfse::Pendente { .. }
+    ));
+    let tentativa_legado = journal
+        .tentativa_atual(legado.id)
+        .expect("atual")
+        .expect("existe");
+    assert_eq!(tentativa_legado.estado, EstadoTentativa::PodeTerChegado);
+    assert_eq!(tentativa_legado.reconciliacao_em, None);
+    assert!(
+        !journal
+            .pode_saltar_inicial_dps(legado.id, tentativa_legado.id)
+            .expect("avalia legado")
+    );
+
+    let (com_grant, _) = journal
+        .criar_pedido_com_conteudo(
+            &empresa,
+            TpAmb::Homologacao,
+            TipoOperacao::EmitirNfse,
+            "DPS-grant",
+            "venda-grant",
+            "ident-grant",
+            &hash_conteudo("<DPS-grant/>"),
+            "<DPS-grant/>",
+        )
+        .expect("cria grant");
+    let reservada = journal
+        .reservar_envio_nfse(com_grant.id, "<xml/>", 1_000)
+        .expect("reserva");
+    let carimbar::ReservaEnvioNfse::Reservada { tentativa, .. } = reservada else {
+        panic!("esperava reserva: {reservada:?}");
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute(
+            "UPDATE tentativas_envio SET reconciliacao_em = 1300 WHERE id = ?1",
+            [tentativa.id],
+        )
+        .expect("grava concessão");
+    }
+    assert!(
+        !journal
+            .pode_saltar_inicial_dps(com_grant.id, tentativa.id)
+            .expect("avalia grant")
+    );
+    let _ = std::fs::remove_file(&caminho);
+}
+
+#[test]
 fn variantes_de_reivindicacao_e_salto_aceitam_instante_fixo() {
     let mut journal = Journal::em_memoria().expect("journal");
     let empresa = empresa();

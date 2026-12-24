@@ -1014,10 +1014,16 @@ impl Journal {
             tx.commit()?;
             return Ok(None);
         };
-        if tentativa.operacao != id
-            || tentativa.identidade_fiscal != dados.chave_operacao
-            || tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)?.map(|t| t.id)
-                != Some(tentativa.id)
+        if tentativa.operacao != id {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if tentativa.identidade_fiscal != dados.chave_operacao {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)?.map(|t| t.id)
+            != Some(tentativa.id)
         {
             tx.commit()?;
             return Ok(None);
