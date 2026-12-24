@@ -6120,7 +6120,7 @@ fn evento_nfe_autoriza_cancelamento(chave: &str, cstat: &str, tipo: &str) -> Str
 }
 
 #[test]
-fn cancelamento_nfe_late_authorization_respeita_evento_confirmado() {
+fn cancelamento_nfe_autorizacao_tardia_respeita_evento_confirmado() {
     let dir = diretorio();
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     let pfx_bytes = pfx(&dir);

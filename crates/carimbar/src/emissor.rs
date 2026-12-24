@@ -24,7 +24,7 @@ use crate::endpoints::Uf;
 use crate::erro::ErroEmissor;
 use crate::journal::{
     DesfechoTentativaNfse, EstadoOperacao, Journal, LIMITE_SALTOS_DPS, Operacao, ReservaEnvioNfse,
-    SituacaoEnvio, TentativaEnvio, TipoOperacao, hash_conteudo,
+    SituacaoEnvio, TentativaEnvio, TipoOperacao, hash_conteudo, inf_ped_reg,
 };
 #[cfg(feature = "nfe-sha1")]
 use crate::nfe::{
@@ -1288,14 +1288,6 @@ impl<'a> Emissor<'a> {
             .as_deref()
             .ok_or_else(|| ErroEmissor::Journal("NF-e sem XML".to_owned()))?;
         if operacao.estado == EstadoOperacao::Cancelada {
-            let evento = self.journal.evento_cancelamento_nfe(
-                &self.empresa,
-                operacao.ambiente,
-                &operacao.chave_operacao,
-            )?;
-            if let Some(evento) = evento {
-                return Ok(crate::danfe::gerar_danfe_com_evento(xml, Some(&evento))?);
-            }
             return Ok(crate::danfe::gerar_danfe_com_opcoes(
                 xml,
                 &crate::danfe::OpcoesDanfeNfe { cancelada: true },
@@ -1325,17 +1317,6 @@ impl<'a> Emissor<'a> {
             .as_deref()
             .ok_or_else(|| ErroEmissor::Journal("operação sem XML".to_owned()))?;
         if operacao.estado == EstadoOperacao::Cancelada {
-            let evento = match operacao.chave_nfse.as_deref() {
-                Some(chave) => self.journal.evento_cancelamento_nfse(
-                    &self.empresa,
-                    operacao.ambiente,
-                    chave,
-                )?,
-                None => None,
-            };
-            if let Some(evento) = evento {
-                return Ok(crate::danfe::gerar_danfse_com_evento(xml, Some(&evento))?);
-            }
             return Ok(crate::danfe::gerar_danfse_com_opcoes(
                 xml,
                 &crate::danfe::OpcoesDanfse { cancelada: true },
@@ -1369,77 +1350,35 @@ impl<'a> Emissor<'a> {
         }
         let xml = evento.para_xml()?;
         let chave = evento.id();
-        let intencao = crate::journal::intencao_cancelamento(TipoOperacao::CancelarNfse, &xml)?;
         let hash = hash_conteudo(&xml);
+        let instante = self.relogio_epoch();
         let (operacao, nova) = self.journal.preparar_cancelamento(
             &self.empresa,
             ambiente,
             TipoOperacao::CancelarNfse,
             &chave,
-            &intencao,
             &hash,
             &xml,
+            instante,
         )?;
         Ok(OperacaoPreparada { operacao, nova })
     }
 
     /// Confirma o cancelamento, assinando e enviando no máximo uma vez.
     pub fn confirmar_cancelamento(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
-        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfse)?;
+        let operacao = self.carregar_cancelamento_nfse(id)?;
         if let Some(resultado) =
             self.resultado_terminal_nfse(&operacao, "confirmar cancelamento")?
         {
             return Ok(resultado);
         }
-        match operacao.estado {
-            EstadoOperacao::Preparada
-            | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::Enviada
-            | EstadoOperacao::Desconhecida
-            | EstadoOperacao::NaoEncontrada => {}
-            EstadoOperacao::Autorizada
-            | EstadoOperacao::Rejeitada
-            | EstadoOperacao::Denegada
-            | EstadoOperacao::Cancelada => {
-                return Err(ErroEmissor::EstadoInvalido {
-                    id,
-                    estado: operacao.estado.as_str(),
-                    acao: "confirmar cancelamento",
-                });
-            }
-        }
         let situacao = self.journal.situacao_envio_atual(id)?;
-        let pendente = matches!(
+        if matches!(
             operacao.estado,
             EstadoOperacao::Enviada | EstadoOperacao::Desconhecida | EstadoOperacao::NaoEncontrada
-        ) || situacao == SituacaoEnvio::PodeTerChegado;
-        if pendente {
-            let reserva = match self.journal.reservar_envio_nfse(
-                id,
-                &operacao.xml_preparado,
-                self.relogio_epoch(),
-            ) {
-                Ok(reserva) => reserva,
-                Err(ErroEmissor::EstadoInvalido { .. }) => {
-                    return self.resultado_ou_andamento_cancelamento_nfse(id);
-                }
-                Err(erro) => return Err(erro),
-            };
-            return match reserva {
-                ReservaEnvioNfse::Pendente { .. } => {
-                    self.resultado_ou_andamento_cancelamento_nfse(id)
-                }
-                ReservaEnvioNfse::Reconciliacao { tentativa, .. } => {
-                    self.consultar_evento_cancelamento_nfse(id, tentativa)
-                }
-                ReservaEnvioNfse::Reservada { tentativa, .. } => {
-                    self.exigir_producao_permitida(&operacao)?;
-                    let certificado = self.certificado_atual()?;
-                    let xml = self.assinar_cancelamento_nfse(&operacao, &certificado)?;
-                    self.exigir_producao_permitida(&operacao)?;
-                    self.transmitir_cancelamento_nfse(id, &operacao, tentativa, xml)
-                }
-            };
+        ) || situacao == SituacaoEnvio::PodeTerChegado
+        {
+            return self.reconciliar_cancelamento(id);
         }
         self.exigir_producao_permitida(&operacao)?;
         let certificado = self.certificado_atual()?;
@@ -1470,43 +1409,21 @@ impl<'a> Emissor<'a> {
     ///
     /// Só consulta, no máximo um GET, e nunca reserva um envio novo.
     pub fn reconciliar_cancelamento(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
-        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfse)?;
+        let operacao = self.carregar_cancelamento_nfse(id)?;
         if let Some(resultado) =
             self.resultado_terminal_nfse(&operacao, "reconciliar cancelamento")?
         {
             return Ok(resultado);
         }
-        match operacao.estado {
-            EstadoOperacao::Preparada => {
-                return Err(ErroEmissor::EstadoInvalido {
-                    id,
-                    estado: operacao.estado.as_str(),
-                    acao: "reconciliar cancelamento",
-                });
-            }
-            EstadoOperacao::FalhaAntesDoEnvio => {
-                let situacao = self.journal.situacao_envio_atual(id)?;
-                if situacao != SituacaoEnvio::PodeTerChegado {
-                    return Err(ErroEmissor::EstadoInvalido {
-                        id,
-                        estado: operacao.estado.as_str(),
-                        acao: "reconciliar cancelamento",
-                    });
-                }
-            }
-            EstadoOperacao::Enviada
-            | EstadoOperacao::Desconhecida
-            | EstadoOperacao::NaoEncontrada => {}
-            EstadoOperacao::Autorizada
-            | EstadoOperacao::Rejeitada
-            | EstadoOperacao::Denegada
-            | EstadoOperacao::Cancelada => {
-                return Err(ErroEmissor::EstadoInvalido {
-                    id,
-                    estado: operacao.estado.as_str(),
-                    acao: "reconciliar cancelamento",
-                });
-            }
+        if operacao.estado == EstadoOperacao::Preparada
+            || (operacao.estado == EstadoOperacao::FalhaAntesDoEnvio
+                && self.journal.situacao_envio_atual(id)? != SituacaoEnvio::PodeTerChegado)
+        {
+            return Err(ErroEmissor::EstadoInvalido {
+                id,
+                estado: operacao.estado.as_str(),
+                acao: "reconciliar cancelamento",
+            });
         }
         if let Some(tentativa) = self
             .journal
@@ -1514,7 +1431,7 @@ impl<'a> Emissor<'a> {
         {
             return self.consultar_evento_cancelamento_nfse(id, tentativa);
         }
-        let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfse)?;
+        let atual = self.carregar_cancelamento_nfse(id)?;
         if let Some(resultado) = self.resultado_terminal_nfse(&atual, "reconciliar cancelamento")? {
             return Ok(resultado);
         }
@@ -1525,7 +1442,7 @@ impl<'a> Emissor<'a> {
         &mut self,
         id: i64,
     ) -> Result<ResultadoNfse, ErroEmissor> {
-        let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfse)?;
+        let atual = self.carregar_cancelamento_nfse(id)?;
         self.resultado_terminal_nfse(&atual, "confirmar cancelamento")?
             .ok_or(ErroEmissor::EmAndamento(id))
     }
@@ -1645,7 +1562,7 @@ impl<'a> Emissor<'a> {
         id: i64,
         tentativa: TentativaEnvio,
     ) -> Result<ResultadoNfse, ErroEmissor> {
-        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfse)?;
+        let operacao = self.carregar_cancelamento_nfse(id)?;
         let (chave, autor) = dados_evento_nfse(&operacao)?;
         let cliente = ClienteSefin::new(operacao.ambiente, self.executor);
         match cliente.consultar_evento_cancelamento(&chave, &autor, 1) {
@@ -1703,7 +1620,7 @@ impl<'a> Emissor<'a> {
         &self,
         id: i64,
     ) -> Result<ResultadoNfse, ErroEmissor> {
-        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfse)?;
+        let operacao = self.carregar_cancelamento_nfse(id)?;
         self.resultado_persistido_nfse(&operacao)
     }
 
@@ -2111,16 +2028,16 @@ impl<'a> Emissor<'a> {
         evento.validar().map_err(ErroEmissor::Nfe)?;
         let xml = evento.para_xml()?;
         let chave = evento.chave_operacao();
-        let intencao = crate::journal::intencao_cancelamento(TipoOperacao::CancelarNfe, &xml)?;
         let hash = hash_conteudo(&xml);
+        let instante = self.relogio_epoch();
         let (operacao, nova) = self.journal.preparar_cancelamento(
             &self.empresa,
             ambiente,
             TipoOperacao::CancelarNfe,
             &chave,
-            &intencao,
             &hash,
             &xml,
+            instante,
         )?;
         Ok(OperacaoPreparada { operacao, nova })
     }
@@ -2322,12 +2239,9 @@ impl<'a> Emissor<'a> {
         let certificado = self.certificado_atual()?;
         let xml_enviado = self.assinar_evento_nfe(&operacao, &certificado)?;
         self.exigir_producao_permitida(&operacao)?;
-        let reivindicado = if operacao.tipo == TipoOperacao::CancelarNfe {
+        let reivindicado =
             self.journal
-                .reivindicar_envio_em(id, &xml_enviado, self.relogio_epoch())?
-        } else {
-            self.journal.reivindicar_envio(id, &xml_enviado)?
-        };
+                .reivindicar_envio_em(id, &xml_enviado, self.relogio_epoch())?;
         if !reivindicado {
             let atual = self.carregar_operacao(id, |tipo| {
                 matches!(
@@ -2389,9 +2303,7 @@ impl<'a> Emissor<'a> {
     ) -> Result<String, ErroEmissor> {
         let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
         let raiz = documento.raiz().nome().local();
-        let id_assinatura = documento
-            .raiz()
-            .primeiro_filho("infEvento")
+        let id_assinatura = crate::journal::inf_evento_nfe(&documento)
             .or_else(|| documento.raiz().primeiro_filho("infInut"))
             .and_then(|inf| inf.atributo("Id"))
             .map(str::to_owned)
@@ -2969,6 +2881,10 @@ impl<'a> Emissor<'a> {
         Ok(certificado)
     }
 
+    fn carregar_cancelamento_nfse(&self, id: i64) -> Result<Operacao, ErroEmissor> {
+        self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfse)
+    }
+
     fn carregar_operacao(
         &self,
         id: i64,
@@ -3015,9 +2931,7 @@ impl<'a> Emissor<'a> {
 }
 
 fn id_pedido_evento_nfse(documento: &Documento) -> Result<String, ErroEmissor> {
-    documento
-        .raiz()
-        .primeiro_filho("infPedReg")
+    inf_ped_reg(documento)
         .and_then(|inf| inf.atributo("Id"))
         .map(str::to_owned)
         .filter(|id| !id.is_empty())
@@ -3028,18 +2942,9 @@ fn id_pedido_evento_nfse(documento: &Documento) -> Result<String, ErroEmissor> {
 
 fn dados_evento_nfse(operacao: &Operacao) -> Result<(ChaveNfse, InscricaoFederal), ErroEmissor> {
     let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
-    let inf = documento
-        .raiz()
-        .primeiro_filho("infPedReg")
-        .or_else(|| {
-            documento
-                .caminhos_por_local("infPedReg")
-                .first()
-                .and_then(|caminho| documento.elemento_em(caminho))
-        })
-        .ok_or(ErroEmissor::Divergencia {
-            campo: "evento.infPedReg",
-        })?;
+    let inf = inf_ped_reg(&documento).ok_or(ErroEmissor::Divergencia {
+        campo: "evento.infPedReg",
+    })?;
     let chave = inf
         .primeiro_filho("chNFSe")
         .map(crate::xml::Elemento::texto)
@@ -3074,9 +2979,7 @@ fn validar_evento_cancelamento_nfse(operacao: &Operacao, xml_evento: &str) -> Re
 #[cfg(feature = "nfe-sha1")]
 fn id_do_evento_nfe_xml(xml: &str) -> Option<String> {
     let documento = Documento::parse(xml.as_bytes()).ok()?;
-    documento
-        .raiz()
-        .primeiro_filho("infEvento")
+    crate::journal::inf_evento_nfe(&documento)
         .or_else(|| documento.raiz().primeiro_filho("infInut"))
         .and_then(|inf| inf.atributo("Id"))
         .map(str::to_owned)
@@ -3138,7 +3041,7 @@ fn elemento_por_local<'a>(
 #[cfg(feature = "nfe-sha1")]
 fn uf_do_evento_nfe(xml: &str) -> Result<Uf, ErroEmissor> {
     let documento = Documento::parse(xml.as_bytes())?;
-    let inf = elemento_por_local(&documento, "infEvento")
+    let inf = crate::journal::inf_evento_nfe(&documento)
         .or_else(|| elemento_por_local(&documento, "infInut"))
         .ok_or(ErroEmissor::Divergencia {
             campo: "evento de NF-e",
@@ -3154,7 +3057,7 @@ fn uf_do_evento_nfe(xml: &str) -> Result<Uf, ErroEmissor> {
 #[cfg(feature = "nfe-sha1")]
 fn chave_do_evento_nfe(xml: &str) -> Option<String> {
     let documento = Documento::parse(xml.as_bytes()).ok()?;
-    elemento_por_local(&documento, "infEvento")?
+    crate::journal::inf_evento_nfe(&documento)?
         .primeiro_filho("chNFe")
         .map(crate::xml::Elemento::texto)
         .filter(|chave| !chave.is_empty())
@@ -3163,7 +3066,7 @@ fn chave_do_evento_nfe(xml: &str) -> Option<String> {
 #[cfg(feature = "nfe-sha1")]
 fn protocolo_do_evento_nfe(xml: &str) -> Option<String> {
     let documento = Documento::parse(xml.as_bytes()).ok()?;
-    let inf = elemento_por_local(&documento, "infEvento")
+    let inf = crate::journal::inf_evento_nfe(&documento)
         .or_else(|| elemento_por_local(&documento, "infInut"))?;
     inf.primeiro_filho("nProt")
         .map(crate::xml::Elemento::texto)
@@ -3173,7 +3076,7 @@ fn protocolo_do_evento_nfe(xml: &str) -> Option<String> {
 #[cfg(feature = "nfe-sha1")]
 fn motivo_do_evento_nfe(xml: &str) -> Option<String> {
     let documento = Documento::parse(xml.as_bytes()).ok()?;
-    let inf = elemento_por_local(&documento, "infEvento")
+    let inf = crate::journal::inf_evento_nfe(&documento)
         .or_else(|| elemento_por_local(&documento, "infInut"));
     inf.and_then(|inf| inf.primeiro_filho("xMotivo"))
         .or_else(|| documento.raiz().primeiro_filho("xMotivo"))
@@ -3186,7 +3089,7 @@ fn codigo_e_motivo_evento_nfe(xml: &str) -> (u16, String) {
     let Ok(documento) = Documento::parse(xml.as_bytes()) else {
         return (0, String::new());
     };
-    let inf = elemento_por_local(&documento, "infEvento")
+    let inf = crate::journal::inf_evento_nfe(&documento)
         .or_else(|| elemento_por_local(&documento, "infInut"));
     let codigo = inf
         .and_then(|inf| inf.primeiro_filho("cStat"))

@@ -5,7 +5,10 @@ use carimbar::transport::{ErroEnvio, ErroTransporte, Metodo, Requisicao, Respost
 use carimbar::types::TpAmb;
 use carimbar::xml::Documento;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const PRAZO_PAUSA: Duration = Duration::from_secs(10);
 
 const NS_NFSE: &str = "http://www.sped.fazenda.gov.br/nfse";
 const CNPJ_OUTRO: &str = "00000002000180";
@@ -59,25 +62,87 @@ struct AutorizacaoSim {
     xml: String,
 }
 
+#[derive(Default)]
+struct EstadoBarreira {
+    chegadas: usize,
+    liberada: bool,
+    falha: bool,
+}
+
+struct BarreiraPausa {
+    estado: Mutex<EstadoBarreira>,
+    condvar: Condvar,
+}
+
+impl BarreiraPausa {
+    fn new() -> Self {
+        Self {
+            estado: Mutex::new(EstadoBarreira::default()),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn aguardar(&self, contexto: &str) {
+        let prazo = Instant::now() + PRAZO_PAUSA;
+        let mut estado = self.estado.lock().expect("pausa");
+        if estado.liberada {
+            return;
+        }
+        if estado.falha {
+            let mensagem = format!("{contexto}: tempo limite de 10 s esgotado na pausa");
+            drop(estado);
+            panic!("{mensagem}");
+        }
+        estado.chegadas += 1;
+        if estado.chegadas >= 2 {
+            estado.liberada = true;
+            self.condvar.notify_all();
+            return;
+        }
+        loop {
+            let restante = prazo.saturating_duration_since(Instant::now());
+            if restante.is_zero() {
+                estado.falha = true;
+                self.condvar.notify_all();
+                let mensagem = format!("{contexto}: tempo limite de 10 s esgotado na pausa");
+                drop(estado);
+                panic!("{mensagem}");
+            }
+            let (novo, resultado) = self.condvar.wait_timeout(estado, restante).expect("pausa");
+            estado = novo;
+            if estado.liberada {
+                return;
+            }
+            if estado.falha || resultado.timed_out() {
+                estado.falha = true;
+                self.condvar.notify_all();
+                let mensagem = format!("{contexto}: tempo limite de 10 s esgotado na pausa");
+                drop(estado);
+                panic!("{mensagem}");
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PausaInterna {
-    iniciou: Arc<Barrier>,
-    liberar: Arc<Barrier>,
+    iniciou: Arc<BarreiraPausa>,
+    liberar: Arc<BarreiraPausa>,
 }
 
 #[derive(Clone)]
 pub struct PausaEnvio {
-    iniciou: Arc<Barrier>,
-    liberar: Arc<Barrier>,
+    iniciou: Arc<BarreiraPausa>,
+    liberar: Arc<BarreiraPausa>,
 }
 
 impl PausaEnvio {
     pub fn aguardar_inicio(&self) {
-        self.iniciou.wait();
+        self.iniciou.aguardar("aguardar_inicio");
     }
 
     pub fn liberar(&self) {
-        self.liberar.wait();
+        self.liberar.aguardar("liberar");
     }
 }
 
@@ -117,6 +182,7 @@ struct EstadoSimulador {
     falhar_antes_evento: bool,
     rejeitar_proximo_evento: bool,
     pausas_evento: VecDeque<PausaInterna>,
+    pausas_evento_post: VecDeque<(PausaInterna, bool)>,
 }
 
 #[derive(Clone, Default)]
@@ -185,8 +251,8 @@ impl Simulador {
     }
 
     pub fn pausar_proximo_envio(&self) -> PausaEnvio {
-        let iniciou = Arc::new(Barrier::new(2));
-        let liberar = Arc::new(Barrier::new(2));
+        let iniciou = Arc::new(BarreiraPausa::new());
+        let liberar = Arc::new(BarreiraPausa::new());
         self.estado
             .lock()
             .expect("estado")
@@ -225,8 +291,8 @@ impl Simulador {
     }
 
     pub fn pausar_proxima_consulta_evento(&self) -> PausaEnvio {
-        let iniciou = Arc::new(Barrier::new(2));
-        let liberar = Arc::new(Barrier::new(2));
+        let iniciou = Arc::new(BarreiraPausa::new());
+        let liberar = Arc::new(BarreiraPausa::new());
         self.estado
             .lock()
             .expect("estado")
@@ -235,6 +301,31 @@ impl Simulador {
                 iniciou: Arc::clone(&iniciou),
                 liberar: Arc::clone(&liberar),
             });
+        PausaEnvio { iniciou, liberar }
+    }
+
+    pub fn pausar_proximo_registro_evento(&self) -> PausaEnvio {
+        self.agendar_pausa_registro_evento(false)
+    }
+
+    pub fn pausar_proximo_registro_evento_com_rejeicao(&self) -> PausaEnvio {
+        self.agendar_pausa_registro_evento(true)
+    }
+
+    fn agendar_pausa_registro_evento(&self, rejeitar: bool) -> PausaEnvio {
+        let iniciou = Arc::new(BarreiraPausa::new());
+        let liberar = Arc::new(BarreiraPausa::new());
+        self.estado
+            .lock()
+            .expect("estado")
+            .pausas_evento_post
+            .push_back((
+                PausaInterna {
+                    iniciou: Arc::clone(&iniciou),
+                    liberar: Arc::clone(&liberar),
+                },
+                rejeitar,
+            ));
         PausaEnvio { iniciou, liberar }
     }
 
@@ -275,8 +366,8 @@ impl Simulador {
     }
 
     pub fn pausar_proximo_envio_depois_de_autorizar(&self) -> PausaEnvio {
-        let iniciou = Arc::new(Barrier::new(2));
-        let liberar = Arc::new(Barrier::new(2));
+        let iniciou = Arc::new(BarreiraPausa::new());
+        let liberar = Arc::new(BarreiraPausa::new());
         self.estado
             .lock()
             .expect("estado")
@@ -425,8 +516,26 @@ impl Simulador {
         } else {
             false
         };
+        let pausa = estado.pausas_evento_post.pop_front();
         let troca = estado.troca_evento;
         drop(estado);
+        if let Some((pausa, rejeitar)) = pausa {
+            pausa.iniciou.aguardar("registro de evento");
+            pausa.liberar.aguardar("registro de evento");
+            if rejeitar {
+                let corpo = serde_json::json!({
+                    "tipoAmbiente": 2,
+                    "erros": [{
+                        "codigo": "E0001",
+                        "descricao": "evento rejeitado sinteticamente",
+                        "complemento": null
+                    }]
+                })
+                .to_string()
+                .into_bytes();
+                return Ok(resposta(422, corpo));
+            }
+        }
         if perder {
             return Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
                 "resposta de evento perdida",
@@ -457,8 +566,8 @@ impl Simulador {
             .pausas_evento
             .pop_front();
         if let Some(pausa) = pausa {
-            pausa.iniciou.wait();
-            pausa.liberar.wait();
+            pausa.iniciou.aguardar("consulta de evento");
+            pausa.liberar.aguardar("consulta de evento");
         }
         let mut estado = self.estado.lock().expect("estado");
         let atraso = estado.atraso_visibilidade_evento;
@@ -539,8 +648,8 @@ impl Simulador {
             estado.pausas.pop_front()
         };
         if let Some(pausa) = pausa {
-            pausa.iniciou.wait();
-            pausa.liberar.wait();
+            pausa.iniciou.aguardar("envio de NFS-e");
+            pausa.liberar.aguardar("envio de NFS-e");
         }
         let mut estado = self.estado.lock().expect("estado");
         let numero = (dados.serie, dados.numero);
@@ -627,8 +736,8 @@ impl Simulador {
         let pausa_depois = estado.pausas_depois.pop_front();
         drop(estado);
         if let Some(pausa) = pausa_depois {
-            pausa.iniciou.wait();
-            pausa.liberar.wait();
+            pausa.iniciou.aguardar("resposta de NFS-e");
+            pausa.liberar.aguardar("resposta de NFS-e");
         }
         if perder {
             return Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(

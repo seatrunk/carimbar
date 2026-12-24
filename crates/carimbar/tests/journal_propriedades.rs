@@ -1345,6 +1345,7 @@ impl<'a> Cenario<'a> {
     }
 
     fn verificar_p2_nfse(&self) {
+        let journal = self.emissor.as_ref().expect("emissor").journal();
         for (&id, info) in &self.ops {
             for par in info.estados.windows(2) {
                 let de = par[0];
@@ -1363,10 +1364,32 @@ impl<'a> Cenario<'a> {
                     "P2: terminal {de:?} voltou a enviada na operação {id}"
                 );
                 match de {
-                    EstadoOperacao::Autorizada if !info.eh_cancelamento => assert!(
-                        matches!(para, EstadoOperacao::Autorizada | EstadoOperacao::Cancelada),
-                        "P2: autorizada só pode virar cancelada na emissão NFS-e {id}: {para:?}"
-                    ),
+                    EstadoOperacao::Autorizada if !info.eh_cancelamento => {
+                        assert!(
+                            matches!(para, EstadoOperacao::Autorizada | EstadoOperacao::Cancelada),
+                            "P2: autorizada só pode virar cancelada na emissão NFS-e {id}: {para:?}"
+                        );
+                        if para == EstadoOperacao::Cancelada {
+                            let chave = journal
+                                .operacao(id)
+                                .expect("emissão cancelada")
+                                .chave_nfse
+                                .expect("emissão cancelada sem chave");
+                            let prefixo = format!("PRE{chave}101101");
+                            let confirmado = self.ops.iter().any(|(&outro_id, outro)| {
+                                outro.eh_cancelamento && {
+                                    let operacao =
+                                        journal.operacao(outro_id).expect("cancelamento");
+                                    operacao.estado == EstadoOperacao::Cancelada
+                                        && operacao.chave_operacao.starts_with(&prefixo)
+                                }
+                            });
+                            assert!(
+                                confirmado,
+                                "P2: emissão {id} cancelada sem cancelamento confirmado da chave {chave}"
+                            );
+                        }
+                    }
                     EstadoOperacao::Denegada => assert_eq!(
                         para,
                         EstadoOperacao::Denegada,
@@ -1381,7 +1404,6 @@ impl<'a> Cenario<'a> {
                 }
             }
         }
-        let journal = self.emissor.as_ref().expect("emissor").journal();
         for (&cancel_id, info_cancel) in &self.ops {
             if !info_cancel.eh_cancelamento {
                 continue;
