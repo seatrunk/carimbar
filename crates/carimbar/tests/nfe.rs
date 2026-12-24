@@ -8176,7 +8176,6 @@ fn linha_legada_com_protocolo_vazio_le_comprovante_indisponivel() {
         "{resultado:?}"
     );
     assert!(executor.pedidos().is_empty());
-
 }
 
 #[test]
@@ -8392,7 +8391,6 @@ fn cancelamento_nfe_legado_avalia_evento_valido_e_duplicidade_com_tipo_e_chave()
         journal.operacao(emissao.id).expect("emissão").estado,
         EstadoOperacao::Autorizada
     );
-
 }
 
 #[test]
