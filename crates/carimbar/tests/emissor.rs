@@ -3907,9 +3907,15 @@ impl KillSwitch for KillSwitchAdultera {
     fn producao_permitida(&self) -> bool {
         let consulta = self.consultas.fetch_add(1, Ordering::SeqCst);
         if consulta == 0 {
+            let sql = match self.corrupcao {
+                CorrupcaoAmbiente::TextoDesconhecido => {
+                    "UPDATE empresas SET ambiente = 'ambiente-invalido'"
+                }
+                CorrupcaoAmbiente::LinhaApagada => "DELETE FROM empresas",
+                CorrupcaoAmbiente::TabelaIlegivel => "DROP TABLE empresas",
+            };
             let conn = rusqlite::Connection::open(&self.caminho).expect("segunda conexão");
-            conn.execute_batch(self.corrupcao.sql())
-                .expect("corrompe ambiente");
+            conn.execute_batch(sql).expect("corrompe ambiente");
         }
         true
     }
@@ -4304,7 +4310,7 @@ fn consulta_sem_cadastro_usa_homologacao_sem_gravar() {
     let _ = std::fs::remove_file(&caminho);
     let journal = Journal::abrir(&caminho).expect("journal");
     let executor = ExecutorRegistra::default();
-    let mut emissor = Emissor::para_consulta(cofre, journal, empresa, &executor);
+    let emissor = Emissor::para_consulta(cofre, journal, empresa, &executor);
     assert_eq!(
         emissor.ambiente_persistido().expect("padrão de consulta"),
         TpAmb::Homologacao
@@ -4340,6 +4346,10 @@ fn producao_promovida_com_trava_liberada_confirma_nfse() {
         .promover_producao(ConfirmacaoProducao::new(empresa), "a1")
         .expect("promove");
     assert!(emissor.ambiente().eh_producao());
+    assert_eq!(
+        emissor.ambiente_persistido().expect("ambiente persistido"),
+        TpAmb::Producao
+    );
     let resultado = emissor
         .executar_nfse(&dps(TpAmb::Producao))
         .expect("emissão produção");

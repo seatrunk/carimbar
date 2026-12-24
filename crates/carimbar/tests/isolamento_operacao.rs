@@ -1,3 +1,5 @@
+//! Testes de isolamento por empresa, ambiente e tipo da fachada.
+
 #![cfg(feature = "fachada")]
 
 use carimbar::nfse::Executor;
@@ -275,7 +277,7 @@ struct CasoMetodo {
 }
 
 fn metodos() -> Vec<CasoMetodo> {
-    let mut casos = vec![
+    let casos = vec![
         CasoMetodo {
             metodo: Metodo::ConfirmarNfse,
             tipo_valido: TipoOperacao::EmitirNfse,
@@ -308,7 +310,8 @@ fn metodos() -> Vec<CasoMetodo> {
         },
     ];
     #[cfg(feature = "nfe-sha1")]
-    {
+    let casos = {
+        let mut casos = casos;
         casos.extend([
             CasoMetodo {
                 metodo: Metodo::ConfirmarNfe,
@@ -376,7 +379,8 @@ fn metodos() -> Vec<CasoMetodo> {
                 tipo_errado: Some(TipoOperacao::EmitirNfe),
             },
         ]);
-    }
+        casos
+    };
     casos
 }
 
