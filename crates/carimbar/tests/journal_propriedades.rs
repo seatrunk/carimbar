@@ -191,15 +191,38 @@ fn criar_emissor<'a>(
     journal_path: &Path,
     empresa: Cnpj,
 ) -> Emissor<'a> {
+    criar_emissor_em(
+        executor,
+        cofre_path,
+        journal_path,
+        empresa,
+        relogio_pedido(),
+    )
+}
+
+fn criar_emissor_em<'a>(
+    executor: &'a ExecutorFalso,
+    cofre_path: &Path,
+    journal_path: &Path,
+    empresa: Cnpj,
+    instante: SystemTime,
+) -> Emissor<'a> {
     let cofre = abrir_cofre(cofre_path);
     let journal = Journal::abrir(journal_path).expect("abre journal");
     Emissor::novo(cofre, journal, empresa, executor)
         .expect("emissor")
-        .com_relogio(relogio_pedido())
+        .com_relogio(instante)
 }
 
 fn chave_nfse_sintetica() -> String {
-    format!("355030{CNPJ}{}", "0".repeat(30))
+    format!(
+        "{}{}{}{}{}",
+        MUNICIPIO,
+        TpAmb::Homologacao.codigo(),
+        "1",
+        CNPJ,
+        "0".repeat(27)
+    )
 }
 
 fn dps_nfse(ambiente: TpAmb, numero: u64, valor: &str) -> Dps {
@@ -367,6 +390,9 @@ struct Registro {
 struct ExecutorFalso {
     respostas: Mutex<VecDeque<Acao>>,
     registros: Mutex<Vec<Registro>>,
+    chaves_por_dps: Mutex<BTreeMap<String, String>>,
+    nfse_por_chave: Mutex<BTreeMap<String, String>>,
+    proxima_chave: Mutex<u64>,
 }
 
 impl ExecutorFalso {
@@ -389,6 +415,97 @@ impl ExecutorFalso {
 
     fn total_registros(&self) -> usize {
         self.registros.lock().expect("registros").len()
+    }
+
+    fn proxima_chave_nfse(&self) -> String {
+        let mut proximo = self.proxima_chave.lock().expect("chave");
+        *proximo += 1;
+        format!(
+            "{}{}{}{}{:027}",
+            MUNICIPIO,
+            TpAmb::Homologacao.codigo(),
+            "1",
+            CNPJ,
+            *proximo
+        )
+    }
+
+    fn executar_nfse(
+        &self,
+        requisicao: &Requisicao,
+        acao: AcaoNfse,
+    ) -> Result<Resposta, ErroEnvio> {
+        match acao {
+            AcaoNfse::FalhaAntes => Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Url(
+                "https://exemplo.invalid".to_owned(),
+            ))),
+            AcaoNfse::Desconhecida => {
+                if requisicao.url.ends_with("/nfse") {
+                    let _ = self.autorizar_envio(requisicao)?;
+                    Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                        "leitura",
+                    )))
+                } else {
+                    Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                        "leitura",
+                    )))
+                }
+            }
+            AcaoNfse::NaoEncontrada => Ok(resposta_json(404, b"{}".to_vec())),
+            AcaoNfse::RejeicaoE0014 => Ok(resposta_json(400, corpo_rejeicao("E0014"))),
+            AcaoNfse::DuplicidadeE0014 => Ok(resposta_json(409, corpo_rejeicao("E0014"))),
+            AcaoNfse::OutraRejeicao => Ok(resposta_json(400, corpo_rejeicao("E0001"))),
+            AcaoNfse::Autorizada => {
+                if requisicao.url.ends_with("/nfse") {
+                    let corpo = self.autorizar_envio(requisicao)?;
+                    Ok(resposta_json(201, corpo))
+                } else if requisicao.url.contains("/eventos") {
+                    Ok(resposta_json(200, corpo_evento_nfse()))
+                } else if requisicao.url.contains("/dps/") {
+                    let id_dps = requisicao.url.rsplit('/').next().unwrap_or_default();
+                    let chave = self
+                        .chaves_por_dps
+                        .lock()
+                        .expect("chaves")
+                        .get(id_dps)
+                        .cloned();
+                    match chave {
+                        Some(chave) => Ok(resposta_json(200, corpo_dps(id_dps, &chave))),
+                        None => Ok(resposta_json(404, b"{}".to_vec())),
+                    }
+                } else if requisicao.url.contains("/nfse/") {
+                    let chave = requisicao.url.rsplit('/').next().unwrap_or_default();
+                    let xml = self
+                        .nfse_por_chave
+                        .lock()
+                        .expect("notas")
+                        .get(chave)
+                        .cloned();
+                    match xml {
+                        Some(xml) => Ok(resposta_json(200, corpo_nfse(chave, &xml))),
+                        None => Ok(resposta_json(404, b"{}".to_vec())),
+                    }
+                } else {
+                    Ok(resposta_json(200, b"{}".to_vec()))
+                }
+            }
+        }
+    }
+
+    fn autorizar_envio(&self, requisicao: &Requisicao) -> Result<Vec<u8>, ErroEnvio> {
+        let xml = xml_da_emissao(requisicao).expect("DPS no corpo do envio");
+        let id_dps = id_dps_do_xml(&xml).expect("Id da DPS submetida");
+        let chave = self.proxima_chave_nfse();
+        let nfse_xml = nfse_com_dps(&xml, &chave);
+        self.chaves_por_dps
+            .lock()
+            .expect("chaves")
+            .insert(id_dps.clone(), chave.clone());
+        self.nfse_por_chave
+            .lock()
+            .expect("notas")
+            .insert(chave.clone(), nfse_xml.clone());
+        Ok(corpo_autorizacao_nfse(&id_dps, &chave, &nfse_xml))
     }
 }
 
@@ -433,15 +550,11 @@ fn corpo_rejeicao(codigo: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn corpo_autorizacao(requisicao: &Requisicao) -> Vec<u8> {
-    let id_dps = xml_da_emissao(requisicao)
-        .and_then(|xml| id_dps_do_xml(&xml))
-        .unwrap_or_else(|| "DPS355030810000000100013600001000000000000001".to_owned());
-    let chave = chave_nfse_sintetica();
+fn corpo_autorizacao_nfse(id_dps: &str, chave: &str, xml: &str) -> Vec<u8> {
     serde_json::json!({
         "idDps": id_dps,
         "chaveAcesso": chave,
-        "nfseXmlGZipB64": carimbar::nfse::comprimir_b64("<NFSe/>").expect("comprime"),
+        "nfseXmlGZipB64": carimbar::nfse::comprimir_b64(xml).expect("comprime"),
         "dataHoraProcessamento": "2026-11-08T10:00:01-03:00",
         "alertas": []
     })
@@ -449,25 +562,47 @@ fn corpo_autorizacao(requisicao: &Requisicao) -> Vec<u8> {
     .into_bytes()
 }
 
-fn corpo_dps(requisicao: &Requisicao) -> Vec<u8> {
-    let id_dps = requisicao
-        .url
-        .rsplit('/')
-        .next()
-        .unwrap_or("DPS-sintetica")
-        .to_owned();
+fn nfse_com_dps(xml_dps: &str, chave: &str) -> String {
+    let sem_assinatura = match (
+        xml_dps
+            .find("<Signature")
+            .or_else(|| xml_dps.find("<ds:Signature")),
+        xml_dps
+            .find("</Signature>")
+            .map(|fim| fim + "</Signature>".len())
+            .or_else(|| {
+                xml_dps
+                    .find("</ds:Signature>")
+                    .map(|fim| fim + "</ds:Signature>".len())
+            }),
+    ) {
+        (Some(inicio), Some(fim)) if inicio < fim => {
+            format!("{}{}", &xml_dps[..inicio], &xml_dps[fim..])
+        }
+        _ => xml_dps.to_owned(),
+    };
+    let corpo = sem_assinatura
+        .split_once("?>")
+        .map(|(_, resto)| resto.trim())
+        .unwrap_or(sem_assinatura.trim());
+    format!(
+        "<NFSe xmlns=\"http://www.sped.fazenda.gov.br/nfse\" versao=\"1.01\"><infNFSe Id=\"NFS{chave}\"><nNFSe>1</nNFSe><cStat>100</cStat><dhProc>2026-11-08T10:00:01-03:00</dhProc><emit><CNPJ>{CNPJ}</CNPJ></emit>{corpo}</infNFSe></NFSe>"
+    )
+}
+
+fn corpo_dps(id_dps: &str, chave: &str) -> Vec<u8> {
     serde_json::json!({
         "idDps": id_dps,
-        "chaveAcesso": chave_nfse_sintetica()
+        "chaveAcesso": chave
     })
     .to_string()
     .into_bytes()
 }
 
-fn corpo_nfse() -> Vec<u8> {
+fn corpo_nfse(chave: &str, xml: &str) -> Vec<u8> {
     serde_json::json!({
-        "chaveAcesso": chave_nfse_sintetica(),
-        "nfseXmlGZipB64": carimbar::nfse::comprimir_b64("<NFSe/>").expect("comprime")
+        "chaveAcesso": chave,
+        "nfseXmlGZipB64": carimbar::nfse::comprimir_b64(xml).expect("comprime")
     })
     .to_string()
     .into_bytes()
@@ -479,34 +614,6 @@ fn corpo_evento_nfse() -> Vec<u8> {
     })
     .to_string()
     .into_bytes()
-}
-
-fn executar_nfse(requisicao: &Requisicao, acao: AcaoNfse) -> Result<Resposta, ErroEnvio> {
-    match acao {
-        AcaoNfse::FalhaAntes => Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Url(
-            "https://exemplo.invalid".to_owned(),
-        ))),
-        AcaoNfse::Desconhecida => Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
-            "leitura",
-        ))),
-        AcaoNfse::NaoEncontrada => Ok(resposta_json(404, b"{}".to_vec())),
-        AcaoNfse::RejeicaoE0014 => Ok(resposta_json(400, corpo_rejeicao("E0014"))),
-        AcaoNfse::DuplicidadeE0014 => Ok(resposta_json(409, corpo_rejeicao("E0014"))),
-        AcaoNfse::OutraRejeicao => Ok(resposta_json(400, corpo_rejeicao("E0001"))),
-        AcaoNfse::Autorizada => {
-            if requisicao.url.ends_with("/nfse") {
-                Ok(resposta_json(201, corpo_autorizacao(requisicao)))
-            } else if requisicao.url.contains("/eventos") {
-                Ok(resposta_json(200, corpo_evento_nfse()))
-            } else if requisicao.url.contains("/dps/") {
-                Ok(resposta_json(200, corpo_dps(requisicao)))
-            } else if requisicao.url.contains("/nfse/") {
-                Ok(resposta_json(200, corpo_nfse()))
-            } else {
-                Ok(resposta_json(200, b"{}".to_vec()))
-            }
-        }
-    }
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -712,7 +819,7 @@ impl carimbar::nfse::Executor for ExecutorFalso {
             acao: acao.clone(),
         });
         match &acao {
-            Acao::Nfse(acao) => executar_nfse(requisicao, *acao),
+            Acao::Nfse(acao) => self.executar_nfse(requisicao, *acao),
             #[cfg(feature = "nfe-sha1")]
             Acao::Nfe(acao) => executar_nfe(requisicao, acao),
         }
@@ -850,6 +957,7 @@ struct Cenario<'a> {
     cofre_path: PathBuf,
     journal_path: PathBuf,
     usar_pedido: bool,
+    instante: u64,
     emissor: Option<Emissor<'a>>,
     slots: Vec<Option<i64>>,
     ops: BTreeMap<i64, OpRastreada>,
@@ -869,29 +977,38 @@ impl<'a> Cenario<'a> {
             cofre_path,
             journal_path,
             usar_pedido,
+            instante: INSTANTE_PEDIDO,
             emissor: None,
             slots: vec![None, None],
             ops: BTreeMap::new(),
             ultimos: BTreeMap::new(),
             trace: com_trace.then(Vec::new),
         };
-        let emissor = criar_emissor(
+        let emissor = criar_emissor_em(
             cenario.executora,
             &cenario.cofre_path,
             &cenario.journal_path,
             cenario.empresa,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(cenario.instante),
         );
         cenario.emissor = Some(emissor);
         cenario
     }
 
     fn abrir_emissor(&self) -> Emissor<'a> {
-        criar_emissor(
+        criar_emissor_em(
             self.executora,
             &self.cofre_path,
             &self.journal_path,
             self.empresa,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(self.instante),
         )
+    }
+
+    fn avancar(&mut self, segundos: u64) {
+        self.instante = self.instante.saturating_add(segundos);
+        let reaberto = self.abrir_emissor();
+        self.emissor = Some(reaberto);
     }
 
     fn registrar_operacao(&mut self, id: i64, eh_cancelamento: bool) {
@@ -995,6 +1112,7 @@ impl<'a> Cenario<'a> {
     }
 
     fn executar_comando(&mut self, comando: &Comando) -> String {
+        self.avancar(300);
         let req_antes = self.executora.total_registros();
         let mut alvo_contato = None;
         let resultado = match comando {
@@ -1181,9 +1299,6 @@ impl<'a> Cenario<'a> {
                                 AcaoNfse::FalhaAntes => {
                                     matches!(tipo_anterior, TipoContato::Envio { .. })
                                 }
-                                AcaoNfse::NaoEncontrada => {
-                                    matches!(tipo_anterior, TipoContato::ConsultaDps)
-                                }
                                 AcaoNfse::RejeicaoE0014 | AcaoNfse::DuplicidadeE0014 => {
                                     eh_pedido
                                         && matches!(
@@ -1344,7 +1459,6 @@ impl<'a> Cenario<'a> {
                             let permitido = matches!(
                                 &contato_anterior,
                                 Some((TipoContato::Envio { .. }, AcaoNfse::FalhaAntes))
-                                    | Some((TipoContato::ConsultaDps, AcaoNfse::NaoEncontrada))
                             );
                             assert!(
                                 permitido,
@@ -2455,6 +2569,7 @@ proptest! {
             Acao::Nfse(AcaoNfse::Desconhecida),
             Acao::Nfse(AcaoNfse::NaoEncontrada),
             Acao::Nfse(AcaoNfse::Autorizada),
+            Acao::Nfse(AcaoNfse::Autorizada),
         ];
         acoes.extend(respostas.into_iter().map(Acao::Nfse));
         executor.enfileirar(acoes);
@@ -2463,7 +2578,7 @@ proptest! {
         let primeiro = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
         assert!(primeiro.contains("Desconhecido"), "P1: {primeiro}");
         let reconciliado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
-        assert!(reconciliado.contains("NaoEncontrada"), "P1: {reconciliado}");
+        assert!(reconciliado.contains("Desconhecido"), "P1: {reconciliado}");
         let reenviado = cenario.executar_comando(&Comando::Confirmar { alvo: 0 });
         assert!(reenviado.contains("Autorizada"), "P1: {reenviado}");
         for comando in &corpo {

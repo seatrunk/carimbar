@@ -335,6 +335,7 @@ pub struct DocumentoAdnArmazenado {
 const VERSAO_SCHEMA: i64 = 1;
 const PRAZO_REIVINDICACAO_NFE_SEGUNDOS: i64 = 300;
 const PRAZO_TENTATIVA_NFSE_SEGUNDOS: i64 = 300;
+pub(crate) const LIMITE_SALTOS_DPS: usize = 5;
 
 /// Journal SQLite de operações e empresas.
 pub struct Journal {
@@ -900,43 +901,17 @@ impl Journal {
         }
         materializar_evidencia_legada(&tx, id, &dados)?;
         if let Some(tentativa) = tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)? {
-            if agora
-                < tentativa
-                    .reservada_em
-                    .saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
-            {
+            if let Some(reconciliada) = conceder_reconciliacao_no_prazo(&tx, tentativa, agora)? {
                 tx.commit()?;
-                return Ok(ReservaEnvioNfse::Pendente { operacao: id });
+                return Ok(ReservaEnvioNfse::Reconciliacao {
+                    operacao: id,
+                    tentativa: reconciliada,
+                });
             }
-            if let Some(reconciliacao_em) = tentativa.reconciliacao_em
-                && agora < reconciliacao_em.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
-            {
-                tx.commit()?;
-                return Ok(ReservaEnvioNfse::Pendente { operacao: id });
-            }
-            tx.execute(
-                "UPDATE tentativas_envio
-                 SET reconciliacao_em = ?2, estado = 'pode_ter_chegado', atualizada_em = ?2
-                 WHERE id = ?1",
-                params![tentativa.id, agora],
-            )?;
-            let reconciliada = tentativa_por_id(&tx, tentativa.id)?.ok_or_else(|| {
-                ErroEmissor::Journal("tentativa reservada não encontrada".to_owned())
-            })?;
             tx.commit()?;
-            return Ok(ReservaEnvioNfse::Reconciliacao {
-                operacao: id,
-                tentativa: reconciliada,
-            });
+            return Ok(ReservaEnvioNfse::Pendente { operacao: id });
         }
         let situacao_anterior = situacao_da_identidade(&tx, id, &dados.chave_operacao, &dados)?;
-        let tentativa = inserir_tentativa(
-            &tx,
-            id,
-            &dados.chave_operacao,
-            situacao_anterior == SituacaoEnvio::PrimeiroEnvio,
-            agora,
-        )?;
         let alteradas = tx.execute(
             "UPDATE operacoes
              SET estado = 'enviada', xml_enviado = ?2, erro = NULL, atualizado_em = ?3
@@ -944,13 +919,311 @@ impl Journal {
             params![id, xml_enviado, agora],
         )?;
         if alteradas != 1 {
-            return Err(ErroEmissor::OperacaoNaoEncontrada(id));
+            tx.commit()?;
+            return Ok(ReservaEnvioNfse::Pendente { operacao: id });
         }
+        let tentativa = inserir_tentativa(
+            &tx,
+            id,
+            &dados.chave_operacao,
+            situacao_anterior == SituacaoEnvio::PrimeiroEnvio,
+            agora,
+        )?;
         tx.commit()?;
         Ok(ReservaEnvioNfse::Reservada {
             operacao: id,
             tentativa,
         })
+    }
+
+    /// Concede a reconciliação exclusiva de uma tentativa de NFS-e já
+    /// existente, sem criar tentativa nova.
+    ///
+    /// Antes de completar 300 s desde a reserva, devolve `None`. Depois,
+    /// devolve a tentativa reconciliada para uma única chamada; enquanto a
+    /// concessão estiver em curso, as demais recebem `None`.
+    pub(crate) fn conceder_reconciliacao_nfse(
+        &mut self,
+        id: i64,
+        agora: i64,
+    ) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        if !matches!(
+            dados.tipo,
+            TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse
+        ) {
+            return Err(ErroEmissor::Journal(
+                "reconciliação com prazo só se aplica a emissão e cancelamento de NFS-e".to_owned(),
+            ));
+        }
+        if matches!(
+            dados.estado,
+            EstadoOperacao::Autorizada
+                | EstadoOperacao::Rejeitada
+                | EstadoOperacao::Denegada
+                | EstadoOperacao::Cancelada
+        ) {
+            tx.commit()?;
+            return Ok(None);
+        }
+        materializar_evidencia_legada(&tx, id, &dados)?;
+        let Some(tentativa) = tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)?
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let concedida = conceder_reconciliacao_no_prazo(&tx, tentativa, agora)?;
+        tx.commit()?;
+        Ok(concedida)
+    }
+
+    /// Concede uma consulta imediata da tentativa em curso ao seu dono.
+    ///
+    /// Não cria tentativa. Devolve `None` quando a tentativa já não é a vigente
+    /// ou quando outra concessão está em curso.
+    pub(crate) fn conceder_consulta_imediata_nfse(
+        &mut self,
+        id: i64,
+        tentativa_id: i64,
+        agora: i64,
+    ) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        if !matches!(
+            dados.tipo,
+            TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse
+        ) {
+            return Err(ErroEmissor::Journal(
+                "consulta imediata só se aplica a emissão e cancelamento de NFS-e".to_owned(),
+            ));
+        }
+        let Some(tentativa) = tentativa_por_id(&tx, tentativa_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if tentativa.operacao != id {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if tentativa.identidade_fiscal != dados.chave_operacao {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)?.map(|t| t.id)
+            != Some(tentativa.id)
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if let Some(reconciliacao_em) = tentativa.reconciliacao_em
+            && agora < reconciliacao_em.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE tentativas_envio
+             SET reconciliacao_em = ?2, estado = 'pode_ter_chegado', atualizada_em = ?2
+             WHERE id = ?1",
+            params![tentativa.id, agora],
+        )?;
+        let concedida = tentativa_por_id(&tx, tentativa.id)?;
+        tx.commit()?;
+        Ok(concedida)
+    }
+
+    /// Reserva um novo envio explícito de uma operação legada
+    /// `nao_encontrada`, sem criar a primeira tentativa.
+    ///
+    /// Exige pelo menos 300 s desde a reserva de referência e nenhuma consulta
+    /// concedida em curso. A nova tentativa nunca é marcada como primeiro
+    /// envio e preserva a evidência anterior.
+    pub(crate) fn reservar_reenvio_nao_encontrada_nfse(
+        &mut self,
+        id: i64,
+        xml_enviado: &str,
+        agora: i64,
+    ) -> Result<ReservaEnvioNfse, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        if dados.tipo != TipoOperacao::EmitirNfse {
+            return Err(ErroEmissor::EstadoInvalido {
+                id,
+                estado: dados.estado.as_str(),
+                acao: "reservar reenvio de NFS-e não encontrada",
+            });
+        }
+        let permitido = dados.estado == EstadoOperacao::NaoEncontrada
+            || reenvio_apos_falha_repetida(&tx, id, &dados)?;
+        if !permitido {
+            tx.commit()?;
+            if dados.estado == EstadoOperacao::FalhaAntesDoEnvio {
+                return Err(ErroEmissor::EstadoInvalido {
+                    id,
+                    estado: dados.estado.as_str(),
+                    acao: "reservar reenvio de NFS-e",
+                });
+            }
+            return Ok(ReservaEnvioNfse::Pendente { operacao: id });
+        }
+        materializar_evidencia_legada(&tx, id, &dados)?;
+        let possivel = tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)?;
+        let referencia = possivel
+            .as_ref()
+            .map_or(dados.atualizado_em, |tentativa| tentativa.reservada_em);
+        if agora < referencia.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS) {
+            tx.commit()?;
+            return Ok(ReservaEnvioNfse::Pendente { operacao: id });
+        }
+        if possivel
+            .as_ref()
+            .and_then(|tentativa| tentativa.reconciliacao_em)
+            .is_some_and(|em| agora < em.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS))
+        {
+            tx.commit()?;
+            return Ok(ReservaEnvioNfse::Pendente { operacao: id });
+        }
+        let estado = dados.estado.as_str();
+        let alteradas = tx.execute(
+            "UPDATE operacoes
+             SET estado = 'enviada', xml_enviado = ?2, erro = NULL, atualizado_em = ?3
+             WHERE id = ?1 AND estado = ?4",
+            params![id, xml_enviado, agora, estado],
+        )?;
+        if alteradas != 1 {
+            tx.commit()?;
+            return Ok(ReservaEnvioNfse::Pendente { operacao: id });
+        }
+        let tentativa = inserir_tentativa(&tx, id, &dados.chave_operacao, false, agora)?;
+        tx.commit()?;
+        Ok(ReservaEnvioNfse::Reservada {
+            operacao: id,
+            tentativa,
+        })
+    }
+
+    /// Avalia se a tentativa informada pode receber um salto inicial de DPS.
+    pub(crate) fn pode_saltar_inicial_dps(
+        &self,
+        id: i64,
+        tentativa_id: i64,
+    ) -> Result<bool, ErroEmissor> {
+        let dados =
+            dados_operacao(&self.conn, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        let Some(tentativa) = tentativa_por_id(&self.conn, tentativa_id)? else {
+            return Ok(false);
+        };
+        if tentativa.operacao != id {
+            return Ok(false);
+        }
+        salto_inicial_permitido(&self.conn, id, &dados, &tentativa)
+    }
+
+    /// Registra um salto inicial de DPS na mesma transação em que confere as
+    /// condições de colisão inicial.
+    ///
+    /// Devolve `None` sem alterar a operação quando a tentativa já não é a
+    /// vigente, quando há envio anterior possível, consulta concedida ou o
+    /// limite de cinco saltos foi atingido.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn registrar_salto_inicial_dps(
+        &mut self,
+        id: i64,
+        tentativa_id: i64,
+        numero_anterior: u64,
+        numero_novo: u64,
+        motivo: &str,
+        chave_operacao: &str,
+        xml_preparado: &str,
+        xml_enviado: &str,
+        agora: i64,
+    ) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        let Some(tentativa) = tentativa_por_id(&tx, tentativa_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if tentativa.operacao != id || !salto_inicial_permitido(&tx, id, &dados, &tentativa)? {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let saltos: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM saltos_dps WHERE operacao = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if usize::try_from(saltos).unwrap_or(usize::MAX) >= LIMITE_SALTOS_DPS {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let situacao_nova = situacao_da_identidade(&tx, id, chave_operacao, &dados)?;
+        let hash = hash_conteudo(xml_preparado);
+        let chave_anterior = dados.chave_operacao.clone();
+        let alteradas = tx.execute(
+            "UPDATE operacoes
+             SET chave_operacao = ?2, hash_conteudo = ?3, xml_preparado = ?4,
+                 xml_enviado = ?5, estado = 'enviada', erro = NULL, atualizado_em = ?6
+             WHERE id = ?1 AND estado = 'enviada' AND chave_operacao = ?7",
+            params![
+                id,
+                chave_operacao,
+                hash,
+                xml_preparado,
+                xml_enviado,
+                agora,
+                chave_anterior
+            ],
+        )?;
+        if alteradas != 1 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE tentativas_envio
+             SET estado = 'pode_ter_chegado', atualizada_em = ?2
+             WHERE id = ?1",
+            params![tentativa.id, agora],
+        )?;
+        let numero_salto: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(tentativa), 0) + 1 FROM saltos_dps WHERE operacao = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO saltos_dps
+             (operacao, tentativa, numero_anterior, numero_novo, motivo, em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                numero_salto,
+                i64::try_from(numero_anterior).map_err(|_| {
+                    ErroEmissor::Journal("número anterior fora de i64".to_owned())
+                })?,
+                i64::try_from(numero_novo)
+                    .map_err(|_| ErroEmissor::Journal("número novo fora de i64".to_owned()))?,
+                motivo,
+                agora
+            ],
+        )?;
+        let nova = inserir_tentativa(
+            &tx,
+            id,
+            chave_operacao,
+            situacao_nova == SituacaoEnvio::PrimeiroEnvio,
+            agora,
+        )?;
+        tx.commit()?;
+        Ok(Some(nova))
     }
 
     /// Conclui uma tentativa de NFS-e usando a identidade do dono.
@@ -1978,6 +2251,17 @@ fn dados_operacao(conn: &Connection, id: i64) -> Result<Option<DadosOperacao>, E
     }))
 }
 
+fn operacao_id_venda(conn: &Connection, id: i64) -> Result<Option<String>, ErroEmissor> {
+    Ok(conn
+        .query_row(
+            "SELECT id_venda FROM operacoes WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 fn tabela_existe(conn: &Connection, nome: &str) -> Result<bool, ErroEmissor> {
     let total: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -2113,6 +2397,84 @@ fn tentativa_possivel_da_identidade(
         .into_iter()
         .rev()
         .find(|tentativa| tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao))
+}
+
+fn conceder_reconciliacao_no_prazo(
+    conn: &Connection,
+    tentativa: TentativaEnvio,
+    agora: i64,
+) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+    if agora
+        < tentativa
+            .reservada_em
+            .saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+    {
+        return Ok(None);
+    }
+    if let Some(reconciliacao_em) = tentativa.reconciliacao_em
+        && agora < reconciliacao_em.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+    {
+        return Ok(None);
+    }
+    conn.execute(
+        "UPDATE tentativas_envio
+         SET reconciliacao_em = ?2, estado = 'pode_ter_chegado', atualizada_em = ?2
+         WHERE id = ?1",
+        params![tentativa.id, agora],
+    )?;
+    tentativa_por_id(conn, tentativa.id)?
+        .map(Some)
+        .ok_or_else(|| ErroEmissor::Journal("tentativa reservada não encontrada".to_owned()))
+}
+
+fn reenvio_apos_falha_repetida(
+    conn: &Connection,
+    operacao: i64,
+    dados: &DadosOperacao,
+) -> Result<bool, ErroEmissor> {
+    if dados.estado != EstadoOperacao::FalhaAntesDoEnvio {
+        return Ok(false);
+    }
+    let tentativas = tentativas_da_identidade(conn, operacao, &dados.chave_operacao)?;
+    let Some((ultima, anteriores)) = tentativas.split_last() else {
+        return Ok(false);
+    };
+    let ultima_falha =
+        ultima.estado == EstadoTentativa::FalhaAntesDaTransmissao && !ultima.primeiro_envio;
+    let anterior_possivel = anteriores.iter().any(|tentativa| {
+        matches!(
+            tentativa.estado,
+            EstadoTentativa::Reservada | EstadoTentativa::PodeTerChegado
+        )
+    });
+    Ok(ultima_falha && anterior_possivel)
+}
+
+fn salto_inicial_permitido(
+    conn: &Connection,
+    id: i64,
+    dados: &DadosOperacao,
+    tentativa: &TentativaEnvio,
+) -> Result<bool, ErroEmissor> {
+    if dados.tipo != TipoOperacao::EmitirNfse
+        || dados.estado != EstadoOperacao::Enviada
+        || operacao_id_venda(conn, id)?.is_none()
+        || dados.chave_operacao != tentativa.identidade_fiscal
+        || tentativa.estado != EstadoTentativa::Reservada
+        || tentativa.reconciliacao_em.is_some()
+    {
+        return Ok(false);
+    }
+    if tentativa_possivel_da_identidade(conn, id, &dados.chave_operacao)?.map(|atual| atual.id)
+        != Some(tentativa.id)
+    {
+        return Ok(false);
+    }
+    let outras = tentativas_da_identidade(conn, id, &dados.chave_operacao)?;
+    Ok(outras
+        .into_iter()
+        .filter(|outra| outra.id != tentativa.id)
+        .all(|outra| outra.estado == EstadoTentativa::FalhaAntesDaTransmissao))
 }
 
 fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>, ErroEmissor> {
@@ -2920,5 +3282,398 @@ mod tests_pedido {
                 .id,
             segunda.id
         );
+    }
+}
+
+#[cfg(test)]
+mod testes_emissao_prazos {
+    use super::*;
+
+    fn empresa() -> Cnpj {
+        Cnpj::parse("00000001000136").expect("CNPJ sintético")
+    }
+
+    fn criar_operacao(journal: &mut Journal, tipo: TipoOperacao, chave: &str) -> i64 {
+        journal.garantir_empresa(&empresa()).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &empresa(),
+                TpAmb::Homologacao,
+                tipo,
+                chave,
+                &hash_conteudo("<DPS/>"),
+                "<DPS/>",
+            )
+            .expect("cria");
+        operacao.id
+    }
+
+    fn criar_pedido(journal: &mut Journal, chave: &str, venda: &str) -> i64 {
+        journal.garantir_empresa(&empresa()).expect("empresa");
+        let (operacao, _) = journal
+            .criar_pedido_com_conteudo(
+                &empresa(),
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                chave,
+                venda,
+                &format!("identidade-{venda}"),
+                &hash_conteudo("<DPS/>"),
+                "<DPS/>",
+            )
+            .expect("cria pedido");
+        operacao.id
+    }
+
+    fn marcar_legado(journal: &Journal, id: i64, instante: i64) {
+        let sql = format!(
+            "UPDATE operacoes SET estado = 'nao_encontrada', xml_enviado = '<antigo/>',
+                 atualizado_em = {instante} WHERE id = {id};"
+        );
+        journal.conn.execute_batch(&sql).expect("marca legado");
+    }
+
+    fn reservar(journal: &mut Journal, id: i64, instante: i64) -> TentativaEnvio {
+        match journal
+            .reservar_envio_nfse(id, "<xml/>", instante)
+            .expect("reserva")
+        {
+            ReservaEnvioNfse::Reservada { tentativa, .. } => tentativa,
+            outro => panic!("esperava reserva: {outro:?}"),
+        }
+    }
+
+    #[test]
+    fn concessao_de_consulta_respeita_prazos_e_nao_cria_tentativa() {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS1");
+        let tentativa = reservar(&mut journal, id, 1_000);
+        assert_eq!(
+            journal
+                .conceder_reconciliacao_nfse(id, 1_299)
+                .expect("antes do prazo"),
+            None
+        );
+        assert_eq!(
+            journal
+                .tentativa_atual(id)
+                .expect("atual")
+                .expect("x")
+                .reconciliacao_em,
+            None
+        );
+        let concedida = journal
+            .conceder_reconciliacao_nfse(id, 1_300)
+            .expect("no prazo")
+            .expect("concedida");
+        assert_eq!(concedida.id, tentativa.id);
+        assert_eq!(concedida.reconciliacao_em, Some(1_300));
+        assert_eq!(journal.tentativas_envio(id).expect("tentativas").len(), 1);
+        assert_eq!(
+            journal
+                .conceder_reconciliacao_nfse(id, 1_599)
+                .expect("em curso"),
+            None
+        );
+        let segunda = journal
+            .conceder_reconciliacao_nfse(id, 1_600)
+            .expect("expirada")
+            .expect("nova concessão");
+        assert_eq!(segunda.reconciliacao_em, Some(1_600));
+        assert_eq!(journal.tentativas_envio(id).expect("tentativas").len(), 1);
+        assert_eq!(
+            journal
+                .conceder_consulta_imediata_nfse(id, tentativa.id, 1_601)
+                .expect("consulta em curso"),
+            None
+        );
+        let imediata = journal
+            .conceder_consulta_imediata_nfse(id, tentativa.id, 1_900)
+            .expect("consulta imediata")
+            .expect("concedida");
+        assert_eq!(imediata.reconciliacao_em, Some(1_900));
+        assert_eq!(
+            journal
+                .conceder_consulta_imediata_nfse(id, 999_999, 1_901)
+                .expect("tentativa inexistente"),
+            None
+        );
+
+        let outro = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS2");
+        let t2 = reservar(&mut journal, outro, 2_000);
+        let antes = journal
+            .conceder_consulta_imediata_nfse(outro, t2.id, 2_001)
+            .expect("imediata antes do prazo")
+            .expect("concedida");
+        assert_eq!(antes.reconciliacao_em, Some(2_001));
+        assert_eq!(
+            journal
+                .conceder_consulta_imediata_nfse(outro, t2.id, 2_002)
+                .expect("em curso"),
+            None
+        );
+        assert_eq!(
+            journal
+                .conceder_consulta_imediata_nfse(outro, tentativa.id, 2_003)
+                .expect("outra operação"),
+            None
+        );
+
+        let preparada = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS3");
+        assert_eq!(
+            journal
+                .conceder_reconciliacao_nfse(preparada, 3_000)
+                .expect("sem tentativa"),
+            None
+        );
+        assert!(
+            journal
+                .tentativas_envio(preparada)
+                .expect("tentativas")
+                .is_empty()
+        );
+        let terminal = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS4");
+        assert!(
+            journal
+                .reivindicar_envio(terminal, "<xml/>")
+                .expect("envia")
+        );
+        journal
+            .marcar_autorizada(terminal, "chave", "<NFSe/>", None)
+            .expect("autoriza");
+        assert_eq!(
+            journal
+                .conceder_reconciliacao_nfse(terminal, 4_300)
+                .expect("terminal"),
+            None
+        );
+        let nfe = criar_operacao(
+            &mut journal,
+            TipoOperacao::EmitirNfe,
+            "3526010000000100013655001000000000112345678",
+        );
+        assert!(matches!(
+            journal.conceder_reconciliacao_nfse(nfe, 5_000),
+            Err(ErroEmissor::Journal(_))
+        ));
+        assert!(matches!(
+            journal.conceder_consulta_imediata_nfse(nfe, 1, 5_000),
+            Err(ErroEmissor::Journal(_))
+        ));
+    }
+
+    #[test]
+    fn reenvio_legado_respeita_prazo_e_nao_e_primeiro_envio() {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS10");
+        marcar_legado(&journal, id, 1_000);
+        assert!(matches!(
+            journal.reservar_reenvio_nao_encontrada_nfse(id, "<novo/>", 1_299),
+            Ok(ReservaEnvioNfse::Pendente { .. })
+        ));
+        let reservada = journal
+            .reservar_reenvio_nao_encontrada_nfse(id, "<novo/>", 1_300)
+            .expect("reenvia");
+        let ReservaEnvioNfse::Reservada { tentativa, .. } = reservada else {
+            panic!("esperava reserva: {reservada:?}");
+        };
+        assert!(!tentativa.primeiro_envio);
+        assert_eq!(tentativa.numero_tentativa, 2);
+        assert_eq!(tentativa.reservada_em, 1_300);
+        assert_eq!(
+            journal.operacao(id).expect("op").estado,
+            EstadoOperacao::Enviada
+        );
+        assert_eq!(
+            journal.operacao(id).expect("op").xml_enviado.as_deref(),
+            Some("<novo/>")
+        );
+        assert_eq!(journal.tentativas_envio(id).expect("tentativas").len(), 2);
+        assert!(matches!(
+            journal.reservar_reenvio_nao_encontrada_nfse(id, "<outro/>", 2_000),
+            Ok(ReservaEnvioNfse::Pendente { .. })
+        ));
+
+        let outro = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS11");
+        marcar_legado(&journal, outro, 100);
+        assert!(
+            journal
+                .conceder_reconciliacao_nfse(outro, 400)
+                .expect("concede")
+                .is_some()
+        );
+        assert!(matches!(
+            journal.reservar_reenvio_nao_encontrada_nfse(outro, "<novo/>", 500),
+            Ok(ReservaEnvioNfse::Pendente { .. })
+        ));
+        assert!(matches!(
+            journal.reservar_reenvio_nao_encontrada_nfse(outro, "<novo/>", 700),
+            Ok(ReservaEnvioNfse::Reservada { .. })
+        ));
+    }
+
+    #[test]
+    fn salto_inicial_exige_pedido_tentativa_vigente_sem_consulta_e_limite() {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = criar_pedido(&mut journal, "DPS100", "venda-salto");
+        let tentativa = reservar(&mut journal, id, 1_000);
+        assert!(
+            journal
+                .pode_saltar_inicial_dps(id, tentativa.id)
+                .expect("pode")
+        );
+        let nova = journal
+            .registrar_salto_inicial_dps(
+                id,
+                tentativa.id,
+                100,
+                101,
+                "E0014",
+                "DPS101",
+                "<DPS101/>",
+                "<ass101/>",
+                1_100,
+            )
+            .expect("salta")
+            .expect("registrado");
+        assert_eq!(nova.identidade_fiscal, "DPS101");
+        assert!(nova.primeiro_envio);
+        let operacao = journal.operacao(id).expect("op");
+        assert_eq!(operacao.chave_operacao, "DPS101");
+        assert_eq!(operacao.xml_preparado, "<DPS101/>");
+        assert_eq!(operacao.xml_enviado.as_deref(), Some("<ass101/>"));
+        assert_eq!(journal.saltos_dps(id).expect("saltos").len(), 1);
+        let antiga = &journal.tentativas_envio(id).expect("tentativas")[0];
+        assert_eq!(antiga.estado, EstadoTentativa::PodeTerChegado);
+        assert!(
+            journal
+                .registrar_salto_inicial_dps(
+                    id,
+                    tentativa.id,
+                    100,
+                    102,
+                    "E0014",
+                    "DPS102",
+                    "<DPS102/>",
+                    "<ass102/>",
+                    1_200,
+                )
+                .expect("tentativa antiga")
+                .is_none()
+        );
+
+        let mut ultima = nova;
+        let mut numero = 101_u64;
+        for indice in 0..4_u64 {
+            let proximo = numero + 1;
+            let chave = format!("DPS{proximo}");
+            let novo = journal
+                .registrar_salto_inicial_dps(
+                    id,
+                    ultima.id,
+                    numero,
+                    proximo,
+                    "E0014",
+                    &chave,
+                    &format!("<DPS{proximo}/>"),
+                    &format!("<ass{proximo}/>"),
+                    1_300 + indice as i64,
+                )
+                .expect("salta")
+                .expect("registrado");
+            ultima = novo;
+            numero = proximo;
+        }
+        assert_eq!(journal.saltos_dps(id).expect("saltos").len(), 5);
+        assert!(
+            journal
+                .registrar_salto_inicial_dps(
+                    id,
+                    ultima.id,
+                    numero,
+                    numero + 1,
+                    "E0014",
+                    &format!("DPS{}", numero + 1),
+                    "<DPS107/>",
+                    "<ass107/>",
+                    2_000,
+                )
+                .expect("limite")
+                .is_none()
+        );
+        assert_eq!(journal.saltos_dps(id).expect("saltos").len(), 5);
+
+        let cru = criar_operacao(&mut journal, TipoOperacao::EmitirNfse, "DPS200");
+        let tentativa_cru = reservar(&mut journal, cru, 3_000);
+        assert!(
+            !journal
+                .pode_saltar_inicial_dps(cru, tentativa_cru.id)
+                .expect("cru")
+        );
+        assert!(
+            journal
+                .registrar_salto_inicial_dps(
+                    cru,
+                    tentativa_cru.id,
+                    200,
+                    201,
+                    "E0014",
+                    "DPS201",
+                    "<DPS201/>",
+                    "<ass201/>",
+                    3_100,
+                )
+                .expect("cru")
+                .is_none()
+        );
+
+        let com_consulta = criar_pedido(&mut journal, "DPS300", "venda-consulta");
+        let tentativa_consulta = reservar(&mut journal, com_consulta, 4_000);
+        assert!(
+            journal
+                .conceder_reconciliacao_nfse(com_consulta, 4_300)
+                .expect("concede")
+                .is_some()
+        );
+        assert!(
+            !journal
+                .pode_saltar_inicial_dps(com_consulta, tentativa_consulta.id)
+                .expect("consulta")
+        );
+        assert!(
+            journal
+                .registrar_salto_inicial_dps(
+                    com_consulta,
+                    tentativa_consulta.id,
+                    300,
+                    301,
+                    "E0014",
+                    "DPS301",
+                    "<DPS301/>",
+                    "<ass301/>",
+                    4_400,
+                )
+                .expect("consulta")
+                .is_none()
+        );
+        assert!(journal.saltos_dps(com_consulta).expect("saltos").is_empty());
+
+        let nfe = criar_pedido(&mut journal, "DPS-nfe", "venda-nfe");
+        let tn = reservar(&mut journal, nfe, 5_000);
+        let outro = criar_pedido(&mut journal, "DPS-estado", "venda-estado");
+        let to = reservar(&mut journal, outro, 5_100);
+        journal
+            .conn
+            .execute_batch(&format!(
+                "UPDATE operacoes SET tipo = 'nfe:emitir' WHERE id = {nfe};
+                 UPDATE tentativas_envio SET estado = 'pode_ter_chegado' WHERE id = {};",
+                to.id
+            ))
+            .expect("ajusta condicoes do salto");
+        assert!(!journal.pode_saltar_inicial_dps(nfe, tn.id).expect("tipo"));
+        let pode_estado = journal
+            .pode_saltar_inicial_dps(outro, to.id)
+            .expect("estado");
+        assert!(!pode_estado);
     }
 }
