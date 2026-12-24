@@ -1363,10 +1363,9 @@ impl<'a> Cenario<'a> {
                     "P2: terminal {de:?} voltou a enviada na operação {id}"
                 );
                 match de {
-                    EstadoOperacao::Autorizada if !info.eh_cancelamento => assert_eq!(
-                        para,
-                        EstadoOperacao::Autorizada,
-                        "P2: autorizada deixou de ser terminal na emissão NFS-e {id}"
+                    EstadoOperacao::Autorizada if !info.eh_cancelamento => assert!(
+                        matches!(para, EstadoOperacao::Autorizada | EstadoOperacao::Cancelada),
+                        "P2: autorizada só pode virar cancelada na emissão NFS-e {id}: {para:?}"
                     ),
                     EstadoOperacao::Denegada => assert_eq!(
                         para,
