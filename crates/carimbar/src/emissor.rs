@@ -23,8 +23,8 @@ use crate::dsig::{PerfilAssinatura, assinar, verificar, verificar_com_perfil};
 use crate::endpoints::Uf;
 use crate::erro::ErroEmissor;
 use crate::journal::{
-    DesfechoTentativaNfse, EstadoOperacao, Journal, Operacao, ReservaEnvioNfse, TentativaEnvio,
-    TipoOperacao, hash_conteudo,
+    DesfechoTentativaNfse, EstadoOperacao, Journal, LIMITE_SALTOS_DPS, Operacao, ReservaEnvioNfse,
+    TentativaEnvio, TipoOperacao, hash_conteudo,
 };
 #[cfg(feature = "nfe-sha1")]
 use crate::nfe::{
@@ -712,31 +712,24 @@ impl<'a> Emissor<'a> {
             return self.confirmar_nfse(preparada.id());
         }
         let operacao = &preparada.operacao;
-        match operacao.estado {
-            EstadoOperacao::Autorizada => self.resultado_autorizada(operacao),
-            EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada(operacao)),
-            EstadoOperacao::Preparada
-            | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::NaoEncontrada => self.confirmar_nfse(operacao.id),
-            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
-                Ok(ResultadoNfse::Desconhecido {
-                    operacao: operacao.id,
-                    detalhe: operacao
-                        .erro
-                        .clone()
-                        .unwrap_or_else(|| "operação já enviada".to_owned()),
-                })
-            }
-            EstadoOperacao::Cancelada => Ok(ResultadoNfse::Cancelada {
-                operacao: operacao.id,
-                xml_evento: operacao.xml_retorno.clone().unwrap_or_default(),
-            }),
-            EstadoOperacao::Denegada => Err(ErroEmissor::EstadoInvalido {
-                id: operacao.id,
-                estado: operacao.estado.as_str(),
-                acao: "confirmar emissão",
-            }),
+        if let Some(resultado) = self.resultado_terminal_nfse(operacao, "confirmar emissão")? {
+            return Ok(resultado);
         }
+        if matches!(
+            operacao.estado,
+            EstadoOperacao::Preparada
+                | EstadoOperacao::FalhaAntesDoEnvio
+                | EstadoOperacao::NaoEncontrada
+        ) {
+            return self.confirmar_nfse(operacao.id);
+        }
+        Ok(ResultadoNfse::Desconhecido {
+            operacao: operacao.id,
+            detalhe: operacao
+                .erro
+                .clone()
+                .unwrap_or_else(|| "operação já enviada".to_owned()),
+        })
     }
 
     /// Confirma a operação, assinando e enviando no máximo uma vez.
@@ -745,28 +738,14 @@ impl<'a> Emissor<'a> {
     /// reconciliados somente pelo dono ou após a janela de 300 s.
     pub fn confirmar_nfse(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
         let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
-        match operacao.estado {
-            EstadoOperacao::Autorizada => return self.resultado_autorizada(&operacao),
-            EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada(&operacao)),
-            EstadoOperacao::Cancelada => {
-                return Ok(ResultadoNfse::Cancelada {
-                    operacao: id,
-                    xml_evento: operacao.xml_retorno.clone().unwrap_or_default(),
-                });
-            }
-            EstadoOperacao::Denegada => {
-                return Err(ErroEmissor::EstadoInvalido {
-                    id,
-                    estado: operacao.estado.as_str(),
-                    acao: "confirmar emissão",
-                });
-            }
-            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
-                return self.reconciliar_nfse(id);
-            }
-            EstadoOperacao::Preparada
-            | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::NaoEncontrada => {}
+        if let Some(resultado) = self.resultado_terminal_nfse(&operacao, "confirmar emissão")? {
+            return Ok(resultado);
+        }
+        if matches!(
+            operacao.estado,
+            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida
+        ) {
+            return self.reconciliar_nfse(id);
         }
         self.exigir_producao_permitida(&operacao)?;
         let certificado = self.certificado_atual()?;
@@ -797,20 +776,37 @@ impl<'a> Emissor<'a> {
             }
         };
         self.exigir_producao_permitida(&operacao)?;
-        let agora = self.relogio_epoch();
-        let reserva = match operacao.estado {
-            EstadoOperacao::NaoEncontrada => self
-                .journal
-                .reservar_reenvio_nao_encontrada_nfse(id, &xml, agora)?,
-            EstadoOperacao::Preparada | EstadoOperacao::FalhaAntesDoEnvio => {
-                self.journal.reservar_envio_nfse(id, &xml, agora)?
+        let reserva = if operacao.estado == EstadoOperacao::NaoEncontrada {
+            Some(self.journal.reservar_reenvio_nao_encontrada_nfse(
+                id,
+                &xml,
+                self.relogio_epoch(),
+            )?)
+        } else if operacao.estado == EstadoOperacao::FalhaAntesDoEnvio {
+            match self.journal.reservar_reenvio_nao_encontrada_nfse(
+                id,
+                &xml,
+                self.relogio_epoch(),
+            ) {
+                Ok(reserva) => Some(reserva),
+                Err(ErroEmissor::EstadoInvalido { .. }) => None,
+                Err(erro) => return Err(erro),
             }
-            EstadoOperacao::Autorizada
-            | EstadoOperacao::Rejeitada
-            | EstadoOperacao::Enviada
-            | EstadoOperacao::Desconhecida
-            | EstadoOperacao::Denegada
-            | EstadoOperacao::Cancelada => return self.resultado_persistido_nfse(&operacao),
+        } else {
+            None
+        };
+        let reserva = match reserva {
+            Some(reserva) => reserva,
+            None => match self
+                .journal
+                .reservar_envio_nfse(id, &xml, self.relogio_epoch())
+            {
+                Ok(reserva) => reserva,
+                Err(ErroEmissor::EstadoInvalido { .. }) => {
+                    return self.resultado_ou_andamento_nfse(id);
+                }
+                Err(erro) => return Err(erro),
+            },
         };
         let tentativa = match reserva {
             ReservaEnvioNfse::Reservada {
@@ -818,32 +814,20 @@ impl<'a> Emissor<'a> {
                 tentativa,
             } => tentativa,
             ReservaEnvioNfse::Pendente { operacao: _ } => {
-                let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
-                return match atual.estado {
-                    EstadoOperacao::Autorizada => self.resultado_autorizada(&atual),
-                    EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada(&atual)),
-                    EstadoOperacao::Cancelada => Ok(ResultadoNfse::Cancelada {
-                        operacao: id,
-                        xml_evento: atual.xml_retorno.clone().unwrap_or_default(),
-                    }),
-                    EstadoOperacao::Denegada => Err(ErroEmissor::EstadoInvalido {
-                        id,
-                        estado: atual.estado.as_str(),
-                        acao: "confirmar emissão",
-                    }),
-                    EstadoOperacao::Preparada
-                    | EstadoOperacao::Enviada
-                    | EstadoOperacao::FalhaAntesDoEnvio
-                    | EstadoOperacao::Desconhecida
-                    | EstadoOperacao::NaoEncontrada => Err(ErroEmissor::EmAndamento(id)),
-                };
+                return self.resultado_ou_andamento_nfse(id);
             }
             ReservaEnvioNfse::Reconciliacao {
                 operacao: _,
                 tentativa,
-            } => return self.reconciliar_com_concessao(id, tentativa, agora),
+            } => return self.reconciliar_com_concessao(id, tentativa),
         };
         self.transmitir_nfse(id, operacao.ambiente, tentativa, xml, certificado)
+    }
+
+    fn resultado_ou_andamento_nfse(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
+        let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
+        self.resultado_terminal_nfse(&atual, "confirmar emissão")?
+            .ok_or(ErroEmissor::EmAndamento(id))
     }
 
     fn transmitir_nfse(
@@ -855,7 +839,6 @@ impl<'a> Emissor<'a> {
         certificado: CertificadoA1,
     ) -> Result<ResultadoNfse, ErroEmissor> {
         loop {
-            let agora = self.relogio_epoch();
             let resposta = {
                 let cliente = ClienteSefin::new(ambiente, self.executor);
                 cliente.emitir_xml(&xml)
@@ -867,10 +850,11 @@ impl<'a> Emissor<'a> {
                         xml_retorno: autorizada.xml_nfse.clone(),
                         protocolo: autorizada.data_hora_processamento.clone(),
                     };
-                    if self
-                        .journal
-                        .concluir_tentativa_nfse(tentativa.id, desfecho, agora)?
-                    {
+                    if self.journal.concluir_tentativa_nfse(
+                        tentativa.id,
+                        desfecho,
+                        self.relogio_epoch(),
+                    )? {
                         return Ok(ResultadoNfse::Autorizada {
                             operacao: id,
                             chave: autorizada.chave,
@@ -879,27 +863,29 @@ impl<'a> Emissor<'a> {
                     }
                     return self.estado_persistido_nfse_por_id(id);
                 }
-                Ok(ResultadoEmissao::Rejeitada(rejeicao)) => {
-                    if rejeicao_e0014(&rejeicao) {
-                        match self.tratar_e0014(id, &tentativa, &rejeicao, &certificado, agora)? {
-                            DecisaoColisao::Reenviar {
-                                tentativa: nova,
-                                xml: novo,
-                            } => {
-                                tentativa = nova;
-                                xml = novo;
-                                continue;
-                            }
-                            DecisaoColisao::Devolver(resultado) => return Ok(resultado),
+                Ok(ResultadoEmissao::Rejeitada(rejeicao) | ResultadoEmissao::Duplicidade(rejeicao))
+                    if rejeicao_e0014(&rejeicao) =>
+                {
+                    match self.tratar_e0014(id, &tentativa, &rejeicao, &certificado)? {
+                        DecisaoColisao::Reenviar {
+                            tentativa: nova,
+                            xml: novo,
+                        } => {
+                            tentativa = nova;
+                            xml = novo;
+                            continue;
                         }
+                        DecisaoColisao::Devolver(resultado) => return Ok(resultado),
                     }
+                }
+                Ok(ResultadoEmissao::Rejeitada(rejeicao)) => {
                     let detalhe = formatar_rejeicao(&rejeicao);
                     if self.journal.concluir_tentativa_nfse(
                         tentativa.id,
                         DesfechoTentativaNfse::Rejeitada {
                             erro: detalhe.clone(),
                         },
-                        agora,
+                        self.relogio_epoch(),
                     )? {
                         return Ok(ResultadoNfse::Rejeitada {
                             operacao: id,
@@ -910,28 +896,15 @@ impl<'a> Emissor<'a> {
                     return self.estado_persistido_nfse_por_id(id);
                 }
                 Ok(ResultadoEmissao::Duplicidade(rejeicao)) => {
-                    if rejeicao_e0014(&rejeicao) {
-                        match self.tratar_e0014(id, &tentativa, &rejeicao, &certificado, agora)? {
-                            DecisaoColisao::Reenviar {
-                                tentativa: nova,
-                                xml: novo,
-                            } => {
-                                tentativa = nova;
-                                xml = novo;
-                                continue;
-                            }
-                            DecisaoColisao::Devolver(resultado) => return Ok(resultado),
-                        }
-                    }
                     let detalhe = format!("duplicidade: {}", formatar_rejeicao(&rejeicao));
                     if self.journal.concluir_tentativa_nfse(
                         tentativa.id,
                         DesfechoTentativaNfse::Desconhecida {
                             erro: detalhe.clone(),
                         },
-                        agora,
+                        self.relogio_epoch(),
                     )? {
-                        return self.consultar_apos_incerteza(id, tentativa.id, &detalhe, agora);
+                        return self.consultar_apos_incerteza(id, tentativa.id, &detalhe);
                     }
                     return self.estado_persistido_nfse_por_id(id);
                 }
@@ -941,7 +914,7 @@ impl<'a> Emissor<'a> {
                         DesfechoTentativaNfse::Desconhecida {
                             erro: detalhe.clone(),
                         },
-                        agora,
+                        self.relogio_epoch(),
                     )? {
                         return Ok(ResultadoNfse::Desconhecido {
                             operacao: id,
@@ -955,7 +928,7 @@ impl<'a> Emissor<'a> {
                     if self.journal.concluir_tentativa_nfse(
                         tentativa.id,
                         DesfechoTentativaNfse::FalhaAntesDaTransmissao { erro: detalhe },
-                        agora,
+                        self.relogio_epoch(),
                     )? {
                         return Err(ErroEmissor::Nfse(crate::nfse::ErroNfse::AntesDoEnvio(erro)));
                     }
@@ -966,7 +939,7 @@ impl<'a> Emissor<'a> {
                     if self.journal.concluir_tentativa_nfse(
                         tentativa.id,
                         DesfechoTentativaNfse::Desconhecida { erro: detalhe },
-                        agora,
+                        self.relogio_epoch(),
                     )? {
                         return Err(ErroEmissor::Nfse(erro));
                     }
@@ -982,19 +955,18 @@ impl<'a> Emissor<'a> {
         tentativa: &TentativaEnvio,
         rejeicao: &Rejeicao,
         certificado: &CertificadoA1,
-        agora: i64,
     ) -> Result<DecisaoColisao, ErroEmissor> {
         let motivo = formatar_rejeicao(rejeicao);
         let pode_saltar = self.journal.pode_saltar_inicial_dps(id, tentativa.id)?;
         if pode_saltar {
             let saltos = self.journal.saltos_dps(id)?.len();
-            if saltos >= 5 {
+            if saltos >= LIMITE_SALTOS_DPS {
                 if self.journal.concluir_tentativa_nfse(
                     tentativa.id,
                     DesfechoTentativaNfse::Rejeitada {
                         erro: motivo.clone(),
                     },
-                    agora,
+                    self.relogio_epoch(),
                 )? {
                     return Ok(DecisaoColisao::Devolver(ResultadoNfse::Rejeitada {
                         operacao: id,
@@ -1008,21 +980,9 @@ impl<'a> Emissor<'a> {
             }
             let renumerada = match self.renumerar_dps(id, certificado) {
                 Ok(renumerada) => renumerada,
-                Err(erro) => {
-                    let detalhe = format!("{motivo} (falha ao renumerar DPS: {erro})");
-                    if self.journal.concluir_tentativa_nfse(
-                        tentativa.id,
-                        DesfechoTentativaNfse::Rejeitada { erro: detalhe },
-                        agora,
-                    )? {
-                        return Err(erro);
-                    }
-                    return self
-                        .estado_persistido_nfse_por_id(id)
-                        .map(DecisaoColisao::Devolver);
-                }
+                Err(erro) => return self.rejeitar_falha_salto(id, tentativa, &motivo, erro),
             };
-            if let Some(nova) = self.journal.registrar_salto_inicial_dps(
+            let nova = match self.journal.registrar_salto_inicial_dps(
                 id,
                 tentativa.id,
                 renumerada.numero_anterior,
@@ -1031,32 +991,56 @@ impl<'a> Emissor<'a> {
                 renumerada.chave.as_str(),
                 &renumerada.xml_preparado,
                 &renumerada.xml_enviado,
-                agora,
-            )? {
-                let operacao =
-                    self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
-                if let Err(erro) = self.exigir_producao_permitida(&operacao) {
-                    if self.journal.concluir_tentativa_nfse(
-                        nova.id,
-                        DesfechoTentativaNfse::FalhaAntesDaTransmissao {
-                            erro: erro.to_string(),
-                        },
-                        self.relogio_epoch(),
-                    )? {
-                        return Err(erro);
-                    }
-                    return self
-                        .estado_persistido_nfse_por_id(id)
-                        .map(DecisaoColisao::Devolver);
+                self.relogio_epoch(),
+            ) {
+                Ok(Some(nova)) => nova,
+                Ok(None) => {
+                    let resultado = self.tratar_e0014_incerto(id, tentativa, &motivo)?;
+                    return Ok(DecisaoColisao::Devolver(resultado));
                 }
-                return Ok(DecisaoColisao::Reenviar {
-                    tentativa: nova,
-                    xml: renumerada.xml_enviado,
-                });
+                Err(erro) => return self.rejeitar_falha_salto(id, tentativa, &motivo, erro),
+            };
+            let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
+            if let Err(erro) = self.exigir_producao_permitida(&operacao) {
+                if self.journal.concluir_tentativa_nfse(
+                    nova.id,
+                    DesfechoTentativaNfse::FalhaAntesDaTransmissao {
+                        erro: erro.to_string(),
+                    },
+                    self.relogio_epoch(),
+                )? {
+                    return Err(erro);
+                }
+                return self
+                    .estado_persistido_nfse_por_id(id)
+                    .map(DecisaoColisao::Devolver);
             }
+            return Ok(DecisaoColisao::Reenviar {
+                tentativa: nova,
+                xml: renumerada.xml_enviado,
+            });
         }
-        let resultado = self.tratar_e0014_incerto(id, tentativa, &motivo, agora)?;
+        let resultado = self.tratar_e0014_incerto(id, tentativa, &motivo)?;
         Ok(DecisaoColisao::Devolver(resultado))
+    }
+
+    fn rejeitar_falha_salto(
+        &mut self,
+        id: i64,
+        tentativa: &TentativaEnvio,
+        motivo: &str,
+        erro: ErroEmissor,
+    ) -> Result<DecisaoColisao, ErroEmissor> {
+        let detalhe = format!("{motivo} (falha ao renumerar DPS: {erro})");
+        if self.journal.concluir_tentativa_nfse(
+            tentativa.id,
+            DesfechoTentativaNfse::Rejeitada { erro: detalhe },
+            self.relogio_epoch(),
+        )? {
+            return Err(erro);
+        }
+        self.estado_persistido_nfse_por_id(id)
+            .map(DecisaoColisao::Devolver)
     }
 
     fn renumerar_dps(
@@ -1091,16 +1075,15 @@ impl<'a> Emissor<'a> {
         id: i64,
         tentativa: &TentativaEnvio,
         motivo: &str,
-        agora: i64,
     ) -> Result<ResultadoNfse, ErroEmissor> {
         if self.journal.concluir_tentativa_nfse(
             tentativa.id,
             DesfechoTentativaNfse::Desconhecida {
                 erro: motivo.to_owned(),
             },
-            agora,
+            self.relogio_epoch(),
         )? {
-            return self.consultar_apos_incerteza(id, tentativa.id, motivo, agora);
+            return self.consultar_apos_incerteza(id, tentativa.id, motivo);
         }
         self.estado_persistido_nfse_por_id(id)
     }
@@ -1110,36 +1093,22 @@ impl<'a> Emissor<'a> {
         id: i64,
         tentativa_id: i64,
         detalhe: &str,
-        agora: i64,
     ) -> Result<ResultadoNfse, ErroEmissor> {
-        if let Some(concedida) =
-            self.journal
-                .conceder_consulta_imediata_nfse(id, tentativa_id, agora)?
-        {
-            return self.reconciliar_com_concessao(id, concedida, agora);
+        if let Some(concedida) = self.journal.conceder_consulta_imediata_nfse(
+            id,
+            tentativa_id,
+            self.relogio_epoch(),
+        )? {
+            return self.reconciliar_com_concessao(id, concedida);
         }
         let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
-        match atual.estado {
-            EstadoOperacao::Autorizada => self.resultado_autorizada(&atual),
-            EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada(&atual)),
-            EstadoOperacao::Cancelada => Ok(ResultadoNfse::Cancelada {
-                operacao: id,
-                xml_evento: atual.xml_retorno.clone().unwrap_or_default(),
-            }),
-            EstadoOperacao::Denegada => Err(ErroEmissor::EstadoInvalido {
-                id,
-                estado: atual.estado.as_str(),
-                acao: "reconciliar",
-            }),
-            EstadoOperacao::Preparada
-            | EstadoOperacao::Enviada
-            | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::Desconhecida
-            | EstadoOperacao::NaoEncontrada => Ok(ResultadoNfse::Desconhecido {
-                operacao: id,
-                detalhe: detalhe.to_owned(),
-            }),
+        if let Some(resultado) = self.resultado_terminal_nfse(&atual, "reconciliar")? {
+            return Ok(resultado);
         }
+        Ok(ResultadoNfse::Desconhecido {
+            operacao: id,
+            detalhe: detalhe.to_owned(),
+        })
     }
 
     /// Consolida a emissão: prepara e confirma.
@@ -1154,63 +1123,36 @@ impl<'a> Emissor<'a> {
     /// persiste o resultado. Sem prova conclusiva, mantém a operação pendente.
     pub fn reconciliar_nfse(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
         let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
-        match operacao.estado {
-            EstadoOperacao::Autorizada => return self.resultado_autorizada(&operacao),
-            EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada(&operacao)),
-            EstadoOperacao::Cancelada => {
-                return Ok(ResultadoNfse::Cancelada {
-                    operacao: id,
-                    xml_evento: operacao.xml_retorno.clone().unwrap_or_default(),
-                });
-            }
-            EstadoOperacao::Denegada => {
-                return Err(ErroEmissor::EstadoInvalido {
-                    id,
-                    estado: operacao.estado.as_str(),
-                    acao: "reconciliar",
-                });
-            }
-            EstadoOperacao::Enviada
-            | EstadoOperacao::Desconhecida
-            | EstadoOperacao::NaoEncontrada => {}
-            EstadoOperacao::Preparada | EstadoOperacao::FalhaAntesDoEnvio => {
-                return Err(ErroEmissor::EstadoInvalido {
-                    id,
-                    estado: operacao.estado.as_str(),
-                    acao: "reconciliar",
-                });
-            }
+        if let Some(resultado) = self.resultado_terminal_nfse(&operacao, "reconciliar")? {
+            return Ok(resultado);
         }
-        let agora = self.relogio_epoch();
-        if let Some(tentativa) = self.journal.conceder_reconciliacao_nfse(id, agora)? {
-            return self.reconciliar_com_concessao(id, tentativa, agora);
+        if matches!(
+            operacao.estado,
+            EstadoOperacao::Preparada | EstadoOperacao::FalhaAntesDoEnvio
+        ) {
+            return Err(ErroEmissor::EstadoInvalido {
+                id,
+                estado: operacao.estado.as_str(),
+                acao: "reconciliar",
+            });
+        }
+        if let Some(tentativa) =
+            self.journal
+                .conceder_reconciliacao_nfse(id, self.relogio_epoch())?
+        {
+            return self.reconciliar_com_concessao(id, tentativa);
         }
         let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
-        match atual.estado {
-            EstadoOperacao::Autorizada => self.resultado_autorizada(&atual),
-            EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada(&atual)),
-            EstadoOperacao::Cancelada => Ok(ResultadoNfse::Cancelada {
-                operacao: id,
-                xml_evento: atual.xml_retorno.clone().unwrap_or_default(),
-            }),
-            EstadoOperacao::Denegada => Err(ErroEmissor::EstadoInvalido {
-                id,
-                estado: atual.estado.as_str(),
-                acao: "reconciliar",
-            }),
-            EstadoOperacao::Preparada
-            | EstadoOperacao::Enviada
-            | EstadoOperacao::FalhaAntesDoEnvio
-            | EstadoOperacao::Desconhecida
-            | EstadoOperacao::NaoEncontrada => Err(ErroEmissor::EmAndamento(id)),
+        if let Some(resultado) = self.resultado_terminal_nfse(&atual, "reconciliar")? {
+            return Ok(resultado);
         }
+        Err(ErroEmissor::EmAndamento(id))
     }
 
     fn reconciliar_com_concessao(
         &mut self,
         id: i64,
         tentativa: TentativaEnvio,
-        agora: i64,
     ) -> Result<ResultadoNfse, ErroEmissor> {
         let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
         let cliente = ClienteSefin::new(operacao.ambiente, self.executor);
@@ -1221,10 +1163,11 @@ impl<'a> Emissor<'a> {
                     xml_retorno: nfse.xml_nfse.clone(),
                     protocolo: None,
                 };
-                if self
-                    .journal
-                    .concluir_tentativa_nfse(tentativa.id, desfecho, agora)?
-                {
+                if self.journal.concluir_tentativa_nfse(
+                    tentativa.id,
+                    desfecho,
+                    self.relogio_epoch(),
+                )? {
                     return Ok(ResultadoNfse::Autorizada {
                         operacao: id,
                         chave: nfse.chave,
@@ -1235,10 +1178,10 @@ impl<'a> Emissor<'a> {
             }
             ResultadoReconciliacaoEmissao::Divergente { campo, detalhe } => {
                 let motivo = format!("divergência em {campo}: {detalhe}");
-                self.manter_pendente(id, tentativa.id, &motivo, agora)
+                self.manter_pendente(id, tentativa.id, &motivo)
             }
             ResultadoReconciliacaoEmissao::Inconclusivo { detalhe } => {
-                self.manter_pendente(id, tentativa.id, &detalhe, agora)
+                self.manter_pendente(id, tentativa.id, &detalhe)
             }
         }
     }
@@ -1248,14 +1191,13 @@ impl<'a> Emissor<'a> {
         id: i64,
         tentativa_id: i64,
         motivo: &str,
-        agora: i64,
     ) -> Result<ResultadoNfse, ErroEmissor> {
         if self.journal.concluir_tentativa_nfse(
             tentativa_id,
             DesfechoTentativaNfse::Desconhecida {
                 erro: motivo.to_owned(),
             },
-            agora,
+            self.relogio_epoch(),
         )? {
             return Ok(ResultadoNfse::Desconhecido {
                 operacao: id,
@@ -1277,37 +1219,51 @@ impl<'a> Emissor<'a> {
         self.resultado_persistido_nfse(&operacao)
     }
 
-    fn resultado_persistido_nfse(&self, operacao: &Operacao) -> Result<ResultadoNfse, ErroEmissor> {
+    fn resultado_terminal_nfse(
+        &self,
+        operacao: &Operacao,
+        acao: &'static str,
+    ) -> Result<Option<ResultadoNfse>, ErroEmissor> {
         match operacao.estado {
-            EstadoOperacao::Autorizada => self.resultado_autorizada(operacao),
-            EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada(operacao)),
-            EstadoOperacao::Cancelada => Ok(ResultadoNfse::Cancelada {
+            EstadoOperacao::Autorizada => self.resultado_autorizada(operacao).map(Some),
+            EstadoOperacao::Rejeitada => Ok(Some(self.resultado_rejeitada(operacao))),
+            EstadoOperacao::Cancelada => Ok(Some(ResultadoNfse::Cancelada {
                 operacao: operacao.id,
                 xml_evento: operacao.xml_retorno.clone().unwrap_or_default(),
+            })),
+            EstadoOperacao::Denegada => Err(ErroEmissor::EstadoInvalido {
+                id: operacao.id,
+                estado: operacao.estado.as_str(),
+                acao,
             }),
-            EstadoOperacao::NaoEncontrada => Ok(ResultadoNfse::NaoEncontrada {
+            EstadoOperacao::Preparada
+            | EstadoOperacao::FalhaAntesDoEnvio
+            | EstadoOperacao::Enviada
+            | EstadoOperacao::Desconhecida
+            | EstadoOperacao::NaoEncontrada => Ok(None),
+        }
+    }
+
+    fn resultado_persistido_nfse(&self, operacao: &Operacao) -> Result<ResultadoNfse, ErroEmissor> {
+        if let Some(resultado) = self.resultado_terminal_nfse(operacao, "confirmar emissão")? {
+            return Ok(resultado);
+        }
+        if operacao.estado == EstadoOperacao::NaoEncontrada {
+            return Ok(ResultadoNfse::NaoEncontrada {
                 operacao: operacao.id,
                 detalhe: operacao
                     .erro
                     .clone()
                     .unwrap_or_else(|| "operação não encontrada".to_owned()),
-            }),
-            EstadoOperacao::Enviada
-            | EstadoOperacao::Desconhecida
-            | EstadoOperacao::Preparada
-            | EstadoOperacao::FalhaAntesDoEnvio => Ok(ResultadoNfse::Desconhecido {
-                operacao: operacao.id,
-                detalhe: operacao
-                    .erro
-                    .clone()
-                    .unwrap_or_else(|| "operação pendente".to_owned()),
-            }),
-            EstadoOperacao::Denegada => Err(ErroEmissor::EstadoInvalido {
-                id: operacao.id,
-                estado: operacao.estado.as_str(),
-                acao: "confirmar emissão",
-            }),
+            });
         }
+        Ok(ResultadoNfse::Desconhecido {
+            operacao: operacao.id,
+            detalhe: operacao
+                .erro
+                .clone()
+                .unwrap_or_else(|| "operação pendente".to_owned()),
+        })
     }
 
     /// Gera o DANFE de uma NF-e autorizada persistida no journal.

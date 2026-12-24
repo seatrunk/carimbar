@@ -2834,6 +2834,47 @@ fn falha_ao_renumerar_dps_apos_e0014_marca_operacao_rejeitada() {
     assert_eq!(executor.pedidos().len(), 1);
 }
 
+#[test]
+fn falha_ao_registrar_salto_inicial_apos_e0014_marca_operacao_rejeitada() {
+    let dir = diretorio("salto-inicial-falho");
+    let caminho = dir.join("journal.db");
+    let _ = std::fs::remove_file(&caminho);
+    let empresa = empresa();
+    drop(Journal::abrir(&caminho).expect("journal"));
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("abre sqlite");
+        conn.execute_batch(
+            "CREATE TRIGGER falha_salto BEFORE INSERT ON saltos_dps
+             BEGIN
+               SELECT RAISE(ABORT, 'falha simulada');
+             END;",
+        )
+        .expect("trigger de falha");
+    }
+    let pki = pki("salto-inicial-falho");
+    let cofre = cofre_com_perfil(&empresa, &pki);
+    let executor = ExecutorFalso::com(vec![Ok(resposta(400, corpo_e0014("DPS-velho")))]);
+    let journal = Journal::abrir(&caminho).expect("reabre journal");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_relogio(relogio_pedido());
+    let json = pedido_json("venda-salto-inicial-falho").to_string();
+    let preparada = emissor.preparar_pedido(&json).expect("prepara");
+    let id = preparada.id();
+    let antes = emissor.journal().operacao(id).expect("operação");
+    let falha = emissor
+        .emitir_pedido(&json)
+        .expect_err("falha ao registrar salto inicial");
+    assert!(matches!(&falha, ErroEmissor::Journal(_)), "{falha:?}");
+    let depois = emissor.journal().operacao(id).expect("operação");
+    assert_eq!(depois.estado, EstadoOperacao::Rejeitada);
+    assert_eq!(depois.chave_operacao, antes.chave_operacao);
+    let persistido = depois.erro.as_deref().expect("erro persistido");
+    assert!(persistido.contains("E0014"), "{persistido}");
+    assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+    assert_eq!(executor.pedidos().len(), 1);
+}
+
 struct SondaFalsa {
     resultados: Mutex<VecDeque<ResultadoSonda>>,
     urls: Mutex<Vec<String>>,

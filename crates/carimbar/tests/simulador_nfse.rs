@@ -347,6 +347,7 @@ fn resposta_perdida_consulta_404_incerta_e_nota_disponivel_sem_salto() {
         cenario.simulador.submissoes_da_venda("venda-perdida").len(),
         1
     );
+    assert_eq!(cenario.simulador.autorizacoes(), 1);
     assert_eq!(cenario.simulador.autorizacoes_da_venda("venda-perdida"), 1);
     assert_eq!(
         cenario.simulador.documentos_da_venda("venda-perdida").len(),
@@ -405,6 +406,7 @@ fn resposta_perdida_consulta_404_incerta_e_nota_disponivel_sem_salto() {
     }
     assert_eq!(cenario.simulador.submissoes().len(), 1);
     assert_eq!(cenario.simulador.contar_post_numero(2), 0);
+    assert_eq!(cenario.simulador.autorizacoes(), 1);
     assert_eq!(cenario.simulador.autorizacoes_da_venda("venda-perdida"), 1);
 }
 
@@ -412,40 +414,34 @@ fn resposta_perdida_consulta_404_incerta_e_nota_disponivel_sem_salto() {
 fn legado_reenviado_com_e0014_em_400_e_409_nao_salta_apos_reabertura_e_falha_local() {
     for status in [400_u16, 409_u16] {
         let cenario = Cenario::novo(&format!("legado-{status}"));
-        cenario.simulador.definir_status_e0014(status);
-        cenario.simulador.ocupar_numero(1, 1);
-        let original = dps_numero(1, TpAmb::Homologacao);
-        let xml = original.para_xml().expect("xml");
-        let chave = original.id().expect("Id").as_str().to_owned();
-        let id = {
-            let mut journal = Journal::abrir(&cenario.journal_path).expect("journal");
-            journal.garantir_empresa(&cenario.empresa).expect("empresa");
-            let (operacao, _) = journal
-                .criar(
-                    &cenario.empresa,
-                    TpAmb::Homologacao,
-                    TipoOperacao::EmitirNfse,
-                    &chave,
-                    &hash_conteudo(&xml),
-                    &xml,
-                )
-                .expect("cria");
+        cenario.simulador.perder_proxima_resposta();
+        let (id, id_dps, _) = cenario.preparar_pedido(0, "venda-legado");
+        {
+            let mut emissor = cenario.emissor(0);
+            let resultado = emissor.confirmar_nfse(id).expect("confirma");
             assert!(
-                journal
-                    .reivindicar_envio_em(operacao.id, &xml, 1_000)
-                    .expect("reivindica")
+                matches!(resultado, ResultadoNfse::Desconhecido { .. }),
+                "{status}: {resultado:?}"
             );
-            journal
-                .marcar_nao_encontrada(operacao.id, "DPS não encontrada")
-                .expect("marca");
+        }
+        assert_eq!(cenario.simulador.autorizacoes(), 1);
+        assert_eq!(cenario.simulador.autorizacoes_da_venda("venda-legado"), 1);
+        let documento = cenario.simulador.documentos_da_venda("venda-legado")[0].clone();
+        assert_eq!(cenario.simulador.submissoes().len(), 1);
+        {
             let conn = rusqlite::Connection::open(&cenario.journal_path).expect("sqlite");
+            conn.execute("DELETE FROM tentativas_envio WHERE operacao = ?1", [id])
+                .expect("remove tentativas");
             conn.execute(
-                "UPDATE operacoes SET atualizado_em = 1000 WHERE id = ?1",
-                [operacao.id],
+                "UPDATE operacoes
+                 SET estado = 'nao_encontrada', erro = 'DPS nao encontrada', atualizado_em = ?2
+                 WHERE id = ?1",
+                rusqlite::params![id, i64::try_from(INSTANTE).expect("instante")],
             )
-            .expect("atualiza legado");
-            operacao.id
-        };
+            .expect("marca legado");
+        }
+        cenario.simulador.definir_status_e0014(status);
+        cenario.simulador.atrasar_visibilidade(1);
         {
             let mut emissor = cenario.emissor(300);
             let resultado = emissor.confirmar_nfse(id).expect("confirma");
@@ -455,36 +451,321 @@ fn legado_reenviado_com_e0014_em_400_e_409_nao_salta_apos_reabertura_e_falha_loc
             );
             let operacao = emissor.journal().operacao(id).expect("op");
             assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+            assert!(operacao.chave_nfse.is_none());
             assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
         }
-        assert_eq!(cenario.simulador.submissoes().len(), 1);
-        assert!(cenario.simulador.submissoes()[0].e0014);
-        assert_eq!(cenario.simulador.contar_post_numero(1), 1);
+        assert_eq!(cenario.simulador.submissoes().len(), 2);
+        assert!(cenario.simulador.submissoes()[1].e0014);
+        assert_eq!(cenario.simulador.contar_post_numero(1), 2);
         assert_eq!(cenario.simulador.contar_post_numero(2), 0);
-        {
-            let mut emissor = cenario.emissor(300);
-            let resultado = emissor.confirmar_nfse(id);
-            assert!(
-                matches!(resultado, Err(ErroEmissor::EmAndamento(alvo)) if alvo == id),
-                "{status}: {resultado:?}"
-            );
-        }
-        assert_eq!(cenario.simulador.submissoes().len(), 1);
         cenario.simulador.falhar_proximas_consultas(1);
         {
-            let mut emissor = cenario.emissor(1_600);
-            let resultado = emissor.confirmar_nfse(id).expect("confirma com falha");
+            let mut emissor = cenario.emissor(600);
+            let resultado = emissor.confirmar_nfse(id).expect("reabre e consulta");
             assert!(
                 matches!(resultado, ResultadoNfse::Desconhecido { .. }),
                 "{status}: {resultado:?}"
             );
             let operacao = emissor.journal().operacao(id).expect("op");
             assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+            assert!(operacao.chave_nfse.is_none());
             assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
         }
-        assert_eq!(cenario.simulador.submissoes().len(), 1);
+        assert_eq!(cenario.simulador.submissoes().len(), 2);
+        {
+            let mut emissor = cenario.emissor(900);
+            let resultado = emissor.confirmar_nfse(id).expect("recupera");
+            let ResultadoNfse::Autorizada {
+                operacao,
+                chave,
+                xml_nfse,
+            } = resultado
+            else {
+                panic!("esperava autorizada: {resultado:?}");
+            };
+            assert_eq!(operacao, id);
+            assert_eq!(chave.as_str(), documento.chave);
+            assert_eq!(xml_nfse, documento.xml);
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
+            assert_eq!(operacao.chave_operacao, id_dps);
+            assert_eq!(
+                operacao.chave_nfse.as_deref(),
+                Some(documento.chave.as_str())
+            );
+            assert_eq!(
+                operacao.xml_retorno.as_deref(),
+                Some(documento.xml.as_str())
+            );
+            assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+        }
+        assert_eq!(cenario.simulador.submissoes().len(), 2);
+        assert_eq!(cenario.simulador.contar_post_numero(1), 2);
         assert_eq!(cenario.simulador.contar_post_numero(2), 0);
+        assert_eq!(cenario.simulador.autorizacoes(), 1);
+        assert_eq!(cenario.simulador.autorizacoes_da_venda("venda-legado"), 1);
     }
+
+    let cenario = Cenario::novo("legado-cru");
+    cenario.simulador.definir_status_e0014(409);
+    cenario.simulador.ocupar_numero(1, 1);
+    let (id, chave) = cenario.preparar_dps(0, 1);
+    {
+        let conn = rusqlite::Connection::open(&cenario.journal_path).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes
+             SET estado = 'nao_encontrada', xml_enviado = xml_preparado,
+                 erro = 'DPS nao encontrada', atualizado_em = ?2
+             WHERE id = ?1",
+            rusqlite::params![id, i64::try_from(INSTANTE).expect("instante")],
+        )
+        .expect("marca legado cru");
+    }
+    {
+        let mut emissor = cenario.emissor(300);
+        let resultado = emissor.confirmar_nfse(id).expect("confirma");
+        assert!(matches!(resultado, ResultadoNfse::Desconhecido { .. }));
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+        assert_eq!(operacao.chave_operacao, chave);
+        assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+    }
+    assert_eq!(cenario.simulador.submissoes().len(), 1);
+    assert!(cenario.simulador.submissoes()[0].e0014);
+    assert_eq!(cenario.simulador.contar_post_numero(1), 1);
+    assert_eq!(cenario.simulador.contar_post_numero(2), 0);
+    assert_eq!(cenario.simulador.autorizacoes(), 0);
+}
+
+#[test]
+fn legado_reenvio_com_falha_antes_de_transmitir_reenvia_mesmo_numero_e_autoriza() {
+    let cenario = Cenario::novo("legado-falha-reenvio");
+    let original = dps_numero(1, TpAmb::Homologacao);
+    let xml = original.para_xml().expect("xml");
+    let chave = original.id().expect("Id").as_str().to_owned();
+    let id = {
+        let mut journal = Journal::abrir(&cenario.journal_path).expect("journal");
+        journal.garantir_empresa(&cenario.empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar_pedido_com_conteudo(
+                &cenario.empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                &chave,
+                "venda-legado-envio",
+                "identidade-legado-envio",
+                &hash_conteudo(&xml),
+                &xml,
+            )
+            .expect("cria");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, &xml)
+                .expect("reivindica")
+        );
+        journal
+            .marcar_nao_encontrada(operacao.id, "DPS nao encontrada")
+            .expect("marca");
+        let conn = rusqlite::Connection::open(&cenario.journal_path).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET atualizado_em = 1000 WHERE id = ?1",
+            [operacao.id],
+        )
+        .expect("ajusta tempo");
+        conn.execute(
+            "UPDATE tentativas_envio
+             SET reservada_em = 1000, prazo_em = 1300, reconciliacao_em = NULL,
+                 atualizada_em = 1000
+             WHERE operacao = ?1",
+            [operacao.id],
+        )
+        .expect("ajusta tentativa");
+        operacao.id
+    };
+    cenario.simulador.falhar_proximo_envio_antes();
+    {
+        let mut emissor = cenario.emissor(300);
+        let erro = emissor.confirmar_nfse(id).expect_err("falha antes de transmitir");
+        assert!(matches!(erro, ErroEmissor::Nfse(_)));
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
+        let tentativas = emissor.journal().tentativas_envio(id).expect("tentativas");
+        assert_eq!(tentativas.len(), 2);
+        assert_eq!(
+            tentativas[1].estado,
+            EstadoTentativa::FalhaAntesDaTransmissao
+        );
+        assert!(!tentativas[1].primeiro_envio);
+        assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+    }
+    assert_eq!(cenario.simulador.submissoes().len(), 0);
+    {
+        let mut emissor = cenario.emissor(300);
+        let resultado = emissor.confirmar_nfse(id).expect("reenvia");
+        assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
+        assert_eq!(operacao.chave_operacao, chave);
+        let tentativas = emissor.journal().tentativas_envio(id).expect("tentativas");
+        assert_eq!(tentativas.len(), 3);
+        assert!(!tentativas[2].primeiro_envio);
+        assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+        let repetido = emissor.confirmar_nfse(id).expect("repete");
+        assert!(matches!(repetido, ResultadoNfse::Autorizada { .. }));
+    }
+    assert_eq!(cenario.simulador.submissoes().len(), 1);
+    assert_eq!(cenario.simulador.submissoes()[0].id_dps, chave);
+    assert_eq!(cenario.simulador.submissoes()[0].numero, 1);
+    assert!(!cenario.simulador.submissoes()[0].e0014);
+    assert_eq!(cenario.simulador.contar_post_numero(2), 0);
+    assert_eq!(cenario.simulador.autorizacoes(), 1);
+}
+
+#[test]
+fn legado_reenvio_com_falha_antes_e_e0014_consulta_sem_saltar_nem_reenviar() {
+    let cenario = Cenario::novo("legado-falha-e0014");
+    cenario.simulador.ocupar_numero(1, 1);
+    let original = dps_numero(1, TpAmb::Homologacao);
+    let xml = original.para_xml().expect("xml");
+    let chave = original.id().expect("Id").as_str().to_owned();
+    let id = {
+        let mut journal = Journal::abrir(&cenario.journal_path).expect("journal");
+        journal.garantir_empresa(&cenario.empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar_pedido_com_conteudo(
+                &cenario.empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                &chave,
+                "venda-legado-envio",
+                "identidade-legado-envio",
+                &hash_conteudo(&xml),
+                &xml,
+            )
+            .expect("cria");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, &xml)
+                .expect("reivindica")
+        );
+        journal
+            .marcar_nao_encontrada(operacao.id, "DPS nao encontrada")
+            .expect("marca");
+        let conn = rusqlite::Connection::open(&cenario.journal_path).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET atualizado_em = 1000 WHERE id = ?1",
+            [operacao.id],
+        )
+        .expect("ajusta tempo");
+        conn.execute(
+            "UPDATE tentativas_envio
+             SET reservada_em = 1000, prazo_em = 1300, reconciliacao_em = NULL,
+                 atualizada_em = 1000
+             WHERE operacao = ?1",
+            [operacao.id],
+        )
+        .expect("ajusta tentativa");
+        operacao.id
+    };
+    cenario.simulador.falhar_proximo_envio_antes();
+    {
+        let mut emissor = cenario.emissor(300);
+        let erro = emissor.confirmar_nfse(id).expect_err("falha antes de transmitir");
+        assert!(matches!(erro, ErroEmissor::Nfse(_)));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::FalhaAntesDoEnvio
+        );
+    }
+    assert_eq!(cenario.simulador.submissoes().len(), 0);
+    {
+        let mut emissor = cenario.emissor(300);
+        let resultado = emissor.confirmar_nfse(id).expect("reenvia e recebe E0014");
+        assert!(matches!(resultado, ResultadoNfse::Desconhecido { .. }));
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+        assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+    }
+    assert_eq!(cenario.simulador.submissoes().len(), 1);
+    assert!(cenario.simulador.submissoes()[0].e0014);
+    assert_eq!(cenario.simulador.contar_post_numero(1), 1);
+    assert_eq!(cenario.simulador.contar_post_numero(2), 0);
+    assert!(!cenario.simulador.consultas().is_empty());
+    for segundos in [600_u64, 900] {
+        let mut emissor = cenario.emissor(segundos);
+        let resultado = emissor.confirmar_nfse(id).expect("somente consulta");
+        assert!(matches!(resultado, ResultadoNfse::Desconhecido { .. }));
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+        assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
+    }
+    assert_eq!(cenario.simulador.submissoes().len(), 1);
+    assert_eq!(cenario.simulador.contar_post_numero(1), 1);
+    assert_eq!(cenario.simulador.contar_post_numero(2), 0);
+    assert_eq!(cenario.simulador.autorizacoes(), 0);
+}
+
+#[test]
+fn falha_repetida_exige_primeiro_envio_falso_e_possivel_anterior() {
+    let cenario = Cenario::novo("falha-nao-repetida");
+    let (id, id_dps, _) = cenario.preparar_pedido(0, "venda-falha-nao-repetida");
+    {
+        let conn = rusqlite::Connection::open(&cenario.journal_path).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET estado = 'falha_antes_envio', atualizado_em = ?2
+             WHERE id = ?1",
+            rusqlite::params![id, i64::try_from(INSTANTE).expect("instante")],
+        )
+        .expect("falha");
+        conn.execute_batch(&format!(
+            "INSERT INTO tentativas_envio
+                 (operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+                  reservada_em, prazo_em, reconciliacao_em, atualizada_em)
+             VALUES ({id}, '{id_dps}', 1, 0, 'pode_ter_chegado', 1000, 1300, NULL, 1000),
+                    ({id}, '{id_dps}', 2, 1, 'falha_antes_transmissao', 1300, 1600, NULL, 1300);"
+        ))
+        .expect("tentativas");
+    }
+    {
+        let mut emissor = cenario.emissor(300);
+        let resultado = emissor.confirmar_nfse(id).expect("consulta");
+        assert!(matches!(resultado, ResultadoNfse::Desconhecido { .. }));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+    }
+    assert!(cenario.simulador.submissoes().is_empty());
+    assert!(!cenario.simulador.consultas().is_empty());
+
+    let cenario = Cenario::novo("falha-sem-possivel");
+    let (id, id_dps, _) = cenario.preparar_pedido(0, "venda-falha-sem-possivel");
+    let agora = i64::try_from(INSTANTE).expect("instante") + 300;
+    {
+        let conn = rusqlite::Connection::open(&cenario.journal_path).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET estado = 'falha_antes_envio', atualizado_em = ?2
+             WHERE id = ?1",
+            rusqlite::params![id, agora],
+        )
+        .expect("falha");
+        conn.execute_batch(&format!(
+            "INSERT INTO tentativas_envio
+                 (operacao, identidade_fiscal, numero_tentativa, primeiro_envio, estado,
+                  reservada_em, prazo_em, reconciliacao_em, atualizada_em)
+             VALUES ({id}, '{id_dps}', 1, 1, 'falha_antes_transmissao', 1000, 1300, NULL, 1000),
+                    ({id}, '{id_dps}', 2, 0, 'falha_antes_transmissao', 1300, 1600, NULL, 1300);"
+        ))
+        .expect("tentativas");
+    }
+    {
+        let mut emissor = cenario.emissor(300);
+        let resultado = emissor.confirmar_nfse(id).expect("reserva normal");
+        assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+    }
+    assert_eq!(cenario.simulador.submissoes().len(), 1);
+    assert_eq!(cenario.simulador.submissoes()[0].id_dps, id_dps);
+    assert_eq!(cenario.simulador.autorizacoes(), 1);
 }
 
 #[test]
@@ -523,6 +804,7 @@ fn divergencias_de_id_chave_cnpj_ambiente_e_conteudo_mantem_pendente_sem_gravar(
             assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
         }
         assert_eq!(cenario.simulador.submissoes().len(), 1);
+        assert_eq!(cenario.simulador.autorizacoes(), 1);
         assert_eq!(cenario.simulador.autorizacoes_da_venda("venda-div"), 1);
     }
 }
@@ -637,19 +919,23 @@ fn cinco_saltos_com_reabertura_e_sexta_colisao_rejeita_sem_setimo_envio() {
     for numero in 1..=6 {
         cenario.simulador.ocupar_numero(1, numero);
     }
-    cenario.simulador.falhar_envio_antes_no(2);
     let (id, _, _) = cenario.preparar_pedido(0, "venda-limite");
-    {
-        let mut emissor = cenario.emissor(0);
-        let erro = emissor
-            .confirmar_nfse(id)
-            .expect_err("falha no segundo envio");
-        assert!(matches!(erro, ErroEmissor::Nfse(_)));
-        let operacao = emissor.journal().operacao(id).expect("op");
-        assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
-        let saltos = emissor.journal().saltos_dps(id).expect("saltos");
-        assert_eq!(saltos.len(), 1);
-        assert_eq!((saltos[0].numero_anterior, saltos[0].numero_novo), (1, 2));
+    let mut falha_no_post = 2_u32;
+    for salto in 1..=4_usize {
+        cenario.simulador.falhar_envio_antes_no(falha_no_post);
+        {
+            let mut emissor = cenario.emissor(0);
+            let erro = emissor
+                .confirmar_nfse(id)
+                .expect_err("falha local depois do salto");
+            assert!(matches!(erro, ErroEmissor::Nfse(_)));
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
+            let saltos = emissor.journal().saltos_dps(id).expect("saltos");
+            assert_eq!(saltos.len(), salto);
+            assert_eq!(saltos[salto - 1].em, i64::try_from(INSTANTE).expect("instante"));
+        }
+        falha_no_post += 2;
     }
     {
         let mut emissor = cenario.emissor(0);
@@ -756,6 +1042,7 @@ fn consultas_404_html_json_vazio_e_falha_de_transporte_mantem_pendente() {
             assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
         }
         assert_eq!(cenario.simulador.submissoes().len(), 1);
+        assert_eq!(cenario.simulador.autorizacoes(), 1);
         assert_eq!(
             cenario
                 .simulador
@@ -924,6 +1211,65 @@ fn producao_desliga_trava_entre_e0014_e_reenvio_sem_post_novo() {
     assert_eq!(cenario.simulador.contar_post_numero(3), 0);
 }
 
+#[test]
+fn corrida_para_estado_terminal_entre_leitura_e_reserva_devolve_persistido() {
+    let cenario = Cenario::novo("corrida-terminal");
+    cenario.promover_producao();
+    let id = {
+        let kill = KillCorrida {
+            caminho: cenario.journal_path.clone(),
+            id: 0,
+            feito: AtomicBool::new(true),
+        };
+        let mut emissor = cenario.emissor_com_kill(0, Box::new(kill));
+        emissor
+            .preparar_pedido(&pedido_json("venda-corrida"))
+            .expect("prepara")
+            .id()
+    };
+    let kill = KillCorrida {
+        caminho: cenario.journal_path.clone(),
+        id,
+        feito: AtomicBool::new(false),
+    };
+    let mut emissor = cenario.emissor_com_kill(0, Box::new(kill));
+    let resultado = emissor.confirmar_nfse(id).expect("recupera");
+    let ResultadoNfse::Rejeitada {
+        operacao, detalhe, ..
+    } = resultado
+    else {
+        panic!("esperava rejeição persistida: {resultado:?}");
+    };
+    assert_eq!(operacao, id);
+    assert_eq!(detalhe, "rejeitada em corrida");
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::Rejeitada
+    );
+    assert!(cenario.simulador.submissoes().is_empty());
+}
+
+struct KillCorrida {
+    caminho: PathBuf,
+    id: i64,
+    feito: AtomicBool,
+}
+
+impl KillSwitch for KillCorrida {
+    fn producao_permitida(&self) -> bool {
+        if !self.feito.swap(true, Ordering::SeqCst) {
+            let conn = rusqlite::Connection::open(&self.caminho).expect("sqlite");
+            conn.execute(
+                "UPDATE operacoes SET estado = 'rejeitada', erro = 'rejeitada em corrida'
+                 WHERE id = ?1",
+                [self.id],
+            )
+            .expect("muda estado em corrida");
+        }
+        true
+    }
+}
+
 struct KillSwitchSequencia {
     chamadas: Arc<AtomicUsize>,
     liberado: Arc<AtomicBool>,
@@ -976,6 +1322,53 @@ fn resposta_tardia_do_dono_apos_autorizacao_nao_sobrescreve() {
 }
 
 #[test]
+fn salto_usa_relogio_do_momento_da_reserva_apos_post_pausado() {
+    let cenario = Cenario::novo("relogio-salto");
+    cenario.simulador.ocupar_numero(1, 1);
+    let (id, _, _) = cenario.preparar_pedido(0, "venda-relogio");
+    let pausa = cenario.simulador.pausar_proximo_envio();
+    let cofre = cenario.cofre_path.clone();
+    let journal = cenario.journal_path.clone();
+    let empresa = cenario.empresa;
+    let simulador = cenario.simulador.clone();
+    let emissor = std::thread::spawn(move || {
+        let cofre = abrir_cofre(&cofre);
+        let journal = Journal::abrir(&journal).expect("journal");
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &simulador).expect("emissor");
+        emissor.confirmar_nfse(id)
+    });
+    pausa.aguardar_inicio();
+    let segundo_antes = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relogio")
+        .as_secs();
+    let limite = SystemTime::now() + Duration::from_secs(2);
+    loop {
+        let agora = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("relogio")
+            .as_secs();
+        if agora > segundo_antes {
+            break;
+        }
+        assert!(SystemTime::now() <= limite, "relógio não avançou em 2 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    pausa.liberar();
+    let resultado = emissor.join().expect("thread").expect("confirma");
+    assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+    let emissor = cenario.emissor(0);
+    let tentativas = emissor.journal().tentativas_envio(id).expect("tentativas");
+    let nova = tentativas.last().expect("tentativa nova");
+    assert!(
+        nova.reservada_em > i64::try_from(segundo_antes).expect("segundo"),
+        "{} <= {}",
+        nova.reservada_em,
+        segundo_antes
+    );
+}
+
+#[test]
 fn legado_nao_encontrada_consulta_inconclusiva_mantem_estado() {
     let cenario = Cenario::novo("legado-consulta");
     let original = dps_numero(1, TpAmb::Homologacao);
@@ -996,7 +1389,7 @@ fn legado_nao_encontrada_consulta_inconclusiva_mantem_estado() {
             .expect("cria");
         assert!(
             journal
-                .reivindicar_envio_em(operacao.id, &xml, 1_000)
+                .reivindicar_envio(operacao.id, &xml)
                 .expect("reivindica")
         );
         journal
@@ -1008,6 +1401,14 @@ fn legado_nao_encontrada_consulta_inconclusiva_mantem_estado() {
             [operacao.id],
         )
         .expect("atualiza legado");
+        conn.execute(
+            "UPDATE tentativas_envio
+             SET reservada_em = 1000, prazo_em = 1300, reconciliacao_em = NULL,
+                 atualizada_em = 1000
+             WHERE operacao = ?1",
+            [operacao.id],
+        )
+        .expect("ajusta tentativa");
         operacao.id
     };
     let mut emissor = cenario.emissor(300);
@@ -1019,242 +1420,6 @@ fn legado_nao_encontrada_consulta_inconclusiva_mantem_estado() {
     assert!(operacao.xml_retorno.is_none());
     assert!(emissor.journal().saltos_dps(id).expect("saltos").is_empty());
     assert_eq!(cenario.simulador.submissoes().len(), 0);
-}
-
-#[test]
-fn journal_legado_sem_id_venda_recusa_salto_sem_erro() {
-    let caminho = caminho_unico("legado-sem-id-venda.db");
-    let _ = std::fs::remove_file(&caminho);
-    {
-        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
-        conn.execute_batch(
-            "CREATE TABLE operacoes (
-                 id INTEGER PRIMARY KEY,
-                 chave_operacao TEXT NOT NULL,
-                 tipo TEXT NOT NULL,
-                 estado TEXT NOT NULL,
-                 xml_enviado TEXT,
-                 atualizado_em INTEGER NOT NULL
-             );
-             CREATE TABLE tentativas_envio (
-                 id INTEGER PRIMARY KEY,
-                 operacao INTEGER NOT NULL,
-                 identidade_fiscal TEXT NOT NULL,
-                 numero_tentativa INTEGER NOT NULL,
-                 primeiro_envio INTEGER NOT NULL,
-                 estado TEXT NOT NULL,
-                 reservada_em INTEGER NOT NULL,
-                 prazo_em INTEGER NOT NULL,
-                 reconciliacao_em INTEGER,
-                 atualizada_em INTEGER NOT NULL
-             );
-             INSERT INTO operacoes
-                 (id, chave_operacao, tipo, estado, xml_enviado, atualizado_em)
-             VALUES (1, 'DPS-base', 'nfse:emitir', 'enviada', '<legado/>', 1000);
-             INSERT INTO tentativas_envio
-                 (id, operacao, identidade_fiscal, numero_tentativa, primeiro_envio,
-                  estado, reservada_em, prazo_em, reconciliacao_em, atualizada_em)
-             VALUES (1, 1, 'DPS-base', 1, 1, 'reservada', 1000, 1300, NULL, 1000);",
-        )
-        .expect("schema legado");
-    }
-    let journal = Journal::abrir_leitura(&caminho).expect("abre leitura");
-    let pode = journal.pode_saltar_inicial_dps(1, 1).expect("avalia salto");
-    assert!(!pode);
-    let _ = std::fs::remove_file(&caminho);
-}
-
-#[test]
-fn salto_inicial_recusa_condicoes_individuais() {
-    let caminho = caminho_unico("condicoes-salto.db");
-    let _ = std::fs::remove_file(&caminho);
-    let mut journal = Journal::abrir(&caminho).expect("journal");
-    let empresa = empresa();
-    journal.garantir_empresa(&empresa).expect("empresa");
-
-    let (nfe, _) = journal
-        .criar_pedido_com_conteudo(
-            &empresa,
-            TpAmb::Homologacao,
-            TipoOperacao::EmitirNfe,
-            "NFe-chave",
-            "venda-nfe",
-            "ident-nfe",
-            &hash_conteudo("<NFe/>"),
-            "<NFe/>",
-        )
-        .expect("cria NFe");
-    assert!(
-        journal
-            .reivindicar_envio_em(nfe.id, "<assinada/>", 1_000)
-            .expect("envia NFe")
-    );
-    let tentativa_nfe = journal
-        .tentativa_atual(nfe.id)
-        .expect("atual")
-        .expect("existe");
-    assert!(
-        !journal
-            .pode_saltar_inicial_dps(nfe.id, tentativa_nfe.id)
-            .expect("avalia NFe")
-    );
-
-    let (legado, _) = journal
-        .criar_pedido_com_conteudo(
-            &empresa,
-            TpAmb::Homologacao,
-            TipoOperacao::EmitirNfse,
-            "DPS-legado",
-            "venda-legado-salto",
-            "ident-legado",
-            &hash_conteudo("<DPS-legado/>"),
-            "<DPS-legado/>",
-        )
-        .expect("cria legado");
-    {
-        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
-        conn.execute(
-            "UPDATE operacoes
-             SET estado = 'enviada', xml_enviado = '<legado/>', atualizado_em = 1000
-             WHERE id = ?1",
-            [legado.id],
-        )
-        .expect("marca legado");
-    }
-    assert!(matches!(
-        journal
-            .reservar_envio_nfse(legado.id, "<novo/>", 1_000)
-            .expect("reserva legado"),
-        carimbar::ReservaEnvioNfse::Pendente { .. }
-    ));
-    let tentativa_legado = journal
-        .tentativa_atual(legado.id)
-        .expect("atual")
-        .expect("existe");
-    assert_eq!(tentativa_legado.estado, EstadoTentativa::PodeTerChegado);
-    assert_eq!(tentativa_legado.reconciliacao_em, None);
-    assert!(
-        !journal
-            .pode_saltar_inicial_dps(legado.id, tentativa_legado.id)
-            .expect("avalia legado")
-    );
-
-    let (com_grant, _) = journal
-        .criar_pedido_com_conteudo(
-            &empresa,
-            TpAmb::Homologacao,
-            TipoOperacao::EmitirNfse,
-            "DPS-grant",
-            "venda-grant",
-            "ident-grant",
-            &hash_conteudo("<DPS-grant/>"),
-            "<DPS-grant/>",
-        )
-        .expect("cria grant");
-    let reservada = journal
-        .reservar_envio_nfse(com_grant.id, "<xml/>", 1_000)
-        .expect("reserva");
-    let carimbar::ReservaEnvioNfse::Reservada { tentativa, .. } = reservada else {
-        panic!("esperava reserva: {reservada:?}");
-    };
-    {
-        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
-        conn.execute(
-            "UPDATE tentativas_envio SET reconciliacao_em = 1300 WHERE id = ?1",
-            [tentativa.id],
-        )
-        .expect("grava concessão");
-    }
-    assert!(
-        !journal
-            .pode_saltar_inicial_dps(com_grant.id, tentativa.id)
-            .expect("avalia grant")
-    );
-    let _ = std::fs::remove_file(&caminho);
-}
-
-#[test]
-fn variantes_de_reivindicacao_e_salto_aceitam_instante_fixo() {
-    let mut journal = Journal::em_memoria().expect("journal");
-    let empresa = empresa();
-    journal.garantir_empresa(&empresa).expect("empresa");
-    let (primeira, _) = journal
-        .criar(
-            &empresa,
-            TpAmb::Homologacao,
-            TipoOperacao::EmitirNfse,
-            "DPS100",
-            &hash_conteudo("<DPS100/>"),
-            "<DPS100/>",
-        )
-        .expect("cria");
-    assert!(
-        journal
-            .reivindicar_envio_em(primeira.id, "<xml100/>", 1_234)
-            .expect("reivindica")
-    );
-    let tentativa = journal
-        .tentativa_atual(primeira.id)
-        .expect("atual")
-        .expect("existe");
-    assert_eq!(tentativa.reservada_em, 1_234);
-    assert_eq!(tentativa.prazo_em, 1_534);
-    journal
-        .registrar_salto_dps(
-            primeira.id,
-            1,
-            100,
-            101,
-            "E0014",
-            "DPS101",
-            "<DPS101/>",
-            "<assinada101/>",
-        )
-        .expect("salto com relógio atual");
-    let saltos = journal.saltos_dps(primeira.id).expect("saltos");
-    assert_eq!(saltos.len(), 1);
-    assert!(saltos[0].em > 1_534);
-    assert_eq!(
-        journal.operacao(primeira.id).expect("op").chave_operacao,
-        "DPS101"
-    );
-
-    let (segunda, _) = journal
-        .criar(
-            &empresa,
-            TpAmb::Homologacao,
-            TipoOperacao::EmitirNfse,
-            "DPS200",
-            &hash_conteudo("<DPS200/>"),
-            "<DPS200/>",
-        )
-        .expect("cria");
-    assert!(
-        journal
-            .reivindicar_envio(segunda.id, "<xml200/>")
-            .expect("reivindica")
-    );
-    journal
-        .registrar_salto_dps_em(
-            segunda.id,
-            1,
-            200,
-            201,
-            "E0014",
-            "DPS201",
-            "<DPS201/>",
-            "<assinada201/>",
-            2_345,
-        )
-        .expect("salto com instante");
-    let saltos = journal.saltos_dps(segunda.id).expect("saltos");
-    assert_eq!(saltos[0].em, 2_345);
-    let ultima = journal
-        .tentativa_atual(segunda.id)
-        .expect("atual")
-        .expect("existe");
-    assert_eq!(ultima.reservada_em, 2_345);
-    assert_eq!(ultima.prazo_em, 2_645);
 }
 
 #[test]
