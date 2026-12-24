@@ -5269,13 +5269,7 @@ impl KillSwitch for KillSwitchAdulteraNfe {
     fn producao_permitida(&self) -> bool {
         let consulta = self.consultas.fetch_add(1, Ordering::SeqCst);
         if consulta == 0 {
-            let sql = match self.corrupcao {
-                CorrupcaoAmbienteNfe::TextoDesconhecido => {
-                    "PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'"
-                }
-                CorrupcaoAmbienteNfe::LinhaApagada => "DELETE FROM empresas",
-                CorrupcaoAmbienteNfe::TabelaIlegivel => "DROP TABLE empresas",
-            };
+            let sql = self.corrupcao.sql();
             let conn = rusqlite::Connection::open(&self.caminho).expect("segunda conexão");
             conn.execute_batch(sql).expect("corrompe ambiente");
         }
