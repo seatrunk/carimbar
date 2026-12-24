@@ -2470,8 +2470,7 @@ impl<'a> Emissor<'a> {
                         )
                     };
                     if provado {
-                        return self
-                            .concluir_evento_nfe(id, operacao, codigo, motivo, None, None);
+                        return self.concluir_evento_nfe(id, operacao, codigo, motivo, None, None);
                     }
                     let detalhe = format!("{codigo}: {motivo}");
                     return self.marcar_desconhecida_nfe(id, &detalhe);

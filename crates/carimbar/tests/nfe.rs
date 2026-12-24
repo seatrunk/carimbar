@@ -6734,9 +6734,7 @@ fn protocolo_108_109_656_999_rejeita_autorizacao() {
         let id = emissor.preparar_nfe_xml(&xml).expect("prepara").id();
         let resultado = emissor.confirmar_nfe(id).expect("confirma");
         let ResultadoNfe::Rejeitada {
-            codigo,
-            operacao,
-            ..
+            codigo, operacao, ..
         } = resultado
         else {
             panic!("{cstat} no protocolo deveria rejeitar: {resultado:?}");
@@ -7111,8 +7109,16 @@ fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
                 proc_evento_consulta(chave.as_str(), "110111", None, "135"),
                 true,
             ),
-            ("cce", proc_evento_consulta(chave.as_str(), "110110", None, "135"), false),
-            ("outra_chave", proc_evento_consulta(OUTRA_CHAVE_EVENTO, "110111", None, "135"), false),
+            (
+                "cce",
+                proc_evento_consulta(chave.as_str(), "110110", None, "135"),
+                false,
+            ),
+            (
+                "outra_chave",
+                proc_evento_consulta(OUTRA_CHAVE_EVENTO, "110111", None, "135"),
+                false,
+            ),
             (
                 "outro_ambiente_retorno",
                 proc_evento_consulta(chave.as_str(), "110111", Some("1"), "135"),
@@ -9218,7 +9224,13 @@ fn cce_135_exige_tp_evento_correto_e_nao_muda_emissao() {
     for (rotulo, tp_evento, n_seq, tp_amb, autoriza) in [
         ("correto_sem_opcionais", "110110", None, None, true),
         ("divergente_sem_opcionais", "110111", None, None, false),
-        ("divergente_com_opcionais", "110111", Some(3), Some("2"), false),
+        (
+            "divergente_com_opcionais",
+            "110111",
+            Some(3),
+            Some("2"),
+            false,
+        ),
     ] {
         let mut journal = Journal::em_memoria().expect("journal");
         let emissao_id =
