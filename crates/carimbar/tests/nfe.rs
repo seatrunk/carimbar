@@ -6371,7 +6371,7 @@ fn cancelamento_nfe_autorizacao_tardia_respeita_evento_confirmado() {
     };
     enum Evento {
         Valido,
-        ProcEvento,
+        Confirmado,
         OutraChave,
         OutroCStat,
         OutroTipo,
@@ -6379,7 +6379,7 @@ fn cancelamento_nfe_autorizacao_tardia_respeita_evento_confirmado() {
     }
     let casos = [
         (Evento::Valido, true),
-        (Evento::ProcEvento, true),
+        (Evento::Confirmado, true),
         (Evento::OutraChave, false),
         (Evento::OutroCStat, false),
         (Evento::OutroTipo, false),
@@ -6390,7 +6390,7 @@ fn cancelamento_nfe_autorizacao_tardia_respeita_evento_confirmado() {
         let _ = std::fs::remove_file(&caminho);
         let evento_xml = match caso {
             Evento::Valido => evento_nfe_autoriza_cancelamento(&chave_texto, "135", "110111"),
-            Evento::ProcEvento => proc_evento_cancela_nfe(&chave_texto),
+            Evento::Confirmado => proc_evento_cancela_nfe(&chave_texto),
             Evento::OutraChave => evento_nfe_autoriza_cancelamento(&outra_chave, "135", "110111"),
             Evento::OutroCStat => evento_nfe_autoriza_cancelamento(&chave_texto, "573", "110111"),
             Evento::OutroTipo => evento_nfe_autoriza_cancelamento(&chave_texto, "135", "110110"),
