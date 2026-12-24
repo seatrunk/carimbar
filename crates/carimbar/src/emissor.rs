@@ -2485,7 +2485,7 @@ impl<'a> Emissor<'a> {
                         motivo,
                     })
                 }
-                Err(erro) => self.tratar_erro_evento_nfe(id, operacao.tipo, erro, reconciliacao),
+                Err(erro) => self.tratar_erro_evento_nfe(id, erro, reconciliacao),
             };
         }
         match cliente.enviar_evento(xml_enviado) {
@@ -2537,19 +2537,15 @@ impl<'a> Emissor<'a> {
                     });
                 }
                 let detalhe = format!("{codigo}: {motivo}");
-                if operacao.tipo == TipoOperacao::CancelarNfe {
-                    self.journal
-                        .marcar_rejeitada_em(id, &detalhe, self.relogio_epoch())?;
-                } else {
-                    self.journal.marcar_rejeitada(id, &detalhe)?;
-                }
+                self.journal
+                    .marcar_rejeitada_em(id, &detalhe, self.relogio_epoch())?;
                 Ok(ResultadoNfe::Rejeitada {
                     operacao: id,
                     codigo: codigo.to_string(),
                     motivo,
                 })
             }
-            Err(erro) => self.tratar_erro_evento_nfe(id, operacao.tipo, erro, reconciliacao),
+            Err(erro) => self.tratar_erro_evento_nfe(id, erro, reconciliacao),
         }
     }
 
@@ -2580,24 +2576,17 @@ impl<'a> Emissor<'a> {
     fn tratar_erro_evento_nfe(
         &mut self,
         id: i64,
-        tipo: TipoOperacao,
         erro: ErroNfe,
         reconciliacao: bool,
     ) -> Result<ResultadoNfe, ErroEmissor> {
         if let ErroNfe::AntesDoEnvio(transporte) = &erro {
             let detalhe = transporte.to_string();
             if reconciliacao {
-                if tipo == TipoOperacao::CancelarNfe {
-                    self.journal
-                        .marcar_desconhecida_em(id, &detalhe, self.relogio_epoch())?;
-                } else {
-                    self.journal.marcar_desconhecida(id, &detalhe)?;
-                }
-            } else if tipo == TipoOperacao::CancelarNfe {
+                self.journal
+                    .marcar_desconhecida_em(id, &detalhe, self.relogio_epoch())?;
+            } else {
                 self.journal
                     .marcar_falha_antes_envio_em(id, &detalhe, self.relogio_epoch())?;
-            } else {
-                self.journal.marcar_falha_antes_envio(id, &detalhe)?;
             }
             return Err(ErroEmissor::Nfe(erro));
         }
@@ -2606,12 +2595,8 @@ impl<'a> Emissor<'a> {
             ErroNfe::ResultadoDesconhecido(_) | ErroNfe::Resposta(_)
         );
         let detalhe = erro.to_string();
-        if tipo == TipoOperacao::CancelarNfe {
-            self.journal
-                .marcar_desconhecida_em(id, &detalhe, self.relogio_epoch())?;
-        } else {
-            self.journal.marcar_desconhecida(id, &detalhe)?;
-        }
+        self.journal
+            .marcar_desconhecida_em(id, &detalhe, self.relogio_epoch())?;
         if desconhecida {
             Ok(ResultadoNfe::Desconhecida {
                 operacao: id,
