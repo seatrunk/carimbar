@@ -232,6 +232,13 @@ fn chave_alternativa(chave: &ChaveNfse) -> String {
     texto
 }
 
+fn nfse_autorizada_xml(chave: &ChaveNfse) -> String {
+    format!(
+        r#"<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infNFSe Id="NFS{chave}"><xLocEmi>Sao Paulo</xLocEmi><xLocPrestacao>Sao Paulo</xLocPrestacao><nNFSe>123</nNFSe><cStat>100</cStat><dhProc>2026-11-09T10:00:00-03:00</dhProc><nDFSe>1</nDFSe><emit><CNPJ>{CNPJ}</CNPJ><IM>12345</IM><xNome>Empresa Sintetica</xNome><enderNac><xLgr>Rua A</xLgr><nro>1</nro><xBairro>Centro</xBairro><cMun>3550308</cMun><UF>SP</UF><CEP>01001000</CEP></enderNac></emit><valores><vBC>10.00</vBC><pAliqAplic>2.00</pAliqAplic><vISSQN>0.20</vISSQN><vLiq>9.80</vLiq></valores><DPS versao="1.01"><infDPS Id="DPS355030810000000100013600001000000000000001"><tpAmb>2</tpAmb><serv><cServ><cTribNac>010101</cTribNac><xDescServ>Servico sintetico</xDescServ></cServ></serv><valores><vServPrest><vServ>10.00</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN></tribMun></trib></valores></infDPS></DPS></infNFSe></NFSe>"#,
+        chave = chave.as_str()
+    )
+}
+
 fn evento_xml_valido(chave: &str) -> String {
     format!(
         "<evento xmlns=\"http://www.sped.fazenda.gov.br/nfse\" versao=\"1.01\"><infEvento Id=\"EVT{chave}101101001\"><verAplic>teste</verAplic><ambGer>2</ambGer><nSeqEvento>1</nSeqEvento><dhProc>2026-11-08T11:00:01-03:00</dhProc><nDFSe>1</nDFSe><pedRegEvento versao=\"1.01\"><infPedReg Id=\"PRE{chave}101101\"><tpAmb>2</tpAmb><verAplic>carimbar-0.1.0</verAplic><dhEvento>2026-11-08T11:00:00-03:00</dhEvento><CNPJAutor>{CNPJ}</CNPJAutor><chNFSe>{chave}</chNFSe><e101101><xDesc>Cancelamento de NFS-e</xDesc><cMotivo>1</cMotivo><xMotivo>Cancelamento sintetico de teste</xMotivo></e101101></infPedReg></pedRegEvento></infEvento></evento>"
@@ -244,7 +251,35 @@ fn preparar_cancelamento_repete_mesma_intencao_entre_reabertura_e_confirma_uma_v
     let _ = std::fs::remove_file(&caminho);
     let simulador = Simulador::novo();
     let empresa = empresa();
-    let (emissao_id, chave) = emitir_autorizada(&simulador, &caminho, relogio(0), 1);
+    let chave = chave_sintetica();
+    let emissao_id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                "DPS-cancelamento-teste",
+                &hash_conteudo("<DPS/>"),
+                "<DPS/>",
+            )
+            .expect("cria emissão");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<DPS assinada/>")
+                .expect("reivindica")
+        );
+        journal
+            .marcar_autorizada(
+                operacao.id,
+                chave.as_str(),
+                &nfse_autorizada_xml(&chave),
+                Some("100"),
+            )
+            .expect("autoriza");
+        operacao.id
+    };
     let relogio_evento = relogio(10);
     let id = {
         let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio_evento);
