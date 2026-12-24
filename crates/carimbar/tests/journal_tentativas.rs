@@ -2271,7 +2271,7 @@ fn registrar_no_invariante(
         let _ = std::fs::remove_file(&caminho);
         return;
     }
-    if !vistos.insert(assinatura_estado_invariante(&op, &tentativas)) {
+    if vistos.contains(&assinatura_estado_invariante(&op, &tentativas)) {
         let _ = std::fs::remove_file(&caminho);
         return;
     }
@@ -2377,10 +2377,7 @@ fn toda_reconciliacao_concedida_tem_conclusao_aceita() {
                     let concluida = journal.operacao(id).expect("operação concluída");
                     assert_eq!(concluida.estado, EstadoOperacao::Autorizada);
                     assert_eq!(concluida.chave_nfse.as_deref(), Some("chave-invariante"));
-                    assert_eq!(
-                        concluida.xml_retorno.as_deref(),
-                        Some("<NFSe invariante/>")
-                    );
+                    assert_eq!(concluida.xml_retorno.as_deref(), Some("<NFSe invariante/>"));
                     assert_eq!(concluida.protocolo.as_deref(), Some("777"));
                 }
                 let _ = std::fs::remove_file(&sonda);
@@ -2554,8 +2551,7 @@ fn reconciliacao_conclui_nos_tres_caminhos_com_reabertura() {
     ];
     for (tipo_indice, (tipo, chave)) in cenarios.into_iter().enumerate() {
         for caminho_indice in 0..3 {
-            let base =
-                200_000 + (tipo_indice as i64) * 10_000 + (caminho_indice as i64) * 1_000;
+            let base = 200_000 + (tipo_indice as i64) * 10_000 + (caminho_indice as i64) * 1_000;
             let caminho = caminho_unico(&format!("caminhos-{tipo_indice}-{caminho_indice}"));
             let (id, tentativa_id) = match caminho_indice {
                 0 => {
@@ -2650,10 +2646,8 @@ fn reconciliacao_conclui_nos_tres_caminhos_com_reabertura() {
                                 .reivindicar_envio(id, "<xml 2/>")
                                 .expect("reivindica")
                         );
-                        let tentativa_2 = journal
-                            .tentativa_atual(id)
-                            .expect("atual")
-                            .expect("existe");
+                        let tentativa_2 =
+                            journal.tentativa_atual(id).expect("atual").expect("existe");
                         assert_eq!(tentativa_2.numero_tentativa, 2);
                         assert!(
                             journal
@@ -2672,8 +2666,7 @@ fn reconciliacao_conclui_nos_tres_caminhos_com_reabertura() {
                         );
                         (id, tentativa_1)
                     };
-                    let mut journal =
-                        Journal::abrir(&caminho).expect("reabre tentativa anterior");
+                    let mut journal = Journal::abrir(&caminho).expect("reabre tentativa anterior");
                     let resultado = journal
                         .reservar_envio_nfse(id, "<xml 3/>", base + 300)
                         .expect("reconciliação da anterior");
@@ -2751,8 +2744,7 @@ fn reconciliacao_conclui_nos_tres_caminhos_com_reabertura() {
                 }
             }
             {
-                let journal =
-                    Journal::abrir(&caminho_terminal).expect("reabre terminal final");
+                let journal = Journal::abrir(&caminho_terminal).expect("reabre terminal final");
                 let operacao = journal.operacao(id).expect("op terminal final");
                 assert_eq!(
                     operacao.estado,
@@ -3094,7 +3086,9 @@ fn tentativa_anterior_a_salto_ou_outra_possivel_segue_recusada_sem_alterar_opera
                 antes_pode
             );
             assert_eq!(
-                journal.tentativas_envio(id).expect("tentativas depois possível"),
+                journal
+                    .tentativas_envio(id)
+                    .expect("tentativas depois possível"),
                 tentativas_antes_pode
             );
         }
@@ -3183,18 +3177,25 @@ fn denegacao_tardia_e_aceita_em_nao_encontrada_e_falha_antes_envio() {
             );
         }
         assert_eq!(
-            journal.operacao(id_nao_encontrada).expect("op final terminal"),
+            journal
+                .operacao(id_nao_encontrada)
+                .expect("op final terminal"),
             depois
         );
     }
     {
         let journal = Journal::abrir(&caminho).expect("reabre final denegação");
         assert_eq!(
-            journal.operacao(id_nao_encontrada).expect("op final").estado,
+            journal
+                .operacao(id_nao_encontrada)
+                .expect("op final")
+                .estado,
             EstadoOperacao::Denegada
         );
         assert_eq!(
-            journal.situacao_envio_atual(id_nao_encontrada).expect("situação"),
+            journal
+                .situacao_envio_atual(id_nao_encontrada)
+                .expect("situação"),
             SituacaoEnvio::PodeTerChegado
         );
     }
@@ -3234,10 +3235,7 @@ fn denegacao_tardia_e_aceita_em_nao_encontrada_e_falha_antes_envio() {
         );
         let operacao = journal.operacao(id_falha).expect("op falha");
         assert_eq!(operacao.estado, EstadoOperacao::Denegada);
-        assert_eq!(
-            operacao.chave_nfse.as_deref(),
-            Some("chave-denegada-falha")
-        );
+        assert_eq!(operacao.chave_nfse.as_deref(), Some("chave-denegada-falha"));
         assert_eq!(operacao.protocolo.as_deref(), Some("139"));
         assert_eq!(operacao.erro.as_deref(), Some("110: denegada após falha"));
         let depois = journal.operacao(id_falha).expect("op depois");

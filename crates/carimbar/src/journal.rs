@@ -899,9 +899,7 @@ impl Journal {
             });
         }
         materializar_evidencia_legada(&tx, id, &dados)?;
-        if let Some(tentativa) =
-            tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)?
-        {
+        if let Some(tentativa) = tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)? {
             if agora
                 < tentativa
                     .reservada_em
