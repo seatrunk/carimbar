@@ -16,8 +16,8 @@
 //! - O texto usa as fontes padrão Helvetica, com cobertura WinAnsi.
 //! - O QR aponta para a consulta pública da NFS-e; a URL deve ser reconferida
 //!   antes de produção.
-//! - A identificação de cancelamento é feita pelo `cStat` da NFS-e ou pelo
-//!   evento de cancelamento fornecido pelo chamador.
+//! - A identificação de cancelamento usa o estado fiscal confirmado, um evento
+//!   efetivo compatível com a chave ou uma opção explícita do chamador.
 //!
 //! Status: implementação da Etapa 4 (`docs/plano-mvp.md`, issue #15).
 
@@ -55,7 +55,8 @@ pub fn gerar_danfse_com_evento(
     xml_autorizado: &str,
     xml_evento: Option<&str>,
 ) -> Result<Vec<u8>, ErroDanfe> {
-    let cancelada = xml_evento.is_some_and(danfse::evento_cancela);
+    let dados = danfse::extrair_dados(xml_autorizado)?;
+    let cancelada = xml_evento.is_some_and(|evento| danfse::evento_cancela(evento, &dados.chave));
     danfse::gerar(xml_autorizado, &OpcoesDanfse { cancelada })
 }
 
@@ -77,6 +78,8 @@ pub fn gerar_danfe_com_evento(
     xml_autorizado: &str,
     xml_evento: Option<&str>,
 ) -> Result<Vec<u8>, ErroDanfe> {
-    let cancelada = xml_evento.is_some_and(danfe::evento_cancela_nfe);
+    let dados = danfe::extrair_dados_nfe(xml_autorizado)?;
+    let cancelada =
+        xml_evento.is_some_and(|evento| danfe::evento_cancela_nfe(evento, &dados.chave));
     danfe::gerar_danfe(xml_autorizado, &danfe::OpcoesDanfe { cancelada })
 }
