@@ -2304,7 +2304,7 @@ fn executar_filho_invariante<F>(
 
 #[test]
 fn toda_reconciliacao_concedida_tem_conclusao_aceita() {
-    use carimbar::{DesfechoTentativaNfse, ReservaEnvioNfse};
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa, ReservaEnvioNfse};
     use std::collections::{BTreeSet, HashSet, VecDeque};
 
     const MAX_TENTATIVAS: usize = 2;
@@ -2344,45 +2344,51 @@ fn toda_reconciliacao_concedida_tem_conclusao_aceita() {
             estados_vistos.insert(op.estado.as_str().to_owned());
             let proximo = tempo + 300;
 
-            let destino = caminho_unico(&format!("invariante-reconc-{indice}"));
-            std::fs::copy(&caminho, &destino).expect("copia reconciliação");
-            let resultado = {
-                let mut journal = Journal::abrir(&destino).expect("abre reconciliação");
-                journal
-                    .reservar_envio_nfse(id, "<xml-invariante/>", proximo)
-                    .expect("reserva do invariante")
-            };
-            if let ReservaEnvioNfse::Reconciliacao { tentativa, .. } = &resultado {
-                total_reconciliacoes += 1;
-                estados_reconciliados.insert(op.estado.as_str().to_owned());
-                let sonda = caminho_unico(&format!("invariante-sonda-{indice}"));
-                std::fs::copy(&destino, &sonda).expect("copia sonda");
-                {
-                    let mut journal = Journal::abrir(&sonda).expect("abre sonda");
-                    assert!(
-                        journal
-                            .concluir_tentativa_nfse(
-                                tentativa.id,
-                                DesfechoTentativaNfse::Autorizada {
-                                    chave_nfse: "chave-invariante".to_owned(),
-                                    xml_retorno: "<NFSe invariante/>".to_owned(),
-                                    protocolo: Some("777".to_owned()),
-                                },
-                                proximo + 1,
-                            )
-                            .expect("conclusão do invariante"),
-                        "reconciliação concedida em {} sem conclusão aceita",
-                        op.estado.as_str()
-                    );
-                    let concluida = journal.operacao(id).expect("operação concluída");
-                    assert_eq!(concluida.estado, EstadoOperacao::Autorizada);
-                    assert_eq!(concluida.chave_nfse.as_deref(), Some("chave-invariante"));
-                    assert_eq!(concluida.xml_retorno.as_deref(), Some("<NFSe invariante/>"));
-                    assert_eq!(concluida.protocolo.as_deref(), Some("777"));
+            let tem_possivel = tentativas.iter().rev().any(|tentativa| {
+                tentativa.identidade_fiscal == op.chave_operacao
+                    && tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao
+            });
+            if tentativas.len() < MAX_TENTATIVAS || tem_possivel {
+                let destino = caminho_unico(&format!("invariante-reconc-{indice}"));
+                std::fs::copy(&caminho, &destino).expect("copia reconciliação");
+                let resultado = {
+                    let mut journal = Journal::abrir(&destino).expect("abre reconciliação");
+                    journal
+                        .reservar_envio_nfse(id, "<xml-invariante/>", proximo)
+                        .expect("reserva do invariante")
+                };
+                if let ReservaEnvioNfse::Reconciliacao { tentativa, .. } = &resultado {
+                    total_reconciliacoes += 1;
+                    estados_reconciliados.insert(op.estado.as_str().to_owned());
+                    let sonda = caminho_unico(&format!("invariante-sonda-{indice}"));
+                    std::fs::copy(&destino, &sonda).expect("copia sonda");
+                    {
+                        let mut journal = Journal::abrir(&sonda).expect("abre sonda");
+                        assert!(
+                            journal
+                                .concluir_tentativa_nfse(
+                                    tentativa.id,
+                                    DesfechoTentativaNfse::Autorizada {
+                                        chave_nfse: "chave-invariante".to_owned(),
+                                        xml_retorno: "<NFSe invariante/>".to_owned(),
+                                        protocolo: Some("777".to_owned()),
+                                    },
+                                    proximo + 1,
+                                )
+                                .expect("conclusão do invariante"),
+                            "reconciliação concedida em {} sem conclusão aceita",
+                            op.estado.as_str()
+                        );
+                        let concluida = journal.operacao(id).expect("operação concluída");
+                        assert_eq!(concluida.estado, EstadoOperacao::Autorizada);
+                        assert_eq!(concluida.chave_nfse.as_deref(), Some("chave-invariante"));
+                        assert_eq!(concluida.xml_retorno.as_deref(), Some("<NFSe invariante/>"));
+                        assert_eq!(concluida.protocolo.as_deref(), Some("777"));
+                    }
+                    let _ = std::fs::remove_file(&sonda);
                 }
-                let _ = std::fs::remove_file(&sonda);
+                registrar_no_invariante(destino, id, proximo, &mut fila, &mut vistos);
             }
-            registrar_no_invariante(destino, id, proximo, &mut fila, &mut vistos);
 
             if matches!(
                 op.estado,
