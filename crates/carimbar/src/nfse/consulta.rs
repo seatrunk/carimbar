@@ -5,7 +5,7 @@
 
 use crate::nfse::api::{DpsLocalizada, EventoRegistrado, NfseConsultada};
 use crate::nfse::evento::CODIGO_CANCELAMENTO;
-use crate::nfse::identificadores::{ChaveNfse, InscricaoFederal, TipoInscricao};
+use crate::nfse::identificadores::{ChaveNfse, InscricaoFederal};
 use crate::types::TpAmb;
 use crate::xml::{Atributo, Documento, Elemento, No};
 use std::collections::BTreeMap;
@@ -210,7 +210,7 @@ pub(super) fn validar_nfse(
     let esperado = inscricao_xml(grupo, &campo_grupo)?;
     if emit_inscricao != esperado {
         return Err(divergencia(
-            format!("emit/{}", nome_tipo_inscricao(&esperado)),
+            format!("emit/{}", identificacao_esperada(&esperado).0),
             "emitente difere do emissor indicado por tpEmit",
         ));
     }
@@ -218,8 +218,9 @@ pub(super) fn validar_nfse(
         let chave_texto = chave.as_str();
         let tipo_esperado = esperado.tipo().codigo();
         let inscricao_esperada = esperado.para_id();
-        let bytes = chave_texto.as_bytes();
-        if bytes[8] != tipo_esperado as u8 || &chave_texto[9..23] != inscricao_esperada.as_str() {
+        if (chave_texto.as_bytes()[8], &chave_texto[9..23])
+            != (tipo_esperado as u8, inscricao_esperada.as_str())
+        {
             return Err(divergencia(
                 "chaveAcesso",
                 "inscrição do emissor difere da chave consultada",
@@ -227,13 +228,6 @@ pub(super) fn validar_nfse(
         }
     }
     Ok(dps.clone())
-}
-
-fn nome_tipo_inscricao(inscricao: &InscricaoFederal) -> &'static str {
-    match inscricao.tipo() {
-        TipoInscricao::Cnpj => "CNPJ",
-        TipoInscricao::Cpf => "CPF",
-    }
 }
 
 fn inscricao_xml(elemento: &Elemento, campo: &str) -> Result<InscricaoFederal, Divergencia> {
