@@ -153,6 +153,10 @@ pub struct ClienteNfe<'a> {
 }
 
 impl<'a> ClienteNfe<'a> {
+    pub(crate) fn codigo_resultado_incerto_nfe(codigo: &str) -> bool {
+        matches!(codigo, "108" | "109" | "656" | "999")
+    }
+
     /// Cria o cliente.
     pub fn novo(
         ambiente: TpAmb,
@@ -188,6 +192,9 @@ impl<'a> ClienteNfe<'a> {
         if let Some(resultado) = protocolo_incoerente_do_lote(ret, xml_assinado, &codigo)? {
             return Ok(resultado);
         }
+        if Self::codigo_resultado_incerto_nfe(&codigo) {
+            return Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo });
+        }
         match codigo.as_str() {
             "103" => {
                 let recibo = ret
@@ -195,9 +202,6 @@ impl<'a> ClienteNfe<'a> {
                     .and_then(|inf| texto(inf, "nRec"))
                     .unwrap_or_default();
                 Ok(ResultadoAutorizacao::Recibo(recibo))
-            }
-            "108" | "109" | "656" | "999" => {
-                Ok(ResultadoAutorizacao::Desconhecida { codigo, motivo })
             }
             _ => Ok(ResultadoAutorizacao::Rejeitada { codigo, motivo }),
         }
@@ -580,10 +584,8 @@ fn proc_evento_cancela_proprio(proc: &Elemento, chave: &str, ambiente: TpAmb) ->
     matches!(
         texto(inf_ret, "cStat").as_deref(),
         Some("135" | "136" | "155")
-    ) && matches!(texto(inf_ret, "tpEvento").as_deref(), Some("110111"))
-        && texto(inf_ret, "chNFe")
-            .as_deref()
-            .is_some_and(|valor| valor.eq(chave))
+    ) && texto(inf_ret, "tpEvento").as_deref() == Some("110111")
+        && texto(inf_ret, "chNFe").as_deref() == Some(chave)
         && !ambiente_evento_divergente(inf_ret, ambiente)
 }
 

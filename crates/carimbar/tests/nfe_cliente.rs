@@ -467,13 +467,14 @@ fn proc_evento_consulta_cliente(
 #[test]
 fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
     for cstat in ["135", "155"] {
-        for (rotulo, chave, tp_evento, amb_retorno, cancela) in [
-            ("cancelamento_proprio", CHAVE, "110111", None, true),
-            ("cce", CHAVE, "110110", None, false),
-            ("outra_chave", OUTRA_CHAVE, "110111", None, false),
-            ("outro_ambiente_retorno", CHAVE, "110111", Some("1"), false),
+        for (rotulo, chave, tp_evento, amb_retorno, cstat_retorno, cancela) in [
+            ("cancelamento_proprio", CHAVE, "110111", None, "135", true),
+            ("cce", CHAVE, "110110", None, "135", false),
+            ("outra_chave", OUTRA_CHAVE, "110111", None, "135", false),
+            ("outro_ambiente_retorno", CHAVE, "110111", Some("1"), "135", false),
+            ("retorno_rejeitado", CHAVE, "110111", None, "573", false),
         ] {
-            let extras = proc_evento_consulta_cliente(chave, tp_evento, amb_retorno, "135");
+            let extras = proc_evento_consulta_cliente(chave, tp_evento, amb_retorno, cstat_retorno);
             let corpo = envelope(&format!(
                 r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>Situacao</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{extras}</retConsSitNFe>"#
             ));

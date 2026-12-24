@@ -2362,7 +2362,7 @@ impl<'a> Emissor<'a> {
             },
             Erro(ErroNfe),
         }
-        let inutilizacao = matches!(operacao.tipo, TipoOperacao::InutilizarNfe);
+        let inutilizacao = operacao.tipo == TipoOperacao::InutilizarNfe;
         let desfecho = if inutilizacao {
             match cliente.enviar_inutilizacao(xml_enviado) {
                 Ok(ResultadoInutilizacaoNfe::Homologada {
@@ -2390,17 +2390,7 @@ impl<'a> Emissor<'a> {
         } else {
             match cliente.enviar_evento(xml_enviado) {
                 Ok(ResultadoEventoNfe::Registrado { codigo, xml }) => {
-                    let provado = vinculo_nfe_xml(
-                        &operacao.xml_preparado,
-                        &xml,
-                        &[
-                            ("chNFe", CAMPO_OBRIGATORIO),
-                            ("tpEvento", CAMPO_OBRIGATORIO),
-                            ("nSeqEvento", CAMPO_OPCIONAL),
-                            ("tpAmb", CAMPO_OPCIONAL),
-                        ],
-                        VINCULO_EVENTO,
-                    );
+                    let provado = vinculo_evento_nfe_xml(&operacao.xml_preparado, &xml, false);
                     if !provado {
                         let detalhe = format!("{codigo}: {RETORNO_EVENTO_DIVERGENTE}");
                         return self.marcar_desconhecida_nfe(id, &detalhe);
@@ -2444,29 +2434,14 @@ impl<'a> Emissor<'a> {
                         vinculo_nfe_xml(
                             &operacao.xml_preparado,
                             &xml,
-                            &[
-                                ("CNPJ", CAMPO_OBRIGATORIO),
-                                ("serie", CAMPO_OBRIGATORIO),
-                                ("nNFIni", CAMPO_OBRIGATORIO),
-                                ("nNFFin", CAMPO_OBRIGATORIO),
-                                ("ano", CAMPO_OPCIONAL),
-                                ("mod", CAMPO_OPCIONAL),
-                                ("cUF", CAMPO_OPCIONAL),
-                                ("tpAmb", CAMPO_OPCIONAL),
-                            ],
-                            VINCULO_INUTILIZACAO,
+                            &["CNPJ", "serie", "nNFIni", "nNFFin"],
+                            &["ano", "mod", "cUF", "tpAmb"],
                         )
                     } else {
-                        vinculo_nfe_xml(
+                        vinculo_evento_nfe_xml(
                             &operacao.xml_preparado,
                             &xml,
-                            &[
-                                ("chNFe", CAMPO_OBRIGATORIO),
-                                ("tpEvento", CAMPO_OBRIGATORIO),
-                                ("nSeqEvento", matches!(operacao.tipo, TipoOperacao::CceNfe)),
-                                ("tpAmb", CAMPO_OPCIONAL),
-                            ],
-                            VINCULO_EVENTO,
+                            operacao.tipo == TipoOperacao::CceNfe,
                         )
                     };
                     if provado {
@@ -2543,7 +2518,7 @@ impl<'a> Emissor<'a> {
         let codigo_texto = codigo.to_string();
         let detalhe = format!("{codigo_texto}: {motivo}");
         let instante = self.relogio_epoch();
-        if codigo_resultado_incerto_nfe(&codigo_texto) {
+        if ClienteNfe::<'_>::codigo_resultado_incerto_nfe(&codigo_texto) {
             self.journal
                 .marcar_desconhecida_em(id, &detalhe, instante)?;
             Ok(ResultadoNfe::Desconhecida {
@@ -2900,7 +2875,7 @@ impl<'a> Emissor<'a> {
     ) -> Result<ResultadoNfe, ErroEmissor> {
         let detalhe = format!("{codigo}: {motivo}");
         let instante = self.relogio_epoch();
-        if matches!(codigo.as_str(), "204") {
+        if codigo == "204" {
             self.journal
                 .marcar_desconhecida_em(id, &detalhe, instante)?;
             Ok(ResultadoNfe::Desconhecida {
@@ -3107,20 +3082,7 @@ fn id_do_evento_nfe_xml(xml: &str) -> Option<String> {
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn codigo_resultado_incerto_nfe(codigo: &str) -> bool {
-    matches!(codigo, "108" | "109" | "656" | "999")
-}
-
-#[cfg(feature = "nfe-sha1")]
 const RETORNO_EVENTO_DIVERGENTE: &str = "retorno diverge do evento enviado";
-#[cfg(feature = "nfe-sha1")]
-const CAMPO_OBRIGATORIO: bool = true;
-#[cfg(feature = "nfe-sha1")]
-const CAMPO_OPCIONAL: bool = false;
-#[cfg(feature = "nfe-sha1")]
-const VINCULO_EVENTO: bool = false;
-#[cfg(feature = "nfe-sha1")]
-const VINCULO_INUTILIZACAO: bool = true;
 
 #[cfg(feature = "nfe-sha1")]
 fn texto_nfe(elemento: &crate::xml::Elemento, local: &str) -> Option<String> {
@@ -3135,20 +3097,17 @@ fn texto_nfe(elemento: &crate::xml::Elemento, local: &str) -> Option<String> {
 fn vinculo_nfe(
     pedido: &crate::xml::Elemento,
     retorno: &crate::xml::Elemento,
-    campos: &[(&str, bool)],
+    obrigatorios: &[&str],
+    opcionais: &[&str],
 ) -> bool {
-    campos.iter().all(|&(campo, obrigatorio)| {
+    obrigatorios.iter().all(|&campo| {
         let pedido = texto_nfe(pedido, campo);
         let retorno = texto_nfe(retorno, campo);
-        if obrigatorio {
-            matches!((pedido, retorno), (Some(pedido), Some(retorno)) if pedido.eq(&retorno))
-        } else {
-            retorno.is_none_or(|retorno| {
-                pedido
-                    .as_deref()
-                    .is_some_and(|pedido| pedido.eq(retorno.as_str()))
-            })
-        }
+        pedido.is_some() && pedido == retorno
+    }) && opcionais.iter().all(|&campo| {
+        let pedido = texto_nfe(pedido, campo);
+        let retorno = texto_nfe(retorno, campo);
+        retorno.is_none() || pedido == retorno
     })
 }
 
@@ -3164,8 +3123,8 @@ fn inf_inutilizacao_nfe(documento: &Documento) -> Option<&crate::xml::Elemento> 
 fn vinculo_nfe_xml(
     pedido_xml: &str,
     retorno_xml: &str,
-    campos: &[(&str, bool)],
-    inutilizacao: bool,
+    obrigatorios: &[&str],
+    opcionais: &[&str],
 ) -> bool {
     let (Ok(pedido_doc), Ok(retorno_doc)) = (
         Documento::parse(pedido_xml.as_bytes()),
@@ -3173,37 +3132,36 @@ fn vinculo_nfe_xml(
     ) else {
         return false;
     };
-    let pedido = if inutilizacao {
-        inf_inutilizacao_nfe(&pedido_doc)
-    } else {
-        crate::journal::inf_evento_nfe(&pedido_doc)
-    };
-    let retorno = if inutilizacao {
-        inf_inutilizacao_nfe(&retorno_doc)
-    } else {
-        elemento_por_local(&retorno_doc, "retEvento")
-            .and_then(|retorno| retorno.primeiro_filho("infEvento"))
-    };
+    let pedido = crate::journal::inf_evento_nfe(&pedido_doc)
+        .or_else(|| inf_inutilizacao_nfe(&pedido_doc));
+    let retorno = elemento_por_local(&retorno_doc, "retEvento")
+        .and_then(|retorno| retorno.primeiro_filho("infEvento"))
+        .or_else(|| inf_inutilizacao_nfe(&retorno_doc));
     match (pedido, retorno) {
-        (Some(pedido), Some(retorno)) => vinculo_nfe(pedido, retorno, campos),
+        (Some(pedido), Some(retorno)) => vinculo_nfe(pedido, retorno, obrigatorios, opcionais),
         _ => false,
     }
 }
 
 #[cfg(feature = "nfe-sha1")]
+fn vinculo_evento_nfe_xml(
+    pedido_xml: &str,
+    retorno_xml: &str,
+    n_seq_obrigatorio: bool,
+) -> bool {
+    let campos = ["chNFe", "tpEvento", "nSeqEvento", "tpAmb"];
+    let corte = if n_seq_obrigatorio { 3 } else { 2 };
+    vinculo_nfe_xml(pedido_xml, retorno_xml, &campos[..corte], &campos[corte..])
+}
+
+#[cfg(feature = "nfe-sha1")]
 fn comprovante_evento_indisponivel_nfe(operacao: &Operacao) -> Option<(u16, String)> {
-    if matches!(operacao.protocolo.as_deref(), Some("")) {
+    if operacao.protocolo.as_deref() == Some("") {
         let xml = operacao.xml_retorno.as_deref()?;
         let (codigo, motivo) = codigo_e_motivo_evento_nfe(xml);
         return matches!(codigo, 563 | 573).then_some((codigo, motivo));
     }
-    if matches!(
-        (
-            operacao.protocolo.as_deref(),
-            operacao.xml_retorno.as_deref()
-        ),
-        (None, None)
-    ) {
+    if operacao.protocolo.is_none() && operacao.xml_retorno.is_none() {
         let erro = operacao.erro.as_deref()?;
         let (codigo, motivo) = crate::journal::codigo_e_motivo_erro_nfe(erro);
         return matches!(codigo, 563 | 573).then_some((codigo, motivo));

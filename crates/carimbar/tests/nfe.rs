@@ -7112,6 +7112,11 @@ fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
                 proc_evento_consulta(chave.as_str(), "110111", Some("1"), "135"),
                 false,
             ),
+            (
+                "retorno_rejeitado",
+                proc_evento_consulta(chave.as_str(), "110111", None, "573"),
+                false,
+            ),
         ] {
             let mut journal = Journal::em_memoria().expect("journal");
             let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
@@ -8271,12 +8276,19 @@ fn cancelamento_nfe_legado_avalia_evento_valido_e_duplicidade_com_tipo_e_chave()
     let duplicidade_sem_tipo = format!(
         r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><cStat>128</cStat><xMotivo>Lote processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>573</cStat><xMotivo>Motivo 573</xMotivo><chNFe>{CHAVE_EVENTO}</chNFe></infEvento></retEvento></retEnvEvento>"#
     );
+    let duplicidade_cstat_nao_registrado = format!(
+        r#"<procEventoNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><evento versao="1.00"><infEvento><cStat>573</cStat><chNFe>{CHAVE_EVENTO}</chNFe><tpEvento>110111</tpEvento></infEvento></evento><retEvento versao="1.00"><infEvento><cStat>539</cStat><xMotivo>Motivo 539</xMotivo><chNFe>{CHAVE_EVENTO}</chNFe><tpEvento>110111</tpEvento></infEvento></retEvento></procEventoNFe>"#
+    );
+    let duplicidade_cstat_539 = String::from_utf8(resposta_evento_nf(128, 539, CHAVE_EVENTO).corpo)
+        .expect("XML de cStat 539");
     for (indice, (rotulo, retorno, cancela)) in [
         ("evento_valido", evento_valido, true),
         ("duplicidade_valida", duplicidade_valida, true),
         ("duplicidade_outra_chave", duplicidade_outra_chave, false),
         ("duplicidade_sem_chave", duplicidade_sem_chave, false),
         ("duplicidade_sem_tipo", duplicidade_sem_tipo, false),
+        ("duplicidade_cstat_nao_registrado", duplicidade_cstat_nao_registrado, false),
+        ("duplicidade_cstat_539", duplicidade_cstat_539, false),
     ]
     .into_iter()
     .enumerate()
@@ -8387,6 +8399,63 @@ fn cancelamento_nfe_legado_avalia_evento_valido_e_duplicidade_com_tipo_e_chave()
     journal
         .marcar_autorizada(emissao.id, CHAVE_EVENTO, "<nfeProc/>", Some("135"))
         .expect("autoriza emissão sem xml");
+    assert_eq!(
+        journal.operacao(emissao.id).expect("emissão").estado,
+        EstadoOperacao::Autorizada
+    );
+
+    let caminho = dir.join("journal-legado-cancelamento-protocolo-nulo-erro-nao-573.db");
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal legado nulo");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let chave_evento = format!("ID110111{CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &chave_evento,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("cancelamento legado nulo");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<enviado/>")
+                .expect("reivindica cancelamento nulo")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &chave_evento, "<evento/>", Some("135"))
+            .expect("autoriza legado nulo");
+        operacao.id
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite legado nulo");
+        conn.execute(
+            "UPDATE operacoes SET xml_retorno = NULL, protocolo = NULL, erro = ?2 WHERE id = ?1",
+            rusqlite::params![id, "539: Motivo 539"],
+        )
+        .expect("remove xml e protocolo legado");
+    }
+    let mut journal = Journal::abrir(&caminho).expect("journal emissão nulo");
+    let (emissao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            CHAVE_EVENTO,
+            &carimbar::hash_conteudo("<NFe/>"),
+            "<NFe/>",
+        )
+        .expect("emissão nula");
+    assert!(
+        journal
+            .reivindicar_envio(emissao.id, "<NFe/>")
+            .expect("reivindica emissão nula")
+    );
+    journal
+        .marcar_autorizada(emissao.id, CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+        .expect("autoriza emissão nula");
     assert_eq!(
         journal.operacao(emissao.id).expect("emissão").estado,
         EstadoOperacao::Autorizada
