@@ -6216,22 +6216,19 @@ fn cancelamento_nfe_repeticao_com_relogio_preserva_operacao() {
             .expect("total"),
         1
     );
-}
-
-#[test]
-fn cancelamento_nfe_resposta_perdida_mantem_intencao_e_nao_reenvia() {
-    let dir = diretorio();
-    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
-    let pfx_bytes = pfx(&dir);
-    let caminho = dir.join("journal-cancelamento-resposta-perdida.db");
-    let _ = std::fs::remove_file(&caminho);
-    let executor = ExecutorFalso::com_resultados(vec![Err(ErroEnvio::ResultadoDesconhecido(
-        ErroTransporte::Timeout("leitura"),
-    ))]);
-    let instante = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_794_142_800);
-    let evento = evento_cancelamento_nf(1);
-    let id = {
-        let mut emissor = abrir_emissor_em(&caminho, &pfx_bytes, &empresa, &executor, instante);
+    let caminho_perdida = dir.join("journal-cancelamento-resposta-perdida.db");
+    let _ = std::fs::remove_file(&caminho_perdida);
+    let executor_perdida = ExecutorFalso::com_resultados(vec![Err(
+        ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout("leitura")),
+    )]);
+    let id_perdida = {
+        let mut emissor = abrir_emissor_em(
+            &caminho_perdida,
+            &pfx_bytes,
+            &empresa,
+            &executor_perdida,
+            primeiro_instante,
+        );
         let id = emissor
             .preparar_cancelamento_nfe(&evento)
             .expect("prepara")
@@ -6244,22 +6241,22 @@ fn cancelamento_nfe_resposta_perdida_mantem_intencao_e_nao_reenvia() {
             emissor.journal().operacao(id).expect("operação").estado,
             EstadoOperacao::Desconhecida
         );
-        assert_eq!(executor.pedidos().len(), 1);
+        assert_eq!(executor_perdida.pedidos().len(), 1);
         id
     };
     let mut emissor = abrir_emissor_em(
-        &caminho,
+        &caminho_perdida,
         &pfx_bytes,
         &empresa,
-        &executor,
-        instante + std::time::Duration::from_secs(86_400),
+        &executor_perdida,
+        primeiro_instante + std::time::Duration::from_secs(86_400),
     );
     let repetida = emissor
         .preparar_cancelamento_nfe(&evento)
         .expect("repete após resposta perdida");
-    assert_eq!(repetida.id(), id);
+    assert_eq!(repetida.id(), id_perdida);
     assert!(!repetida.nova);
-    assert_eq!(executor.pedidos().len(), 1);
+    assert_eq!(executor_perdida.pedidos().len(), 1);
     assert_eq!(
         emissor
             .journal()

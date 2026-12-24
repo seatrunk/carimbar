@@ -772,11 +772,6 @@ fn preparar_cancelamento_separa_chaves_diferentes() {
             ..
         } if alvo == id_a
     ));
-}
-
-#[test]
-fn preparar_cancelamento_recusa_autor_divergente_sem_operacao_nem_rede() {
-    let chave = chave_sintetica();
     let autores = [
         (
             "cpf",
@@ -791,9 +786,8 @@ fn preparar_cancelamento_recusa_autor_divergente_sem_operacao_nem_rede() {
         let caminho = caminho_unico(&format!("autor-divergente-{nome}"));
         let _ = std::fs::remove_file(&caminho);
         let simulador = Simulador::novo();
-        let empresa = empresa();
         let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
-        let mut divergente = evento(&chave);
+        let mut divergente = evento(&chave_a);
         divergente.autor = autor;
         let erro = emissor
             .preparar_cancelamento(&divergente)
@@ -820,44 +814,6 @@ fn preparar_cancelamento_recusa_autor_divergente_sem_operacao_nem_rede() {
         assert!(simulador.submissoes().is_empty(), "{nome}");
         assert!(simulador.consultas().is_empty(), "{nome}");
     }
-}
-
-#[test]
-fn cancelamento_nfse_legado_com_autor_cpf_confirma() {
-    let caminho = caminho_unico("legado-autor-cpf");
-    let _ = std::fs::remove_file(&caminho);
-    let simulador = Simulador::novo();
-    let empresa = empresa();
-    let chave = chave_sintetica();
-    let mut pedido = evento(&chave);
-    pedido.autor = InscricaoFederal::parse("52998224725").expect("CPF sintético");
-    let natural = pedido.id();
-    let xml = pedido.para_xml().expect("pedido com CPF");
-    let id = {
-        let mut journal = Journal::abrir(&caminho).expect("journal");
-        journal.garantir_empresa(&empresa).expect("empresa");
-        let (operacao, _) = journal
-            .criar(
-                &empresa,
-                TpAmb::Homologacao,
-                TipoOperacao::CancelarNfse,
-                &natural,
-                &hash_conteudo(&xml),
-                &xml,
-            )
-            .expect("cancelamento legado");
-        operacao.id
-    };
-    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
-    let resultado = emissor
-        .confirmar_cancelamento(id)
-        .expect("confirma cancelamento com CPF");
-    assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
-    assert_eq!(simulador.eventos_registrados(), 1);
-    assert_eq!(
-        emissor.journal().operacao(id).expect("operação").estado,
-        EstadoOperacao::Cancelada
-    );
 }
 
 #[test]
@@ -1752,4 +1708,40 @@ fn reabertura_confirma_cancelamento_legado_com_mais_de_uma_emissao() {
     for ((emissao_id, _), anterior) in emissoes.iter().zip(&antes) {
         assert_eq!(&journal.operacao(*emissao_id).expect("emissão"), anterior);
     }
+    let caminho_cpf = caminho_unico("legado-autor-cpf");
+    let _ = std::fs::remove_file(&caminho_cpf);
+    let simulador_cpf = Simulador::novo();
+    let mut pedido_cpf = evento(&chave);
+    pedido_cpf.autor = InscricaoFederal::parse("52998224725").expect("CPF sintético");
+    let natural_cpf = pedido_cpf.id();
+    let xml_cpf = pedido_cpf.para_xml().expect("pedido com CPF");
+    let id_cpf = {
+        let mut journal = Journal::abrir(&caminho_cpf).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::CancelarNfse,
+                &natural_cpf,
+                &hash_conteudo(&xml_cpf),
+                &xml_cpf,
+            )
+            .expect("cancelamento legado");
+        operacao.id
+    };
+    let mut emissor_cpf = abrir_emissor(&simulador_cpf, &caminho_cpf, empresa, relogio(0));
+    let resultado_cpf = emissor_cpf
+        .confirmar_cancelamento(id_cpf)
+        .expect("confirma cancelamento com CPF");
+    assert!(matches!(resultado_cpf, ResultadoNfse::Cancelada { .. }));
+    assert_eq!(simulador_cpf.eventos_registrados(), 1);
+    assert_eq!(
+        emissor_cpf
+            .journal()
+            .operacao(id_cpf)
+            .expect("operação")
+            .estado,
+        EstadoOperacao::Cancelada
+    );
 }
