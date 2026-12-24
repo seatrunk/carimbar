@@ -1202,7 +1202,7 @@ fn reabertura_recusa_cancelamento_legado_com_mais_de_uma_emissao() {
     drop(journal);
     let erro = Journal::abrir(&caminho).expect_err("duas emissões autorizadas");
     assert!(
-        matches!(erro, ErroEmissor::Journal(mensagem) if mensagem.contains("mais de uma")),
+        matches!(&erro, ErroEmissor::Journal(mensagem) if mensagem.contains("mais de uma")),
         "{erro:?}"
     );
     let conn = Connection::open(&caminho).expect("sqlite");
