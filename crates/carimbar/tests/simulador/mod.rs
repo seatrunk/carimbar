@@ -107,10 +107,12 @@ pub struct Simulador {
 
 impl Simulador {
     pub fn novo() -> Self {
-        let mut estado = EstadoSimulador::default();
-        estado.status_e0014 = 409;
-        estado.codigo_rejeicao = "E0014".to_owned();
-        estado.corpo_404 = b"{}".to_vec();
+        let estado = EstadoSimulador {
+            status_e0014: 409,
+            codigo_rejeicao: "E0014".to_owned(),
+            corpo_404: b"{}".to_vec(),
+            ..EstadoSimulador::default()
+        };
         Self {
             estado: Arc::new(Mutex::new(estado)),
         }

@@ -4018,10 +4018,6 @@ impl ExecutorRegistra {
     fn pedidos(&self) -> Vec<Requisicao> {
         self.pedidos.lock().expect("pedidos").clone()
     }
-
-    fn empilhar(&self, respostas: Vec<Result<Resposta, ErroEnvio>>) {
-        self.respostas.lock().expect("respostas").extend(respostas);
-    }
 }
 
 impl Executor for ExecutorRegistra {
