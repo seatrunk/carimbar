@@ -2394,12 +2394,12 @@ impl<'a> Emissor<'a> {
                         &operacao.xml_preparado,
                         &xml,
                         &[
-                            ("chNFe", true),
-                            ("tpEvento", true),
-                            ("nSeqEvento", false),
-                            ("tpAmb", false),
+                            ("chNFe", CAMPO_OBRIGATORIO),
+                            ("tpEvento", CAMPO_OBRIGATORIO),
+                            ("nSeqEvento", CAMPO_OPCIONAL),
+                            ("tpAmb", CAMPO_OPCIONAL),
                         ],
-                        false,
+                        VINCULO_EVENTO,
                     );
                     if !provado {
                         let detalhe = format!("{codigo}: {RETORNO_EVENTO_DIVERGENTE}");
@@ -2445,28 +2445,28 @@ impl<'a> Emissor<'a> {
                             &operacao.xml_preparado,
                             &xml,
                             &[
-                                ("CNPJ", true),
-                                ("serie", true),
-                                ("nNFIni", true),
-                                ("nNFFin", true),
-                                ("ano", false),
-                                ("mod", false),
-                                ("cUF", false),
-                                ("tpAmb", false),
+                                ("CNPJ", CAMPO_OBRIGATORIO),
+                                ("serie", CAMPO_OBRIGATORIO),
+                                ("nNFIni", CAMPO_OBRIGATORIO),
+                                ("nNFFin", CAMPO_OBRIGATORIO),
+                                ("ano", CAMPO_OPCIONAL),
+                                ("mod", CAMPO_OPCIONAL),
+                                ("cUF", CAMPO_OPCIONAL),
+                                ("tpAmb", CAMPO_OPCIONAL),
                             ],
-                            true,
+                            VINCULO_INUTILIZACAO,
                         )
                     } else {
                         vinculo_nfe_xml(
                             &operacao.xml_preparado,
                             &xml,
                             &[
-                                ("chNFe", true),
-                                ("tpEvento", true),
+                                ("chNFe", CAMPO_OBRIGATORIO),
+                                ("tpEvento", CAMPO_OBRIGATORIO),
                                 ("nSeqEvento", operacao.tipo == TipoOperacao::CceNfe),
-                                ("tpAmb", false),
+                                ("tpAmb", CAMPO_OPCIONAL),
                             ],
-                            false,
+                            VINCULO_EVENTO,
                         )
                     };
                     if provado {
@@ -2494,7 +2494,6 @@ impl<'a> Emissor<'a> {
         let detalhe = format!("{codigo}: {motivo}");
         let instante = self.relogio_epoch();
         let erro = xml.is_none().then_some(detalhe.as_str());
-        let protocolo = if xml.is_some() { protocolo } else { None };
         match operacao.tipo {
             TipoOperacao::CancelarNfe => {
                 self.journal.marcar_cancelamento_nfe_confirmado(
@@ -3114,6 +3113,14 @@ fn codigo_resultado_incerto_nfe(codigo: &str) -> bool {
 
 #[cfg(feature = "nfe-sha1")]
 const RETORNO_EVENTO_DIVERGENTE: &str = "retorno diverge do evento enviado";
+#[cfg(feature = "nfe-sha1")]
+const CAMPO_OBRIGATORIO: bool = true;
+#[cfg(feature = "nfe-sha1")]
+const CAMPO_OPCIONAL: bool = false;
+#[cfg(feature = "nfe-sha1")]
+const VINCULO_EVENTO: bool = false;
+#[cfg(feature = "nfe-sha1")]
+const VINCULO_INUTILIZACAO: bool = true;
 
 #[cfg(feature = "nfe-sha1")]
 fn texto_nfe(elemento: &crate::xml::Elemento, local: &str) -> Option<String> {

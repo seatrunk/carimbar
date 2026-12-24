@@ -8121,6 +8121,62 @@ fn linha_legada_com_protocolo_vazio_le_comprovante_indisponivel() {
             );
         }
     }
+    let caminho = dir.join("journal-legado-protocolo-preenchido-sem-xml.db");
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let chave = format!("ID110111{CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &chave,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("operação legada sem XML");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<enviado/>")
+                .expect("reivindica")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &chave, "<evento/>", Some("135"))
+            .expect("legado autorizado");
+        operacao.id
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET xml_retorno = NULL, erro = ?2 WHERE id = ?1",
+            rusqlite::params![id, "573: Motivo 573"],
+        )
+        .expect("remove XML legado");
+    }
+    let executor = ExecutorFalso::com(vec![]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        Journal::abrir(&caminho).expect("journal leitura"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let resultado = emissor
+        .confirmar_cancelamento_nfe(id)
+        .expect("releitura cancelamento sem XML");
+    assert!(
+        matches!(
+            resultado,
+            ResultadoNfe::Cancelada {
+                protocolo: Some(ref protocolo),
+                ..
+            } if protocolo == "135"
+        ),
+        "{resultado:?}"
+    );
+    assert!(executor.pedidos().is_empty());
+
 }
 
 #[test]
@@ -8280,6 +8336,63 @@ fn cancelamento_nfe_legado_avalia_evento_valido_e_duplicidade_com_tipo_e_chave()
             "{rotulo}"
         );
     }
+    let caminho = dir.join("journal-legado-cancelamento-protocolo-sem-xml.db");
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal legado sem xml");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let chave_evento = format!("ID110111{CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &chave_evento,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("cancelamento legado sem xml");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<enviado/>")
+                .expect("reivindica cancelamento sem xml")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &chave_evento, "<evento/>", Some("135"))
+            .expect("autoriza legado sem xml");
+        operacao.id
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite legado sem xml");
+        conn.execute(
+            "UPDATE operacoes SET xml_retorno = NULL WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .expect("remove xml legado");
+    }
+    let mut journal = Journal::abrir(&caminho).expect("journal emissão sem xml");
+    let (emissao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            CHAVE_EVENTO,
+            &carimbar::hash_conteudo("<NFe/>"),
+            "<NFe/>",
+        )
+        .expect("emissão sem xml");
+    assert!(
+        journal
+            .reivindicar_envio(emissao.id, "<NFe/>")
+            .expect("reivindica emissão sem xml")
+    );
+    journal
+        .marcar_autorizada(emissao.id, CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+        .expect("autoriza emissão sem xml");
+    assert_eq!(
+        journal.operacao(emissao.id).expect("emissão").estado,
+        EstadoOperacao::Autorizada
+    );
+
 }
 
 #[test]

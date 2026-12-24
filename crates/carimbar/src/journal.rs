@@ -2818,7 +2818,10 @@ fn cancelamento_nfe_confirmado(
         } else {
             xml.is_none()
                 && protocolo.is_none()
-                && codigo_e_motivo_erro_nfe(erro.as_deref().unwrap_or_default()).0 == 573
+                && matches!(
+                    codigo_e_motivo_erro_nfe(erro.as_deref().unwrap_or_default()).0,
+                    573
+                )
         };
         evento_valido || duplicidade
     }))
