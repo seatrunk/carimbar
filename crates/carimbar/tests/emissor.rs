@@ -3890,7 +3890,9 @@ enum CorrupcaoAmbiente {
 impl CorrupcaoAmbiente {
     fn sql(self) -> &'static str {
         match self {
-            Self::TextoDesconhecido => "UPDATE empresas SET ambiente = 'ambiente-invalido'",
+            Self::TextoDesconhecido => {
+                "PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'"
+            }
             Self::LinhaApagada => "DELETE FROM empresas",
             Self::TabelaIlegivel => "DROP TABLE empresas",
         }
@@ -3909,7 +3911,7 @@ impl KillSwitch for KillSwitchAdultera {
         if consulta == 0 {
             let sql = match self.corrupcao {
                 CorrupcaoAmbiente::TextoDesconhecido => {
-                    "UPDATE empresas SET ambiente = 'ambiente-invalido'"
+                    "PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'"
                 }
                 CorrupcaoAmbiente::LinhaApagada => "DELETE FROM empresas",
                 CorrupcaoAmbiente::TabelaIlegivel => "DROP TABLE empresas",
@@ -4214,8 +4216,10 @@ fn ambiente_ilegivel_bloqueia_acoes_e_diagnostico_sem_rede_nem_gravacao() {
         let mut emissor = Emissor::novo(cofre, journal, empresa, &executor)
             .expect("emissor")
             .com_sonda(&sonda);
+        let mut dps_manual = dps(TpAmb::Homologacao);
+        dps_manual.numero = NumeroDps::new(2).expect("número");
         let emitir = emissor
-            .preparar_nfse(&dps(TpAmb::Homologacao))
+            .preparar_nfse(&dps_manual)
             .expect("operação de emissão")
             .id();
         let cancelar = emissor

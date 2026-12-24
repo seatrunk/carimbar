@@ -5250,7 +5250,9 @@ enum CorrupcaoAmbienteNfe {
 impl CorrupcaoAmbienteNfe {
     fn sql(self) -> &'static str {
         match self {
-            Self::TextoDesconhecido => "UPDATE empresas SET ambiente = 'ambiente-invalido'",
+            Self::TextoDesconhecido => {
+                "PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'"
+            }
             Self::LinhaApagada => "DELETE FROM empresas",
             Self::TabelaIlegivel => "DROP TABLE empresas",
         }
@@ -5269,7 +5271,7 @@ impl KillSwitch for KillSwitchAdulteraNfe {
         if consulta == 0 {
             let sql = match self.corrupcao {
                 CorrupcaoAmbienteNfe::TextoDesconhecido => {
-                    "UPDATE empresas SET ambiente = 'ambiente-invalido'"
+                    "PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'"
                 }
                 CorrupcaoAmbienteNfe::LinhaApagada => "DELETE FROM empresas",
                 CorrupcaoAmbienteNfe::TabelaIlegivel => "DROP TABLE empresas",
