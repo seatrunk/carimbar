@@ -80,7 +80,7 @@ pub fn extrair_dados(xml: &str) -> Result<DadosDanfse, ErroDanfe> {
         .primeiro_filho("infNFSe")
         .ok_or_else(|| ErroDanfe::NaoAutorizada("infNFSe ausente".to_owned()))?;
     let cstat = texto(inf, "cStat").unwrap_or_default();
-    if !matches!(cstat.as_str(), "100" | "101") {
+    if !matches!(cstat.as_str(), "100" | "102" | "103" | "107") {
         return Err(ErroDanfe::NaoAutorizada(format!(
             "cStat {cstat} não indica NFS-e autorizada"
         )));
@@ -102,9 +102,6 @@ pub fn extrair_dados(xml: &str) -> Result<DadosDanfse, ErroDanfe> {
     let valores = inf
         .primeiro_filho("valores")
         .ok_or(ErroDanfe::CampoAusente("valores"))?;
-    let cancelada = cstat == "101"
-        || texto(inf, "xOutInf").is_some_and(|texto| texto.to_ascii_uppercase().contains("CANCEL"));
-
     Ok(DadosDanfse {
         chave,
         numero: obrigatorio(inf, "nNFSe")?,
@@ -135,17 +132,34 @@ pub fn extrair_dados(xml: &str) -> Result<DadosDanfse, ErroDanfe> {
             inf,
             &["DPS", "infDPS", "valores", "trib", "tribMun", "tribISSQN"],
         ),
-        cancelada,
+        cancelada: false,
     })
 }
 
-/// `true` quando o XML de evento é de cancelamento.
-pub fn evento_cancela(xml: &str) -> bool {
+/// `true` quando o XML é evento efetivo de cancelamento da chave.
+pub fn evento_cancela(xml: &str, chave: &str) -> bool {
     let Ok(documento) = Documento::parse(xml.as_bytes()) else {
         return false;
     };
-    !documento.caminhos_por_local("e101101").is_empty()
-        || !documento.caminhos_por_local("e105102").is_empty()
+    let raiz = documento.raiz();
+    if raiz.nome().local() != "evento" {
+        return false;
+    }
+    let Some(inf_evento) = raiz.primeiro_filho("infEvento") else {
+        return false;
+    };
+    let Some(inf_pedido) = inf_evento
+        .primeiro_filho("pedRegEvento")
+        .and_then(|pedido| pedido.primeiro_filho("infPedReg"))
+    else {
+        return false;
+    };
+    if texto(inf_pedido, "chNFSe").as_deref() != Some(chave) {
+        return false;
+    }
+    ["e101101", "e105102", "e105104", "e305101"]
+        .iter()
+        .any(|tipo| inf_pedido.primeiro_filho(tipo).is_some())
 }
 
 /// Gera o PDF.
@@ -166,13 +180,22 @@ pub fn gerar(xml: &str, opcoes: &OpcoesDanfse) -> Result<Vec<u8>, ErroDanfe> {
 }
 
 fn pessoa(elemento: &Elemento, emitente: bool) -> Result<PessoaDanfse, ErroDanfe> {
-    let inscricao = texto(elemento, "CNPJ")
-        .or_else(|| texto(elemento, "CPF"))
-        .ok_or(ErroDanfe::CampoAusente(if emitente {
-            "emit/CNPJ"
-        } else {
-            "toma/CNPJ"
-        }))?;
+    let inscricao = if emitente {
+        texto(elemento, "CNPJ")
+            .or_else(|| texto(elemento, "CPF"))
+            .ok_or(ErroDanfe::CampoAusente("emit/CNPJ"))?
+    } else {
+        texto(elemento, "CNPJ")
+            .or_else(|| texto(elemento, "CPF"))
+            .or_else(|| texto(elemento, "NIF"))
+            .or_else(|| match texto(elemento, "cNaoNIF")?.as_str() {
+                "0" => Some("Não informado na nota de origem".to_owned()),
+                "1" => Some("Dispensado do NIF".to_owned()),
+                "2" => Some("Não exigência do NIF".to_owned()),
+                _ => None,
+            })
+            .ok_or(ErroDanfe::CampoAusente("toma/CNPJ"))?
+    };
     let endereco = if emitente {
         elemento.primeiro_filho("enderNac").map(|endereco| {
             [
