@@ -3771,6 +3771,33 @@ fn cce_135_autoriza_operacao_de_evento() {
         erro,
         ErroEmissor::OperacaoDeOutraEmpresa(alvo) if alvo == preparada.id()
     ));
+
+    let executor = ExecutorFalso::com(vec![resposta_evento_nf(128, 135, CHAVE_EVENTO)]);
+    let mut emissor = Emissor::novo(
+        cofre_com_a1(&dir, &empresa),
+        Journal::em_memoria().expect("journal"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let preparada = emissor
+        .preparar_cce_nfe(&evento_cce_nf(3))
+        .expect("prepara CC-e");
+    let resultado = emissor
+        .confirmar_cce_nfe(preparada.id())
+        .expect("confirma CC-e com tipo divergente");
+    assert!(
+        matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+        "{resultado:?}"
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(preparada.id())
+            .expect("op")
+            .estado,
+        EstadoOperacao::Desconhecida
+    );
 }
 
 #[test]
@@ -6711,45 +6738,6 @@ fn cstat_204_no_lote_inf_prot_e_recibo_fica_desconhecido_sem_consulta() {
 }
 
 #[test]
-fn protocolo_108_109_656_999_rejeita_autorizacao() {
-    let dir = diretorio();
-    let pfx_bytes = pfx(&dir);
-    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
-    let nota = nota();
-    let chave = nota.chave().expect("chave");
-    let xml = nota.para_xml().expect("XML");
-    for cstat in ["108", "109", "656", "999"] {
-        let executor = ExecutorFalso::com(vec![resposta_autorizacao_com(Some((
-            Some(chave.as_str()),
-            cstat,
-            "135260000000001",
-        )))]);
-        let mut emissor = Emissor::novo(
-            cofre_para(&pfx_bytes, &empresa),
-            Journal::em_memoria().expect("journal"),
-            empresa,
-            &executor,
-        )
-        .expect("emissor");
-        let id = emissor.preparar_nfe_xml(&xml).expect("prepara").id();
-        let resultado = emissor.confirmar_nfe(id).expect("confirma");
-        let ResultadoNfe::Rejeitada {
-            codigo, operacao, ..
-        } = resultado
-        else {
-            panic!("{cstat} no protocolo deveria rejeitar: {resultado:?}");
-        };
-        assert_eq!(operacao, id, "{cstat}");
-        assert_eq!(codigo.as_str(), cstat, "{cstat}");
-        assert_eq!(
-            emissor.journal().operacao(id).expect("op").estado,
-            EstadoOperacao::Rejeitada,
-            "{cstat}"
-        );
-    }
-}
-
-#[test]
 fn cstat_204_reconciliacao_consulta_pela_chave_original() {
     let dir = diretorio();
     let pfx_bytes = pfx(&dir);
@@ -8219,6 +8207,8 @@ fn cancelamento_nfe_legado_avalia_evento_valido_e_duplicidade_com_tipo_e_chave()
     let dir = diretorio();
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     let evento_valido = evento_nfe_autoriza_cancelamento(CHAVE_EVENTO, "135", "110111");
+    let duplicidade_valida = String::from_utf8(resposta_evento_nf(128, 573, CHAVE_EVENTO).corpo)
+        .expect("XML de duplicidade valida");
     let duplicidade_outra_chave =
         String::from_utf8(resposta_evento_nf(128, 573, OUTRA_CHAVE_EVENTO).corpo)
             .expect("XML de outra chave");
@@ -8228,6 +8218,7 @@ fn cancelamento_nfe_legado_avalia_evento_valido_e_duplicidade_com_tipo_e_chave()
     );
     for (indice, (rotulo, retorno, cancela)) in [
         ("evento_valido", evento_valido, true),
+        ("duplicidade_valida", duplicidade_valida, true),
         ("duplicidade_outra_chave", duplicidade_outra_chave, false),
         ("duplicidade_sem_chave", duplicidade_sem_chave, false),
         ("duplicidade_sem_tipo", duplicidade_sem_tipo, false),

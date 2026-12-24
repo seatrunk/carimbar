@@ -752,7 +752,7 @@ fn comandos_de_eventos_nfe_pela_cli() {
     let ret_inut = r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135260000000002</nProt></infInut></retInutNFe>"#;
     let replay = json!({
         "respostas": [
-            {"url_contem": "recepcaoevento", "status": 200, "corpo": ret_evento},
+            {"url_contem": "recepcaoevento", "status": 200, "corpo": ret_evento.clone()},
             {"url_contem": "nfeinutilizacao4", "status": 200, "corpo": ret_inut}
         ]
     });
@@ -824,6 +824,38 @@ fn comandos_de_eventos_nfe_pela_cli() {
     assert_eq!(cce["estado"], "autorizada");
     assert_eq!(cce["codigo"], 135);
     let operacao_cce = cce["operacao"].as_i64().expect("op CC-e");
+
+    let replay = json!({
+        "respostas": [
+            {"url_contem": "recepcaoevento", "status": 200, "corpo": ret_evento},
+            {"url_contem": "nfeinutilizacao4", "status": 200, "corpo": ret_inut}
+        ]
+    });
+    std::fs::write(dir.join("replay.json"), replay.to_string())
+        .expect("replay CC-e tipo divergente");
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "cce-nfe",
+            "--chave",
+            &chave,
+            "--correcao",
+            "Correcao sintetica de teste",
+            "--seq-evento",
+            "4",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(
+        !saida.status.success(),
+        "CC-e com tipo divergente não pode autorizar: stdout={} stderr={}",
+        String::from_utf8_lossy(&saida.stdout),
+        String::from_utf8_lossy(&saida.stderr)
+    );
 
     let saida = rodar(&mut comando(
         &dir,
