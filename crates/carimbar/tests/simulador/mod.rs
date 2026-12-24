@@ -416,7 +416,7 @@ impl Simulador {
         estado.eventos_registrados += 1;
         estado
             .eventos
-            .entry(chave)
+            .entry(chave.clone())
             .or_default()
             .push(evento.clone());
         let perder = if estado.perder_resposta_evento > 0 {

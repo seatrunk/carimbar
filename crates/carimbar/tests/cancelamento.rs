@@ -1039,7 +1039,7 @@ fn reabertura_reflete_cancelamento_legado_valido_e_ignora_invalidos() {
             }
         }
         drop(journal);
-        let mut journal = Journal::abrir(&caminho).expect("reabre");
+        let journal = Journal::abrir(&caminho).expect("reabre");
         let emissao_depois = journal.operacao(emissao.id).expect("emissão reaberta");
         let esperado = if matches!(caso, Legado::Valido) {
             EstadoOperacao::Cancelada
