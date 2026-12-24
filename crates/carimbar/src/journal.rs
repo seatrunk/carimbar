@@ -899,12 +899,9 @@ impl Journal {
             });
         }
         materializar_evidencia_legada(&tx, id, &dados)?;
-        let tentativas = tentativas_da_identidade(&tx, id, &dados.chave_operacao)?;
-        let tentativa_possivel = tentativas
-            .iter()
-            .rev()
-            .find(|tentativa| tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao);
-        if let Some(tentativa) = tentativa_possivel {
+        if let Some(tentativa) =
+            tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)?
+        {
             if agora
                 < tentativa
                     .reservada_em
@@ -961,9 +958,10 @@ impl Journal {
     /// Conclui uma tentativa de NFS-e usando a identidade do dono.
     ///
     /// Retorna `false` sem alterar nada quando a tentativa não é a mais
-    /// recente da operação, quando há estado mais novo incompatível ou quando o
-    /// desfecho não é aceito no estado atual. Autorização tardia da mesma
-    /// tentativa é aceita a partir de `desconhecida` e `nao_encontrada`.
+    /// recente da identidade fiscal vigente que pode ter chegado, quando há
+    /// estado mais novo incompatível ou quando o desfecho não é aceito no
+    /// estado atual. Autorização tardia da mesma tentativa é aceita a partir
+    /// de `desconhecida`, `nao_encontrada` e `falha_antes_envio`.
     pub fn concluir_tentativa_nfse(
         &mut self,
         tentativa_id: i64,
@@ -978,11 +976,6 @@ impl Journal {
                 "tentativa de envio {tentativa_id} não encontrada"
             )));
         };
-        if ultima_tentativa(&tx, tentativa.operacao)?.map(|ultima| ultima.id) != Some(tentativa.id)
-        {
-            tx.commit()?;
-            return Ok(false);
-        }
         let dados = dados_operacao(&tx, tentativa.operacao)?
             .ok_or(ErroEmissor::OperacaoNaoEncontrada(tentativa.operacao))?;
         if !matches!(
@@ -993,12 +986,20 @@ impl Journal {
                 "conclusão por tentativa só se aplica a NFS-e".to_owned(),
             ));
         }
+        if tentativa_possivel_da_identidade(&tx, tentativa.operacao, &dados.chave_operacao)?
+            .map(|vigente| vigente.id)
+            != Some(tentativa.id)
+        {
+            tx.commit()?;
+            return Ok(false);
+        }
         let permitido = match &desfecho {
             DesfechoTentativaNfse::Autorizada { .. } => matches!(
                 dados.estado,
                 EstadoOperacao::Enviada
                     | EstadoOperacao::Desconhecida
                     | EstadoOperacao::NaoEncontrada
+                    | EstadoOperacao::FalhaAntesDoEnvio
             ),
             DesfechoTentativaNfse::Cancelada { .. } | DesfechoTentativaNfse::Rejeitada { .. } => {
                 matches!(
@@ -1006,16 +1007,23 @@ impl Journal {
                     EstadoOperacao::Enviada
                         | EstadoOperacao::Desconhecida
                         | EstadoOperacao::NaoEncontrada
+                        | EstadoOperacao::FalhaAntesDoEnvio
                 )
             }
             DesfechoTentativaNfse::Desconhecida { .. }
-            | DesfechoTentativaNfse::NaoEncontrada { .. }
-            | DesfechoTentativaNfse::Denegada { .. } => {
-                matches!(
-                    dados.estado,
-                    EstadoOperacao::Enviada | EstadoOperacao::Desconhecida
-                )
-            }
+            | DesfechoTentativaNfse::NaoEncontrada { .. } => matches!(
+                dados.estado,
+                EstadoOperacao::Enviada
+                    | EstadoOperacao::Desconhecida
+                    | EstadoOperacao::FalhaAntesDoEnvio
+            ),
+            DesfechoTentativaNfse::Denegada { .. } => matches!(
+                dados.estado,
+                EstadoOperacao::Enviada
+                    | EstadoOperacao::Desconhecida
+                    | EstadoOperacao::NaoEncontrada
+                    | EstadoOperacao::FalhaAntesDoEnvio
+            ),
             DesfechoTentativaNfse::FalhaAntesDaTransmissao { .. } => {
                 dados.estado == EstadoOperacao::Enviada
                     && tentativa.estado == EstadoTentativa::Reservada
@@ -2095,6 +2103,18 @@ fn tentativas_da_identidade(
         saida.push(converter_tentativa(linha)?);
     }
     Ok(saida)
+}
+
+fn tentativa_possivel_da_identidade(
+    conn: &Connection,
+    operacao: i64,
+    identidade_fiscal: &str,
+) -> Result<Option<TentativaEnvio>, ErroEmissor> {
+    let tentativas = tentativas_da_identidade(conn, operacao, identidade_fiscal)?;
+    Ok(tentativas
+        .into_iter()
+        .rev()
+        .find(|tentativa| tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao))
 }
 
 fn tentativa_por_id(conn: &Connection, id: i64) -> Result<Option<TentativaEnvio>, ErroEmissor> {

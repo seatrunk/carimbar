@@ -2224,3 +2224,1037 @@ fn salto_dps_legado_preserva_numero_anterior_como_possivel_envio() {
     }
     let _ = std::fs::remove_file(&caminho);
 }
+
+fn assinatura_estado_invariante(
+    op: &carimbar::Operacao,
+    tentativas: &[carimbar::TentativaEnvio],
+) -> String {
+    let mut texto = format!("{}|{}", op.estado.as_str(), op.chave_operacao);
+    for tentativa in tentativas {
+        texto.push_str(&format!(
+            "|{}:{}:{}",
+            tentativa.identidade_fiscal,
+            tentativa.numero_tentativa,
+            tentativa.estado.as_str()
+        ));
+    }
+    texto
+}
+
+fn estado_terminal(estado: EstadoOperacao) -> bool {
+    matches!(
+        estado,
+        EstadoOperacao::Autorizada
+            | EstadoOperacao::Rejeitada
+            | EstadoOperacao::Denegada
+            | EstadoOperacao::Cancelada
+    )
+}
+
+fn registrar_no_invariante(
+    caminho: PathBuf,
+    id: i64,
+    tempo: i64,
+    fila: &mut std::collections::VecDeque<(PathBuf, i64)>,
+    vistos: &mut std::collections::HashSet<String>,
+) {
+    let (op, tentativas) = {
+        let journal = Journal::abrir(&caminho).expect("abre nó do invariante");
+        (
+            journal.operacao(id).expect("operação do invariante"),
+            journal
+                .tentativas_envio(id)
+                .expect("tentativas do invariante"),
+        )
+    };
+    if estado_terminal(op.estado) {
+        let _ = std::fs::remove_file(&caminho);
+        return;
+    }
+    if !vistos.insert(assinatura_estado_invariante(&op, &tentativas)) {
+        let _ = std::fs::remove_file(&caminho);
+        return;
+    }
+    fila.push_back((caminho, tempo));
+}
+
+fn executar_filho_invariante<F>(
+    origem: &Path,
+    nome: &str,
+    id: i64,
+    tempo: i64,
+    aplicar: F,
+    fila: &mut std::collections::VecDeque<(PathBuf, i64)>,
+    vistos: &mut std::collections::HashSet<String>,
+) where
+    F: FnOnce(&mut Journal) -> bool,
+{
+    let destino = caminho_unico(nome);
+    std::fs::copy(origem, &destino).expect("copia journal do invariante");
+    let aplicou = {
+        let mut journal = Journal::abrir(&destino).expect("abre filho do invariante");
+        aplicar(&mut journal)
+    };
+    if !aplicou {
+        let _ = std::fs::remove_file(&destino);
+        return;
+    }
+    registrar_no_invariante(destino, id, tempo, fila, vistos);
+}
+
+#[test]
+fn toda_reconciliacao_concedida_tem_conclusao_aceita() {
+    use carimbar::{DesfechoTentativaNfse, ReservaEnvioNfse};
+    use std::collections::{BTreeSet, HashSet, VecDeque};
+
+    const MAX_TENTATIVAS: usize = 2;
+    let cenarios = [
+        (TipoOperacao::EmitirNfse, chave_dps(1500)),
+        (
+            TipoOperacao::CancelarNfse,
+            format!("EVT{}", &chave_dps(1501)[3..]),
+        ),
+    ];
+    for (indice, (tipo, chave_original)) in cenarios.into_iter().enumerate() {
+        let chave_salto = chave_dps(1510 + indice as u64);
+        let caminho_inicial = caminho_unico(&format!("invariante-{indice}"));
+        let id = {
+            let mut journal = Journal::abrir(&caminho_inicial).expect("journal invariante");
+            criar_operacao(&mut journal, tipo, &chave_original, "<DPS>invariante</DPS>")
+        };
+        let mut vistos = HashSet::new();
+        let mut fila = VecDeque::new();
+        fila.push_back((caminho_inicial, 100_000_i64));
+        let mut estados_vistos = BTreeSet::new();
+        let mut estados_reconciliados = BTreeSet::new();
+        let mut total_reconciliacoes = 0_usize;
+
+        while let Some((caminho, tempo)) = fila.pop_front() {
+            let (op, tentativas) = {
+                let journal = Journal::abrir(&caminho).expect("abre nó");
+                (
+                    journal.operacao(id).expect("operação"),
+                    journal.tentativas_envio(id).expect("tentativas"),
+                )
+            };
+            if !vistos.insert(assinatura_estado_invariante(&op, &tentativas)) {
+                let _ = std::fs::remove_file(&caminho);
+                continue;
+            }
+            estados_vistos.insert(op.estado.as_str().to_owned());
+            let proximo = tempo + 300;
+
+            let destino = caminho_unico(&format!("invariante-reconc-{indice}"));
+            std::fs::copy(&caminho, &destino).expect("copia reconciliação");
+            let resultado = {
+                let mut journal = Journal::abrir(&destino).expect("abre reconciliação");
+                journal
+                    .reservar_envio_nfse(id, "<xml-invariante/>", proximo)
+                    .expect("reserva do invariante")
+            };
+            if let ReservaEnvioNfse::Reconciliacao { tentativa, .. } = &resultado {
+                total_reconciliacoes += 1;
+                estados_reconciliados.insert(op.estado.as_str().to_owned());
+                let sonda = caminho_unico(&format!("invariante-sonda-{indice}"));
+                std::fs::copy(&destino, &sonda).expect("copia sonda");
+                {
+                    let mut journal = Journal::abrir(&sonda).expect("abre sonda");
+                    assert!(
+                        journal
+                            .concluir_tentativa_nfse(
+                                tentativa.id,
+                                DesfechoTentativaNfse::Autorizada {
+                                    chave_nfse: "chave-invariante".to_owned(),
+                                    xml_retorno: "<NFSe invariante/>".to_owned(),
+                                    protocolo: Some("777".to_owned()),
+                                },
+                                proximo + 1,
+                            )
+                            .expect("conclusão do invariante"),
+                        "reconciliação concedida em {} sem conclusão aceita",
+                        op.estado.as_str()
+                    );
+                    let concluida = journal.operacao(id).expect("operação concluída");
+                    assert_eq!(concluida.estado, EstadoOperacao::Autorizada);
+                    assert_eq!(concluida.chave_nfse.as_deref(), Some("chave-invariante"));
+                    assert_eq!(
+                        concluida.xml_retorno.as_deref(),
+                        Some("<NFSe invariante/>")
+                    );
+                    assert_eq!(concluida.protocolo.as_deref(), Some("777"));
+                }
+                let _ = std::fs::remove_file(&sonda);
+            }
+            registrar_no_invariante(destino, id, proximo, &mut fila, &mut vistos);
+
+            if matches!(
+                op.estado,
+                EstadoOperacao::Preparada
+                    | EstadoOperacao::FalhaAntesDoEnvio
+                    | EstadoOperacao::NaoEncontrada
+            ) && tentativas.len() < MAX_TENTATIVAS
+            {
+                executar_filho_invariante(
+                    &caminho,
+                    &format!("invariante-reiv-{indice}"),
+                    id,
+                    proximo,
+                    |journal| {
+                        journal
+                            .reivindicar_envio(id, "<xml-reivindicado/>")
+                            .expect("reivindica")
+                    },
+                    &mut fila,
+                    &mut vistos,
+                );
+            }
+            if op.estado == EstadoOperacao::Enviada {
+                executar_filho_invariante(
+                    &caminho,
+                    &format!("invariante-falha-{indice}"),
+                    id,
+                    proximo,
+                    |journal| {
+                        journal
+                            .marcar_falha_antes_envio(id, "falha-invariante")
+                            .is_ok()
+                    },
+                    &mut fila,
+                    &mut vistos,
+                );
+            }
+            if matches!(
+                op.estado,
+                EstadoOperacao::Enviada | EstadoOperacao::Desconhecida
+            ) {
+                executar_filho_invariante(
+                    &caminho,
+                    &format!("invariante-desconhecida-{indice}"),
+                    id,
+                    proximo,
+                    |journal| {
+                        journal
+                            .marcar_desconhecida(id, "desconhecida-invariante")
+                            .is_ok()
+                    },
+                    &mut fila,
+                    &mut vistos,
+                );
+                executar_filho_invariante(
+                    &caminho,
+                    &format!("invariante-nao-encontrada-{indice}"),
+                    id,
+                    proximo,
+                    |journal| {
+                        journal
+                            .marcar_nao_encontrada(id, "nao-encontrada-invariante")
+                            .is_ok()
+                    },
+                    &mut fila,
+                    &mut vistos,
+                );
+            }
+            for tentativa in &tentativas {
+                let tentativa_id = tentativa.id;
+                for desfecho in [
+                    DesfechoTentativaNfse::Desconhecida {
+                        erro: "consulta-invariante".to_owned(),
+                    },
+                    DesfechoTentativaNfse::NaoEncontrada {
+                        detalhe: "ausencia-invariante".to_owned(),
+                    },
+                    DesfechoTentativaNfse::FalhaAntesDaTransmissao {
+                        erro: "transmissao-invariante".to_owned(),
+                    },
+                ] {
+                    executar_filho_invariante(
+                        &caminho,
+                        &format!("invariante-conclusao-{indice}"),
+                        id,
+                        proximo,
+                        move |journal| {
+                            journal
+                                .concluir_tentativa_nfse(tentativa_id, desfecho, proximo)
+                                .expect("conclusão exploratória")
+                        },
+                        &mut fila,
+                        &mut vistos,
+                    );
+                }
+            }
+            if op.estado == EstadoOperacao::Enviada
+                && op.chave_operacao == chave_original
+                && tentativas.len() < MAX_TENTATIVAS
+            {
+                let chave_salto_filho = chave_salto.clone();
+                executar_filho_invariante(
+                    &caminho,
+                    &format!("invariante-salto-{indice}"),
+                    id,
+                    proximo,
+                    move |journal| {
+                        journal
+                            .registrar_salto_dps(
+                                id,
+                                1,
+                                1500 + indice as u64,
+                                1510 + indice as u64,
+                                "E0014",
+                                &chave_salto_filho,
+                                "<DPS salto invariante/>",
+                                "<DPS assinado salto invariante/>",
+                            )
+                            .is_ok()
+                    },
+                    &mut fila,
+                    &mut vistos,
+                );
+            }
+            let _ = std::fs::remove_file(&caminho);
+        }
+        for estado in [
+            EstadoOperacao::Preparada,
+            EstadoOperacao::Enviada,
+            EstadoOperacao::FalhaAntesDoEnvio,
+            EstadoOperacao::Desconhecida,
+            EstadoOperacao::NaoEncontrada,
+        ] {
+            assert!(
+                estados_vistos.contains(estado.as_str()),
+                "estado não terminal não visitado: {}",
+                estado.as_str()
+            );
+        }
+        for estado in [
+            EstadoOperacao::Enviada,
+            EstadoOperacao::FalhaAntesDoEnvio,
+            EstadoOperacao::Desconhecida,
+            EstadoOperacao::NaoEncontrada,
+        ] {
+            assert!(
+                estados_reconciliados.contains(estado.as_str()),
+                "estado sem reconciliação concedida: {}",
+                estado.as_str()
+            );
+        }
+        assert!(total_reconciliacoes > 0);
+    }
+}
+
+#[test]
+fn reconciliacao_conclui_nos_tres_caminhos_com_reabertura() {
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa, ReservaEnvioNfse};
+
+    let cenarios = [
+        (TipoOperacao::EmitirNfse, chave_dps(1600)),
+        (
+            TipoOperacao::CancelarNfse,
+            format!("EVT{}", &chave_dps(1601)[3..]),
+        ),
+    ];
+    for (tipo_indice, (tipo, chave)) in cenarios.into_iter().enumerate() {
+        for caminho_indice in 0..3 {
+            let base =
+                200_000 + (tipo_indice as i64) * 10_000 + (caminho_indice as i64) * 1_000;
+            let caminho = caminho_unico(&format!("caminhos-{tipo_indice}-{caminho_indice}"));
+            let (id, tentativa_id) = match caminho_indice {
+                0 => {
+                    let id = {
+                        let mut journal = Journal::abrir(&caminho).expect("journal legado");
+                        criar_operacao(&mut journal, tipo, &chave, "<DPS legado/>")
+                    };
+                    {
+                        let conn = Connection::open(&caminho).expect("sqlite legado");
+                        conn.execute_batch(&format!(
+                            "UPDATE operacoes
+                             SET estado = 'falha_antes_envio', xml_enviado = '<legado/>',
+                                 atualizado_em = {base}
+                             WHERE id = {id};"
+                        ))
+                        .expect("marca legado");
+                    }
+                    let mut journal = Journal::abrir(&caminho).expect("reabre legado");
+                    assert!(
+                        journal
+                            .tentativas_envio(id)
+                            .expect("tentativas legadas")
+                            .is_empty()
+                    );
+                    let resultado = journal
+                        .reservar_envio_nfse(id, "<xml legado/>", base + 300)
+                        .expect("reconciliação legada");
+                    match resultado {
+                        ReservaEnvioNfse::Reconciliacao {
+                            operacao,
+                            tentativa,
+                        } => {
+                            assert_eq!(operacao, id);
+                            assert_eq!(tentativa.estado, EstadoTentativa::PodeTerChegado);
+                            (id, tentativa.id)
+                        }
+                        outro => panic!("esperava reconciliação legada: {outro:?}"),
+                    }
+                }
+                1 => {
+                    let (id, tentativa_id) = {
+                        let mut journal = Journal::abrir(&caminho).expect("journal falha marcada");
+                        let id = criar_operacao(&mut journal, tipo, &chave, "<DPS falha/>");
+                        let (tentativa_id, _) = reservar(&mut journal, id, "<xml 1/>", base);
+                        journal
+                            .marcar_falha_antes_envio(id, "falha de transporte")
+                            .expect("marca falha antes do envio");
+                        let atual = journal.operacao(id).expect("op após falha");
+                        assert_eq!(atual.estado, EstadoOperacao::FalhaAntesDoEnvio);
+                        let tentativas = journal.tentativas_envio(id).expect("tentativas");
+                        assert_eq!(tentativas.len(), 1);
+                        assert_eq!(tentativas[0].id, tentativa_id);
+                        assert_eq!(tentativas[0].estado, EstadoTentativa::Reservada);
+                        (id, tentativa_id)
+                    };
+                    let mut journal = Journal::abrir(&caminho).expect("reabre falha marcada");
+                    let resultado = journal
+                        .reservar_envio_nfse(id, "<xml 2/>", base + 300)
+                        .expect("reconciliação após falha");
+                    match resultado {
+                        ReservaEnvioNfse::Reconciliacao {
+                            operacao,
+                            tentativa,
+                        } => {
+                            assert_eq!(operacao, id);
+                            assert_eq!(tentativa.id, tentativa_id);
+                            assert_eq!(tentativa.estado, EstadoTentativa::PodeTerChegado);
+                        }
+                        outro => panic!("esperava reconciliação após falha: {outro:?}"),
+                    }
+                    (id, tentativa_id)
+                }
+                _ => {
+                    let (id, tentativa_id) = {
+                        let mut journal =
+                            Journal::abrir(&caminho).expect("journal tentativa anterior");
+                        let id = criar_operacao(&mut journal, tipo, &chave, "<DPS primeiro/>");
+                        let (tentativa_1, _) = reservar(&mut journal, id, "<xml 1/>", base);
+                        assert!(
+                            journal
+                                .concluir_tentativa_nfse(
+                                    tentativa_1,
+                                    DesfechoTentativaNfse::NaoEncontrada {
+                                        detalhe: "404".to_owned(),
+                                    },
+                                    base + 1,
+                                )
+                                .expect("não encontrada")
+                        );
+                        assert!(
+                            journal
+                                .reivindicar_envio(id, "<xml 2/>")
+                                .expect("reivindica")
+                        );
+                        let tentativa_2 = journal
+                            .tentativa_atual(id)
+                            .expect("atual")
+                            .expect("existe");
+                        assert_eq!(tentativa_2.numero_tentativa, 2);
+                        assert!(
+                            journal
+                                .concluir_tentativa_nfse(
+                                    tentativa_2.id,
+                                    DesfechoTentativaNfse::FalhaAntesDaTransmissao {
+                                        erro: "sem rede".to_owned(),
+                                    },
+                                    base + 2,
+                                )
+                                .expect("falha antes")
+                        );
+                        assert_eq!(
+                            journal.operacao(id).expect("op").estado,
+                            EstadoOperacao::FalhaAntesDoEnvio
+                        );
+                        (id, tentativa_1)
+                    };
+                    let mut journal =
+                        Journal::abrir(&caminho).expect("reabre tentativa anterior");
+                    let resultado = journal
+                        .reservar_envio_nfse(id, "<xml 3/>", base + 300)
+                        .expect("reconciliação da anterior");
+                    match resultado {
+                        ReservaEnvioNfse::Reconciliacao {
+                            operacao,
+                            tentativa,
+                        } => {
+                            assert_eq!(operacao, id);
+                            assert_eq!(tentativa.id, tentativa_id);
+                            assert_eq!(tentativa.numero_tentativa, 1);
+                            assert_eq!(tentativa.estado, EstadoTentativa::PodeTerChegado);
+                        }
+                        outro => panic!("esperava reconciliação da anterior: {outro:?}"),
+                    }
+                    (id, tentativa_id)
+                }
+            };
+
+            let caminho_terminal =
+                caminho_unico(&format!("caminhos-terminal-{tipo_indice}-{caminho_indice}"));
+            std::fs::copy(&caminho, &caminho_terminal).expect("copia terminal");
+            {
+                let mut journal =
+                    Journal::abrir(&caminho_terminal).expect("reabre concessão terminal");
+                let reconciliada = journal
+                    .tentativas_envio(id)
+                    .expect("tentativas")
+                    .into_iter()
+                    .find(|tentativa| tentativa.id == tentativa_id)
+                    .expect("tentativa reconciliada");
+                assert_eq!(reconciliada.reconciliacao_em, Some(base + 300));
+                let aceito = match tipo {
+                    TipoOperacao::EmitirNfse => journal
+                        .concluir_tentativa_nfse(
+                            tentativa_id,
+                            DesfechoTentativaNfse::Autorizada {
+                                chave_nfse: "chave-reconciliada".to_owned(),
+                                xml_retorno: "<NFSe reconciliada/>".to_owned(),
+                                protocolo: Some("900".to_owned()),
+                            },
+                            base + 301,
+                        )
+                        .expect("autorização reconciliada"),
+                    TipoOperacao::CancelarNfse => journal
+                        .concluir_tentativa_nfse(
+                            tentativa_id,
+                            DesfechoTentativaNfse::Cancelada {
+                                xml_evento: "<evento reconciliado/>".to_owned(),
+                            },
+                            base + 301,
+                        )
+                        .expect("cancelamento reconciliado"),
+                    outro => panic!("tipo inesperado: {outro:?}"),
+                };
+                assert!(aceito);
+                let operacao = journal.operacao(id).expect("op concluída");
+                match tipo {
+                    TipoOperacao::EmitirNfse => {
+                        assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
+                        assert_eq!(operacao.chave_nfse.as_deref(), Some("chave-reconciliada"));
+                        assert_eq!(
+                            operacao.xml_retorno.as_deref(),
+                            Some("<NFSe reconciliada/>")
+                        );
+                    }
+                    TipoOperacao::CancelarNfse => {
+                        assert_eq!(operacao.estado, EstadoOperacao::Cancelada);
+                        assert_eq!(
+                            operacao.xml_retorno.as_deref(),
+                            Some("<evento reconciliado/>")
+                        );
+                    }
+                    outro => panic!("tipo inesperado: {outro:?}"),
+                }
+            }
+            {
+                let journal =
+                    Journal::abrir(&caminho_terminal).expect("reabre terminal final");
+                let operacao = journal.operacao(id).expect("op terminal final");
+                assert_eq!(
+                    operacao.estado,
+                    if tipo == TipoOperacao::EmitirNfse {
+                        EstadoOperacao::Autorizada
+                    } else {
+                        EstadoOperacao::Cancelada
+                    }
+                );
+            }
+            let _ = std::fs::remove_file(&caminho_terminal);
+
+            {
+                let mut journal = Journal::abrir(&caminho).expect("reabre concessão");
+                let reconciliada = journal
+                    .tentativas_envio(id)
+                    .expect("tentativas")
+                    .into_iter()
+                    .find(|tentativa| tentativa.id == tentativa_id)
+                    .expect("tentativa reconciliada");
+                assert_eq!(reconciliada.reconciliacao_em, Some(base + 300));
+                let esperado_tentativas = if caminho_indice == 2 { 2 } else { 1 };
+                assert_eq!(
+                    journal.tentativas_envio(id).expect("tentativas").len(),
+                    esperado_tentativas
+                );
+                assert!(
+                    journal
+                        .concluir_tentativa_nfse(
+                            tentativa_id,
+                            DesfechoTentativaNfse::Desconhecida {
+                                erro: "consulta sem prova".to_owned(),
+                            },
+                            base + 301,
+                        )
+                        .expect("consulta desconhecida")
+                );
+                assert_eq!(
+                    journal.operacao(id).expect("op desconhecida").estado,
+                    EstadoOperacao::Desconhecida
+                );
+                assert!(
+                    journal
+                        .concluir_tentativa_nfse(
+                            tentativa_id,
+                            DesfechoTentativaNfse::NaoEncontrada {
+                                detalhe: "consulta sem prova".to_owned(),
+                            },
+                            base + 302,
+                        )
+                        .expect("consulta não encontrada")
+                );
+                assert_eq!(
+                    journal.operacao(id).expect("op não encontrada").estado,
+                    EstadoOperacao::NaoEncontrada
+                );
+                let tentativas = journal.tentativas_envio(id).expect("tentativas");
+                assert_eq!(tentativas.len(), esperado_tentativas);
+                let reconciliada = tentativas
+                    .iter()
+                    .find(|tentativa| tentativa.id == tentativa_id)
+                    .expect("tentativa reconciliada");
+                assert_eq!(reconciliada.estado, EstadoTentativa::PodeTerChegado);
+                assert_eq!(reconciliada.reconciliacao_em, Some(base + 300));
+                let pendente = journal
+                    .reservar_envio_nfse(id, "<xml 4/>", base + 303)
+                    .expect("pendente no prazo");
+                assert!(matches!(
+                    pendente,
+                    ReservaEnvioNfse::Pendente { operacao } if operacao == id
+                ));
+                assert_eq!(
+                    journal.tentativas_envio(id).expect("tentativas").len(),
+                    esperado_tentativas
+                );
+            }
+            {
+                let mut journal = Journal::abrir(&caminho).expect("reabre prazo");
+                let nova = journal
+                    .reservar_envio_nfse(id, "<xml 5/>", base + 600)
+                    .expect("nova reconciliação");
+                match nova {
+                    ReservaEnvioNfse::Reconciliacao {
+                        operacao,
+                        tentativa,
+                    } => {
+                        assert_eq!(operacao, id);
+                        assert_eq!(tentativa.id, tentativa_id);
+                        assert_eq!(tentativa.reconciliacao_em, Some(base + 600));
+                    }
+                    outro => panic!("esperava nova reconciliação no prazo: {outro:?}"),
+                }
+            }
+            {
+                let mut journal = Journal::abrir(&caminho).expect("reabre conclusão");
+                let aceito = match tipo {
+                    TipoOperacao::EmitirNfse => journal
+                        .concluir_tentativa_nfse(
+                            tentativa_id,
+                            DesfechoTentativaNfse::Autorizada {
+                                chave_nfse: "chave-apos-consulta".to_owned(),
+                                xml_retorno: "<NFSe após consulta/>".to_owned(),
+                                protocolo: Some("901".to_owned()),
+                            },
+                            base + 601,
+                        )
+                        .expect("autorização após consulta"),
+                    TipoOperacao::CancelarNfse => journal
+                        .concluir_tentativa_nfse(
+                            tentativa_id,
+                            DesfechoTentativaNfse::Cancelada {
+                                xml_evento: "<evento após consulta/>".to_owned(),
+                            },
+                            base + 601,
+                        )
+                        .expect("cancelamento após consulta"),
+                    outro => panic!("tipo inesperado: {outro:?}"),
+                };
+                assert!(aceito);
+            }
+            let journal = Journal::abrir(&caminho).expect("reabre final caminhos");
+            let operacao = journal.operacao(id).expect("op final");
+            assert_eq!(
+                operacao.estado,
+                if tipo == TipoOperacao::EmitirNfse {
+                    EstadoOperacao::Autorizada
+                } else {
+                    EstadoOperacao::Cancelada
+                }
+            );
+            let esperado_tentativas = if caminho_indice == 2 { 2 } else { 1 };
+            assert_eq!(
+                journal
+                    .tentativas_envio(id)
+                    .expect("tentativas finais")
+                    .len(),
+                esperado_tentativas
+            );
+            let _ = std::fs::remove_file(&caminho);
+        }
+    }
+}
+
+#[test]
+fn tentativa_anterior_a_salto_ou_outra_possivel_segue_recusada_sem_alterar_operacao() {
+    use carimbar::{DesfechoTentativaNfse, EstadoTentativa};
+
+    let cenarios = [
+        (TipoOperacao::EmitirNfse, chave_dps(1700)),
+        (
+            TipoOperacao::CancelarNfse,
+            format!("EVT{}", &chave_dps(1701)[3..]),
+        ),
+    ];
+    for (indice, (tipo, chave_original)) in cenarios.into_iter().enumerate() {
+        let chave_nova = chave_dps(1710 + indice as u64);
+        let base = 300_000 + indice as i64 * 10_000;
+        let caminho = caminho_unico(&format!("negativos-salto-{indice}"));
+        let (id, tentativa_antiga) = {
+            let mut journal = Journal::abrir(&caminho).expect("journal negativos");
+            let id = criar_operacao(&mut journal, tipo, &chave_original, "<DPS/>");
+            let (tentativa, _) = reservar(&mut journal, id, "<xml 1/>", base);
+            journal
+                .registrar_salto_dps(
+                    id,
+                    1,
+                    1700 + indice as u64,
+                    1710 + indice as u64,
+                    "E0014",
+                    &chave_nova,
+                    "<DPS nova/>",
+                    "<DPS nova assinada/>",
+                )
+                .expect("salto");
+            (id, tentativa)
+        };
+        {
+            let mut journal = Journal::abrir(&caminho).expect("reabre negativos");
+            let antes = journal.operacao(id).expect("op antes");
+            let tentativas_antes = journal.tentativas_envio(id).expect("tentativas antes");
+            assert!(
+                !journal
+                    .concluir_tentativa_nfse(
+                        tentativa_antiga,
+                        DesfechoTentativaNfse::Autorizada {
+                            chave_nfse: "chave-antiga".to_owned(),
+                            xml_retorno: "<NFSe antiga/>".to_owned(),
+                            protocolo: None,
+                        },
+                        base + 1,
+                    )
+                    .expect("anterior ao salto")
+            );
+            assert_eq!(journal.operacao(id).expect("op depois"), antes);
+            assert_eq!(
+                journal.tentativas_envio(id).expect("tentativas depois"),
+                tentativas_antes
+            );
+            let tentativa_nova = tentativas_antes.last().expect("nova").id;
+            assert!(
+                journal
+                    .concluir_tentativa_nfse(
+                        tentativa_nova,
+                        DesfechoTentativaNfse::FalhaAntesDaTransmissao {
+                            erro: "sem rede".to_owned(),
+                        },
+                        base + 2,
+                    )
+                    .expect("falha nova")
+            );
+            assert_eq!(
+                journal
+                    .tentativas_envio(id)
+                    .expect("nova tentativa")
+                    .last()
+                    .expect("existe")
+                    .estado,
+                EstadoTentativa::FalhaAntesDaTransmissao
+            );
+            let antes_falha = journal.operacao(id).expect("op antes falha");
+            let tentativas_antes_falha = journal
+                .tentativas_envio(id)
+                .expect("tentativas antes falha");
+            assert!(
+                !journal
+                    .concluir_tentativa_nfse(
+                        tentativa_antiga,
+                        DesfechoTentativaNfse::Autorizada {
+                            chave_nfse: "chave-antiga-2".to_owned(),
+                            xml_retorno: "<NFSe antiga 2/>".to_owned(),
+                            protocolo: None,
+                        },
+                        base + 3,
+                    )
+                    .expect("anterior ao salto após falha")
+            );
+            assert_eq!(journal.operacao(id).expect("op depois falha"), antes_falha);
+            assert_eq!(
+                journal
+                    .tentativas_envio(id)
+                    .expect("tentativas depois falha"),
+                tentativas_antes_falha
+            );
+        }
+        let _ = std::fs::remove_file(&caminho);
+
+        let caminho = caminho_unico(&format!("negativos-possivel-{indice}"));
+        {
+            let mut journal = Journal::abrir(&caminho).expect("journal possível");
+            let id = criar_operacao(
+                &mut journal,
+                tipo,
+                &chave_dps(1720 + indice as u64),
+                "<DPS terceiro/>",
+            );
+            let (tentativa_1, _) = reservar(&mut journal, id, "<xml 1/>", base);
+            assert!(
+                journal
+                    .concluir_tentativa_nfse(
+                        tentativa_1,
+                        DesfechoTentativaNfse::NaoEncontrada {
+                            detalhe: "404".to_owned(),
+                        },
+                        base + 1,
+                    )
+                    .expect("não encontrada")
+            );
+            assert!(
+                journal
+                    .reivindicar_envio(id, "<xml 2/>")
+                    .expect("reivindica")
+            );
+            let tentativa_2 = journal
+                .tentativa_atual(id)
+                .expect("atual")
+                .expect("existe")
+                .id;
+            let antes = journal.operacao(id).expect("op antes reservada");
+            let tentativas_antes = journal.tentativas_envio(id).expect("tentativas antes");
+            assert!(
+                !journal
+                    .concluir_tentativa_nfse(
+                        tentativa_1,
+                        DesfechoTentativaNfse::Autorizada {
+                            chave_nfse: "chave-antiga".to_owned(),
+                            xml_retorno: "<NFSe antiga/>".to_owned(),
+                            protocolo: None,
+                        },
+                        base + 2,
+                    )
+                    .expect("anterior a reservada")
+            );
+            assert_eq!(journal.operacao(id).expect("op depois"), antes);
+            assert_eq!(
+                journal.tentativas_envio(id).expect("tentativas depois"),
+                tentativas_antes
+            );
+            assert!(
+                journal
+                    .concluir_tentativa_nfse(
+                        tentativa_2,
+                        DesfechoTentativaNfse::Desconhecida {
+                            erro: "consulta incerta".to_owned(),
+                        },
+                        base + 3,
+                    )
+                    .expect("desconhecida")
+            );
+            let antes_pode = journal.operacao(id).expect("op antes possível");
+            let tentativas_antes_pode = journal
+                .tentativas_envio(id)
+                .expect("tentativas antes possível");
+            assert_eq!(
+                tentativas_antes_pode
+                    .iter()
+                    .find(|tentativa| tentativa.id == tentativa_2)
+                    .expect("tentativa 2")
+                    .estado,
+                EstadoTentativa::PodeTerChegado
+            );
+            for desfecho in [
+                DesfechoTentativaNfse::Autorizada {
+                    chave_nfse: "chave-antiga-2".to_owned(),
+                    xml_retorno: "<NFSe antiga 2/>".to_owned(),
+                    protocolo: None,
+                },
+                DesfechoTentativaNfse::Desconhecida {
+                    erro: "antiga".to_owned(),
+                },
+            ] {
+                assert!(
+                    !journal
+                        .concluir_tentativa_nfse(tentativa_1, desfecho, base + 4)
+                        .expect("anterior a possível")
+                );
+            }
+            assert_eq!(
+                journal.operacao(id).expect("op depois possível"),
+                antes_pode
+            );
+            assert_eq!(
+                journal.tentativas_envio(id).expect("tentativas depois possível"),
+                tentativas_antes_pode
+            );
+        }
+        let _ = std::fs::remove_file(&caminho);
+    }
+}
+
+#[test]
+fn denegacao_tardia_e_aceita_em_nao_encontrada_e_falha_antes_envio() {
+    use carimbar::{DesfechoTentativaNfse, SituacaoEnvio};
+
+    let caminho = caminho_unico("denegacao-tardia");
+    let (id_nao_encontrada, tentativa_nao_encontrada) = {
+        let mut journal = Journal::abrir(&caminho).expect("journal denegação");
+        let id = criar_operacao(
+            &mut journal,
+            TipoOperacao::EmitirNfse,
+            &chave_dps(1800),
+            "<DPS 1800/>",
+        );
+        let (tentativa, _) = reservar(&mut journal, id, "<xml/>", 400_000);
+        assert!(
+            journal
+                .concluir_tentativa_nfse(
+                    tentativa,
+                    DesfechoTentativaNfse::NaoEncontrada {
+                        detalhe: "404".to_owned(),
+                    },
+                    400_001,
+                )
+                .expect("não encontrada")
+        );
+        assert_eq!(
+            journal.operacao(id).expect("op").estado,
+            EstadoOperacao::NaoEncontrada
+        );
+        (id, tentativa)
+    };
+    {
+        let mut journal = Journal::abrir(&caminho).expect("reabre denegação");
+        assert!(
+            journal
+                .concluir_tentativa_nfse(
+                    tentativa_nao_encontrada,
+                    DesfechoTentativaNfse::Denegada {
+                        chave: "chave-denegada".to_owned(),
+                        protocolo: Some("138".to_owned()),
+                        erro: "110: denegada".to_owned(),
+                    },
+                    400_002,
+                )
+                .expect("denegação tardia")
+        );
+        let operacao = journal.operacao(id_nao_encontrada).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::Denegada);
+        assert_eq!(operacao.chave_nfse.as_deref(), Some("chave-denegada"));
+        assert_eq!(operacao.protocolo.as_deref(), Some("138"));
+        assert_eq!(operacao.erro.as_deref(), Some("110: denegada"));
+        let depois = journal.operacao(id_nao_encontrada).expect("op depois");
+        for desfecho in [
+            DesfechoTentativaNfse::Autorizada {
+                chave_nfse: "outra".to_owned(),
+                xml_retorno: "<NFSe/>".to_owned(),
+                protocolo: None,
+            },
+            DesfechoTentativaNfse::Cancelada {
+                xml_evento: "<evento/>".to_owned(),
+            },
+            DesfechoTentativaNfse::Rejeitada {
+                erro: "rejeitada".to_owned(),
+            },
+            DesfechoTentativaNfse::Desconhecida {
+                erro: "desconhecida".to_owned(),
+            },
+            DesfechoTentativaNfse::NaoEncontrada {
+                detalhe: "não encontrada".to_owned(),
+            },
+            DesfechoTentativaNfse::FalhaAntesDaTransmissao {
+                erro: "falha".to_owned(),
+            },
+        ] {
+            assert!(
+                !journal
+                    .concluir_tentativa_nfse(tentativa_nao_encontrada, desfecho, 400_003)
+                    .expect("terminal não sobrescreve")
+            );
+        }
+        assert_eq!(
+            journal.operacao(id_nao_encontrada).expect("op final terminal"),
+            depois
+        );
+    }
+    {
+        let journal = Journal::abrir(&caminho).expect("reabre final denegação");
+        assert_eq!(
+            journal.operacao(id_nao_encontrada).expect("op final").estado,
+            EstadoOperacao::Denegada
+        );
+        assert_eq!(
+            journal.situacao_envio_atual(id_nao_encontrada).expect("situação"),
+            SituacaoEnvio::PodeTerChegado
+        );
+    }
+
+    let (id_falha, tentativa_falha) = {
+        let mut journal = Journal::abrir(&caminho).expect("reabre falha denegação");
+        let id = criar_operacao(
+            &mut journal,
+            TipoOperacao::EmitirNfse,
+            &chave_dps(1801),
+            "<DPS 1801/>",
+        );
+        let (tentativa, _) = reservar(&mut journal, id, "<xml/>", 401_000);
+        journal
+            .marcar_falha_antes_envio(id, "falha")
+            .expect("falha");
+        assert_eq!(
+            journal.operacao(id).expect("op").estado,
+            EstadoOperacao::FalhaAntesDoEnvio
+        );
+        (id, tentativa)
+    };
+    {
+        let mut journal = Journal::abrir(&caminho).expect("reabre denegação falha");
+        assert!(
+            journal
+                .concluir_tentativa_nfse(
+                    tentativa_falha,
+                    DesfechoTentativaNfse::Denegada {
+                        chave: "chave-denegada-falha".to_owned(),
+                        protocolo: Some("139".to_owned()),
+                        erro: "110: denegada após falha".to_owned(),
+                    },
+                    401_001,
+                )
+                .expect("denegação em falha")
+        );
+        let operacao = journal.operacao(id_falha).expect("op falha");
+        assert_eq!(operacao.estado, EstadoOperacao::Denegada);
+        assert_eq!(
+            operacao.chave_nfse.as_deref(),
+            Some("chave-denegada-falha")
+        );
+        assert_eq!(operacao.protocolo.as_deref(), Some("139"));
+        assert_eq!(operacao.erro.as_deref(), Some("110: denegada após falha"));
+        let depois = journal.operacao(id_falha).expect("op depois");
+        assert!(
+            !journal
+                .concluir_tentativa_nfse(
+                    tentativa_falha,
+                    DesfechoTentativaNfse::Autorizada {
+                        chave_nfse: "outra".to_owned(),
+                        xml_retorno: "<NFSe/>".to_owned(),
+                        protocolo: None,
+                    },
+                    401_002,
+                )
+                .expect("terminal não sobrescreve")
+        );
+        assert_eq!(journal.operacao(id_falha).expect("op final"), depois);
+    }
+    let _ = std::fs::remove_file(&caminho);
+}
