@@ -1123,7 +1123,13 @@ fn cancelamento_nfse_com_assinatura_de_outro_id_nao_transmite() {
         .expect("journal")
         .operacao(id)
         .expect("operação");
-    let documento = Documento::parse(operacao.xml_preparado.as_bytes()).expect("XML");
+    let com_outro_id = operacao.xml_preparado.replacen(
+        "</pedRegEvento>",
+        "<outro Id=\"PRE-outro-id\"/></pedRegEvento>",
+        1,
+    );
+    assert_ne!(com_outro_id, operacao.xml_preparado);
+    let documento = Documento::parse(com_outro_id.as_bytes()).expect("XML");
     let assinado = carimbar::dsig::assinar(&documento, "PRE-outro-id", &certificado)
         .expect("assina")
         .to_xml()
