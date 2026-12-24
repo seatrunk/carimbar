@@ -775,6 +775,92 @@ fn preparar_cancelamento_separa_chaves_diferentes() {
 }
 
 #[test]
+fn preparar_cancelamento_recusa_autor_divergente_sem_operacao_nem_rede() {
+    let chave = chave_sintetica();
+    let autores = [
+        (
+            "cpf",
+            InscricaoFederal::parse("52998224725").expect("CPF sintético"),
+        ),
+        (
+            "outro-cnpj",
+            InscricaoFederal::parse("00000002000180").expect("CNPJ sintético"),
+        ),
+    ];
+    for (nome, autor) in autores {
+        let caminho = caminho_unico(&format!("autor-divergente-{nome}"));
+        let _ = std::fs::remove_file(&caminho);
+        let simulador = Simulador::novo();
+        let empresa = empresa();
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+        let mut divergente = evento(&chave);
+        divergente.autor = autor;
+        let erro = emissor
+            .preparar_cancelamento(&divergente)
+            .expect_err("autor divergente");
+        assert!(
+            matches!(
+                erro,
+                ErroEmissor::Divergencia {
+                    campo: "evento.autor"
+                }
+            ),
+            "{nome}: {erro:?}"
+        );
+        assert_eq!(
+            emissor
+                .journal()
+                .total_operacoes(&empresa, TpAmb::Homologacao)
+                .expect("total"),
+            0,
+            "{nome}"
+        );
+        assert_eq!(simulador.pedidos_evento(), 0, "{nome}");
+        assert_eq!(simulador.consultas_evento(), 0, "{nome}");
+        assert!(simulador.submissoes().is_empty(), "{nome}");
+        assert!(simulador.consultas().is_empty(), "{nome}");
+    }
+}
+
+#[test]
+fn cancelamento_nfse_legado_com_autor_cpf_confirma() {
+    let caminho = caminho_unico("legado-autor-cpf");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let chave = chave_sintetica();
+    let mut pedido = evento(&chave);
+    pedido.autor = InscricaoFederal::parse("52998224725").expect("CPF sintético");
+    let natural = pedido.id();
+    let xml = pedido.para_xml().expect("pedido com CPF");
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::CancelarNfse,
+                &natural,
+                &hash_conteudo(&xml),
+                &xml,
+            )
+            .expect("cancelamento legado");
+        operacao.id
+    };
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+    let resultado = emissor
+        .confirmar_cancelamento(id)
+        .expect("confirma cancelamento com CPF");
+    assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
+    assert_eq!(simulador.eventos_registrados(), 1);
+    assert_eq!(
+        emissor.journal().operacao(id).expect("operação").estado,
+        EstadoOperacao::Cancelada
+    );
+}
+
+#[test]
 fn reconciliar_cancelamento_recusa_falha_antes_do_envio_sem_evidencia() {
     let caminho = caminho_unico("reconciliar-falha-sem-evidencia");
     let _ = std::fs::remove_file(&caminho);

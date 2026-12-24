@@ -19,6 +19,10 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const TAMANHO_PREFIXO_CANCELAMENTO_NFSE: usize = 59;
+const TAMANHO_PREFIXO_CANCELAMENTO_NFE: usize = 52;
+pub(crate) const SEQUENCIA_CANCELAMENTO: u16 = 1;
+
 /// Tipo de operação persistida.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TipoOperacao {
@@ -608,30 +612,28 @@ impl Journal {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let prefixo = prefixo_nota_cancelamento(tipo, chave_natural);
-        if let Some(ultima) =
-            operacao_cancelamento_mais_recente(&tx, empresa, ambiente, tipo, &prefixo)?
-        {
-            let mesma_intencao = intencao_cancelamento(tipo, &ultima.xml_preparado)
+        let operacoes = operacoes_cancelamento_da_nota(&tx, empresa, ambiente, tipo, &prefixo)?;
+        let mut referencia = None;
+        for operacao in &operacoes {
+            if operacao_bloqueia_nova_transmissao(&tx, operacao.id)? {
+                referencia = Some(operacao);
+                break;
+            }
+        }
+        let referencia = referencia.or_else(|| operacoes.first());
+        if let Some(referencia) = referencia {
+            let mesma_intencao = intencao_cancelamento(tipo, &referencia.xml_preparado)
                 .ok()
                 .as_ref()
                 == Some(&intencao);
-            let dados = dados_operacao(&tx, ultima.id)?
-                .ok_or(ErroEmissor::OperacaoNaoEncontrada(ultima.id))?;
-            let envio_possivel =
-                situacao_da_identidade(&tx, ultima.id, &dados.chave_operacao, &dados)?
-                    == SituacaoEnvio::PodeTerChegado;
-            match decidir_preparo_cancelamento(tipo, ultima.estado, mesma_intencao, envio_possivel)
-            {
-                DecisaoPreparoCancelamento::Reutilizar => {
-                    tx.commit()?;
-                    return Ok((ultima, false));
-                }
-                DecisaoPreparoCancelamento::Conflitar => {
-                    return Err(ErroEmissor::ConflitoIdempotencia {
-                        chave: chave_natural.to_owned(),
-                    });
-                }
-                DecisaoPreparoCancelamento::CriarNova => {}
+            if mesma_intencao {
+                tx.commit()?;
+                return Ok((referencia.clone(), false));
+            }
+            if operacao_bloqueia_nova_transmissao(&tx, referencia.id)? {
+                return Err(ErroEmissor::ConflitoIdempotencia {
+                    chave: chave_natural.to_owned(),
+                });
             }
         }
         let chave = chave_disponivel_cancelamento(&tx, empresa, ambiente, tipo, chave_natural)?;
@@ -2369,59 +2371,6 @@ impl Journal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecisaoPreparoCancelamento {
-    Reutilizar,
-    Conflitar,
-    CriarNova,
-}
-
-fn decidir_preparo_cancelamento(
-    tipo: TipoOperacao,
-    estado: EstadoOperacao,
-    mesma_intencao: bool,
-    envio_possivel: bool,
-) -> DecisaoPreparoCancelamento {
-    match estado {
-        EstadoOperacao::Preparada | EstadoOperacao::FalhaAntesDoEnvio => {
-            match (mesma_intencao, envio_possivel) {
-                (true, _) => DecisaoPreparoCancelamento::Reutilizar,
-                (false, true) => DecisaoPreparoCancelamento::Conflitar,
-                (false, false) => DecisaoPreparoCancelamento::CriarNova,
-            }
-        }
-        EstadoOperacao::Enviada | EstadoOperacao::Desconhecida | EstadoOperacao::NaoEncontrada => {
-            if mesma_intencao {
-                DecisaoPreparoCancelamento::Reutilizar
-            } else {
-                DecisaoPreparoCancelamento::Conflitar
-            }
-        }
-        EstadoOperacao::Rejeitada => {
-            if mesma_intencao {
-                DecisaoPreparoCancelamento::Reutilizar
-            } else {
-                DecisaoPreparoCancelamento::CriarNova
-            }
-        }
-        EstadoOperacao::Cancelada => {
-            if mesma_intencao {
-                DecisaoPreparoCancelamento::Reutilizar
-            } else {
-                DecisaoPreparoCancelamento::Conflitar
-            }
-        }
-        EstadoOperacao::Autorizada => {
-            if tipo == TipoOperacao::CancelarNfe && mesma_intencao {
-                DecisaoPreparoCancelamento::Reutilizar
-            } else {
-                DecisaoPreparoCancelamento::Conflitar
-            }
-        }
-        EstadoOperacao::Denegada => DecisaoPreparoCancelamento::Conflitar,
-    }
-}
-
 fn ambiente_de_str(texto: &str) -> Result<TpAmb, ErroEmissor> {
     match texto {
         "producao" => Ok(TpAmb::Producao),
@@ -2454,6 +2403,27 @@ pub(crate) fn inf_ped_reg(documento: &Documento) -> Option<&crate::xml::Elemento
         .or_else(|| elemento_local(documento, "infPedReg"))
 }
 
+pub(crate) fn dados_inf_ped_reg(
+    documento: &Documento,
+) -> Result<(String, InscricaoFederal), ErroEmissor> {
+    let inf = inf_ped_reg(documento).ok_or(ErroEmissor::Divergencia {
+        campo: "evento.infPedReg",
+    })?;
+    let chave = texto_filho(inf, "chNFSe").ok_or(ErroEmissor::Divergencia {
+        campo: "evento.chave",
+    })?;
+    let autor = if let Some(cnpj) = inf.primeiro_filho("CNPJAutor") {
+        InscricaoFederal::parse(cnpj.texto().trim())?
+    } else if let Some(cpf) = inf.primeiro_filho("CPFAutor") {
+        InscricaoFederal::parse(cpf.texto().trim())?
+    } else {
+        return Err(ErroEmissor::Divergencia {
+            campo: "evento.autor",
+        });
+    };
+    Ok((chave, autor))
+}
+
 pub(crate) fn inf_evento_nfe(documento: &Documento) -> Option<&crate::xml::Elemento> {
     documento
         .raiz()
@@ -2463,8 +2433,8 @@ pub(crate) fn inf_evento_nfe(documento: &Documento) -> Option<&crate::xml::Eleme
 
 fn prefixo_nota_cancelamento(tipo: TipoOperacao, chave: &str) -> String {
     let tamanho = match tipo {
-        TipoOperacao::CancelarNfse => 59,
-        TipoOperacao::CancelarNfe => 52,
+        TipoOperacao::CancelarNfse => TAMANHO_PREFIXO_CANCELAMENTO_NFSE,
+        TipoOperacao::CancelarNfe => TAMANHO_PREFIXO_CANCELAMENTO_NFE,
         _ => return chave.to_owned(),
     };
     chave.get(..tamanho).unwrap_or(chave).to_owned()
@@ -2473,7 +2443,7 @@ fn prefixo_nota_cancelamento(tipo: TipoOperacao, chave: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum IntencaoCancelamento {
     Nfse {
-        autor: String,
+        autor: InscricaoFederal,
         motivo: String,
         descricao: String,
     },
@@ -2493,18 +2463,10 @@ fn intencao_cancelamento(
     let documento = Documento::parse(xml.as_bytes())?;
     match tipo {
         TipoOperacao::CancelarNfse => {
+            let (_, autor) = dados_inf_ped_reg(&documento)?;
             let inf = inf_ped_reg(&documento).ok_or(ErroEmissor::Divergencia {
                 campo: "evento.infPedReg",
             })?;
-            let autor = if let Some(cnpj) = inf.primeiro_filho("CNPJAutor") {
-                format!("CNPJ:{}", cnpj.texto().trim())
-            } else if let Some(cpf) = inf.primeiro_filho("CPFAutor") {
-                format!("CPF:{}", cpf.texto().trim())
-            } else {
-                return Err(ErroEmissor::Divergencia {
-                    campo: "evento.autor",
-                });
-            };
             let evento = inf
                 .primeiro_filho("e101101")
                 .or_else(|| elemento_local(&documento, "e101101"))
@@ -2568,32 +2530,36 @@ fn intencao_cancelamento(
     }
 }
 
-fn operacao_cancelamento_mais_recente(
+fn operacoes_cancelamento_da_nota(
     conn: &Connection,
     empresa: &Cnpj,
     ambiente: TpAmb,
     tipo: TipoOperacao,
     prefixo: &str,
-) -> Result<Option<Operacao>, ErroEmissor> {
-    let linha = conn
-        .query_row(
-            "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
-                    xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
-                    criado_em, atualizado_em, id_venda, identidade_pedido
-             FROM operacoes
-             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
-               AND substr(chave_operacao, 1, length(?4)) = ?4
-             ORDER BY id DESC LIMIT 1",
-            params![
-                empresa.as_str(),
-                ambiente_str(ambiente),
-                tipo.as_str(),
-                prefixo
-            ],
-            ler_linha,
-        )
-        .optional()?;
-    linha.transpose()
+) -> Result<Vec<Operacao>, ErroEmissor> {
+    let mut stmt = conn.prepare(
+        "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+                xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
+                criado_em, atualizado_em, id_venda, identidade_pedido
+         FROM operacoes
+         WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
+           AND substr(chave_operacao, 1, length(?4)) = ?4
+         ORDER BY id DESC",
+    )?;
+    let linhas = stmt.query_map(
+        params![
+            empresa.as_str(),
+            ambiente_str(ambiente),
+            tipo.as_str(),
+            prefixo
+        ],
+        ler_linha,
+    )?;
+    let mut operacoes = Vec::new();
+    for linha in linhas {
+        operacoes.push(linha??);
+    }
+    Ok(operacoes)
 }
 
 fn chave_disponivel_cancelamento(
@@ -2691,46 +2657,15 @@ fn conferir_transmissao_unica_cancelamento(
         return Ok(());
     }
     let prefixo = prefixo_nota_cancelamento(dados.tipo, &dados.chave_operacao);
-    let ultima: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM operacoes
-             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
-               AND substr(chave_operacao, 1, length(?4)) = ?4
-             ORDER BY id DESC LIMIT 1",
-            params![
-                dados.empresa.as_str(),
-                ambiente_str(dados.ambiente),
-                dados.tipo.as_str(),
-                prefixo
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if ultima != Some(id) {
+    let operacoes =
+        operacoes_cancelamento_da_nota(conn, &dados.empresa, dados.ambiente, dados.tipo, &prefixo)?;
+    if operacoes.first().map(|operacao| operacao.id) != Some(id) {
         return Err(ErroEmissor::ConflitoIdempotencia {
             chave: dados.chave_operacao.clone(),
         });
     }
-    let outros = {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM operacoes
-             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
-               AND substr(chave_operacao, 1, length(?4)) = ?4 AND id != ?5",
-        )?;
-        stmt.query_map(
-            params![
-                dados.empresa.as_str(),
-                ambiente_str(dados.ambiente),
-                dados.tipo.as_str(),
-                prefixo,
-                id
-            ],
-            |row| row.get::<_, i64>(0),
-        )?
-        .collect::<Result<Vec<_>, _>>()?
-    };
-    for outro in outros {
-        if operacao_bloqueia_nova_transmissao(conn, outro)? {
+    for operacao in operacoes.iter().skip(1) {
+        if operacao_bloqueia_nova_transmissao(conn, operacao.id)? {
             return Err(ErroEmissor::ConflitoIdempotencia {
                 chave: dados.chave_operacao.clone(),
             });
@@ -2739,18 +2674,22 @@ fn conferir_transmissao_unica_cancelamento(
     Ok(())
 }
 
-fn evento_nfe_cancela_xml(xml: &str, chave: &str) -> bool {
+fn evento_nfse_cancela_xml(xml: &str, empresa: &Cnpj, ambiente: TpAmb, chave: &str) -> bool {
+    let Ok(chave_nfse) = ChaveNfse::parse(chave, ambiente) else {
+        return false;
+    };
     let Ok(documento) = Documento::parse(xml.as_bytes()) else {
         return false;
     };
-    let Some(inf) = inf_evento_nfe(&documento) else {
-        return false;
-    };
-    matches!(
-        texto_filho(inf, "cStat").as_deref(),
-        Some("135" | "136" | "155")
-    ) && texto_filho(inf, "tpEvento").as_deref() == Some("110111")
-        && texto_filho(inf, "chNFe").as_deref() == Some(chave)
+    let autor = InscricaoFederal::Cnpj(*empresa);
+    crate::nfse::validar_evento_cancelamento(
+        &documento,
+        &chave_nfse,
+        &autor,
+        SEQUENCIA_CANCELAMENTO,
+        ambiente,
+    )
+    .is_ok()
 }
 
 fn evento_cancelamento_nfse_confirmado(
@@ -2759,9 +2698,6 @@ fn evento_cancelamento_nfse_confirmado(
     ambiente: TpAmb,
     chave: &str,
 ) -> Result<Option<String>, ErroEmissor> {
-    let Ok(chave_nfse) = ChaveNfse::parse(chave, ambiente) else {
-        return Ok(None);
-    };
     let prefixo = format!("PRE{chave}101101");
     let xmls = {
         let mut stmt = conn.prepare(
@@ -2777,14 +2713,8 @@ fn evento_cancelamento_nfse_confirmado(
         )?
         .collect::<Result<Vec<_>, _>>()?
     };
-    let autor = InscricaoFederal::Cnpj(*empresa);
     for xml in xmls {
-        let Ok(documento) = Documento::parse(xml.as_bytes()) else {
-            continue;
-        };
-        if crate::nfse::validar_evento_cancelamento(&documento, &chave_nfse, &autor, 1, ambiente)
-            .is_ok()
-        {
+        if evento_nfse_cancela_xml(&xml, empresa, ambiente, chave) {
             return Ok(Some(xml));
         }
     }
@@ -2828,7 +2758,9 @@ fn cancelamento_nfe_confirmado(
         )?
         .collect::<Result<Vec<_>, _>>()?
     };
-    Ok(xmls.iter().any(|xml| evento_nfe_cancela_xml(xml, chave)))
+    Ok(xmls
+        .iter()
+        .any(|xml| crate::danfe::evento_cancela_nfe(xml, chave)))
 }
 
 fn reconciliar_cancelamentos_nfse_legados(conn: &mut Connection) -> Result<(), ErroEmissor> {
@@ -2864,16 +2796,7 @@ fn reconciliar_cancelamentos_nfse_legados(conn: &mut Connection) -> Result<(), E
         let Ok(ambiente_tp) = ambiente_de_str(&ambiente) else {
             continue;
         };
-        let Ok(chave_nfse) = ChaveNfse::parse(&chave, ambiente_tp) else {
-            continue;
-        };
-        let Ok(documento) = Documento::parse(xml.as_bytes()) else {
-            continue;
-        };
-        let autor = InscricaoFederal::Cnpj(empresa_cnpj);
-        if crate::nfse::validar_evento_cancelamento(&documento, &chave_nfse, &autor, 1, ambiente_tp)
-            .is_ok()
-        {
+        if evento_nfse_cancela_xml(&xml, &empresa_cnpj, ambiente_tp, &chave) {
             validos.push((empresa_cnpj, ambiente_tp, chave));
         }
     }

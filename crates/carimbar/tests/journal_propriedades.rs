@@ -1289,6 +1289,9 @@ impl<'a> Cenario<'a> {
                             incerto,
                             "P1: consulta de evento sem resultado incerto na operação {id}"
                         );
+                        if contato.acao == AcaoNfse::Autorizada {
+                            incerto = false;
+                        }
                         continue;
                     }
                     let permitido = envios == 0 || falhou_antes;

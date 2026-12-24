@@ -24,7 +24,8 @@ use crate::endpoints::Uf;
 use crate::erro::ErroEmissor;
 use crate::journal::{
     DesfechoTentativaNfse, EstadoOperacao, Journal, LIMITE_SALTOS_DPS, Operacao, ReservaEnvioNfse,
-    SituacaoEnvio, TentativaEnvio, TipoOperacao, hash_conteudo, inf_ped_reg,
+    SEQUENCIA_CANCELAMENTO, SituacaoEnvio, TentativaEnvio, TipoOperacao, dados_inf_ped_reg,
+    hash_conteudo, inf_ped_reg,
 };
 #[cfg(feature = "nfe-sha1")]
 use crate::nfe::{
@@ -1565,7 +1566,7 @@ impl<'a> Emissor<'a> {
         let operacao = self.carregar_cancelamento_nfse(id)?;
         let (chave, autor) = dados_evento_nfse(&operacao)?;
         let cliente = ClienteSefin::new(operacao.ambiente, self.executor);
-        match cliente.consultar_evento_cancelamento(&chave, &autor, 1) {
+        match cliente.consultar_evento_cancelamento(&chave, &autor, SEQUENCIA_CANCELAMENTO) {
             Ok(ResultadoConsultaEvento::Correspondente(registrado)) => {
                 if self.journal.concluir_tentativa_nfse(
                     tentativa.id,
@@ -2942,27 +2943,8 @@ fn id_pedido_evento_nfse(documento: &Documento) -> Result<String, ErroEmissor> {
 
 fn dados_evento_nfse(operacao: &Operacao) -> Result<(ChaveNfse, InscricaoFederal), ErroEmissor> {
     let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
-    let inf = inf_ped_reg(&documento).ok_or(ErroEmissor::Divergencia {
-        campo: "evento.infPedReg",
-    })?;
-    let chave = inf
-        .primeiro_filho("chNFSe")
-        .map(crate::xml::Elemento::texto)
-        .map(|texto| texto.trim().to_owned())
-        .filter(|texto| !texto.is_empty())
-        .ok_or(ErroEmissor::Divergencia {
-            campo: "evento.chave",
-        })?;
+    let (chave, autor) = dados_inf_ped_reg(&documento)?;
     let chave = ChaveNfse::parse(&chave, operacao.ambiente)?;
-    let autor = if let Some(cnpj) = inf.primeiro_filho("CNPJAutor") {
-        InscricaoFederal::parse(cnpj.texto().trim())?
-    } else if let Some(cpf) = inf.primeiro_filho("CPFAutor") {
-        InscricaoFederal::parse(cpf.texto().trim())?
-    } else {
-        return Err(ErroEmissor::Divergencia {
-            campo: "evento.autor",
-        });
-    };
     Ok((chave, autor))
 }
 
@@ -2970,10 +2952,14 @@ fn validar_evento_cancelamento_nfse(operacao: &Operacao, xml_evento: &str) -> Re
     let (chave, autor) = dados_evento_nfse(operacao).map_err(|erro| erro.to_string())?;
     let documento = Documento::parse(xml_evento.as_bytes())
         .map_err(|erro| format!("evento de cancelamento ilegível: {erro}"))?;
-    crate::nfse::validar_evento_cancelamento(&documento, &chave, &autor, 1, operacao.ambiente)
-        .map_err(|(campo, detalhe)| {
-            format!("evento de cancelamento inválido em {campo}: {detalhe}")
-        })
+    crate::nfse::validar_evento_cancelamento(
+        &documento,
+        &chave,
+        &autor,
+        SEQUENCIA_CANCELAMENTO,
+        operacao.ambiente,
+    )
+    .map_err(|(campo, detalhe)| format!("evento de cancelamento inválido em {campo}: {detalhe}"))
 }
 
 #[cfg(feature = "nfe-sha1")]
