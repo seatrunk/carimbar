@@ -65,9 +65,8 @@ pub struct Rejeicao {
 impl Rejeicao {
     /// `true` quando algum erro da rejeição tem o código informado.
     pub fn contem_codigo(&self, codigo: &str) -> bool {
-        self.erros
-            .iter()
-            .any(|erro| erro.codigo.eq_ignore_ascii_case(codigo))
+        let esperado = codigo.trim();
+        self.erros.iter().any(|erro| erro.codigo.trim() == esperado)
     }
 }
 

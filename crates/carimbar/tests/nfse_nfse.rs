@@ -6,7 +6,7 @@ use carimbar::nfse::{
     ChaveNfse, ClienteSefin, CodigoMunicipio, DataFiscal, DataHoraFiscal, Destinatario, Dps,
     EnderecoNacional, ErroFiscal, ErroNfse, EventoCancelamento, Executor, IbsCbs, InscricaoFederal,
     LocalPrestacao, MotivoCancelamento, NumeroDps, OpSimplesNacional, Pedido, PerfilFiscalPedido,
-    Pessoa, Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao, RegimeTributario,
+    Pessoa, Prestador, RegimeApuracaoSimples, RegimeEspecialTributacao, RegimeTributario, Rejeicao,
     ResultadoEmissao, ResultadoEvento, SerieDps, Servico, ServicoPadraoPedido, TipoEmitente,
     TipoRetencaoIssqn, TotalTributos, TotalTributosPercentual, TotalTributosValor, TribIssqn,
     TributoMunicipal, VERSAO_APLIC, Valores, comprimir_b64, descomprimir_b64,
@@ -1614,6 +1614,40 @@ fn dps_de_producao_sem_cindop_falha_antes_de_assinar() {
     assert_eq!(assinante.chamadas.get(), 0);
     let erro = producao.para_xml().expect_err("XML sem cIndOp");
     assert!(erro.to_string().contains("cIndOp"), "{erro}");
+}
+
+#[test]
+fn contem_codigo_normaliza_espacos_e_exige_e0014_exato() {
+    let rejeicao = Rejeicao {
+        id_dps: None,
+        status: 400,
+        erros: vec![
+            ErroFiscal {
+                codigo: " E0014 ".to_owned(),
+                descricao: "duplicada".to_owned(),
+                complemento: None,
+            },
+            ErroFiscal {
+                codigo: "E00140".to_owned(),
+                descricao: "parecido".to_owned(),
+                complemento: None,
+            },
+        ],
+    };
+    assert!(rejeicao.contem_codigo("E0014"));
+    assert!(rejeicao.contem_codigo(" E0014 "));
+    assert!(!rejeicao.contem_codigo("e0014"));
+    assert!(!rejeicao.contem_codigo("E001"));
+    let so_parecido = Rejeicao {
+        id_dps: None,
+        status: 409,
+        erros: vec![ErroFiscal {
+            codigo: "E0014X".to_owned(),
+            descricao: "parecido".to_owned(),
+            complemento: None,
+        }],
+    };
+    assert!(!so_parecido.contem_codigo("E0014"));
 }
 
 #[cfg(feature = "fachada")]

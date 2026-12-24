@@ -280,7 +280,15 @@ fn dps(ambiente: TpAmb) -> Dps {
 }
 
 fn chave_sintetica(ambiente: TpAmb) -> ChaveNfse {
-    ChaveNfse::parse(&format!("{}{}{}", "355030", CNPJ, "0".repeat(30)), ambiente).expect("chave")
+    let valor = format!(
+        "{}{}{}{}{}",
+        MUNICIPIO,
+        ambiente.codigo(),
+        "1",
+        CNPJ,
+        "0".repeat(27)
+    );
+    ChaveNfse::parse(&valor, ambiente).expect("chave")
 }
 
 fn resposta(status: u16, corpo: impl Into<Vec<u8>>) -> Resposta {
@@ -307,6 +315,10 @@ impl ExecutorFalso {
 
     fn pedidos(&self) -> Vec<Requisicao> {
         self.pedidos.lock().expect("pedidos").clone()
+    }
+
+    fn empilhar(&self, respostas: Vec<Result<Resposta, ErroEnvio>>) {
+        self.respostas.lock().expect("respostas").extend(respostas);
     }
 }
 
@@ -356,18 +368,36 @@ fn corpo_autorizacao(ambiente: TpAmb) -> Vec<u8> {
 
 fn corpo_dps(ambiente: TpAmb) -> Vec<u8> {
     let id = dps(ambiente).id().expect("Id");
+    corpo_dps_para(id.as_str(), ambiente)
+}
+
+fn corpo_dps_para(id_dps: &str, ambiente: TpAmb) -> Vec<u8> {
     serde_json::json!({
-        "idDps": id.as_str(),
+        "idDps": id_dps,
         "chaveAcesso": chave_sintetica(ambiente).as_str()
     })
     .to_string()
     .into_bytes()
 }
 
-fn corpo_nfse(ambiente: TpAmb) -> Vec<u8> {
+fn nfse_com_dps(xml_dps: &str, chave: &ChaveNfse) -> String {
+    let corpo = xml_dps
+        .split_once("?>")
+        .map(|(_, resto)| resto.trim())
+        .unwrap_or(xml_dps.trim());
+    format!(
+        "<NFSe xmlns=\"http://www.sped.fazenda.gov.br/nfse\" versao=\"1.01\"><infNFSe Id=\"NFS{}\"><nNFSe>1</nNFSe><cStat>100</cStat><dhProc>2026-11-08T10:00:01-03:00</dhProc><emit><CNPJ>{}</CNPJ></emit>{}</infNFSe></NFSe>",
+        chave.as_str(),
+        CNPJ,
+        corpo
+    )
+}
+
+fn corpo_nfse_para(xml_dps: &str, ambiente: TpAmb) -> Vec<u8> {
+    let xml = nfse_com_dps(xml_dps, &chave_sintetica(ambiente));
     serde_json::json!({
         "chaveAcesso": chave_sintetica(ambiente).as_str(),
-        "nfseXmlGZipB64": carimbar::nfse::comprimir_b64("<NFSe/>").expect("comprime")
+        "nfseXmlGZipB64": carimbar::nfse::comprimir_b64(&xml).expect("comprime")
     })
     .to_string()
     .into_bytes()
@@ -894,18 +924,20 @@ fn resultado_desconhecido_reconcilia_antes_de_qualquer_reenvio() {
     let empresa = empresa();
     let cofre = cofre_com_certificado(&empresa, &pki);
     let journal = Journal::em_memoria().expect("journal");
+    let original = dps(TpAmb::Homologacao);
+    let xml = original.para_xml().expect("xml");
     let executor = ExecutorFalso::com(vec![
         Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
             "leitura",
         ))),
         Ok(resposta(200, corpo_dps(TpAmb::Homologacao))),
-        Ok(resposta(200, corpo_nfse(TpAmb::Homologacao))),
+        Ok(resposta(200, corpo_nfse_para(&xml, TpAmb::Homologacao))),
     ]);
-    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
+    let mut emissor = Emissor::novo(cofre, journal, empresa, &executor)
+        .expect("emissor")
+        .com_relogio(relogio_pedido());
 
-    let resultado = emissor
-        .executar_nfse(&dps(TpAmb::Homologacao))
-        .expect("emissão");
+    let resultado = emissor.executar_nfse(&original).expect("emissão");
     let ResultadoNfse::Desconhecido { operacao, .. } = resultado else {
         panic!("esperava desconhecido: {resultado:?}");
     };
@@ -913,7 +945,14 @@ fn resultado_desconhecido_reconcilia_antes_de_qualquer_reenvio() {
         emissor.journal().operacao(operacao).expect("op").estado,
         EstadoOperacao::Desconhecida
     );
+    let antes_do_prazo = emissor.reconciliar_nfse(operacao);
+    assert!(matches!(
+        antes_do_prazo,
+        Err(ErroEmissor::EmAndamento(id)) if id == operacao
+    ));
+    assert_eq!(executor.pedidos().len(), 1);
 
+    emissor = emissor.com_relogio(relogio_pedido() + Duration::from_secs(300));
     let reconciliado = emissor.reconciliar_nfse(operacao).expect("reconcilia");
     assert!(matches!(reconciliado, ResultadoNfse::Autorizada { .. }));
     assert_eq!(
@@ -1730,7 +1769,8 @@ fn nao_encontrada_retransmite_xml_enviado_legado_nfse() {
             empresa,
             &executor,
         )
-        .expect("emissor");
+        .expect("emissor")
+        .com_relogio(SystemTime::now() + Duration::from_secs(301));
         let resultado = emissor.confirmar_nfse(id).expect("confirma");
         assert!(
             matches!(resultado, ResultadoNfse::Autorizada { .. }),
@@ -1796,7 +1836,8 @@ fn nao_encontrada_com_xml_enviado_de_outro_certificado_reassina_nfse() {
         empresa,
         &executor,
     )
-    .expect("emissor");
+    .expect("emissor")
+    .com_relogio(SystemTime::now() + Duration::from_secs(301));
     let resultado = emissor.confirmar_nfse(id).expect("confirma");
     assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
     let pedidos = executor.pedidos();
@@ -1855,7 +1896,8 @@ fn nao_encontrada_com_xml_enviado_de_outro_id_reassina_nfse() {
         empresa,
         &executor,
     )
-    .expect("emissor");
+    .expect("emissor")
+    .com_relogio(SystemTime::now() + Duration::from_secs(301));
     let resultado = emissor.confirmar_nfse(id).expect("confirma");
     assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
     let pedidos = executor.pedidos();
@@ -1906,7 +1948,8 @@ fn nao_encontrada_sem_xml_enviado_assinado_reassina_nfse() {
             empresa,
             &executor,
         )
-        .expect("emissor");
+        .expect("emissor")
+        .com_relogio(SystemTime::now() + Duration::from_secs(301));
         let resultado = emissor.confirmar_nfse(id).expect("confirma");
         assert!(
             matches!(resultado, ResultadoNfse::Autorizada { .. }),
@@ -2012,6 +2055,7 @@ enum EsperadoNfse {
     Http(u16),
     Json,
     NaoEncontrada,
+    Desconhecido,
     Autorizada,
 }
 
@@ -2047,6 +2091,7 @@ fn conferir_resultado_nfse(
             assert_eq!(erros, esperados, "{nome}")
         }
         (EsperadoNfse::NaoEncontrada, Ok(ResultadoNfse::NaoEncontrada { .. })) => {}
+        (EsperadoNfse::Desconhecido, Ok(ResultadoNfse::Desconhecido { .. })) => {}
         (EsperadoNfse::Autorizada, Ok(ResultadoNfse::Autorizada { .. })) => {}
         (EsperadoNfse::Json, Err(ErroEmissor::Nfse(ErroNfse::Json(_)))) => {}
         (
@@ -2297,11 +2342,15 @@ fn xml_cru_com_409_e0014_reconcilia_sem_renumerar() {
     let cofre = cofre_com_certificado(&empresa, &pki);
     let journal = Journal::em_memoria().expect("journal");
     let original = dps(TpAmb::Homologacao);
+    let xml_original = original.para_xml().expect("xml");
     let id_original = original.id().expect("Id").as_str().to_owned();
     let executor = ExecutorFalso::com(vec![
         Ok(resposta(409, corpo_e0014(&id_original))),
         Ok(resposta(200, corpo_dps(TpAmb::Homologacao))),
-        Ok(resposta(200, corpo_nfse(TpAmb::Homologacao))),
+        Ok(resposta(
+            200,
+            corpo_nfse_para(&xml_original, TpAmb::Homologacao),
+        )),
     ]);
     let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
     let preparada = emissor
@@ -2337,8 +2386,6 @@ fn queda_de_rede_apos_salto_reconcilia_com_id_novo_sem_saltar_de_novo() {
         Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
             "leitura",
         ))),
-        Ok(resposta(200, corpo_dps(TpAmb::Homologacao))),
-        Ok(resposta(200, corpo_nfse(TpAmb::Homologacao))),
     ]);
     let (mut emissor, empresa) = emissor_pedido("salto-rede", &executor);
     let resultado = emissor
@@ -2368,6 +2415,19 @@ fn queda_de_rede_apos_salto_reconcilia_com_id_novo_sem_saltar_de_novo() {
         1
     );
 
+    executor.empilhar(vec![
+        Ok(resposta(200, corpo_dps_para(&id_novo, TpAmb::Homologacao))),
+        Ok(resposta(
+            200,
+            corpo_nfse_para(&apos_salto.xml_preparado, TpAmb::Homologacao),
+        )),
+    ]);
+    let sem_prazo = emissor.reconciliar_nfse(operacao);
+    assert!(matches!(
+        sem_prazo,
+        Err(ErroEmissor::EmAndamento(id)) if id == operacao
+    ));
+    emissor = emissor.com_relogio(relogio_pedido() + Duration::from_secs(300));
     let reconciliado = emissor.reconciliar_nfse(operacao).expect("reconcilia");
     assert!(matches!(reconciliado, ResultadoNfse::Autorizada { .. }));
     let final_ = emissor.journal().operacao(operacao).expect("operação");
@@ -3303,8 +3363,8 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
                 Ok(resposta(409, corpo_rejeicao())),
                 Ok(resposta(404, b"{}".to_vec())),
             ],
-            EsperadoNfse::NaoEncontrada,
-            EstadoOperacao::NaoEncontrada,
+            EsperadoNfse::Desconhecido,
+            EstadoOperacao::Desconhecida,
         ),
         (
             "409 corpo indecodificavel",
@@ -3371,16 +3431,19 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
         ),
         (
             "400 code valido com codigo invalido",
-            vec![Ok(resposta(
-                400,
-                corpo_com_erro(serde_json::json!({
-                    "codigo": " ",
-                    "code": "E0014",
-                    "descricao": "duplicada"
-                })),
-            ))],
-            EsperadoNfse::Rejeitada(erro_simples("E0014", "duplicada")),
-            EstadoOperacao::Rejeitada,
+            vec![
+                Ok(resposta(
+                    400,
+                    corpo_com_erro(serde_json::json!({
+                        "codigo": " ",
+                        "code": "E0014",
+                        "descricao": "duplicada"
+                    })),
+                )),
+                Ok(resposta(404, b"{}".to_vec())),
+            ],
+            EsperadoNfse::Desconhecido,
+            EstadoOperacao::Desconhecida,
         ),
         (
             "400 codigo e code conflitantes",
@@ -3409,12 +3472,15 @@ fn r5_r6_emissao_xml_cru_classifica_e_estado_no_journal() {
         ),
         (
             "400 e0014",
-            vec![Ok(resposta(
-                400,
-                corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
-            ))],
-            EsperadoNfse::Rejeitada(erro_simples("E0014", "duplicada")),
-            EstadoOperacao::Rejeitada,
+            vec![
+                Ok(resposta(
+                    400,
+                    corpo_erros(serde_json::json!([{"codigo": "E0014", "descricao": "duplicada"}])),
+                )),
+                Ok(resposta(404, b"{}".to_vec())),
+            ],
+            EsperadoNfse::Desconhecido,
+            EstadoOperacao::Desconhecida,
         ),
         (
             "422 fiscal",
@@ -3471,8 +3537,8 @@ fn r5_r6_emissao_por_pedido_classifica_e_estado_no_journal() {
                 Ok(resposta(409, corpo_rejeicao())),
                 Ok(resposta(404, b"{}".to_vec())),
             ],
-            EsperadoNfse::NaoEncontrada,
-            EstadoOperacao::NaoEncontrada,
+            EsperadoNfse::Desconhecido,
+            EstadoOperacao::Desconhecida,
         ),
         (
             "409 corpo indecodificavel",
@@ -3951,6 +4017,10 @@ struct ExecutorRegistra {
 impl ExecutorRegistra {
     fn pedidos(&self) -> Vec<Requisicao> {
         self.pedidos.lock().expect("pedidos").clone()
+    }
+
+    fn empilhar(&self, respostas: Vec<Result<Resposta, ErroEnvio>>) {
+        self.respostas.lock().expect("respostas").extend(respostas);
     }
 }
 
