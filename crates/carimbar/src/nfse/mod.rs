@@ -105,6 +105,7 @@ pub use api::{
     ClienteSefin, DpsLocalizada, EmissaoAutorizada, ErroFiscal, EventoRegistrado, Executor,
     NfseConsultada, Rejeicao, ResultadoEmissao, ResultadoEvento,
 };
+#[cfg(feature = "fachada")]
 pub(crate) use consulta::validar_evento_cancelamento;
 pub use consulta::{
     NfseCorrespondente, ResultadoConsultaDps, ResultadoConsultaEvento, ResultadoConsultaNfse,
