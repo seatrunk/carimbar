@@ -11,8 +11,9 @@
 //! enviem a mesma operação.
 
 use crate::erro::ErroEmissor;
-use crate::nfse::DocumentoDistribuido;
+use crate::nfse::{ChaveNfse, DocumentoDistribuido, InscricaoFederal};
 use crate::types::{Cnpj, TpAmb};
+use crate::xml::Documento;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -410,6 +411,7 @@ impl Journal {
             garantir_schema_tentativas(&tx)?;
             tx.commit()?;
         }
+        reconciliar_cancelamentos_nfse_legados(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -567,6 +569,82 @@ impl Journal {
                 ambiente_str(ambiente),
                 tipo.as_str(),
                 chave_operacao,
+                hash_conteudo,
+                xml_preparado,
+                agora
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        let operacao = self.operacao(id)?;
+        Ok((operacao, true))
+    }
+
+    /// Prepara um cancelamento considerando a intenção fiscal e o histórico
+    /// da nota.
+    ///
+    /// Repetir a mesma intenção devolve a operação existente conforme o estado
+    /// da última tentativa. Outra intenção só abre operação nova quando a
+    /// anterior está abandonada, falhou antes do envio ou foi rejeitada; nesse
+    /// caso a chave natural recebe um sufixo numérico.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preparar_cancelamento(
+        &mut self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        tipo: TipoOperacao,
+        chave_natural: &str,
+        intencao: &str,
+        hash_conteudo: &str,
+        xml_preparado: &str,
+    ) -> Result<(Operacao, bool), ErroEmissor> {
+        if !matches!(tipo, TipoOperacao::CancelarNfse | TipoOperacao::CancelarNfe) {
+            return Err(ErroEmissor::Journal(
+                "preparação idempotente de cancelamento só se aplica a cancelamentos".to_owned(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prefixo = prefixo_nota_cancelamento(tipo, chave_natural);
+        if let Some(ultima) =
+            operacao_cancelamento_mais_recente(&tx, empresa, ambiente, tipo, &prefixo)?
+        {
+            let mesma_intencao = intencao_cancelamento(tipo, &ultima.xml_preparado)
+                .ok()
+                .as_deref()
+                == Some(intencao);
+            let dados = dados_operacao(&tx, ultima.id)?
+                .ok_or(ErroEmissor::OperacaoNaoEncontrada(ultima.id))?;
+            let envio_possivel =
+                situacao_da_identidade(&tx, ultima.id, &dados.chave_operacao, &dados)?
+                    == SituacaoEnvio::PodeTerChegado;
+            match decidir_preparo_cancelamento(tipo, ultima.estado, mesma_intencao, envio_possivel)
+            {
+                DecisaoPreparoCancelamento::Reutilizar => {
+                    tx.commit()?;
+                    return Ok((ultima, false));
+                }
+                DecisaoPreparoCancelamento::Conflitar => {
+                    return Err(ErroEmissor::ConflitoIdempotencia {
+                        chave: chave_natural.to_owned(),
+                    });
+                }
+                DecisaoPreparoCancelamento::CriarNova => {}
+            }
+        }
+        let chave = chave_disponivel_cancelamento(&tx, empresa, ambiente, tipo, chave_natural)?;
+        let agora = agora();
+        tx.execute(
+            "INSERT INTO operacoes
+             (empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+              xml_preparado, criado_em, atualizado_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'preparada', ?6, ?7, ?7)",
+            params![
+                empresa.as_str(),
+                ambiente_str(ambiente),
+                tipo.as_str(),
+                chave,
                 hash_conteudo,
                 xml_preparado,
                 agora
@@ -788,6 +866,15 @@ impl Journal {
     /// nova tentativa são gravadas na mesma transação; qualquer falha de
     /// persistência desfaz ambas.
     pub fn reivindicar_envio(&mut self, id: i64, xml_enviado: &str) -> Result<bool, ErroEmissor> {
+        self.reivindicar_envio_em(id, xml_enviado, agora())
+    }
+
+    pub(crate) fn reivindicar_envio_em(
+        &mut self,
+        id: i64,
+        xml_enviado: &str,
+        instante: i64,
+    ) -> Result<bool, ErroEmissor> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -804,14 +891,14 @@ impl Journal {
             tx.commit()?;
             return Ok(false);
         }
+        conferir_transmissao_unica_cancelamento(&tx, id, &dados)?;
         materializar_evidencia_legada(&tx, id, &dados)?;
         let situacao_anterior = situacao_da_identidade(&tx, id, &dados.chave_operacao, &dados)?;
-        let agora = agora();
         let alteradas = tx.execute(
             "UPDATE operacoes
              SET estado = 'enviada', xml_enviado = ?2, erro = NULL, atualizado_em = ?3
              WHERE id = ?1 AND estado IN ('preparada','falha_antes_envio','nao_encontrada')",
-            params![id, xml_enviado, agora],
+            params![id, xml_enviado, instante],
         )?;
         if alteradas != 1 {
             tx.commit()?;
@@ -822,7 +909,7 @@ impl Journal {
             id,
             &dados.chave_operacao,
             situacao_anterior == SituacaoEnvio::PrimeiroEnvio,
-            agora,
+            instante,
         )?;
         tx.commit()?;
         Ok(true)
@@ -898,6 +985,9 @@ impl Journal {
                 estado: dados.estado.as_str(),
                 acao: "reservar envio de NFS-e",
             });
+        }
+        if dados.tipo == TipoOperacao::CancelarNfse {
+            conferir_transmissao_unica_cancelamento(&tx, id, &dados)?;
         }
         materializar_evidencia_legada(&tx, id, &dados)?;
         if let Some(tentativa) = tentativa_possivel_da_identidade(&tx, id, &dados.chave_operacao)? {
@@ -1314,13 +1404,25 @@ impl Journal {
                 xml_retorno,
                 protocolo,
             } => {
+                let estado_final = if dados.tipo == TipoOperacao::EmitirNfse
+                    && cancelamento_nfse_confirmado(
+                        &tx,
+                        &dados.empresa,
+                        dados.ambiente,
+                        &chave_nfse,
+                    )? {
+                    "cancelada"
+                } else {
+                    "autorizada"
+                };
                 tx.execute(
                     "UPDATE operacoes
-                     SET estado = 'autorizada', chave_nfse = ?2, xml_retorno = ?3,
-                         protocolo = ?4, erro = NULL, atualizado_em = ?5
+                     SET estado = ?2, chave_nfse = ?3, xml_retorno = ?4,
+                         protocolo = ?5, erro = NULL, atualizado_em = ?6
                      WHERE id = ?1",
                     params![
                         tentativa.operacao,
+                        estado_final,
                         chave_nfse,
                         xml_retorno,
                         protocolo,
@@ -1335,6 +1437,36 @@ impl Journal {
                      WHERE id = ?1",
                     params![tentativa.operacao, xml_evento, agora],
                 )?;
+                if dados.tipo == TipoOperacao::CancelarNfse {
+                    let xml_preparado: Option<String> = tx
+                        .query_row(
+                            "SELECT xml_preparado FROM operacoes WHERE id = ?1",
+                            [tentativa.operacao],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(chave) = xml_preparado.as_deref().and_then(chave_evento_nfse_do_xml)
+                    {
+                        let emissao = tx.execute(
+                            "UPDATE operacoes
+                             SET estado = 'cancelada', erro = NULL, atualizado_em = ?4
+                             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = 'nfse:emitir'
+                               AND chave_nfse = ?3 AND estado = 'autorizada'",
+                            params![
+                                dados.empresa.as_str(),
+                                ambiente_str(dados.ambiente),
+                                chave,
+                                agora
+                            ],
+                        )?;
+                        if emissao > 1 {
+                            return Err(ErroEmissor::Journal(
+                                "mais de uma emissão de NFS-e cancelada para a mesma chave"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                }
             }
             DesfechoTentativaNfse::Rejeitada { erro } => {
                 tx.execute(
@@ -1618,44 +1750,150 @@ impl Journal {
         xml_retorno: &str,
         protocolo: Option<&str>,
     ) -> Result<(), ErroEmissor> {
-        let alteradas = self.conn.execute(
+        self.marcar_autorizada_em(id, chave_nfse, xml_retorno, protocolo, agora())
+    }
+
+    pub(crate) fn marcar_autorizada_em(
+        &mut self,
+        id: i64,
+        chave_nfse: &str,
+        xml_retorno: &str,
+        protocolo: Option<&str>,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let alvo: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT empresa, ambiente, tipo FROM operacoes WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let estado_final = match alvo {
+            Some((empresa, ambiente, tipo_txt)) => {
+                let empresa =
+                    Cnpj::parse(&empresa).map_err(|erro| ErroEmissor::Journal(erro.to_string()))?;
+                let ambiente = ambiente_de_str(&ambiente)?;
+                let tipo = TipoOperacao::from_str(&tipo_txt)?;
+                let cancelada = match tipo {
+                    TipoOperacao::EmitirNfse => {
+                        cancelamento_nfse_confirmado(&tx, &empresa, ambiente, chave_nfse)?
+                    }
+                    TipoOperacao::EmitirNfe => {
+                        cancelamento_nfe_confirmado(&tx, &empresa, ambiente, chave_nfse)?
+                    }
+                    _ => false,
+                };
+                if cancelada { "cancelada" } else { "autorizada" }
+            }
+            None => "autorizada",
+        };
+        let alteradas = tx.execute(
             "UPDATE operacoes
-             SET estado = 'autorizada', chave_nfse = ?2, xml_retorno = ?3, protocolo = ?4,
-                 erro = NULL, atualizado_em = ?5
+             SET estado = ?2, chave_nfse = ?3, xml_retorno = ?4, protocolo = ?5,
+                 erro = NULL, atualizado_em = ?6
              WHERE id = ?1 AND estado IN ('preparada','enviada','desconhecida')",
-            params![id, chave_nfse, xml_retorno, protocolo, agora()],
+            params![
+                id,
+                estado_final,
+                chave_nfse,
+                xml_retorno,
+                protocolo,
+                instante
+            ],
         )?;
+        if alteradas == 1 {
+            tx.commit()?;
+            return Ok(());
+        }
+        drop(tx);
         self.exigir_transicao(id, alteradas, "marcar autorizada")
     }
 
     /// Persiste uma rejeição.
     pub fn marcar_rejeitada(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
-        let alteradas = self.conn.execute(
+        self.marcar_rejeitada_em(id, erro, agora())
+    }
+
+    pub(crate) fn marcar_rejeitada_em(
+        &mut self,
+        id: i64,
+        erro: &str,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let alteradas = tx.execute(
             "UPDATE operacoes SET estado = 'rejeitada', erro = ?2, atualizado_em = ?3
              WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
-            params![id, erro, agora()],
+            params![id, erro, instante],
         )?;
+        if alteradas == 1 {
+            atualizar_tentativa_evento_nfe(&tx, id, "pode_ter_chegado", instante)?;
+            tx.commit()?;
+            return Ok(());
+        }
+        drop(tx);
         self.exigir_transicao(id, alteradas, "marcar rejeitada")
     }
 
     /// Persiste uma falha antes do envio.
     pub fn marcar_falha_antes_envio(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
-        let alteradas = self.conn.execute(
+        self.marcar_falha_antes_envio_em(id, erro, agora())
+    }
+
+    pub(crate) fn marcar_falha_antes_envio_em(
+        &mut self,
+        id: i64,
+        erro: &str,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let alteradas = tx.execute(
             "UPDATE operacoes
              SET estado = 'falha_antes_envio', erro = ?2, atualizado_em = ?3
              WHERE id = ?1 AND estado IN ('enviada')",
-            params![id, erro, agora()],
+            params![id, erro, instante],
         )?;
+        if alteradas == 1 {
+            atualizar_tentativa_evento_nfe(&tx, id, "falha_antes_transmissao", instante)?;
+            tx.commit()?;
+            return Ok(());
+        }
+        drop(tx);
         self.exigir_transicao(id, alteradas, "marcar falha antes do envio")
     }
 
     /// Persiste um resultado desconhecido.
     pub fn marcar_desconhecida(&mut self, id: i64, erro: &str) -> Result<(), ErroEmissor> {
-        let alteradas = self.conn.execute(
+        self.marcar_desconhecida_em(id, erro, agora())
+    }
+
+    pub(crate) fn marcar_desconhecida_em(
+        &mut self,
+        id: i64,
+        erro: &str,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let alteradas = tx.execute(
             "UPDATE operacoes SET estado = 'desconhecida', erro = ?2, atualizado_em = ?3
              WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
-            params![id, erro, agora()],
+            params![id, erro, instante],
         )?;
+        if alteradas == 1 {
+            atualizar_tentativa_evento_nfe(&tx, id, "pode_ter_chegado", instante)?;
+            tx.commit()?;
+            return Ok(());
+        }
+        drop(tx);
         self.exigir_transicao(id, alteradas, "marcar desconhecida")
     }
 
@@ -1711,6 +1949,158 @@ impl Journal {
             ));
         }
         Ok(alteradas == 1)
+    }
+
+    /// Persiste o cancelamento confirmado de NF-e e cancela a emissão local
+    /// na mesma transação.
+    pub(crate) fn marcar_cancelamento_nfe_confirmado(
+        &mut self,
+        id: i64,
+        xml_evento: &str,
+        protocolo: Option<&str>,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let alvo: Option<(String, String, String, String, String)> = tx
+            .query_row(
+                "SELECT empresa, ambiente, tipo, chave_operacao, xml_preparado
+                 FROM operacoes WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((empresa, ambiente, tipo_txt, chave_operacao, xml_preparado)) = alvo else {
+            return Err(ErroEmissor::OperacaoNaoEncontrada(id));
+        };
+        if TipoOperacao::from_str(&tipo_txt)? != TipoOperacao::CancelarNfe {
+            return Err(ErroEmissor::Journal(
+                "conclusão atômica só se aplica a cancelamento de NF-e".to_owned(),
+            ));
+        }
+        let ambiente = ambiente_de_str(&ambiente)?;
+        let documento = Documento::parse(xml_preparado.as_bytes())?;
+        let inf = documento
+            .raiz()
+            .primeiro_filho("infEvento")
+            .or_else(|| elemento_local(&documento, "infEvento"))
+            .ok_or(ErroEmissor::Divergencia {
+                campo: "evento de NF-e",
+            })?;
+        let chave = inf
+            .primeiro_filho("chNFe")
+            .map(crate::xml::Elemento::texto)
+            .map(|texto| texto.trim().to_owned())
+            .filter(|texto| !texto.is_empty())
+            .ok_or(ErroEmissor::Divergencia {
+                campo: "evento.chNFe",
+            })?;
+        let id_evento = inf
+            .atributo("Id")
+            .map(str::to_owned)
+            .unwrap_or(chave_operacao);
+        let alteradas = tx.execute(
+            "UPDATE operacoes
+             SET estado = 'autorizada', chave_nfse = ?2, xml_retorno = ?3, protocolo = ?4,
+                 erro = NULL, atualizado_em = ?5
+             WHERE id = ?1 AND estado IN ('preparada','enviada','desconhecida')",
+            params![id, id_evento, xml_evento, protocolo, instante],
+        )?;
+        if alteradas != 1 {
+            let estado: Option<String> = tx
+                .query_row("SELECT estado FROM operacoes WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            drop(tx);
+            let Some(estado) = estado else {
+                return Err(ErroEmissor::OperacaoNaoEncontrada(id));
+            };
+            let estado = EstadoOperacao::from_str(&estado)?;
+            return Err(ErroEmissor::EstadoInvalido {
+                id,
+                estado: estado.as_str(),
+                acao: "marcar cancelamento de NF-e",
+            });
+        }
+        let emissao = tx.execute(
+            "UPDATE operacoes
+             SET estado = 'cancelada', erro = NULL, atualizado_em = ?4
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = 'nfe:emitir'
+               AND chave_operacao = ?3 AND estado = 'autorizada'",
+            params![empresa, ambiente_str(ambiente), chave, instante],
+        )?;
+        if emissao > 1 {
+            return Err(ErroEmissor::Journal(
+                "mais de uma emissão de NF-e cancelada para a mesma chave".to_owned(),
+            ));
+        }
+        atualizar_tentativa_evento_nfe(&tx, id, "pode_ter_chegado", instante)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// XML do evento de cancelamento confirmado de uma NFS-e, se houver.
+    pub(crate) fn evento_cancelamento_nfse(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        chave: &str,
+    ) -> Result<Option<String>, ErroEmissor> {
+        let prefixo = format!("PRE{chave}101101");
+        let mut stmt = self.conn.prepare(
+            "SELECT xml_retorno FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = 'nfse:cancelar'
+               AND estado = 'cancelada' AND xml_retorno IS NOT NULL
+               AND substr(chave_operacao, 1, length(?3)) = ?3
+             ORDER BY id DESC",
+        )?;
+        let mut linhas = stmt.query_map(
+            params![empresa.as_str(), ambiente_str(ambiente), prefixo],
+            |row| row.get::<_, String>(0),
+        )?;
+        match linhas.next() {
+            Some(linha) => Ok(Some(linha?)),
+            None => Ok(None),
+        }
+    }
+
+    /// XML do evento confirmado de cancelamento de uma NF-e, se houver.
+    pub(crate) fn evento_cancelamento_nfe(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        chave: &str,
+    ) -> Result<Option<String>, ErroEmissor> {
+        let prefixo = format!("ID110111{chave}");
+        let mut stmt = self.conn.prepare(
+            "SELECT xml_retorno FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = 'nfe:cancelar'
+               AND estado IN ('autorizada','cancelada') AND xml_retorno IS NOT NULL
+               AND substr(chave_operacao, 1, length(?3)) = ?3
+             ORDER BY id DESC",
+        )?;
+        let linhas = stmt
+            .query_map(
+                params![empresa.as_str(), ambiente_str(ambiente), prefixo],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for xml in linhas {
+            if evento_nfe_cancela_xml(&xml, chave) {
+                return Ok(Some(xml));
+            }
+        }
+        Ok(None)
     }
 
     /// Persiste a denegação com a chave e o protocolo, quando houver.
@@ -2054,6 +2444,521 @@ impl Journal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisaoPreparoCancelamento {
+    Reutilizar,
+    Conflitar,
+    CriarNova,
+}
+
+fn decidir_preparo_cancelamento(
+    tipo: TipoOperacao,
+    estado: EstadoOperacao,
+    mesma_intencao: bool,
+    envio_possivel: bool,
+) -> DecisaoPreparoCancelamento {
+    match estado {
+        EstadoOperacao::Preparada | EstadoOperacao::FalhaAntesDoEnvio => {
+            match (mesma_intencao, envio_possivel) {
+                (true, _) => DecisaoPreparoCancelamento::Reutilizar,
+                (false, true) => DecisaoPreparoCancelamento::Conflitar,
+                (false, false) => DecisaoPreparoCancelamento::CriarNova,
+            }
+        }
+        EstadoOperacao::Enviada | EstadoOperacao::Desconhecida | EstadoOperacao::NaoEncontrada => {
+            if mesma_intencao {
+                DecisaoPreparoCancelamento::Reutilizar
+            } else {
+                DecisaoPreparoCancelamento::Conflitar
+            }
+        }
+        EstadoOperacao::Rejeitada => {
+            if mesma_intencao {
+                DecisaoPreparoCancelamento::Reutilizar
+            } else {
+                DecisaoPreparoCancelamento::CriarNova
+            }
+        }
+        EstadoOperacao::Cancelada => {
+            if mesma_intencao {
+                DecisaoPreparoCancelamento::Reutilizar
+            } else {
+                DecisaoPreparoCancelamento::Conflitar
+            }
+        }
+        EstadoOperacao::Autorizada => {
+            if tipo == TipoOperacao::CancelarNfe && mesma_intencao {
+                DecisaoPreparoCancelamento::Reutilizar
+            } else {
+                DecisaoPreparoCancelamento::Conflitar
+            }
+        }
+        EstadoOperacao::Denegada => DecisaoPreparoCancelamento::Conflitar,
+    }
+}
+
+fn ambiente_de_str(texto: &str) -> Result<TpAmb, ErroEmissor> {
+    match texto {
+        "producao" => Ok(TpAmb::Producao),
+        "homologacao" => Ok(TpAmb::Homologacao),
+        outro => Err(ErroEmissor::Journal(format!(
+            "ambiente desconhecido: {outro}"
+        ))),
+    }
+}
+
+fn elemento_local<'a>(documento: &'a Documento, local: &str) -> Option<&'a crate::xml::Elemento> {
+    documento
+        .caminhos_por_local(local)
+        .first()
+        .and_then(|caminho| documento.elemento_em(caminho))
+}
+
+fn texto_filho(elemento: &crate::xml::Elemento, local: &str) -> Option<String> {
+    elemento
+        .primeiro_filho(local)
+        .map(crate::xml::Elemento::texto)
+        .map(|texto| texto.trim().to_owned())
+        .filter(|texto| !texto.is_empty())
+}
+
+fn prefixo_nota_cancelamento(tipo: TipoOperacao, chave: &str) -> String {
+    match tipo {
+        TipoOperacao::CancelarNfse if chave.starts_with("PRE") && chave.len() >= 59 => {
+            chave[..59].to_owned()
+        }
+        TipoOperacao::CancelarNfe if chave.starts_with("ID110111") && chave.len() >= 52 => {
+            chave[..52].to_owned()
+        }
+        _ => chave.to_owned(),
+    }
+}
+
+pub(crate) fn intencao_cancelamento(tipo: TipoOperacao, xml: &str) -> Result<String, ErroEmissor> {
+    let documento = Documento::parse(xml.as_bytes())?;
+    match tipo {
+        TipoOperacao::CancelarNfse => {
+            let inf = elemento_local(&documento, "infPedReg").ok_or(ErroEmissor::Divergencia {
+                campo: "evento.infPedReg",
+            })?;
+            let autor = if let Some(cnpj) = inf.primeiro_filho("CNPJAutor") {
+                format!("CNPJ:{}", cnpj.texto().trim())
+            } else if let Some(cpf) = inf.primeiro_filho("CPFAutor") {
+                format!("CPF:{}", cpf.texto().trim())
+            } else {
+                return Err(ErroEmissor::Divergencia {
+                    campo: "evento.autor",
+                });
+            };
+            let evento = inf
+                .primeiro_filho("e101101")
+                .or_else(|| elemento_local(&documento, "e101101"))
+                .ok_or(ErroEmissor::Divergencia {
+                    campo: "evento.e101101",
+                })?;
+            let motivo = texto_filho(evento, "cMotivo").ok_or(ErroEmissor::Divergencia {
+                campo: "evento.cMotivo",
+            })?;
+            let descricao = texto_filho(evento, "xMotivo").ok_or(ErroEmissor::Divergencia {
+                campo: "evento.xMotivo",
+            })?;
+            Ok(format!("{autor}|{motivo}|{descricao}"))
+        }
+        TipoOperacao::CancelarNfe => {
+            let inf = documento
+                .raiz()
+                .primeiro_filho("infEvento")
+                .or_else(|| elemento_local(&documento, "infEvento"))
+                .ok_or(ErroEmissor::Divergencia {
+                    campo: "evento.infEvento",
+                })?;
+            let orgao = texto_filho(inf, "cOrgao").ok_or(ErroEmissor::Divergencia {
+                campo: "evento.cOrgao",
+            })?;
+            let cnpj = texto_filho(inf, "CNPJ").ok_or(ErroEmissor::Divergencia {
+                campo: "evento.CNPJ",
+            })?;
+            let sequencia = texto_filho(inf, "nSeqEvento")
+                .map(|valor| {
+                    valor
+                        .parse::<u8>()
+                        .map(|numero| numero.to_string())
+                        .unwrap_or(valor)
+                })
+                .ok_or(ErroEmissor::Divergencia {
+                    campo: "evento.nSeqEvento",
+                })?;
+            let det = inf
+                .primeiro_filho("detEvento")
+                .ok_or(ErroEmissor::Divergencia {
+                    campo: "evento.detEvento",
+                })?;
+            let protocolo = texto_filho(det, "nProt").ok_or(ErroEmissor::Divergencia {
+                campo: "evento.nProt",
+            })?;
+            let justificativa = texto_filho(det, "xJust").ok_or(ErroEmissor::Divergencia {
+                campo: "evento.xJust",
+            })?;
+            Ok(format!(
+                "{orgao}|{cnpj}|{protocolo}|{justificativa}|{sequencia}"
+            ))
+        }
+        _ => Err(ErroEmissor::Journal(
+            "intenção só se aplica a cancelamento".to_owned(),
+        )),
+    }
+}
+
+fn operacao_cancelamento_mais_recente(
+    conn: &Connection,
+    empresa: &Cnpj,
+    ambiente: TpAmb,
+    tipo: TipoOperacao,
+    prefixo: &str,
+) -> Result<Option<Operacao>, ErroEmissor> {
+    let linha = conn
+        .query_row(
+            "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+                    xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
+                    criado_em, atualizado_em, id_venda, identidade_pedido
+             FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
+               AND substr(chave_operacao, 1, length(?4)) = ?4
+             ORDER BY id DESC LIMIT 1",
+            params![
+                empresa.as_str(),
+                ambiente_str(ambiente),
+                tipo.as_str(),
+                prefixo
+            ],
+            ler_linha,
+        )
+        .optional()?;
+    linha.transpose()
+}
+
+fn chave_disponivel_cancelamento(
+    conn: &Connection,
+    empresa: &Cnpj,
+    ambiente: TpAmb,
+    tipo: TipoOperacao,
+    chave_natural: &str,
+) -> Result<String, ErroEmissor> {
+    let existe: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3 AND chave_operacao = ?4",
+            params![
+                empresa.as_str(),
+                ambiente_str(ambiente),
+                tipo.as_str(),
+                chave_natural
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if existe.is_none() {
+        return Ok(chave_natural.to_owned());
+    }
+    let prefixo = format!("{chave_natural}-");
+    let chaves = {
+        let mut stmt = conn.prepare(
+            "SELECT chave_operacao FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
+               AND substr(chave_operacao, 1, length(?4)) = ?4",
+        )?;
+        let linhas = stmt
+            .query_map(
+                params![
+                    empresa.as_str(),
+                    ambiente_str(ambiente),
+                    tipo.as_str(),
+                    prefixo
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        linhas
+    };
+    let maior = chaves
+        .iter()
+        .filter_map(|chave| chave.strip_prefix(&prefixo))
+        .filter_map(|sufixo| sufixo.parse::<u64>().ok())
+        .max()
+        .unwrap_or(1);
+    Ok(format!("{chave_natural}-{}", maior.saturating_add(1)))
+}
+
+fn atualizar_tentativa_evento_nfe(
+    conn: &Connection,
+    id: i64,
+    estado: &str,
+    instante: i64,
+) -> Result<(), ErroEmissor> {
+    let tipo: Option<String> = conn
+        .query_row("SELECT tipo FROM operacoes WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if tipo.as_deref() != Some(TipoOperacao::CancelarNfe.as_str()) {
+        return Ok(());
+    }
+    let tentativa: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM tentativas_envio WHERE operacao = ?1 ORDER BY id DESC LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(tentativa) = tentativa {
+        conn.execute(
+            "UPDATE tentativas_envio SET estado = ?2, atualizada_em = ?3
+             WHERE id = ?1 AND estado = 'reservada'",
+            params![tentativa, estado, instante],
+        )?;
+    }
+    Ok(())
+}
+
+fn chave_evento_nfse_do_xml(xml: &str) -> Option<String> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    let inf = elemento_local(&documento, "infPedReg")?;
+    texto_filho(inf, "chNFSe")
+}
+
+fn operacao_bloqueia_nova_transmissao(conn: &Connection, id: i64) -> Result<bool, ErroEmissor> {
+    let Some(dados) = dados_operacao(conn, id)? else {
+        return Ok(false);
+    };
+    match dados.estado {
+        EstadoOperacao::Rejeitada => Ok(false),
+        EstadoOperacao::Preparada | EstadoOperacao::FalhaAntesDoEnvio => Ok(
+            situacao_da_identidade(conn, id, &dados.chave_operacao, &dados)?
+                == SituacaoEnvio::PodeTerChegado,
+        ),
+        EstadoOperacao::Enviada
+        | EstadoOperacao::Autorizada
+        | EstadoOperacao::Desconhecida
+        | EstadoOperacao::Denegada
+        | EstadoOperacao::NaoEncontrada
+        | EstadoOperacao::Cancelada => Ok(true),
+    }
+}
+
+fn conferir_transmissao_unica_cancelamento(
+    conn: &Connection,
+    id: i64,
+    dados: &DadosOperacao,
+) -> Result<(), ErroEmissor> {
+    if !matches!(
+        dados.tipo,
+        TipoOperacao::CancelarNfse | TipoOperacao::CancelarNfe
+    ) {
+        return Ok(());
+    }
+    let prefixo = prefixo_nota_cancelamento(dados.tipo, &dados.chave_operacao);
+    let ultima: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
+               AND substr(chave_operacao, 1, length(?4)) = ?4
+             ORDER BY id DESC LIMIT 1",
+            params![
+                dados.empresa.as_str(),
+                ambiente_str(dados.ambiente),
+                dados.tipo.as_str(),
+                prefixo
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if ultima != Some(id) {
+        return Err(ErroEmissor::ConflitoIdempotencia {
+            chave: dados.chave_operacao.clone(),
+        });
+    }
+    let outros = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = ?3
+               AND substr(chave_operacao, 1, length(?4)) = ?4 AND id != ?5",
+        )?;
+        let linhas = stmt
+            .query_map(
+                params![
+                    dados.empresa.as_str(),
+                    ambiente_str(dados.ambiente),
+                    dados.tipo.as_str(),
+                    prefixo,
+                    id
+                ],
+                |row| row.get::<_, i64>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        linhas
+    };
+    for outro in outros {
+        if operacao_bloqueia_nova_transmissao(conn, outro)? {
+            return Err(ErroEmissor::ConflitoIdempotencia {
+                chave: dados.chave_operacao.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn evento_nfe_cancela_xml(xml: &str, chave: &str) -> bool {
+    let Ok(documento) = Documento::parse(xml.as_bytes()) else {
+        return false;
+    };
+    documento
+        .caminhos_por_local("infEvento")
+        .into_iter()
+        .filter_map(|caminho| documento.elemento_em(&caminho))
+        .any(|inf| {
+            matches!(
+                texto_filho(inf, "cStat").as_deref(),
+                Some("135" | "136" | "155")
+            ) && texto_filho(inf, "tpEvento").as_deref() == Some("110111")
+                && texto_filho(inf, "chNFe").as_deref() == Some(chave)
+        })
+}
+
+fn cancelamento_nfse_confirmado(
+    conn: &Connection,
+    empresa: &Cnpj,
+    ambiente: TpAmb,
+    chave: &str,
+) -> Result<bool, ErroEmissor> {
+    let Ok(chave_nfse) = ChaveNfse::parse(chave, ambiente) else {
+        return Ok(false);
+    };
+    let prefixo = format!("PRE{chave}101101");
+    let xmls = {
+        let mut stmt = conn.prepare(
+            "SELECT xml_retorno FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = 'nfse:cancelar'
+               AND estado = 'cancelada' AND xml_retorno IS NOT NULL
+               AND substr(chave_operacao, 1, length(?3)) = ?3",
+        )?;
+        let linhas = stmt
+            .query_map(
+                params![empresa.as_str(), ambiente_str(ambiente), prefixo],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        linhas
+    };
+    let autor = InscricaoFederal::Cnpj(*empresa);
+    for xml in xmls {
+        let Ok(documento) = Documento::parse(xml.as_bytes()) else {
+            continue;
+        };
+        if crate::nfse::validar_evento_cancelamento(&documento, &chave_nfse, &autor, 1, ambiente)
+            .is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn cancelamento_nfe_confirmado(
+    conn: &Connection,
+    empresa: &Cnpj,
+    ambiente: TpAmb,
+    chave: &str,
+) -> Result<bool, ErroEmissor> {
+    let prefixo = format!("ID110111{chave}");
+    let xmls = {
+        let mut stmt = conn.prepare(
+            "SELECT xml_retorno FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = 'nfe:cancelar'
+               AND estado IN ('autorizada','cancelada') AND xml_retorno IS NOT NULL
+               AND substr(chave_operacao, 1, length(?3)) = ?3",
+        )?;
+        let linhas = stmt
+            .query_map(
+                params![empresa.as_str(), ambiente_str(ambiente), prefixo],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        linhas
+    };
+    Ok(xmls.iter().any(|xml| evento_nfe_cancela_xml(xml, chave)))
+}
+
+fn reconciliar_cancelamentos_nfse_legados(conn: &mut Connection) -> Result<(), ErroEmissor> {
+    let candidatos = {
+        let mut stmt = conn.prepare(
+            "SELECT c.empresa, c.ambiente, e.chave_nfse, c.xml_retorno
+             FROM operacoes c
+             JOIN operacoes e
+               ON e.empresa = c.empresa AND e.ambiente = c.ambiente
+              AND e.tipo = 'nfse:emitir' AND e.estado = 'autorizada'
+              AND e.chave_nfse = substr(c.chave_operacao, 4, 50)
+             WHERE c.tipo = 'nfse:cancelar' AND c.estado = 'cancelada'
+               AND c.xml_retorno IS NOT NULL",
+        )?;
+        let linhas = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        linhas
+    };
+    if candidatos.is_empty() {
+        return Ok(());
+    }
+    let mut validos = Vec::new();
+    for (empresa, ambiente, chave, xml) in candidatos {
+        let Ok(empresa_cnpj) = Cnpj::parse(&empresa) else {
+            continue;
+        };
+        let Ok(ambiente_tp) = ambiente_de_str(&ambiente) else {
+            continue;
+        };
+        let Ok(chave_nfse) = ChaveNfse::parse(&chave, ambiente_tp) else {
+            continue;
+        };
+        let Ok(documento) = Documento::parse(xml.as_bytes()) else {
+            continue;
+        };
+        let autor = InscricaoFederal::Cnpj(empresa_cnpj);
+        if crate::nfse::validar_evento_cancelamento(&documento, &chave_nfse, &autor, 1, ambiente_tp)
+            .is_ok()
+        {
+            validos.push((empresa, ambiente, chave));
+        }
+    }
+    if validos.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let instante = agora();
+    for (empresa, ambiente, chave) in validos {
+        let emissao = tx.execute(
+            "UPDATE operacoes
+             SET estado = 'cancelada', erro = NULL, atualizado_em = ?4
+             WHERE empresa = ?1 AND ambiente = ?2 AND tipo = 'nfse:emitir'
+               AND chave_nfse = ?3 AND estado = 'autorizada'",
+            params![empresa, ambiente, chave, instante],
+        )?;
+        if emissao > 1 {
+            return Err(ErroEmissor::Journal(
+                "mais de uma emissão de NFS-e cancelada para a mesma chave".to_owned(),
+            ));
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn criar_schema(conn: &Connection) -> Result<(), ErroEmissor> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS empresas (
@@ -2214,6 +3119,8 @@ type LinhaTentativa = (
 );
 
 struct DadosOperacao {
+    empresa: Cnpj,
+    ambiente: TpAmb,
     chave_operacao: String,
     tipo: TipoOperacao,
     estado: EstadoOperacao,
@@ -2225,7 +3132,8 @@ fn dados_operacao(conn: &Connection, id: i64) -> Result<Option<DadosOperacao>, E
     let linha = conn
         .query_row(
             "SELECT chave_operacao, tipo, estado,
-                    CASE WHEN xml_enviado IS NULL THEN 0 ELSE 1 END, atualizado_em
+                    CASE WHEN xml_enviado IS NULL THEN 0 ELSE 1 END, atualizado_em,
+                    empresa, ambiente
              FROM operacoes WHERE id = ?1",
             [id],
             |row| {
@@ -2235,14 +3143,28 @@ fn dados_operacao(conn: &Connection, id: i64) -> Result<Option<DadosOperacao>, E
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((chave, tipo, estado, tem_xml, atualizado_em)) = linha else {
+    let Some((chave, tipo, estado, tem_xml, atualizado_em, empresa, ambiente)) = linha else {
         return Ok(None);
     };
+    let empresa = Cnpj::parse(&empresa).map_err(|erro| ErroEmissor::Journal(erro.to_string()))?;
+    let ambiente = match ambiente.as_str() {
+        "producao" => TpAmb::Producao,
+        "homologacao" => TpAmb::Homologacao,
+        outro => {
+            return Err(ErroEmissor::Journal(format!(
+                "ambiente desconhecido: {outro}"
+            )));
+        }
+    };
     Ok(Some(DadosOperacao {
+        empresa,
+        ambiente,
         chave_operacao: chave,
         tipo: TipoOperacao::from_str(&tipo)?,
         estado: EstadoOperacao::from_str(&estado)?,

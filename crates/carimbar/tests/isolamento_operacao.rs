@@ -240,6 +240,7 @@ enum Metodo {
     ReconciliarNfse,
     GerarDanfse,
     ConfirmarCancelamentoNfse,
+    ReconciliarCancelamento,
     IdVenda,
     OperacaoConferida,
     #[cfg(feature = "nfe-sha1")]
@@ -295,6 +296,11 @@ fn metodos() -> Vec<CasoMetodo> {
         },
         CasoMetodo {
             metodo: Metodo::ConfirmarCancelamentoNfse,
+            tipo_valido: TipoOperacao::CancelarNfse,
+            tipo_errado: Some(TipoOperacao::EmitirNfse),
+        },
+        CasoMetodo {
+            metodo: Metodo::ReconciliarCancelamento,
             tipo_valido: TipoOperacao::CancelarNfse,
             tipo_errado: Some(TipoOperacao::EmitirNfse),
         },
@@ -390,6 +396,7 @@ fn chamar(metodo: Metodo, emissor: &mut Emissor<'_>, id: i64) -> Result<(), Erro
         Metodo::ReconciliarNfse => emissor.reconciliar_nfse(id).map(|_| ()),
         Metodo::GerarDanfse => emissor.gerar_danfse(id).map(|_| ()),
         Metodo::ConfirmarCancelamentoNfse => emissor.confirmar_cancelamento(id).map(|_| ()),
+        Metodo::ReconciliarCancelamento => emissor.reconciliar_cancelamento(id).map(|_| ()),
         Metodo::IdVenda => emissor.id_venda_da_operacao(id).map(|_| ()),
         Metodo::OperacaoConferida => emissor.operacao_conferida(id).map(|_| ()),
         #[cfg(feature = "nfe-sha1")]

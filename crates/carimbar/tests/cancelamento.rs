@@ -1,0 +1,1069 @@
+//! Testes de cancelamento idempotente e reconciliação da NFS-e.
+
+#![cfg(feature = "fachada")]
+
+mod simulador;
+
+use carimbar::nfse::{
+    ChaveNfse, CodigoMunicipio, DataFiscal, DataHoraFiscal, Dps, ErroNfse, EventoCancelamento,
+    InscricaoFederal, LocalPrestacao, MotivoCancelamento, NumeroDps, Prestador, RegimeTributario,
+    SerieDps, Servico, TipoEmitente, TipoRetencaoIssqn, TotalTributos, TribIssqn, TributoMunicipal,
+    Valores,
+};
+use carimbar::types::{Cnpj, Dinheiro, TpAmb};
+use carimbar::vault::{ChaveMestra, Cofre};
+use carimbar::{
+    Emissor, ErroEmissor, EstadoOperacao, Journal, ResultadoNfse, SituacaoEnvio, TipoOperacao,
+    hash_conteudo,
+};
+use printpdf::{PdfDocument, PdfParseOptions};
+use rusqlite::Connection;
+use simulador::{Simulador, TrocaEvento};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CNPJ: &str = "00000001000136";
+const MUNICIPIO: &str = "3550308";
+const SENHA: &str = "senha-sintetica-123";
+const KEK: [u8; 32] = [13; 32];
+const INSTANTE: u64 = 1_794_142_800;
+
+static SEQUENCIA: AtomicU64 = AtomicU64::new(1);
+static PFX: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn empresa() -> Cnpj {
+    Cnpj::parse(CNPJ).expect("CNPJ sintético")
+}
+
+fn caminho_unico(nome: &str) -> PathBuf {
+    let sequencia = SEQUENCIA.fetch_add(1, Ordering::SeqCst);
+    let unico = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duracao| duracao.as_nanos())
+        .unwrap_or_default();
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "cancelamento-{nome}-{}-{sequencia}-{unico}.db",
+        std::process::id()
+    ))
+}
+
+fn openssl(args: &[&str]) {
+    let saida = Command::new("openssl")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env("CARIMBAR_SENHA_TESTE", SENHA)
+        .output()
+        .expect("openssl disponível");
+    assert!(
+        saida.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+fn pfx_sintetico() -> &'static [u8] {
+    PFX.get_or_init(|| {
+        let dir = caminho_unico("pki");
+        let dir = dir.with_extension("");
+        std::fs::create_dir_all(&dir).expect("diretório da PKI");
+        let chave = dir.join("chave.pem");
+        let cert = dir.join("cert.pem");
+        let pfx = dir.join("a1.p12");
+        openssl(&[
+            "req",
+            "-x509",
+            "-nodes",
+            "-sha256",
+            "-days",
+            "3650",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            chave.to_str().expect("utf-8"),
+            "-out",
+            cert.to_str().expect("utf-8"),
+            "-subj",
+            "/CN=EMPRESA SINTETICA CANCELAMENTO",
+            "-addext",
+            &format!("subjectAltName=otherName:2.16.76.1.3.3;UTF8:{CNPJ}"),
+        ]);
+        openssl(&[
+            "pkcs12",
+            "-export",
+            "-in",
+            cert.to_str().expect("utf-8"),
+            "-inkey",
+            chave.to_str().expect("utf-8"),
+            "-out",
+            pfx.to_str().expect("utf-8"),
+            "-passout",
+            "env:CARIMBAR_SENHA_TESTE",
+        ]);
+        std::fs::read(pfx).expect("lê pfx")
+    })
+}
+
+fn relogio(segundos: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(INSTANTE + segundos)
+}
+
+fn abrir_emissor<'a>(
+    simulador: &'a Simulador,
+    caminho: &Path,
+    empresa: Cnpj,
+    instante: SystemTime,
+) -> Emissor<'a> {
+    let mut cofre = Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes(KEK))).expect("cofre");
+    cofre
+        .importar(&empresa, "a1", pfx_sintetico(), SENHA)
+        .expect("importa A1");
+    let journal = Journal::abrir(caminho).expect("abre journal");
+    Emissor::novo(cofre, journal, empresa, simulador)
+        .expect("emissor")
+        .com_relogio(instante)
+}
+
+fn municipio() -> CodigoMunicipio {
+    CodigoMunicipio::new(MUNICIPIO).expect("município")
+}
+
+fn dps(numero: u64) -> Dps {
+    Dps {
+        ambiente: TpAmb::Homologacao,
+        dh_emi: DataHoraFiscal::parse("2026-11-08T10:00:00-03:00").expect("dhEmi"),
+        ver_aplic: "carimbar-0.1.0".to_owned(),
+        serie: SerieDps::new(1).expect("série"),
+        numero: NumeroDps::new(numero).expect("número"),
+        d_compet: DataFiscal::parse("2026-11-08").expect("dCompet"),
+        tp_emit: TipoEmitente::Prestador,
+        c_motivo_emis_ti: None,
+        ch_nfse_rej: None,
+        c_loc_emi: municipio(),
+        substituicao: None,
+        prestador: Prestador {
+            inscricao: InscricaoFederal::parse(CNPJ).expect("CNPJ"),
+            inscricao_municipal: None,
+            nome: Some("Empresa Sintetica".to_owned()),
+            email: None,
+            regime: RegimeTributario::mei(),
+        },
+        tomador: None,
+        intermediario: None,
+        servico: Servico {
+            local_prestacao: LocalPrestacao::Municipio(municipio()),
+            codigo_tributacao_nacional: "010101".to_owned(),
+            codigo_tributacao_municipal: None,
+            codigo_nbs: None,
+            codigo_interno: None,
+            descricao: "Servico sintetico de teste".to_owned(),
+            informacoes_complementares: None,
+        },
+        valores: Valores {
+            valor_recebido: None,
+            valor_servico: "10.00".parse::<Dinheiro>().expect("valor"),
+            desconto_incondicional: None,
+            desconto_condicional: None,
+            tributo_municipal: TributoMunicipal {
+                trib_issqn: TribIssqn::Tributavel,
+                tipo_retencao: TipoRetencaoIssqn::NaoRetido,
+                aliquota: None,
+            },
+            total_tributos: TotalTributos::IndicadorZero,
+        },
+        ibs_cbs: None,
+    }
+}
+
+fn evento(chave: &ChaveNfse) -> EventoCancelamento {
+    EventoCancelamento {
+        ambiente: TpAmb::Homologacao,
+        chave: chave.clone(),
+        autor: InscricaoFederal::parse(CNPJ).expect("CNPJ"),
+        ver_aplic: "carimbar-0.1.0".to_owned(),
+        dh_evento: DataHoraFiscal::parse("2026-11-08T11:00:00-03:00").expect("dhEvento"),
+        motivo: MotivoCancelamento::ErroEmissao,
+        descricao: "Cancelamento sintetico de teste".to_owned(),
+    }
+}
+
+fn emitir_autorizada(
+    simulador: &Simulador,
+    caminho: &Path,
+    instante: SystemTime,
+    numero: u64,
+) -> (i64, ChaveNfse) {
+    let empresa = empresa();
+    let mut emissor = abrir_emissor(simulador, caminho, empresa, instante);
+    let preparada = emissor.preparar_nfse(&dps(numero)).expect("prepara NFSe");
+    let id = preparada.id();
+    let resultado = emissor.confirmar_nfse(id).expect("confirma NFSe");
+    let ResultadoNfse::Autorizada { chave, .. } = resultado else {
+        panic!("esperava NFS-e autorizada: {resultado:?}");
+    };
+    (id, chave)
+}
+
+fn texto_pdf(bytes: &[u8]) -> String {
+    let mut avisos = Vec::new();
+    let documento =
+        PdfDocument::parse(bytes, &PdfParseOptions::default(), &mut avisos).expect("lê PDF");
+    documento
+        .extract_text()
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn chave_sintetica() -> ChaveNfse {
+    let valor = format!("{}{}{}{}{}", MUNICIPIO, "2", "1", CNPJ, "0".repeat(27));
+    ChaveNfse::parse(&valor, TpAmb::Homologacao).expect("chave sintética")
+}
+
+fn chave_alternativa(chave: &ChaveNfse) -> String {
+    let mut texto = chave.as_str().to_owned();
+    let ultimo = texto.pop().unwrap_or('0');
+    texto.push(if ultimo == '9' { '8' } else { '9' });
+    texto
+}
+
+fn evento_xml_valido(chave: &str) -> String {
+    format!(
+        "<evento xmlns=\"http://www.sped.fazenda.gov.br/nfse\" versao=\"1.01\"><infEvento Id=\"EVT{chave}101101001\"><verAplic>teste</verAplic><ambGer>2</ambGer><nSeqEvento>1</nSeqEvento><dhProc>2026-11-08T11:00:01-03:00</dhProc><nDFSe>1</nDFSe><pedRegEvento versao=\"1.01\"><infPedReg Id=\"PRE{chave}101101\"><tpAmb>2</tpAmb><verAplic>carimbar-0.1.0</verAplic><dhEvento>2026-11-08T11:00:00-03:00</dhEvento><CNPJAutor>{CNPJ}</CNPJAutor><chNFSe>{chave}</chNFSe><e101101><xDesc>Cancelamento de NFS-e</xDesc><cMotivo>1</cMotivo><xMotivo>Cancelamento sintetico de teste</xMotivo></e101101></infPedReg></pedRegEvento></infEvento></evento>"
+    )
+}
+
+#[test]
+fn preparar_cancelamento_repete_mesma_intencao_entre_reabertura_e_confirma_uma_vez() {
+    let caminho = caminho_unico("repete");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let (emissao_id, chave) = emitir_autorizada(&simulador, &caminho, relogio(0), 1);
+    let relogio_evento = relogio(10);
+    let id = {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio_evento);
+        let primeira = emissor
+            .preparar_cancelamento(&evento(&chave))
+            .expect("prepara cancelamento");
+        assert!(primeira.nova);
+        let id = primeira.id();
+        let erro = emissor
+            .reconciliar_cancelamento(id)
+            .expect_err("preparação ainda não transmitida");
+        assert!(matches!(
+            erro,
+            ErroEmissor::EstadoInvalido {
+                id: recusado,
+                estado: "preparada",
+                ..
+            } if recusado == id
+        ));
+        let mut outra_hora = evento(&chave);
+        outra_hora.dh_evento =
+            DataHoraFiscal::parse("2026-11-09T12:00:00-03:00").expect("dhEvento");
+        outra_hora.ver_aplic = "outra-versao-0.2.0".to_owned();
+        let segunda = emissor
+            .preparar_cancelamento(&outra_hora)
+            .expect("repete intenção");
+        assert!(!segunda.nova);
+        assert_eq!(segunda.id(), id);
+        assert!(segunda.operacao.xml_preparado.contains("carimbar-0.1.0"));
+        assert_eq!(simulador.pedidos_evento(), 0);
+        id
+    };
+    {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(20));
+        let repetida = emissor
+            .preparar_cancelamento(&evento(&chave))
+            .expect("repete após reabrir");
+        assert!(!repetida.nova);
+        assert_eq!(repetida.id(), id);
+        let emissao_xml = emissor
+            .journal()
+            .operacao(emissao_id)
+            .expect("emissão")
+            .xml_retorno
+            .expect("XML da emissão");
+        let protocolo = emissor
+            .journal()
+            .operacao(emissao_id)
+            .expect("emissão")
+            .protocolo;
+        assert_eq!(simulador.pedidos_evento(), 0);
+        let resultado = emissor
+            .confirmar_cancelamento(id)
+            .expect("confirma cancelamento");
+        let ResultadoNfse::Cancelada {
+            operacao,
+            xml_evento,
+        } = resultado
+        else {
+            panic!("esperava cancelamento: {resultado:?}");
+        };
+        assert_eq!(operacao, id);
+        assert!(xml_evento.contains("<infEvento"));
+        assert_eq!(simulador.pedidos_evento(), 1);
+        assert_eq!(simulador.eventos_registrados(), 1);
+
+        let cancelamento = emissor.journal().operacao(id).expect("cancelamento");
+        assert_eq!(cancelamento.estado, EstadoOperacao::Cancelada);
+        assert_eq!(
+            cancelamento.xml_retorno.as_deref(),
+            Some(xml_evento.as_str())
+        );
+        let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+        assert_eq!(emissao.estado, EstadoOperacao::Cancelada);
+        assert_eq!(emissao.xml_retorno.as_deref(), Some(emissao_xml.as_str()));
+        assert_eq!(emissao.chave_nfse.as_deref(), Some(chave.as_str()));
+        assert_eq!(emissao.protocolo, protocolo);
+
+        let repetida = emissor
+            .confirmar_cancelamento(id)
+            .expect("repete cancelamento");
+        assert!(matches!(
+            repetida,
+            ResultadoNfse::Cancelada { operacao: retorno, xml_evento: evento_retorno }
+                if retorno == id && evento_retorno == xml_evento
+        ));
+        let reconciliada = emissor
+            .reconciliar_cancelamento(id)
+            .expect("terminal reconcilia");
+        assert!(matches!(reconciliada, ResultadoNfse::Cancelada { .. }));
+        assert_eq!(simulador.pedidos_evento(), 1);
+        assert_eq!(simulador.eventos_registrados(), 1);
+
+        let confirmada = emissor
+            .confirmar_nfse(emissao_id)
+            .expect("confirma emissão");
+        let ResultadoNfse::Cancelada {
+            operacao: alvo,
+            xml_evento: evento_emissao,
+        } = confirmada
+        else {
+            panic!("esperava emissão cancelada: {confirmada:?}");
+        };
+        assert_eq!(alvo, emissao_id);
+        assert_eq!(evento_emissao, xml_evento);
+        let reconciliada_emissao = emissor
+            .reconciliar_nfse(emissao_id)
+            .expect("reconcilia emissão cancelada");
+        assert!(matches!(
+            reconciliada_emissao,
+            ResultadoNfse::Cancelada { .. }
+        ));
+
+        let pdf = emissor.gerar_danfse(emissao_id).expect("DANFSe cancelada");
+        assert!(texto_pdf(&pdf).contains("CANCELADA"));
+    }
+}
+
+#[test]
+fn falha_antes_do_envio_permite_nova_preparacao_e_uma_confirmacao_aceita() {
+    let caminho = caminho_unico("falha-antes");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let chave = chave_sintetica();
+    simulador.falhar_proximo_evento_antes();
+    let id = {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+        let id = emissor
+            .preparar_cancelamento(&evento(&chave))
+            .expect("prepara")
+            .id();
+        let erro = emissor
+            .confirmar_cancelamento(id)
+            .expect_err("falha antes de transmitir");
+        assert!(matches!(erro, ErroEmissor::Nfse(ErroNfse::AntesDoEnvio(_))));
+        let operacao = emissor.journal().operacao(id).expect("operação");
+        assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
+        assert_eq!(
+            emissor
+                .journal()
+                .situacao_envio_atual(id)
+                .expect("situação"),
+            SituacaoEnvio::FalhaAntesDaTransmissao
+        );
+        assert_eq!(simulador.pedidos_evento(), 1);
+        assert_eq!(simulador.eventos_registrados(), 0);
+        id
+    };
+    {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(60));
+        let mut outra_hora = evento(&chave);
+        outra_hora.dh_evento =
+            DataHoraFiscal::parse("2026-11-08T12:00:00-03:00").expect("dhEvento");
+        let repetida = emissor
+            .preparar_cancelamento(&outra_hora)
+            .expect("nova preparação");
+        assert!(!repetida.nova);
+        assert_eq!(repetida.id(), id);
+        let resultado = emissor
+            .confirmar_cancelamento(id)
+            .expect("confirma após falha local");
+        assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
+        assert_eq!(simulador.eventos_registrados(), 1);
+        assert_eq!(simulador.pedidos_evento(), 2);
+        let tentativas = emissor.journal().tentativas_envio(id).expect("tentativas");
+        assert_eq!(tentativas.len(), 2);
+        assert_eq!(
+            tentativas[0].estado,
+            carimbar::EstadoTentativa::FalhaAntesDaTransmissao
+        );
+        assert_eq!(
+            tentativas[1].estado,
+            carimbar::EstadoTentativa::PodeTerChegado
+        );
+    }
+}
+
+#[test]
+fn rejeicao_permite_intencao_corrigida_e_mesma_intencao_nao_reenvia() {
+    let caminho = caminho_unico("rejeicao");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let chave = chave_sintetica();
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+    simulador.rejeitar_proximo_evento();
+    let id_original = emissor
+        .preparar_cancelamento(&evento(&chave))
+        .expect("prepara original")
+        .id();
+    let resultado = emissor
+        .confirmar_cancelamento(id_original)
+        .expect("confirma rejeitado");
+    assert!(matches!(resultado, ResultadoNfse::Rejeitada { .. }));
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(simulador.eventos_registrados(), 0);
+    let original = emissor
+        .journal()
+        .operacao(id_original)
+        .expect("operação rejeitada");
+    assert_eq!(original.estado, EstadoOperacao::Rejeitada);
+
+    let repetida = emissor
+        .preparar_cancelamento(&evento(&chave))
+        .expect("mesma intenção após rejeição");
+    assert!(!repetida.nova);
+    assert_eq!(repetida.id(), id_original);
+    let repetida_resultado = emissor
+        .confirmar_cancelamento(id_original)
+        .expect("repete rejeitada");
+    assert!(matches!(
+        repetida_resultado,
+        ResultadoNfse::Rejeitada { .. }
+    ));
+    let reconciliada = emissor
+        .reconciliar_cancelamento(id_original)
+        .expect("reconcilia rejeitada");
+    assert!(matches!(reconciliada, ResultadoNfse::Rejeitada { .. }));
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(simulador.consultas_evento(), 0);
+
+    let mut corrigido = evento(&chave);
+    corrigido.descricao = "Cancelamento corrigido sintetico".to_owned();
+    let nova = emissor
+        .preparar_cancelamento(&corrigido)
+        .expect("prepara corrigido");
+    assert!(nova.nova);
+    let id_corrigido = nova.id();
+    assert_ne!(id_corrigido, id_original);
+    let original_depois = emissor
+        .journal()
+        .operacao(id_original)
+        .expect("operação original");
+    assert_eq!(original_depois.estado, EstadoOperacao::Rejeitada);
+    assert_eq!(original_depois.xml_preparado, original.xml_preparado);
+    assert_eq!(original_depois.erro, original.erro);
+    let resultado = emissor
+        .confirmar_cancelamento(id_corrigido)
+        .expect("confirma corrigido");
+    assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
+    assert_eq!(simulador.eventos_registrados(), 1);
+    assert_eq!(simulador.pedidos_evento(), 2);
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(id_original)
+            .expect("original intacta")
+            .estado,
+        EstadoOperacao::Rejeitada
+    );
+}
+
+#[test]
+fn resposta_direta_com_evento_trocado_nao_cancela_e_consulta_resolve() {
+    let caminho = caminho_unico("resposta-trocada");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let (emissao_id, chave) = emitir_autorizada(&simulador, &caminho, relogio(0), 1);
+    let id = {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+        let id = emissor
+            .preparar_cancelamento(&evento(&chave))
+            .expect("prepara")
+            .id();
+        simulador.devolver_evento_trocado(TrocaEvento::OutraChave);
+        let resultado = emissor
+            .confirmar_cancelamento(id)
+            .expect("evento estranho não cancela");
+        assert!(matches!(
+            resultado,
+            ResultadoNfse::Desconhecido { operacao: alvo, .. } if alvo == id
+        ));
+        assert_eq!(simulador.pedidos_evento(), 1);
+        assert_eq!(simulador.eventos_registrados(), 1);
+        assert_eq!(simulador.consultas_evento(), 0);
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(
+            emissor
+                .journal()
+                .operacao(emissao_id)
+                .expect("emissão")
+                .estado,
+            EstadoOperacao::Autorizada
+        );
+        id
+    };
+    simulador.limpar_evento_trocado();
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(300));
+    let resultado = emissor
+        .reconciliar_cancelamento(id)
+        .expect("consulta resolve");
+    assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
+    assert_eq!(simulador.consultas_evento(), 1);
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(emissao_id)
+            .expect("emissão")
+            .estado,
+        EstadoOperacao::Cancelada
+    );
+}
+
+#[test]
+fn outra_intencao_com_preparacao_abandonada_nao_transmite_a_operacao_antiga() {
+    let caminho = caminho_unico("abandonada");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let chave = chave_sintetica();
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+    let id_antiga = emissor
+        .preparar_cancelamento(&evento(&chave))
+        .expect("prepara antiga")
+        .id();
+    let mut outra = evento(&chave);
+    outra.descricao = "Outro motivo sintetico de cancelamento".to_owned();
+    let preparada = emissor
+        .preparar_cancelamento(&outra)
+        .expect("prepara nova intenção");
+    assert!(preparada.nova);
+    let id_nova = preparada.id();
+    assert_ne!(id_nova, id_antiga);
+    let erro = emissor
+        .confirmar_cancelamento(id_antiga)
+        .expect_err("antiga abandonada não transmite");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert_eq!(simulador.pedidos_evento(), 0);
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(id_antiga)
+            .expect("antiga")
+            .estado,
+        EstadoOperacao::Preparada
+    );
+    let resultado = emissor
+        .confirmar_cancelamento(id_nova)
+        .expect("confirma nova");
+    assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
+    assert_eq!(simulador.eventos_registrados(), 1);
+    assert_eq!(simulador.pedidos_evento(), 1);
+    let antiga = emissor.journal().operacao(id_antiga).expect("antiga");
+    assert_eq!(antiga.estado, EstadoOperacao::Preparada);
+    assert!(antiga.xml_enviado.is_none());
+}
+
+#[test]
+fn outra_intencao_com_envio_pendente_e_confirmado_conflita_sem_rede() {
+    let caminho = caminho_unico("conflito-pendente");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let chave = chave_sintetica();
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+    simulador.perder_proxima_resposta_evento();
+    let id = emissor
+        .preparar_cancelamento(&evento(&chave))
+        .expect("prepara")
+        .id();
+    let resultado = emissor.confirmar_cancelamento(id).expect("envio incerto");
+    assert!(matches!(resultado, ResultadoNfse::Desconhecido { .. }));
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(simulador.eventos_registrados(), 1);
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::Desconhecida
+    );
+
+    let mut outra = evento(&chave);
+    outra.descricao = "Outra justificativa sintetica de cancelamento".to_owned();
+    let erro = emissor
+        .preparar_cancelamento(&outra)
+        .expect_err("intenção divergente pendente");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(simulador.consultas_evento(), 0);
+
+    let mut reconciliador = abrir_emissor(&simulador, &caminho, empresa, relogio(300));
+    let confirmado = reconciliador
+        .confirmar_cancelamento(id)
+        .expect("confirma após 300 s");
+    assert!(matches!(confirmado, ResultadoNfse::Cancelada { .. }));
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(simulador.eventos_registrados(), 1);
+    assert_eq!(simulador.consultas_evento(), 1);
+
+    let erro = reconciliador
+        .preparar_cancelamento(&outra)
+        .expect_err("intenção divergente após confirmado");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(simulador.consultas_evento(), 1);
+}
+
+#[test]
+fn resposta_perdida_consulta_aos_299_e_300_com_duas_conexoes() {
+    let caminho = caminho_unico("resposta-perdida");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let (emissao_id, chave) = emitir_autorizada(&simulador, &caminho, relogio(0), 1);
+    let id = {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+        simulador.perder_proxima_resposta_evento();
+        let id = emissor
+            .preparar_cancelamento(&evento(&chave))
+            .expect("prepara")
+            .id();
+        let resultado = emissor
+            .confirmar_cancelamento(id)
+            .expect("resultado incerto");
+        assert!(matches!(resultado, ResultadoNfse::Desconhecido { .. }));
+        assert_eq!(simulador.pedidos_evento(), 1);
+        assert_eq!(simulador.eventos_registrados(), 1);
+        assert_eq!(
+            emissor
+                .journal()
+                .operacao(emissao_id)
+                .expect("emissão")
+                .estado,
+            EstadoOperacao::Autorizada
+        );
+        id
+    };
+    {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(299));
+        let erro = emissor
+            .confirmar_cancelamento(id)
+            .expect_err("antes de 300 s");
+        assert!(matches!(erro, ErroEmissor::EmAndamento(alvo) if alvo == id));
+        assert_eq!(simulador.consultas_evento(), 0);
+        assert_eq!(simulador.pedidos_evento(), 1);
+        assert_eq!(
+            emissor
+                .journal()
+                .operacao(emissao_id)
+                .expect("emissão")
+                .estado,
+            EstadoOperacao::Autorizada
+        );
+    }
+    let pausa = simulador.pausar_proxima_consulta_evento();
+    let caminho_primeiro = caminho.clone();
+    let simulador_primeiro = simulador.clone();
+    let dono = std::thread::spawn(move || {
+        let mut emissor = abrir_emissor(
+            &simulador_primeiro,
+            &caminho_primeiro,
+            empresa,
+            relogio(300),
+        );
+        emissor.confirmar_cancelamento(id)
+    });
+    pausa.aguardar_inicio();
+    {
+        let mut outra = abrir_emissor(&simulador, &caminho, empresa, relogio(300));
+        let resultado = outra.confirmar_cancelamento(id);
+        assert!(
+            matches!(resultado, Err(ErroEmissor::EmAndamento(alvo)) if alvo == id),
+            "segunda conexão deveria ficar em andamento: {resultado:?}"
+        );
+    }
+    pausa.liberar();
+    let resultado = dono.join().expect("thread").expect("consulta conclui");
+    let ResultadoNfse::Cancelada {
+        operacao,
+        xml_evento,
+    } = resultado
+    else {
+        panic!("esperava cancelamento: {resultado:?}");
+    };
+    assert_eq!(operacao, id);
+    assert!(xml_evento.contains("<infEvento"));
+    assert_eq!(simulador.consultas_evento(), 1);
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(simulador.eventos_registrados(), 1);
+    let journal = Journal::abrir(&caminho).expect("journal");
+    assert_eq!(
+        journal.operacao(id).expect("cancelamento").estado,
+        EstadoOperacao::Cancelada
+    );
+    assert_eq!(
+        journal.operacao(emissao_id).expect("emissão").estado,
+        EstadoOperacao::Cancelada
+    );
+}
+
+#[test]
+fn consultas_de_evento_inexistentes_ou_trocadas_nao_cancelam_a_emissao() {
+    #[derive(Clone, Copy)]
+    enum Caso {
+        InexistenteHtml,
+        InexistenteJsonVazio,
+        OutraChave,
+        OutroAutor,
+        OutroAmbiente,
+        AtrasoVisibilidade,
+    }
+    let casos = [
+        Caso::InexistenteHtml,
+        Caso::InexistenteJsonVazio,
+        Caso::OutraChave,
+        Caso::OutroAutor,
+        Caso::OutroAmbiente,
+        Caso::AtrasoVisibilidade,
+    ];
+    for caso in casos {
+        let nome = match caso {
+            Caso::InexistenteHtml => "html",
+            Caso::InexistenteJsonVazio => "json",
+            Caso::OutraChave => "outra-chave",
+            Caso::OutroAutor => "outro-autor",
+            Caso::OutroAmbiente => "outro-ambiente",
+            Caso::AtrasoVisibilidade => "atraso",
+        };
+        let caminho = caminho_unico(&format!("consulta-{nome}"));
+        let _ = std::fs::remove_file(&caminho);
+        let simulador = Simulador::novo();
+        let empresa = empresa();
+        let (emissao_id, chave) = emitir_autorizada(&simulador, &caminho, relogio(0), 1);
+        let id = {
+            let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(0));
+            let id = emissor
+                .preparar_cancelamento(&evento(&chave))
+                .expect("prepara")
+                .id();
+            match caso {
+                Caso::InexistenteHtml | Caso::InexistenteJsonVazio => {
+                    simulador.perder_proxima_resposta_evento_sem_registrar();
+                }
+                _ => simulador.perder_proxima_resposta_evento(),
+            }
+            let resultado = emissor.confirmar_cancelamento(id).expect("envio incerto");
+            assert!(matches!(resultado, ResultadoNfse::Desconhecido { .. }));
+            id
+        };
+        match caso {
+            Caso::InexistenteHtml => simulador.definir_corpo_404(b"<html>404</html>".to_vec()),
+            Caso::InexistenteJsonVazio => simulador.definir_corpo_404(b"{}".to_vec()),
+            Caso::OutraChave => simulador.devolver_evento_trocado(TrocaEvento::OutraChave),
+            Caso::OutroAutor => simulador.devolver_evento_trocado(TrocaEvento::OutroAutor),
+            Caso::OutroAmbiente => simulador.devolver_evento_trocado(TrocaEvento::OutroAmbiente),
+            Caso::AtrasoVisibilidade => simulador.atrasar_visibilidade_evento(1),
+        }
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(300));
+        let resultado = emissor
+            .reconciliar_cancelamento(id)
+            .expect("consulta inválida mantém pendente");
+        let ResultadoNfse::Desconhecido { operacao: alvo, .. } = resultado else {
+            panic!("{nome}: esperava desconhecido: {resultado:?}");
+        };
+        assert_eq!(alvo, id, "{nome}");
+        assert_eq!(simulador.consultas_evento(), 1, "{nome}");
+        assert_eq!(simulador.pedidos_evento(), 1, "{nome}");
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida,
+            "{nome}"
+        );
+        assert_eq!(
+            emissor
+                .journal()
+                .operacao(emissao_id)
+                .expect("emissão")
+                .estado,
+            EstadoOperacao::Autorizada,
+            "{nome}"
+        );
+
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(600));
+        match caso {
+            Caso::InexistenteHtml | Caso::InexistenteJsonVazio => {
+                let resultado = emissor
+                    .reconciliar_cancelamento(id)
+                    .expect("continua inexistente");
+                assert!(matches!(
+                    resultado,
+                    ResultadoNfse::Desconhecido { operacao: alvo, .. } if alvo == id
+                ));
+                assert_eq!(
+                    emissor
+                        .journal()
+                        .operacao(emissao_id)
+                        .expect("emissão")
+                        .estado,
+                    EstadoOperacao::Autorizada,
+                    "{nome}"
+                );
+                assert_eq!(simulador.pedidos_evento(), 1, "{nome}");
+            }
+            Caso::OutraChave | Caso::OutroAutor | Caso::OutroAmbiente => {
+                simulador.limpar_evento_trocado();
+                let resultado = emissor
+                    .confirmar_cancelamento(id)
+                    .expect("consulta válida cancela");
+                assert!(
+                    matches!(resultado, ResultadoNfse::Cancelada { .. }),
+                    "{nome}"
+                );
+                assert_eq!(
+                    emissor
+                        .journal()
+                        .operacao(emissao_id)
+                        .expect("emissão")
+                        .estado,
+                    EstadoOperacao::Cancelada,
+                    "{nome}"
+                );
+                assert_eq!(simulador.pedidos_evento(), 1, "{nome}");
+            }
+            Caso::AtrasoVisibilidade => {
+                let resultado = emissor
+                    .confirmar_cancelamento(id)
+                    .expect("evento visível cancela");
+                assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
+                assert_eq!(
+                    emissor
+                        .journal()
+                        .operacao(emissao_id)
+                        .expect("emissão")
+                        .estado,
+                    EstadoOperacao::Cancelada
+                );
+                assert_eq!(simulador.pedidos_evento(), 1);
+            }
+        }
+        assert_eq!(simulador.consultas_evento(), 2, "{nome}");
+    }
+}
+
+#[test]
+fn falha_na_segunda_gravacao_desfaz_evento_e_emissao() {
+    let caminho = caminho_unico("gatilho");
+    let _ = std::fs::remove_file(&caminho);
+    let simulador = Simulador::novo();
+    let empresa = empresa();
+    let (emissao_id, chave) = emitir_autorizada(&simulador, &caminho, relogio(0), 1);
+    let emissao_antes = {
+        let journal = Journal::abrir(&caminho).expect("journal");
+        journal.operacao(emissao_id).expect("emissão")
+    };
+    let id = {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(10));
+        emissor
+            .preparar_cancelamento(&evento(&chave))
+            .expect("prepara")
+            .id()
+    };
+    {
+        let conn = Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch(
+            "CREATE TRIGGER falha_cancelamento_emissao
+             BEFORE UPDATE OF estado ON operacoes
+             FOR EACH ROW WHEN NEW.tipo = 'nfse:emitir' AND NEW.estado = 'cancelada'
+             BEGIN SELECT RAISE(ABORT, 'falha sintetica'); END;",
+        )
+        .expect("cria gatilho");
+    }
+    {
+        let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(10));
+        let erro = emissor
+            .confirmar_cancelamento(id)
+            .expect_err("falha de persistência");
+        assert!(matches!(erro, ErroEmissor::Journal(_)), "{erro:?}");
+        assert_eq!(simulador.pedidos_evento(), 1);
+        let cancelamento = emissor.journal().operacao(id).expect("cancelamento");
+        assert_eq!(cancelamento.estado, EstadoOperacao::Enviada);
+        assert!(cancelamento.xml_retorno.is_none());
+        let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+        assert_eq!(emissao, emissao_antes);
+    }
+    {
+        let conn = Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch("DROP TRIGGER falha_cancelamento_emissao;")
+            .expect("remove gatilho");
+    }
+    let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(310));
+    let resultado = emissor
+        .confirmar_cancelamento(id)
+        .expect("recupera pela consulta");
+    assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
+    assert_eq!(simulador.pedidos_evento(), 1);
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(emissao_id)
+            .expect("emissão")
+            .estado,
+        EstadoOperacao::Cancelada
+    );
+}
+
+#[test]
+fn reabertura_reflete_cancelamento_legado_valido_e_ignora_invalidos() {
+    #[derive(Clone, Copy)]
+    enum Legado {
+        Valido,
+        OutraChave,
+        Ilegivel,
+        Rejeitado,
+        Pendente,
+    }
+    let chave = chave_sintetica();
+    let casos = [
+        Legado::Valido,
+        Legado::OutraChave,
+        Legado::Ilegivel,
+        Legado::Rejeitado,
+        Legado::Pendente,
+    ];
+    for caso in casos {
+        let nome = match caso {
+            Legado::Valido => "valido",
+            Legado::OutraChave => "outra-chave",
+            Legado::Ilegivel => "ilegivel",
+            Legado::Rejeitado => "rejeitado",
+            Legado::Pendente => "pendente",
+        };
+        let caminho = caminho_unico(&format!("legado-{nome}"));
+        let _ = std::fs::remove_file(&caminho);
+        let empresa = empresa();
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (emissao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::EmitirNfse,
+                "DPS-legado",
+                &hash_conteudo("<DPS/>"),
+                "<DPS/>",
+            )
+            .expect("cria emissão");
+        assert!(
+            journal
+                .reivindicar_envio(emissao.id, "<DPS assinada/>")
+                .expect("reivindica")
+        );
+        journal
+            .marcar_autorizada(emissao.id, chave.as_str(), "<NFSe/>", Some("100"))
+            .expect("autoriza");
+        let natural = format!("PRE{}101101", chave.as_str());
+        let pedido = evento(&chave).para_xml().expect("pedido de evento");
+        let (cancelamento, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::CancelarNfse,
+                &natural,
+                &hash_conteudo(&pedido),
+                &pedido,
+            )
+            .expect("cria cancelamento");
+        assert!(
+            journal
+                .reivindicar_envio(cancelamento.id, "<pedido assinado/>")
+                .expect("reivindica cancelamento")
+        );
+        match caso {
+            Legado::Valido => journal
+                .marcar_cancelada(cancelamento.id, &evento_xml_valido(chave.as_str()))
+                .expect("cancela legado"),
+            Legado::OutraChave => journal
+                .marcar_cancelada(
+                    cancelamento.id,
+                    &evento_xml_valido(&chave_alternativa(&chave)),
+                )
+                .expect("cancela outra chave"),
+            Legado::Ilegivel => journal
+                .marcar_cancelada(cancelamento.id, "<evento>")
+                .expect("cancela ilegível"),
+            Legado::Rejeitado => journal
+                .marcar_rejeitada(cancelamento.id, "E0001: rejeitado")
+                .expect("rejeita legado"),
+            Legado::Pendente => {
+                journal
+                    .marcar_desconhecida(cancelamento.id, "consulta incerta")
+                    .expect("pendente legado");
+                let conn = Connection::open(&caminho).expect("sqlite");
+                conn.execute(
+                    "UPDATE operacoes SET xml_retorno = ?1 WHERE id = ?2",
+                    rusqlite::params![evento_xml_valido(chave.as_str()), cancelamento.id],
+                )
+                .expect("grava evento pendente");
+            }
+        }
+        drop(journal);
+        let mut journal = Journal::abrir(&caminho).expect("reabre");
+        let emissao_depois = journal.operacao(emissao.id).expect("emissão reaberta");
+        let esperado = if matches!(caso, Legado::Valido) {
+            EstadoOperacao::Cancelada
+        } else {
+            EstadoOperacao::Autorizada
+        };
+        assert_eq!(emissao_depois.estado, esperado, "{nome}");
+        assert_eq!(
+            emissao_depois.xml_retorno.as_deref(),
+            Some("<NFSe/>"),
+            "{nome}"
+        );
+        assert_eq!(
+            emissao_depois.chave_nfse.as_deref(),
+            Some(chave.as_str()),
+            "{nome}"
+        );
+        let antes = journal.operacao(emissao.id).expect("emissão");
+        drop(journal);
+        let journal = Journal::abrir(&caminho).expect("reabre de novo");
+        assert_eq!(
+            journal.operacao(emissao.id).expect("emissão"),
+            antes,
+            "{nome}"
+        );
+    }
+}

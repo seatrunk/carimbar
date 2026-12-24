@@ -5746,3 +5746,342 @@ fn producao_promovida_com_trava_liberada_confirma_nfe() {
     assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
     assert_eq!(executor.pedidos().len(), 1);
 }
+
+fn evento_nfe_para_chave(seq: u8, chave: &str) -> EventoCancelamento {
+    let mut evento = evento_cancelamento_nf(seq);
+    evento.chave = chave.to_owned();
+    evento
+}
+
+fn texto_pdf_cancelamento(bytes: &[u8]) -> String {
+    let mut avisos = Vec::new();
+    let documento =
+        printpdf::PdfDocument::parse(bytes, &printpdf::PdfParseOptions::default(), &mut avisos)
+            .expect("lê PDF");
+    documento
+        .extract_text()
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn cancelamento_nfe_preparacao_idempotente_reabre_e_confirma_uma_vez() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let caminho = dir.join("journal-cancelamento-idempotente.db");
+    let _ = std::fs::remove_file(&caminho);
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    let executor = ExecutorFalso::com(vec![
+        resposta_autorizacao(chave.as_str(), "100"),
+        resposta_evento_nf(128, 135, chave.as_str()),
+    ]);
+    let emissao_id = {
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let id = emissor.preparar_nfe_xml(&xml).expect("prepara NF-e").id();
+        let resultado = emissor.confirmar_nfe(id).expect("confirma NF-e");
+        assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+        id
+    };
+    let evento = evento_nfe_para_chave(1, chave.as_str());
+    let id = {
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let primeira = emissor
+            .preparar_cancelamento_nfe(&evento)
+            .expect("prepara cancelamento");
+        assert!(primeira.nova);
+        let id = primeira.id();
+        let mut outra_hora = evento.clone();
+        outra_hora.dh_evento = "2026-11-10T10:00:00-03:00".to_owned();
+        let segunda = emissor
+            .preparar_cancelamento_nfe(&outra_hora)
+            .expect("repete intenção");
+        assert!(!segunda.nova);
+        assert_eq!(segunda.id(), id);
+        assert_eq!(executor.pedidos().len(), 1);
+        id
+    };
+    {
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let repetida = emissor
+            .preparar_cancelamento_nfe(&evento)
+            .expect("repete após reabrir");
+        assert!(!repetida.nova);
+        assert_eq!(repetida.id(), id);
+        let emissao_xml = emissor
+            .journal()
+            .operacao(emissao_id)
+            .expect("emissão")
+            .xml_retorno
+            .expect("XML da emissão");
+        let emissao_protocolo = emissor
+            .journal()
+            .operacao(emissao_id)
+            .expect("emissão")
+            .protocolo;
+        let resultado = emissor
+            .confirmar_cancelamento_nfe(id)
+            .expect("confirma cancelamento");
+        assert!(matches!(resultado, ResultadoNfe::Cancelada { .. }));
+        assert_eq!(executor.pedidos().len(), 2);
+        let cancelamento = emissor.journal().operacao(id).expect("cancelamento");
+        assert_eq!(cancelamento.estado, EstadoOperacao::Autorizada);
+        assert!(
+            cancelamento
+                .xml_retorno
+                .as_deref()
+                .unwrap_or_default()
+                .contains("<retEnvEvento")
+        );
+        let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+        assert_eq!(emissao.estado, EstadoOperacao::Cancelada);
+        assert_eq!(emissao.xml_retorno.as_deref(), Some(emissao_xml.as_str()));
+        assert_eq!(emissao.chave_operacao, chave.as_str());
+        assert_eq!(emissao.protocolo, emissao_protocolo);
+
+        let repetida = emissor
+            .confirmar_cancelamento_nfe(id)
+            .expect("repete cancelamento");
+        assert!(matches!(repetida, ResultadoNfe::Cancelada { .. }));
+        let confirmada = emissor.confirmar_nfe(emissao_id).expect("confirma emissão");
+        assert!(matches!(confirmada, ResultadoNfe::Cancelada { .. }));
+        assert_eq!(executor.pedidos().len(), 2);
+
+        let pdf = emissor
+            .gerar_danfe_nfe(emissao_id)
+            .expect("DANFE cancelada");
+        assert!(texto_pdf_cancelamento(&pdf).contains("CANCELADA"));
+    }
+}
+
+#[test]
+fn cancelamento_nfe_falha_antes_do_envio_permite_nova_preparacao() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let caminho = dir.join("journal-cancelamento-falha-antes.db");
+    let _ = std::fs::remove_file(&caminho);
+    let evento = evento_cancelamento_nf(1);
+    let executor = ExecutorFalso::com_resultados(vec![
+        Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Timeout("escrita"))),
+        Ok(resposta_evento_nf(128, 135, CHAVE_EVENTO)),
+    ]);
+    let id = {
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let id = emissor
+            .preparar_cancelamento_nfe(&evento)
+            .expect("prepara")
+            .id();
+        let erro = emissor
+            .confirmar_cancelamento_nfe(id)
+            .expect_err("falha antes de transmitir");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::AntesDoEnvio(_))
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::FalhaAntesDoEnvio
+        );
+        assert_eq!(executor.pedidos().len(), 1);
+        id
+    };
+    {
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let mut outra_hora = evento.clone();
+        outra_hora.dh_evento = "2026-11-10T10:00:00-03:00".to_owned();
+        let repetida = emissor
+            .preparar_cancelamento_nfe(&outra_hora)
+            .expect("nova preparação");
+        assert!(!repetida.nova);
+        assert_eq!(repetida.id(), id);
+        let resultado = emissor
+            .confirmar_cancelamento_nfe(id)
+            .expect("confirma após falha");
+        assert!(matches!(resultado, ResultadoNfe::Cancelada { .. }));
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+}
+
+#[test]
+fn cancelamento_nfe_rejeicao_permite_corrigida_e_mesma_intencao_nao_reenvia() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let caminho = dir.join("journal-cancelamento-rejeicao.db");
+    let _ = std::fs::remove_file(&caminho);
+    let evento = evento_cancelamento_nf(1);
+    let executor = ExecutorFalso::com(vec![
+        resposta_evento_nf(128, 539, CHAVE_EVENTO),
+        resposta_evento_nf(128, 135, CHAVE_EVENTO),
+    ]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let id_original = emissor
+        .preparar_cancelamento_nfe(&evento)
+        .expect("prepara original")
+        .id();
+    let resultado = emissor
+        .confirmar_cancelamento_nfe(id_original)
+        .expect("confirma rejeitado");
+    assert!(matches!(resultado, ResultadoNfe::Rejeitada { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
+    let original = emissor.journal().operacao(id_original).expect("original");
+    assert_eq!(original.estado, EstadoOperacao::Rejeitada);
+
+    let repetida = emissor
+        .preparar_cancelamento_nfe(&evento)
+        .expect("mesma intenção após rejeição");
+    assert!(!repetida.nova);
+    assert_eq!(repetida.id(), id_original);
+    let repetida_resultado = emissor
+        .confirmar_cancelamento_nfe(id_original)
+        .expect("repete rejeitada");
+    assert!(matches!(repetida_resultado, ResultadoNfe::Rejeitada { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
+
+    let mut corrigido = evento.clone();
+    corrigido.justificativa = "Cancelamento corrigido sintetico".to_owned();
+    let nova = emissor
+        .preparar_cancelamento_nfe(&corrigido)
+        .expect("prepara corrigido");
+    assert!(nova.nova);
+    let id_corrigido = nova.id();
+    assert_ne!(id_corrigido, id_original);
+    let original_depois = emissor.journal().operacao(id_original).expect("original");
+    assert_eq!(original_depois.estado, EstadoOperacao::Rejeitada);
+    assert_eq!(original_depois.xml_preparado, original.xml_preparado);
+    let resultado = emissor
+        .confirmar_cancelamento_nfe(id_corrigido)
+        .expect("confirma corrigido");
+    assert!(matches!(resultado, ResultadoNfe::Cancelada { .. }));
+    assert_eq!(executor.pedidos().len(), 2);
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(id_original)
+            .expect("original intacta")
+            .estado,
+        EstadoOperacao::Rejeitada
+    );
+}
+
+#[test]
+fn cancelamento_nfe_sequencia_e_outra_intencao_conflitam_e_abandonada_nao_transmite() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let caminho = dir.join("journal-cancelamento-intencao.db");
+    let _ = std::fs::remove_file(&caminho);
+    let seq1 = evento_cancelamento_nf(1);
+    let seq2 = evento_cancelamento_nf(2);
+    let executor = ExecutorFalso::com(vec![resposta_evento_nf(128, 135, CHAVE_EVENTO)]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let id_seq1 = emissor
+        .preparar_cancelamento_nfe(&seq1)
+        .expect("prepara seq 1")
+        .id();
+    let preparada = emissor
+        .preparar_cancelamento_nfe(&seq2)
+        .expect("sequência diferente é outra intenção");
+    assert!(preparada.nova);
+    let id_seq2 = preparada.id();
+    assert_ne!(id_seq1, id_seq2);
+    let erro = emissor
+        .confirmar_cancelamento_nfe(id_seq1)
+        .expect_err("antiga abandonada não transmite");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert!(executor.pedidos().is_empty());
+    assert_eq!(
+        emissor.journal().operacao(id_seq1).expect("seq1").estado,
+        EstadoOperacao::Preparada
+    );
+    let resultado = emissor
+        .confirmar_cancelamento_nfe(id_seq2)
+        .expect("confirma seq 2");
+    assert!(matches!(resultado, ResultadoNfe::Cancelada { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
+
+    let mut outra = seq2.clone();
+    outra.justificativa = "Outra justificativa sintetica de cancelamento".to_owned();
+    let erro = emissor
+        .preparar_cancelamento_nfe(&outra)
+        .expect_err("intenção divergente após confirmado");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
+}
+
+#[test]
+fn cancelamento_nfe_intencao_divergente_com_envio_pendente_conflita_sem_rede() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let caminho = dir.join("journal-cancelamento-pendente.db");
+    let _ = std::fs::remove_file(&caminho);
+    let executor = ExecutorFalso::com_resultados(vec![Err(ErroEnvio::ResultadoDesconhecido(
+        ErroTransporte::Timeout("leitura"),
+    ))]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let id = emissor
+        .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+        .expect("prepara")
+        .id();
+    let resultado = emissor
+        .confirmar_cancelamento_nfe(id)
+        .expect("envio incerto");
+    assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
+    let mut outra = evento_cancelamento_nf(2);
+    outra.justificativa = "Outra justificativa sintetica de cancelamento".to_owned();
+    let erro = emissor
+        .preparar_cancelamento_nfe(&outra)
+        .expect_err("intenção divergente pendente");
+    assert!(matches!(erro, ErroEmissor::ConflitoIdempotencia { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
+}
+
+#[test]
+fn cancelamento_nfe_falha_na_segunda_gravacao_desfaz_evento_e_emissao() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let caminho = dir.join("journal-cancelamento-gatilho.db");
+    let _ = std::fs::remove_file(&caminho);
+    let emissao_id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada)
+    };
+    let emissao_antes = {
+        let journal = Journal::abrir(&caminho).expect("journal");
+        journal.operacao(emissao_id).expect("emissão")
+    };
+    let executor = ExecutorFalso::com(vec![resposta_evento_nf(128, 135, CHAVE_EVENTO)]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let id = emissor
+        .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+        .expect("prepara")
+        .id();
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch(
+            "CREATE TRIGGER falha_cancelamento_nfe_emissao
+             BEFORE UPDATE OF estado ON operacoes
+             FOR EACH ROW WHEN NEW.tipo = 'nfe:emitir' AND NEW.estado = 'cancelada'
+             BEGIN SELECT RAISE(ABORT, 'falha sintetica'); END;",
+        )
+        .expect("cria gatilho");
+    }
+    let erro = emissor
+        .confirmar_cancelamento_nfe(id)
+        .expect_err("falha de persistência");
+    assert!(matches!(erro, ErroEmissor::Journal(_)), "{erro:?}");
+    assert_eq!(executor.pedidos().len(), 1);
+    let cancelamento = emissor.journal().operacao(id).expect("cancelamento");
+    assert_eq!(cancelamento.estado, EstadoOperacao::Enviada);
+    assert!(cancelamento.xml_retorno.is_none());
+    let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+    assert_eq!(emissao, emissao_antes);
+}

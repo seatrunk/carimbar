@@ -460,7 +460,7 @@ impl ExecutorFalso {
                     let corpo = self.autorizar_envio(requisicao)?;
                     Ok(resposta_json(201, corpo))
                 } else if requisicao.url.contains("/eventos") {
-                    Ok(resposta_json(200, corpo_evento_nfse()))
+                    Ok(resposta_json(200, corpo_evento_nfse(requisicao)))
                 } else if requisicao.url.contains("/dps/") {
                     let id_dps = requisicao.url.rsplit('/').next().unwrap_or_default();
                     let chave = self
@@ -608,9 +608,18 @@ fn corpo_nfse(chave: &str, xml: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn corpo_evento_nfse() -> Vec<u8> {
+fn corpo_evento_nfse(requisicao: &Requisicao) -> Vec<u8> {
+    let chave = requisicao
+        .url
+        .split("/nfse/")
+        .nth(1)
+        .and_then(|resto| resto.split("/eventos").next())
+        .unwrap_or_default();
+    let xml = format!(
+        "<evento xmlns=\"http://www.sped.fazenda.gov.br/nfse\" versao=\"1.01\"><infEvento Id=\"EVT{chave}101101001\"><verAplic>teste</verAplic><ambGer>2</ambGer><nSeqEvento>1</nSeqEvento><dhProc>2026-11-08T11:00:01-03:00</dhProc><nDFSe>1</nDFSe><pedRegEvento versao=\"1.01\"><infPedReg Id=\"PRE{chave}101101\"><tpAmb>2</tpAmb><verAplic>carimbar-0.0.4</verAplic><dhEvento>2026-11-09T10:00:00-03:00</dhEvento><CNPJAutor>{CNPJ}</CNPJAutor><chNFSe>{chave}</chNFSe><e101101><xDesc>Cancelamento de NFS-e</xDesc><cMotivo>1</cMotivo><xMotivo>Cancelamento sintetico de teste</xMotivo></e101101></infPedReg></pedRegEvento></infEvento></evento>"
+    );
     serde_json::json!({
-        "eventoXmlGZipB64": carimbar::nfse::comprimir_b64("<eventoRegistrado/>").expect("comprime")
+        "eventoXmlGZipB64": carimbar::nfse::comprimir_b64(&xml).expect("comprime")
     })
     .to_string()
     .into_bytes()
@@ -1266,23 +1275,33 @@ impl<'a> Cenario<'a> {
     fn verificar_p1(&self) {
         for (&id, info) in &self.ops {
             if info.eh_cancelamento {
-                let mut anterior: Option<AcaoNfse> = None;
+                let mut envios = 0_usize;
+                let mut falhou_antes = false;
+                let mut incerto = false;
                 for contato in &info.contatos {
                     let tipo = classificar_contato(&contato.requisicao);
                     assert!(
                         matches!(tipo, TipoContato::Evento),
                         "P1: contato inesperado para cancelamento {id}: {tipo:?}"
                     );
-                    let permitido = match anterior {
-                        None => true,
-                        Some(AcaoNfse::FalhaAntes) => true,
-                        Some(_) => false,
-                    };
+                    if contato.requisicao.metodo == carimbar::transport::Metodo::Get {
+                        assert!(
+                            incerto,
+                            "P1: consulta de evento sem resultado incerto na operação {id}"
+                        );
+                        continue;
+                    }
+                    let permitido = envios == 0 || falhou_antes;
                     assert!(
                         permitido,
                         "P1: reenvio de evento sem base permitida na operação {id}"
                     );
-                    anterior = Some(contato.acao);
+                    envios += 1;
+                    falhou_antes = matches!(contato.acao, AcaoNfse::FalhaAntes);
+                    incerto = matches!(
+                        contato.acao,
+                        AcaoNfse::Desconhecida | AcaoNfse::NaoEncontrada
+                    );
                 }
                 continue;
             }
