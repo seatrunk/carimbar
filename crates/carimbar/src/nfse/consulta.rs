@@ -375,7 +375,12 @@ pub(super) fn comparar_dps(
     let mut registros_originais = Vec::new();
     let mut registros_recuperados = Vec::new();
     normalizar_elemento(original, &escopo_original, "DPS", &mut registros_originais);
-    normalizar_elemento(recuperada, escopo_recuperada, "DPS", &mut registros_recuperados);
+    normalizar_elemento(
+        recuperada,
+        escopo_recuperada,
+        "DPS",
+        &mut registros_recuperados,
+    );
     if registros_originais == registros_recuperados {
         return None;
     }

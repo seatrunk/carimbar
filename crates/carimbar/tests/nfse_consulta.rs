@@ -1278,7 +1278,10 @@ fn reconciliacao_compara_dps_embutida_no_escopo_do_documento() {
     let herdando_nfse = nfse_xml_com(&chave, &emit, &sem_xmlns);
 
     let herdando_inf = herdando_nfse
-        .replace(&format!("<NFSe xmlns=\"{NS}\""), &format!("<n:NFSe xmlns:n=\"{NS}\""))
+        .replace(
+            &format!("<NFSe xmlns=\"{NS}\""),
+            &format!("<n:NFSe xmlns:n=\"{NS}\""),
+        )
         .replace("</NFSe>", "</n:NFSe>")
         .replace("<infNFSe Id=", &format!("<n:infNFSe xmlns=\"{NS}\" Id="))
         .replace("</infNFSe>", "</n:infNFSe>");
@@ -1292,7 +1295,10 @@ fn reconciliacao_compara_dps_embutida_no_escopo_do_documento() {
     assert_ne!(prefixo_raiz, herdando_nfse);
 
     let outra_uri = herdando_nfse
-        .replace(&format!("<NFSe xmlns=\"{NS}\""), &format!("<n:NFSe xmlns:n=\"{NS}\""))
+        .replace(
+            &format!("<NFSe xmlns=\"{NS}\""),
+            &format!("<n:NFSe xmlns:n=\"{NS}\""),
+        )
         .replace("</NFSe>", "</n:NFSe>")
         .replace("<infNFSe Id=", "<n:infNFSe xmlns=\"urn:outro\" Id=")
         .replace("</infNFSe>", "</n:infNFSe>");
