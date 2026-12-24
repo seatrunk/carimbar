@@ -3,7 +3,7 @@
 #![cfg(feature = "nfe-sha1")]
 
 use carimbar::cert::CertificadoA1;
-use carimbar::dsig::{ErroDsig, PerfilAssinatura, Signer, verificar_com_perfil};
+use carimbar::dsig::{ErroDsig, NS_DSIG, PerfilAssinatura, Signer, verificar_com_perfil};
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
     Destinatario, Emitente, Endereco, EventoCancelamento, EventoCce, IbsCbsItem, Inutilizacao,
@@ -13,7 +13,7 @@ use carimbar::nfse::Executor;
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, Dinheiro, TpAmb};
 use carimbar::vault::{ChaveMestra, Cofre};
-use carimbar::xml::Documento;
+use carimbar::xml::{Documento, No};
 use carimbar::{Emissor, ErroEmissor, EstadoOperacao, Journal, KillSwitchFixo, ResultadoNfe};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -2602,6 +2602,828 @@ fn envelope_de_evento_preserva_assinatura_xmldsig() {
     };
     let cce = evento_cce.env_evento(&certificado).expect("envEvento CC-e");
     validar_assinatura_do_evento(&cce);
+}
+
+fn conferir_namespaces_da_assinatura_nfe(documento: &Documento, caminho: &[usize]) {
+    assert_eq!(
+        documento.namespace_do_elemento(caminho).as_deref(),
+        Some(NS_DSIG)
+    );
+    let elemento = documento.elemento_em(caminho).expect("elemento");
+    assert_eq!(
+        elemento.nome().prefixo(),
+        None,
+        "elemento XMLDSig com prefixo: {}",
+        elemento.nome().qualificado()
+    );
+    for (indice, filho) in elemento.filhos().iter().enumerate() {
+        if matches!(filho, No::Elemento(_)) {
+            let mut filho_caminho = caminho.to_vec();
+            filho_caminho.push(indice);
+            conferir_namespaces_da_assinatura_nfe(documento, &filho_caminho);
+        }
+    }
+}
+
+fn conferir_assinatura_padrao_nfe(xml: &str, local_raiz: &str, local_assinado: &str) -> Documento {
+    assert!(!xml.contains("ds:"));
+    let documento = Documento::parse(xml.as_bytes()).expect("XML válido");
+    assert_eq!(documento.raiz().nome().local(), local_raiz);
+    assert_eq!(
+        documento.namespace_do_elemento(&[]).as_deref(),
+        Some("http://www.portalfiscal.inf.br/nfe")
+    );
+    let filhos = documento.raiz().filhos();
+    let ultimo = filhos.last().expect("filhos da raiz");
+    let No::Elemento(assinatura) = ultimo else {
+        panic!("último filho da raiz não é a Signature");
+    };
+    assert_eq!(assinatura.nome().local(), "Signature");
+    assert_eq!(assinatura.nome().prefixo(), None);
+    assert_eq!(assinatura.atributo("xmlns"), Some(NS_DSIG));
+    conferir_namespaces_da_assinatura_nfe(&documento, &[filhos.len() - 1]);
+    assert!(
+        filhos.len() >= 2,
+        "elemento assinado deve anteceder a Signature"
+    );
+    let No::Elemento(assinado) = &filhos[filhos.len() - 2] else {
+        panic!("elemento assinado não antecede a Signature");
+    };
+    assert_eq!(assinado.nome().local(), local_assinado);
+    assert_eq!(
+        documento
+            .namespace_do_elemento(&[filhos.len() - 2])
+            .as_deref(),
+        Some("http://www.portalfiscal.inf.br/nfe")
+    );
+    let id = assinado.atributo("Id").expect("Id do elemento assinado");
+    let signed_info = documento
+        .elemento_em(&[filhos.len() - 1, 0])
+        .expect("SignedInfo");
+    let signed_info_canonico = documento
+        .canonicalizar_subarvore(&[filhos.len() - 1, 0])
+        .expect("C14N do SignedInfo");
+    assert!(
+        signed_info_canonico
+            .starts_with("<SignedInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\">"),
+        "SignedInfo canônico sem namespace padrão: {signed_info_canonico}"
+    );
+    let locais: Vec<&str> = assinatura
+        .filhos()
+        .iter()
+        .filter_map(|no| match no {
+            No::Elemento(elemento) => Some(elemento.nome().local()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(locais, vec!["SignedInfo", "SignatureValue", "KeyInfo"]);
+    let locais_info: Vec<&str> = signed_info
+        .filhos()
+        .iter()
+        .filter_map(|no| match no {
+            No::Elemento(elemento) => Some(elemento.nome().local()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        locais_info,
+        vec!["CanonicalizationMethod", "SignatureMethod", "Reference"]
+    );
+    let referencia = signed_info.primeiro_filho("Reference").expect("Reference");
+    let uri = format!("#{id}");
+    assert_eq!(referencia.atributo("URI"), Some(uri.as_str()));
+    documento
+}
+
+fn xmlsec1_verifica(xml: &str, cert_pem: &Path, id_attr: &str) {
+    let dir = diretorio();
+    let arquivo = dir.join("assinado.xml");
+    std::fs::write(&arquivo, xml).expect("grava XML");
+    let saida = Command::new("xmlsec1")
+        .args([
+            "--verify",
+            "--id-attr:Id",
+            id_attr,
+            "--trusted-pem",
+            cert_pem.to_str().expect("utf8"),
+            arquivo.to_str().expect("utf8"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("xmlsec1 disponível no PATH");
+    assert!(
+        saida.status.success(),
+        "xmlsec1: {}{}",
+        String::from_utf8_lossy(&saida.stdout),
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+fn remover_signature_nova(xml: &str) -> String {
+    let inicio = xml.find("<Signature xmlns=").expect("Signature nova");
+    let fim = xml.find("</Signature>").expect("fim da Signature") + "</Signature>".len();
+    let sem = format!("{}{}", &xml[..inicio], &xml[fim..]);
+    assert_ne!(xml, sem);
+    sem
+}
+
+fn id_do_primeiro_filho_com_id(xml: &str) -> String {
+    let documento = Documento::parse(xml.as_bytes()).expect("XML sintético");
+    for filho in documento.raiz().filhos() {
+        let No::Elemento(elemento) = filho else {
+            continue;
+        };
+        if let Some(id) = elemento.atributo("Id") {
+            return id.to_owned();
+        }
+    }
+    panic!("XML sem filho direto com Id");
+}
+
+fn assinar_xmlsec_legado(
+    xml: &str,
+    fechamento_raiz: &str,
+    dir: &Path,
+    id_attr: &str,
+    algoritmo_assinatura: &str,
+    algoritmo_digest: &str,
+) -> String {
+    let id = id_do_primeiro_filho_com_id(xml);
+    let assinatura = format!(
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/><ds:SignatureMethod Algorithm=\"{algoritmo_assinatura}\"/><ds:Reference URI=\"#{id}\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{algoritmo_digest}\"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/><ds:KeyInfo><ds:X509Data><ds:X509Certificate/></ds:X509Data></ds:KeyInfo></ds:Signature>"
+    );
+    let modelo = xml.replacen(
+        fechamento_raiz,
+        &format!("{assinatura}{fechamento_raiz}"),
+        1,
+    );
+    assert_ne!(xml, modelo);
+    let modelo_path = dir.join(format!("modelo-legado-{id}.xml"));
+    let assinado_path = dir.join(format!("assinado-legado-{id}.xml"));
+    std::fs::write(&modelo_path, modelo).expect("grava modelo legado");
+    let saida = Command::new("xmlsec1")
+        .args([
+            "--sign",
+            "--lax-key-search",
+            "--id-attr:Id",
+            id_attr,
+            "--privkey-pem",
+            &format!(
+                "{},{}",
+                dir.join("chave.pem").display(),
+                dir.join("cert.pem").display()
+            ),
+            "--output",
+            assinado_path.to_str().expect("utf8"),
+            modelo_path.to_str().expect("utf8"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("xmlsec1 disponível no PATH");
+    assert!(
+        saida.status.success(),
+        "xmlsec1 não assinou: {}{}",
+        String::from_utf8_lossy(&saida.stdout),
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let legado = std::fs::read_to_string(&assinado_path).expect("lê XML legado");
+    assert!(legado.contains("<ds:Signature"));
+    legado
+}
+
+fn sem_declaracao_xml(xml: &str) -> String {
+    let texto = xml.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let corpo = match texto.strip_prefix("<?xml") {
+        Some(resto) if resto.starts_with(char::is_whitespace) => match resto.find("?>") {
+            Some(fim) => {
+                resto[fim + 2..].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            }
+            None => texto,
+        },
+        _ => texto,
+    };
+    corpo.trim_end().to_owned()
+}
+
+fn legado_com_marcador(legado: String) -> String {
+    let marcado = legado.replacen("<ds:Signature", "<!-- legado --><ds:Signature", 1);
+    assert_ne!(legado, marcado);
+    marcado
+}
+
+fn xml_nfe_do_corpo(requisicao: &Requisicao) -> String {
+    let corpo = String::from_utf8(requisicao.corpo.clone()).expect("corpo UTF-8");
+    let inicio = corpo.find("<NFe").expect("NFe no corpo");
+    let fim = corpo[inicio..].find("</NFe>").expect("fim da NFe") + inicio + "</NFe>".len();
+    corpo[inicio..fim].to_owned()
+}
+
+fn preparar_nao_encontrada_nfe(
+    caminho: &Path,
+    empresa: &Cnpj,
+    chave: &str,
+    xml_preparado: &str,
+    xml_enviado: Option<&str>,
+) -> i64 {
+    let mut journal = Journal::abrir(caminho).expect("journal");
+    journal.garantir_empresa(empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            chave,
+            &carimbar::hash_conteudo(xml_preparado),
+            xml_preparado,
+        )
+        .expect("cria operação");
+    let id = operacao.id;
+    let enviado = xml_enviado.unwrap_or(xml_preparado);
+    assert!(
+        journal
+            .reivindicar_envio(id, enviado)
+            .expect("reivindica envio")
+    );
+    journal
+        .marcar_nao_encontrada(id, "NF-e não encontrada")
+        .expect("marca não encontrada");
+    drop(journal);
+    if xml_enviado.is_none() {
+        let conn = rusqlite::Connection::open(caminho).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET xml_enviado = NULL WHERE id = ?1",
+            [id],
+        )
+        .expect("limpa xml enviado");
+    }
+    id
+}
+
+fn preparar_evento_legado<'a>(
+    dir: &Path,
+    empresa: &Cnpj,
+    pfx_bytes: &[u8],
+    executor: &'a ExecutorFalso,
+    tipo: carimbar::TipoOperacao,
+    nome: &str,
+) -> (Emissor<'a>, i64, String) {
+    let (fechamento, id_attr) = match tipo {
+        carimbar::TipoOperacao::CancelarNfe | carimbar::TipoOperacao::CceNfe => {
+            ("</evento>", "infEvento")
+        }
+        carimbar::TipoOperacao::InutilizarNfe => ("</inutNFe>", "infInut"),
+        _ => panic!("tipo de evento inesperado"),
+    };
+    let caminho = dir.join(format!("journal-legado-{nome}.db"));
+    let _ = std::fs::remove_file(&caminho);
+    let cofre = cofre_para(pfx_bytes, empresa);
+    let journal = Journal::abrir(&caminho).expect("journal legado");
+    let mut emissor = Emissor::novo(cofre, journal, *empresa, executor).expect("emissor legado");
+    let preparada = match tipo {
+        carimbar::TipoOperacao::CancelarNfe => {
+            emissor.preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+        }
+        carimbar::TipoOperacao::CceNfe => emissor.preparar_cce_nfe(&evento_cce_nf(1)),
+        carimbar::TipoOperacao::InutilizarNfe => {
+            emissor.preparar_inutilizacao_nfe(&inutilizacao_nf())
+        }
+        _ => panic!("tipo de evento inesperado"),
+    }
+    .expect("prepara evento legado");
+    let id = preparada.id();
+    let operacao = emissor.journal().operacao(id).expect("operação legada");
+    let legado = assinar_xmlsec_legado(
+        &operacao.xml_preparado,
+        fechamento,
+        dir,
+        id_attr,
+        carimbar::dsig::ALG_RSA_SHA1,
+        carimbar::dsig::ALG_SHA1,
+    );
+    assert_ne!(operacao.xml_preparado, legado);
+    let conn = rusqlite::Connection::open(&caminho).expect("sqlite legado");
+    conn.execute(
+        "UPDATE operacoes SET xml_preparado = ?1, hash_conteudo = ?2 WHERE id = ?3",
+        rusqlite::params![&legado, carimbar::hash_conteudo(&legado), id],
+    )
+    .expect("atualiza XML preparado legado");
+    drop(conn);
+    (emissor, id, legado)
+}
+
+fn confirmar_evento_legado(
+    emissor: &mut Emissor<'_>,
+    tipo: carimbar::TipoOperacao,
+    id: i64,
+) -> Result<ResultadoNfe, ErroEmissor> {
+    match tipo {
+        carimbar::TipoOperacao::CancelarNfe => emissor.confirmar_cancelamento_nfe(id),
+        carimbar::TipoOperacao::CceNfe => emissor.confirmar_cce_nfe(id),
+        carimbar::TipoOperacao::InutilizarNfe => emissor.confirmar_inutilizacao_nfe(id),
+        _ => panic!("tipo de evento inesperado"),
+    }
+}
+
+#[test]
+fn nfe_assinada_usa_namespace_padrao_sem_prefixo() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let certificado = CertificadoA1::abrir(&pfx_bytes, SENHA, &empresa).expect("A1");
+    let xml = nota().para_xml_assinado(&certificado).expect("assina NF-e");
+    let documento = conferir_assinatura_padrao_nfe(&xml, "NFe", "infNFe");
+    let verificacao = verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1)
+        .expect("verifica NF-e no padrão");
+    assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
+    xmlsec1_verifica(
+        &xml,
+        &dir.join("cert.pem"),
+        "http://www.portalfiscal.inf.br/nfe:infNFe",
+    );
+}
+
+#[test]
+fn eventos_e_inutilizacao_assinados_usam_namespace_padrao() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let certificado = CertificadoA1::abrir(&pfx_bytes, SENHA, &empresa).expect("A1");
+    let cert_pem = dir.join("cert.pem");
+
+    let cancelamento = evento_cancelamento_nf(1)
+        .assinar(&certificado)
+        .expect("assina cancelamento");
+    let documento = conferir_assinatura_padrao_nfe(&cancelamento, "evento", "infEvento");
+    let verificacao =
+        verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("verifica cancelamento");
+    assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
+    xmlsec1_verifica(
+        &cancelamento,
+        &cert_pem,
+        "http://www.portalfiscal.inf.br/nfe:infEvento",
+    );
+
+    let cce = evento_cce_nf(1).assinar(&certificado).expect("assina CC-e");
+    let documento = conferir_assinatura_padrao_nfe(&cce, "evento", "infEvento");
+    let verificacao =
+        verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("verifica CC-e");
+    assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
+    xmlsec1_verifica(
+        &cce,
+        &cert_pem,
+        "http://www.portalfiscal.inf.br/nfe:infEvento",
+    );
+
+    let inutilizacao = inutilizacao_nf()
+        .assinar(&certificado)
+        .expect("assina inutilização");
+    let documento = conferir_assinatura_padrao_nfe(&inutilizacao, "inutNFe", "infInut");
+    let verificacao =
+        verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("verifica inutilização");
+    assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
+    xmlsec1_verifica(
+        &inutilizacao,
+        &cert_pem,
+        "http://www.portalfiscal.inf.br/nfe:infInut",
+    );
+}
+
+#[test]
+fn xml_externo_com_prefixo_nao_transmite_nfe() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let certificado = CertificadoA1::abrir(&pfx_bytes, SENHA, &empresa).expect("A1");
+    let nova = nota().para_xml_assinado(&certificado).expect("assina NF-e");
+    let sem = remover_signature_nova(&nova);
+    let legado = assinar_xmlsec_legado(
+        &sem,
+        "</NFe>",
+        &dir,
+        "infNFe",
+        carimbar::dsig::ALG_RSA_SHA1,
+        carimbar::dsig::ALG_SHA1,
+    );
+    let documento = Documento::parse(legado.as_bytes()).expect("XML legado");
+    verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("legado válido");
+    let chave = nota().chave().expect("chave");
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "100")]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        Journal::em_memoria().expect("journal"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let preparada = emissor.preparar_nfe_xml(&legado).expect("prepara legado");
+    let id = preparada.id();
+    let erro = emissor
+        .confirmar_nfe(id)
+        .expect_err("prefixo deve ser recusado antes da rede");
+    assert!(matches!(
+        erro,
+        ErroEmissor::Assinatura(ErroDsig::FormatoNamespaceNaoPadrao)
+    ));
+    let operacao = emissor.journal().operacao(id).expect("operação");
+    assert_eq!(operacao.estado, EstadoOperacao::Preparada);
+    assert!(operacao.xml_enviado.is_none());
+    assert_eq!(operacao.xml_preparado, legado);
+    assert!(!emissor.journal().envio_nfe_em_voo(id).expect("sem reserva"));
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn xml_externo_com_prefixo_nao_transmite_nfe_em_falha_antes_envio() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let xml_sem_assinatura = nota().para_xml().expect("XML");
+    let chave = nota().chave().expect("chave");
+    let legado = assinar_xmlsec_legado(
+        &xml_sem_assinatura,
+        "</NFe>",
+        &dir,
+        "infNFe",
+        carimbar::dsig::ALG_RSA_SHA1,
+        carimbar::dsig::ALG_SHA1,
+    );
+    let documento = Documento::parse(legado.as_bytes()).expect("XML legado");
+    verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("legado válido");
+    let caminho = dir.join("journal-falha-antes-envio.db");
+    let mut journal = Journal::abrir(&caminho).expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            chave.as_str(),
+            &carimbar::hash_conteudo(&legado),
+            &legado,
+        )
+        .expect("cria operação");
+    let id = operacao.id;
+    assert!(
+        journal
+            .reivindicar_envio(id, &legado)
+            .expect("reivindica envio")
+    );
+    journal
+        .marcar_falha_antes_envio(id, "timeout")
+        .expect("falha antes do envio");
+    drop(journal);
+    let executor = ExecutorFalso::com(vec![]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let erro = emissor
+        .confirmar_nfe(id)
+        .expect_err("prefixo deve ser recusado antes da rede");
+    assert!(matches!(
+        erro,
+        ErroEmissor::Assinatura(ErroDsig::FormatoNamespaceNaoPadrao)
+    ));
+    let operacao = emissor.journal().operacao(id).expect("operação");
+    assert_eq!(operacao.estado, EstadoOperacao::FalhaAntesDoEnvio);
+    assert_eq!(operacao.xml_preparado, legado);
+    assert_eq!(operacao.xml_enviado.as_deref(), Some(legado.as_str()));
+    assert!(!emissor.journal().envio_nfe_em_voo(id).expect("sem reserva"));
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn confirmar_nfe_recusa_xml_externo_novo_de_outro_certificado_sem_reserva() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let dir_outro = diretorio();
+    let pfx_outro = pfx(&dir_outro);
+    let certificado_outro = CertificadoA1::abrir(&pfx_outro, SENHA, &empresa).expect("A1 outro");
+    let xml = nota()
+        .para_xml_assinado(&certificado_outro)
+        .expect("assina NF-e");
+    conferir_assinatura_padrao_nfe(&xml, "NFe", "infNFe");
+    let chave = nota().chave().expect("chave");
+    let caminho = dir.join("journal-xml-externo-outro-certificado.db");
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "100")]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let preparada = emissor.preparar_nfe_xml(&xml).expect("prepara XML externo");
+    let id = preparada.id();
+    let erro = emissor
+        .confirmar_nfe(id)
+        .expect_err("certificado de outra empresa deve ser recusado");
+    assert!(matches!(erro, ErroEmissor::CertificadoDeOutraEmpresa));
+    let operacao = emissor.journal().operacao(id).expect("operação");
+    assert_eq!(operacao.estado, EstadoOperacao::Preparada);
+    assert!(operacao.xml_enviado.is_none());
+    assert!(
+        !emissor
+            .journal()
+            .envio_nfe_em_voo(id)
+            .expect("sem envio em voo")
+    );
+    drop(emissor);
+    let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+    let reservas: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM reservas_nfe WHERE operacao = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .expect("reservas");
+    assert_eq!(reservas, 0);
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn nao_encontrada_retransmite_xml_enviado_legado_nfe() {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    for (nome, externo) in [("preparado", false), ("externo", true)] {
+        let dir = diretorio();
+        let pfx_bytes = pfx(&dir);
+        let xml_sem_assinatura = nota().para_xml().expect("XML");
+        let chave = nota().chave().expect("chave");
+        let legado = sem_declaracao_xml(&assinar_xmlsec_legado(
+            &xml_sem_assinatura,
+            "</NFe>",
+            &dir,
+            "infNFe",
+            carimbar::dsig::ALG_RSA_SHA1,
+            carimbar::dsig::ALG_SHA1,
+        ));
+        let legado = legado_com_marcador(legado);
+        let xml_preparado = if externo {
+            legado.clone()
+        } else {
+            xml_sem_assinatura
+        };
+        let caminho = dir.join("journal-nao-encontrada.db");
+        let id = preparar_nao_encontrada_nfe(
+            &caminho,
+            &empresa,
+            chave.as_str(),
+            &xml_preparado,
+            Some(&legado),
+        );
+        let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "100")]);
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let resultado = emissor.confirmar_nfe(id).expect("confirma");
+        assert!(
+            matches!(resultado, ResultadoNfe::Autorizada { .. }),
+            "{nome}: {resultado:?}"
+        );
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 1, "{nome}");
+        assert_eq!(xml_nfe_do_corpo(&pedidos[0]), legado, "{nome}");
+        let operacao = emissor.journal().operacao(id).expect("operação");
+        assert_eq!(
+            operacao.xml_enviado.as_deref(),
+            Some(legado.as_str()),
+            "{nome}"
+        );
+    }
+}
+
+#[test]
+fn nao_encontrada_com_xml_enviado_de_outro_certificado_reassina_nfe() {
+    let dir = diretorio();
+    let dir_outro = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let pfx_outro = pfx(&dir_outro);
+    let certificado = CertificadoA1::abrir(&pfx_bytes, SENHA, &empresa).expect("A1");
+    let certificado_outro = CertificadoA1::abrir(&pfx_outro, SENHA, &empresa).expect("A1 outro");
+    let xml_sem_assinatura = nota().para_xml().expect("XML");
+    let chave = nota().chave().expect("chave");
+    let legado = sem_declaracao_xml(&assinar_xmlsec_legado(
+        &xml_sem_assinatura,
+        "</NFe>",
+        &dir_outro,
+        "infNFe",
+        carimbar::dsig::ALG_RSA_SHA1,
+        carimbar::dsig::ALG_SHA1,
+    ));
+    let documento = Documento::parse(legado.as_bytes()).expect("XML legado");
+    let verificacao =
+        verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("legado válido");
+    assert_eq!(
+        verificacao.certificado_der(),
+        certificado_outro.certificado_der()
+    );
+    let caminho = dir.join("journal-nao-encontrada.db");
+    let id = preparar_nao_encontrada_nfe(
+        &caminho,
+        &empresa,
+        chave.as_str(),
+        &xml_sem_assinatura,
+        Some(&legado),
+    );
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "100")]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let resultado = emissor.confirmar_nfe(id).expect("confirma");
+    assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 1);
+    let enviado = xml_nfe_do_corpo(&pedidos[0]);
+    assert_ne!(enviado, legado);
+    let documento = conferir_assinatura_padrao_nfe(&enviado, "NFe", "infNFe");
+    let verificacao =
+        verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("verifica");
+    let id_esperado = format!("NFe{}", chave.as_str());
+    assert_eq!(verificacao.id(), id_esperado.as_str());
+    assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
+}
+
+#[test]
+fn nao_encontrada_com_xml_enviado_de_outro_id_reassina_nfe() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let certificado = CertificadoA1::abrir(&pfx_bytes, SENHA, &empresa).expect("A1");
+    let xml_sem_assinatura = nota().para_xml().expect("XML");
+    let chave = nota().chave().expect("chave");
+    let mut outra = nota();
+    outra.numero = 2;
+    let xml_outra = outra.para_xml().expect("XML outra");
+    assert_ne!(xml_outra, xml_sem_assinatura);
+    let legado = sem_declaracao_xml(&assinar_xmlsec_legado(
+        &xml_outra,
+        "</NFe>",
+        &dir,
+        "infNFe",
+        carimbar::dsig::ALG_RSA_SHA1,
+        carimbar::dsig::ALG_SHA1,
+    ));
+    let caminho = dir.join("journal-nao-encontrada.db");
+    let id = preparar_nao_encontrada_nfe(
+        &caminho,
+        &empresa,
+        chave.as_str(),
+        &xml_sem_assinatura,
+        Some(&legado),
+    );
+    let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "100")]);
+    let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+    let resultado = emissor.confirmar_nfe(id).expect("confirma");
+    assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 1);
+    let enviado = xml_nfe_do_corpo(&pedidos[0]);
+    assert_ne!(enviado, legado);
+    let documento = conferir_assinatura_padrao_nfe(&enviado, "NFe", "infNFe");
+    let verificacao =
+        verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("verifica");
+    let id_esperado = format!("NFe{}", chave.as_str());
+    assert_eq!(verificacao.id(), id_esperado.as_str());
+    assert_eq!(verificacao.certificado_der(), certificado.certificado_der());
+}
+
+#[test]
+fn nao_encontrada_sem_xml_enviado_assinado_reassina_nfe() {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    for (nome, ausente) in [("ausente", true), ("sem-assinatura", false)] {
+        let dir = diretorio();
+        let pfx_bytes = pfx(&dir);
+        let certificado = CertificadoA1::abrir(&pfx_bytes, SENHA, &empresa).expect("A1");
+        let xml_sem_assinatura = nota().para_xml().expect("XML");
+        let chave = nota().chave().expect("chave");
+        let caminho = dir.join("journal-nao-encontrada.db");
+        let xml_enviado = if ausente {
+            None
+        } else {
+            Some(xml_sem_assinatura.as_str())
+        };
+        let id = preparar_nao_encontrada_nfe(
+            &caminho,
+            &empresa,
+            chave.as_str(),
+            &xml_sem_assinatura,
+            xml_enviado,
+        );
+        let executor = ExecutorFalso::com(vec![resposta_autorizacao(chave.as_str(), "100")]);
+        let mut emissor = abrir_emissor(&caminho, &pfx_bytes, &empresa, &executor);
+        let resultado = emissor.confirmar_nfe(id).expect("confirma");
+        assert!(
+            matches!(resultado, ResultadoNfe::Autorizada { .. }),
+            "{nome}: {resultado:?}"
+        );
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 1, "{nome}");
+        let enviado = xml_nfe_do_corpo(&pedidos[0]);
+        assert_ne!(enviado, xml_sem_assinatura, "{nome}");
+        let documento = conferir_assinatura_padrao_nfe(&enviado, "NFe", "infNFe");
+        let verificacao =
+            verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("verifica");
+        let id_esperado = format!("NFe{}", chave.as_str());
+        assert_eq!(verificacao.id(), id_esperado.as_str(), "{nome}");
+        assert_eq!(
+            verificacao.certificado_der(),
+            certificado.certificado_der(),
+            "{nome}"
+        );
+    }
+}
+
+#[test]
+fn xml_externo_com_prefixo_nao_transmite_eventos_nfe() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let executor = ExecutorFalso::com(vec![
+        resposta_evento_nf(128, 135, CHAVE_EVENTO),
+        resposta_evento_nf(128, 135, CHAVE_EVENTO),
+        resposta_inutilizacao_nf(102),
+    ]);
+    for (tipo, nome) in [
+        (carimbar::TipoOperacao::CancelarNfe, "cancelamento"),
+        (carimbar::TipoOperacao::CceNfe, "cce"),
+        (carimbar::TipoOperacao::InutilizarNfe, "inutilizacao"),
+    ] {
+        let (mut emissor, id, legado) =
+            preparar_evento_legado(&dir, &empresa, &pfx_bytes, &executor, tipo, nome);
+        let documento = Documento::parse(legado.as_bytes()).expect("XML legado");
+        verificar_com_perfil(&documento, PerfilAssinatura::NfeSha1).expect("legado válido");
+        let erro = confirmar_evento_legado(&mut emissor, tipo, id)
+            .expect_err("prefixo deve ser recusado antes da rede");
+        assert!(
+            matches!(
+                erro,
+                ErroEmissor::Assinatura(ErroDsig::FormatoNamespaceNaoPadrao)
+            ),
+            "{nome}: {erro:?}"
+        );
+        let operacao = emissor.journal().operacao(id).expect("operação");
+        assert_eq!(operacao.estado, EstadoOperacao::Preparada, "{nome}");
+        assert!(operacao.xml_enviado.is_none(), "{nome}");
+        assert_eq!(operacao.xml_preparado, legado, "{nome}");
+    }
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn nfe_transmitida_legada_continua_consultavel_sem_reescrita() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let pfx_bytes = pfx(&dir);
+    let certificado = CertificadoA1::abrir(&pfx_bytes, SENHA, &empresa).expect("A1");
+    let nova = nota().para_xml_assinado(&certificado).expect("assina NF-e");
+    conferir_assinatura_padrao_nfe(&nova, "NFe", "infNFe");
+    let sem = remover_signature_nova(&nova);
+    let legado = assinar_xmlsec_legado(
+        &sem,
+        "</NFe>",
+        &dir,
+        "infNFe",
+        carimbar::dsig::ALG_RSA_SHA1,
+        carimbar::dsig::ALG_SHA1,
+    );
+    let chave = nota().chave().expect("chave");
+    let mut journal = Journal::em_memoria().expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            chave.as_str(),
+            &carimbar::hash_conteudo(&legado),
+            &legado,
+        )
+        .expect("cria operação legada");
+    assert!(
+        journal
+            .reivindicar_envio(operacao.id, &legado)
+            .expect("enviada")
+    );
+    let executor = ExecutorFalso::com(vec![resposta_consulta("100", chave.as_str(), Some("100"))]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let resultado = emissor
+        .confirmar_nfe(operacao.id)
+        .expect("reconcilia operação legada");
+    assert!(matches!(resultado, ResultadoNfe::Autorizada { .. }));
+    let atual = emissor.journal().operacao(operacao.id).expect("operação");
+    assert_eq!(atual.estado, EstadoOperacao::Autorizada);
+    assert_eq!(atual.xml_preparado, legado);
+    assert_eq!(atual.xml_enviado.as_deref(), Some(legado.as_str()));
+    let pedidos = executor.pedidos();
+    assert_eq!(pedidos.len(), 1);
+    assert!(
+        pedidos[0]
+            .url
+            .to_ascii_lowercase()
+            .contains("nfeconsultaprotocolo4")
+    );
+    assert!(
+        atual
+            .xml_retorno
+            .as_deref()
+            .unwrap_or_default()
+            .contains("<ds:Signature")
+    );
 }
 
 fn evento_cancelamento_nf(seq: u8) -> EventoCancelamento {

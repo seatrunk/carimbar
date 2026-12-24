@@ -807,3 +807,392 @@ fn migra_journal_1_sem_reservas_nfe_preservando_registros() {
         1
     );
 }
+
+fn fotografar_completo(caminho: &Path) -> Vec<String> {
+    let conn = Connection::open(caminho).expect("abre sqlite");
+    let mut tabelas = Vec::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .expect("prepara tabelas");
+    let nomes = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("consulta tabelas")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("nomes");
+    drop(stmt);
+    for tabela in nomes {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {tabela}"))
+            .expect("prepara consulta");
+        let colunas = stmt.column_count();
+        let linhas = stmt
+            .query_map([], |row| {
+                let mut campos = Vec::new();
+                for indice in 0..colunas {
+                    let valor: rusqlite::types::Value = row.get(indice)?;
+                    campos.push(format!("{valor:?}"));
+                }
+                Ok(format!("{tabela}:{}", campos.join("|")))
+            })
+            .expect("consulta")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("linhas");
+        tabelas.extend(linhas);
+    }
+    tabelas.sort();
+    tabelas
+}
+
+fn chave_dps_migracao(numero: u64) -> String {
+    format!("DPS355030810000000100013600001{numero:015}")
+}
+
+fn escrever_journal_1_completo_sem_tentativas(caminho: &Path) {
+    let chave_dps = chave_dps_migracao(8);
+    let conn = Connection::open(caminho).expect("cria sqlite");
+    conn.execute_batch(&format!(
+        "CREATE TABLE empresas (
+             cnpj TEXT PRIMARY KEY,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('homologacao','producao')),
+             certificado_id TEXT,
+             criado_em INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL
+         );
+         CREATE TABLE operacoes (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('producao','homologacao')),
+             tipo TEXT NOT NULL,
+             chave_operacao TEXT NOT NULL,
+             hash_conteudo TEXT NOT NULL,
+             estado TEXT NOT NULL,
+             xml_preparado TEXT NOT NULL,
+             xml_enviado TEXT,
+             xml_retorno TEXT,
+             chave_nfse TEXT,
+             protocolo TEXT,
+             erro TEXT,
+             criado_em INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL,
+             id_venda TEXT,
+             identidade_pedido TEXT,
+             UNIQUE (empresa, ambiente, tipo, chave_operacao)
+         );
+         CREATE INDEX operacoes_empresa_estado
+             ON operacoes (empresa, ambiente, estado);
+         CREATE TABLE adn_cursor (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             ultimo_nsu INTEGER NOT NULL,
+             atualizado_em INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente)
+         );
+         CREATE TABLE numeracao (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             modelo TEXT NOT NULL,
+             serie INTEGER NOT NULL,
+             ultimo INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente, modelo, serie)
+         );
+         CREATE TABLE adn_documentos (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL,
+             nsu INTEGER NOT NULL,
+             chave_acesso TEXT,
+             tipo_documento TEXT NOT NULL,
+             tipo_evento TEXT,
+             xml TEXT NOT NULL,
+             data_hora_geracao TEXT,
+             criado_em INTEGER NOT NULL,
+             PRIMARY KEY (empresa, ambiente, nsu)
+         );
+         CREATE TABLE saltos_dps (
+             operacao INTEGER NOT NULL,
+             tentativa INTEGER NOT NULL,
+             numero_anterior INTEGER NOT NULL,
+             numero_novo INTEGER NOT NULL,
+             motivo TEXT NOT NULL,
+             em INTEGER NOT NULL,
+             PRIMARY KEY (operacao, tentativa)
+         );
+         CREATE UNIQUE INDEX operacoes_id_venda_ativa
+             ON operacoes (empresa, ambiente, id_venda)
+             WHERE id_venda IS NOT NULL AND estado != 'rejeitada';
+         CREATE TABLE reservas_nfe (
+             empresa TEXT NOT NULL,
+             ambiente TEXT NOT NULL CHECK (ambiente IN ('producao','homologacao')),
+             serie INTEGER NOT NULL,
+             numero INTEGER NOT NULL,
+             operacao INTEGER NOT NULL,
+             em_voo INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (empresa, ambiente, serie, numero)
+         );
+         INSERT INTO empresas (cnpj, ambiente, certificado_id, criado_em, atualizado_em)
+             VALUES ('00000001000136', 'homologacao', 'cert-1', 1700000000, 1700000000);
+         INSERT INTO operacoes
+             (id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+              xml_preparado, xml_enviado, criado_em, atualizado_em, id_venda, identidade_pedido)
+             VALUES (1, '00000001000136', 'homologacao', 'nfse:emitir', '{chave_dps}',
+                     'hash-1', 'preparada', '<DPS/>', NULL, 1700000100, 1700000200,
+                     'venda-legado', 'identidade-legado');
+         INSERT INTO operacoes
+             (id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+              xml_preparado, xml_enviado, criado_em, atualizado_em)
+             VALUES (2, '00000001000136', 'homologacao', 'nfe:emitir', 'chave-nfe',
+                     'hash-2', 'enviada', '<NFe/>', '<NFeAssinada/>', 1700000300, 1700000400);
+         INSERT INTO adn_cursor (empresa, ambiente, ultimo_nsu, atualizado_em)
+             VALUES ('00000001000136', 'homologacao', 9, 1700000500);
+         INSERT INTO numeracao (empresa, ambiente, modelo, serie, ultimo)
+             VALUES ('00000001000136', 'homologacao', '55', 1, 42);
+         INSERT INTO numeracao (empresa, ambiente, modelo, serie, ultimo)
+             VALUES ('00000001000136', 'homologacao', 'DPS', 1, 7);
+         INSERT INTO adn_documentos
+             (empresa, ambiente, nsu, chave_acesso, tipo_documento, tipo_evento, xml,
+              data_hora_geracao, criado_em)
+             VALUES ('00000001000136', 'homologacao', 9, NULL, 'NFSE', NULL, '<NFSeDoc/>',
+                     '2026-01-01T00:00:00-03:00', 1700000600);
+         INSERT INTO saltos_dps
+             (operacao, tentativa, numero_anterior, numero_novo, motivo, em)
+             VALUES (1, 1, 5, 7, 'E0014', 1700000700);
+         INSERT INTO reservas_nfe
+             (empresa, ambiente, serie, numero, operacao, em_voo)
+             VALUES ('00000001000136', 'homologacao', 1, 9, 2, 1700000999);
+         PRAGMA user_version = 1;"
+    ))
+    .expect("escreve journal v1 completo");
+}
+
+fn contar_tentativas(caminho: &Path) -> i64 {
+    let conn = Connection::open(caminho).expect("abre sqlite");
+    conn.query_row("SELECT COUNT(*) FROM tentativas_envio", [], |row| {
+        row.get(0)
+    })
+    .expect("conta tentativas")
+}
+
+#[test]
+fn journal_novo_cria_schema_de_tentativas() {
+    let caminho = copia_temporaria("novo-tentativas");
+    {
+        let journal = Journal::abrir(&caminho).expect("abre novo");
+        let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+        assert_eq!(
+            journal
+                .total_operacoes(&empresa, TpAmb::Homologacao)
+                .expect("total"),
+            0
+        );
+    }
+    assert_eq!(user_version(&caminho), 1);
+    let conn = Connection::open(&caminho).expect("sqlite");
+    let tabela: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'tentativas_envio'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("tabela");
+    let indice: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'tentativas_envio_operacao'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("índice");
+    assert_eq!(tabela, 1);
+    assert_eq!(indice, 1);
+}
+
+#[test]
+fn migra_journal_1_sem_tentativas_preservando_tudo_e_reabertura_idempotente() {
+    use carimbar::{ReservaEnvioNfse, SituacaoEnvio};
+    let caminho = copia_temporaria("migracao-v1-tentativas");
+    escrever_journal_1_completo_sem_tentativas(&caminho);
+    let antes = fotografar_completo(&caminho);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let chave_legada = chave_dps_migracao(8);
+    {
+        let journal = Journal::abrir(&caminho).expect("migra");
+        assert_eq!(user_version(&caminho), 1);
+        assert_eq!(fotografar_completo(&caminho).len(), antes.len());
+        for linha in &antes {
+            assert!(
+                fotografar_completo(&caminho).contains(linha),
+                "linha preservada ausente: {linha}"
+            );
+        }
+        assert_eq!(
+            journal
+                .situacao_envio(1, &chave_legada)
+                .expect("situação legada"),
+            SituacaoEnvio::PrimeiroEnvio
+        );
+        assert_eq!(
+            journal.situacao_envio_atual(2).expect("situação enviada"),
+            SituacaoEnvio::PodeTerChegado
+        );
+        assert_eq!(
+            journal
+                .adn_cursor(&empresa, TpAmb::Homologacao)
+                .expect("cursor"),
+            9
+        );
+        assert_eq!(
+            journal
+                .ultimo_numero_dps(&empresa, TpAmb::Homologacao, 1)
+                .expect("numeração DPS"),
+            Some(7)
+        );
+        assert_eq!(
+            journal
+                .adn_documentos(&empresa, TpAmb::Homologacao)
+                .expect("documentos")
+                .len(),
+            1
+        );
+        assert_eq!(journal.saltos_dps(1).expect("saltos").len(), 1);
+        assert!(
+            journal
+                .conferir_reserva_nfe(2, &empresa, TpAmb::Homologacao, 1, 9)
+                .is_ok()
+        );
+        assert_eq!(
+            journal
+                .buscar_por_id_venda(&empresa, TpAmb::Homologacao, "venda-legado")
+                .expect("busca")
+                .expect("legado")
+                .id,
+            1
+        );
+        assert_eq!(contar_tentativas(&caminho), 0);
+    }
+    let depois_primeira = fotografar_completo(&caminho);
+    for linha in &antes {
+        assert!(depois_primeira.contains(linha));
+    }
+    {
+        let mut journal = Journal::abrir(&caminho).expect("reabre");
+        assert_eq!(user_version(&caminho), 1);
+        assert_eq!(
+            journal.situacao_envio(1, &chave_legada).expect("situação"),
+            SituacaoEnvio::PrimeiroEnvio
+        );
+        let resultado = journal
+            .reservar_envio_nfse(1, "<DPS assinada/>", 2_000)
+            .expect("reserva");
+        assert!(matches!(
+            resultado,
+            ReservaEnvioNfse::Reservada { operacao: 1, .. }
+        ));
+    }
+    let com_evidencia = fotografar_completo(&caminho);
+    assert_eq!(contar_tentativas(&caminho), 1);
+    for _ in 0..2 {
+        let journal = Journal::abrir(&caminho).expect("reabre");
+        assert_eq!(user_version(&caminho), 1);
+        assert_eq!(fotografar_completo(&caminho), com_evidencia);
+        assert_eq!(
+            journal.situacao_envio(1, &chave_legada).expect("situação"),
+            SituacaoEnvio::PodeTerChegado
+        );
+        assert_eq!(
+            journal.operacao(1).expect("op").estado,
+            EstadoOperacao::Enviada
+        );
+        assert_eq!(journal.saltos_dps(1).expect("saltos").len(), 1);
+    }
+}
+
+#[test]
+fn reabertura_repetida_do_fixture_preserva_registros_e_situacao() {
+    use carimbar::SituacaoEnvio;
+    let caminho = copia_temporaria("fixture-reabre");
+    std::fs::copy(fixture_0_0_3(), &caminho).expect("copia fixture");
+    let antes = fotografar(&caminho);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let chave_autorizada = "DPS-000000000000000000000000000000000000000000000000000001";
+    let chave_cancelamento = "EVT-000000000000000000000000000000000000000000000000000001";
+    for _ in 0..2 {
+        let journal = Journal::abrir(&caminho).expect("abre");
+        assert_eq!(user_version(&caminho), 1);
+        assert_eq!(fotografar(&caminho), antes);
+        assert_eq!(contar_tentativas(&caminho), 0);
+        assert_eq!(
+            journal
+                .situacao_envio(1, chave_autorizada)
+                .expect("situação"),
+            SituacaoEnvio::PodeTerChegado
+        );
+        assert_eq!(
+            journal
+                .situacao_envio(2, chave_cancelamento)
+                .expect("situação"),
+            SituacaoEnvio::PrimeiroEnvio
+        );
+        assert_eq!(
+            journal
+                .total_operacoes(&empresa, TpAmb::Producao)
+                .expect("total"),
+            2
+        );
+        assert_eq!(
+            journal
+                .total_operacoes(&empresa, TpAmb::Homologacao)
+                .expect("total"),
+            1
+        );
+    }
+}
+
+#[test]
+fn migra_journal_1_com_tentativas_sem_indice_criando_indice() {
+    use carimbar::SituacaoEnvio;
+    let caminho = copia_temporaria("migracao-indice-tentativas");
+    escrever_journal_1_completo_sem_tentativas(&caminho);
+    {
+        let conn = Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch(
+            "CREATE TABLE tentativas_envio (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 operacao INTEGER NOT NULL,
+                 identidade_fiscal TEXT NOT NULL,
+                 numero_tentativa INTEGER NOT NULL,
+                 primeiro_envio INTEGER NOT NULL CHECK (primeiro_envio IN (0,1)),
+                 estado TEXT NOT NULL CHECK (
+                     estado IN ('reservada','falha_antes_transmissao','pode_ter_chegado')
+                 ),
+                 reservada_em INTEGER NOT NULL,
+                 prazo_em INTEGER NOT NULL,
+                 reconciliacao_em INTEGER,
+                 atualizada_em INTEGER NOT NULL,
+                 UNIQUE (operacao, identidade_fiscal, numero_tentativa)
+             );",
+        )
+        .expect("tabela sem índice");
+    }
+    let antes = fotografar_completo(&caminho);
+    {
+        let journal = Journal::abrir(&caminho).expect("migra índice");
+        assert_eq!(
+            journal.situacao_envio_atual(1).expect("situação"),
+            SituacaoEnvio::PrimeiroEnvio
+        );
+    }
+    let conn = Connection::open(&caminho).expect("sqlite");
+    let indice: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'tentativas_envio_operacao'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("índice");
+    assert_eq!(indice, 1);
+    assert_eq!(fotografar_completo(&caminho), antes);
+}

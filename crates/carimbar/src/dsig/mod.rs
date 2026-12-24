@@ -22,6 +22,8 @@ mod verificacao;
 pub use assinatura::{Signer, assinar, assinar_com_perfil};
 pub use erro::ErroDsig;
 pub use perfil::PerfilAssinatura;
+#[cfg(feature = "fachada")]
+pub(crate) use verificacao::exigir_formato_transmissao;
 pub use verificacao::{Verificacao, verificar, verificar_com_perfil};
 
 /// Namespace XMLDSig.

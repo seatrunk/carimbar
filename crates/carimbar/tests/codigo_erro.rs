@@ -2,6 +2,7 @@
 
 #[test]
 fn classificador_publico_cobre_variantes_e_precedencia() {
+    use carimbar::dsig::ErroDsig;
     use carimbar::endpoints::ErroEndpoints;
     use carimbar::types::ErroTipo;
     use carimbar::vault::ErroCofre;
@@ -55,5 +56,9 @@ fn classificador_publico_cobre_variantes_e_precedencia() {
     assert_eq!(
         codigo_de_erro(&ErroEmissor::Journal("teste".to_owned())),
         CodigoErro::Journal
+    );
+    assert_eq!(
+        codigo_de_erro(&ErroDsig::FormatoNamespaceNaoPadrao),
+        CodigoErro::Validacao
     );
 }

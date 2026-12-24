@@ -886,8 +886,8 @@ pub fn resolver_certificado_diagnostico(
 
 /// Avalia presença, titular e validade de um certificado A1 já aberto.
 ///
-/// O titular precisa ser o CNPJ da empresa e o relógio do emissor precisa
-/// estar dentro da janela de validade da folha.
+/// O titular precisa ter a mesma raiz do CNPJ da empresa e o relógio do emissor
+/// precisa estar dentro da janela de validade da folha.
 pub fn avaliar_certificado(
     certificado: &CertificadoA1,
     id: &str,
@@ -904,7 +904,7 @@ fn avaliar_certificado_com_sugestao(
     relogio: SystemTime,
     id_sugerido: &str,
 ) -> VerificacaoDiagnostico {
-    if certificado.cnpj() != empresa {
+    if !certificado.cnpj().mesma_raiz(empresa) {
         return falha_com(
             CHAVE_CERTIFICADO,
             format!(
@@ -948,9 +948,10 @@ fn avaliar_certificado_com_sugestao(
     sucesso(
         CHAVE_CERTIFICADO,
         format!(
-            "certificado {id} válido até {} para {}",
+            "certificado {id} válido até {} para {} da empresa {}",
             formatar_tempo(certificado.valido_ate()),
-            certificado.cnpj()
+            certificado.cnpj(),
+            empresa
         ),
     )
 }

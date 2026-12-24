@@ -67,6 +67,11 @@ impl Cnpj {
         &self.as_str()[..8]
     }
 
+    /// `true` se os dois CNPJs validados têm a mesma raiz de oito posições.
+    pub fn mesma_raiz(&self, outra: &Cnpj) -> bool {
+        self.raiz() == outra.raiz()
+    }
+
     /// `true` se alguma posição da base é letra (CNPJ alfanumérico).
     pub fn alfanumerico(&self) -> bool {
         self.0[..12].iter().any(u8::is_ascii_uppercase)

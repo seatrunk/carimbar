@@ -17,7 +17,7 @@ pub const OID_CNPJ_ICP_BRASIL: &str = "2.16.76.1.3.3";
 const OID_RSA: &str = "1.2.840.113549.1.1.1";
 const TAMANHO_MAX_PFX: usize = 1024 * 1024;
 
-/// Certificado A1 aberto e validado para um CNPJ.
+/// Certificado A1 aberto e validado para um CNPJ ou sua raiz.
 ///
 /// Não tem `Clone` e `Debug` oculta a chave privada. A chave é zerada ao
 /// sair de escopo.
@@ -38,7 +38,8 @@ pub struct IdentidadeTls<'a> {
 }
 
 impl CertificadoA1 {
-    /// Abre um PKCS#12 A1 e valida senha, chave, titular e validade no instante atual.
+    /// Abre um PKCS#12 A1 e valida senha, chave, titular da mesma raiz e
+    /// validade no instante atual.
     pub fn abrir(pfx: &[u8], senha: &str, cnpj: &Cnpj) -> Result<Self, ErroCertificado> {
         Self::abrir_em(pfx, senha, cnpj, SystemTime::now())
     }
@@ -53,11 +54,11 @@ impl CertificadoA1 {
         Self::abrir_interno(pfx, senha, Some((cnpj, instante)))
     }
 
-    /// Abre um PKCS#12 A1 para diagnóstico sem exigir validade ou titular igual.
+    /// Abre um PKCS#12 A1 para diagnóstico sem exigir validade ou titular da mesma raiz.
     ///
     /// Valida senha, chave RSA, cadeia e a presença do CNPJ do titular no SAN
     /// ICP-Brasil, extraindo o CNPJ efetivo e a janela de validade. Expiração,
-    /// vigência futura e titular divergente ficam para o diagnóstico avaliar.
+    /// vigência futura e titular de outra raiz ficam para o diagnóstico avaliar.
     pub fn abrir_para_diagnostico(pfx: &[u8], senha: &str) -> Result<Self, ErroCertificado> {
         Self::abrir_interno(pfx, senha, None)
     }
@@ -92,27 +93,26 @@ impl CertificadoA1 {
         let (_, folha) = parse(&cadeia[0])?;
         let valido_de = folha.validity().not_before.timestamp();
         let valido_ate = folha.validity().not_after.timestamp();
-        let cnpj = match validacao {
-            Some((cnpj, instante)) => {
-                verificar_titular(&folha, cnpj)?;
-                let agora = segundos_desde_epoca(instante);
-                if agora < valido_de {
-                    return Err(ErroCertificado::AindaNaoValido(
-                        folha.validity().not_before.to_string(),
-                    ));
-                }
-                if agora > valido_ate {
-                    return Err(ErroCertificado::Expirado(
-                        folha.validity().not_after.to_string(),
-                    ));
-                }
-                *cnpj
+        let cnpj = titular_validado(&folha)?;
+        if let Some((empresa, instante)) = validacao {
+            if !cnpj.mesma_raiz(empresa) {
+                return Err(ErroCertificado::TitularIncompativel {
+                    esperado: empresa.as_str().to_owned(),
+                    encontrado: cnpj.as_str().to_owned(),
+                });
             }
-            None => {
-                let titular = cnpj_do_titular(&folha)?.ok_or(ErroCertificado::SemCnpjTitular)?;
-                Cnpj::parse(&titular).map_err(|_| ErroCertificado::CertificadoInvalido)?
+            let agora = segundos_desde_epoca(instante);
+            if agora < valido_de {
+                return Err(ErroCertificado::AindaNaoValido(
+                    folha.validity().not_before.to_string(),
+                ));
             }
-        };
+            if agora > valido_ate {
+                return Err(ErroCertificado::Expirado(
+                    folha.validity().not_after.to_string(),
+                ));
+            }
+        }
 
         Ok(Self {
             cnpj,
@@ -272,16 +272,15 @@ fn parse(der: &[u8]) -> Result<(&[u8], X509Certificate<'_>), ErroCertificado> {
     X509Certificate::from_der(der).map_err(|_| ErroCertificado::CertificadoInvalido)
 }
 
-fn verificar_titular(folha: &X509Certificate<'_>, cnpj: &Cnpj) -> Result<(), ErroCertificado> {
-    let encontrado = cnpj_do_titular(folha)?;
-    match encontrado {
-        None => Err(ErroCertificado::SemCnpjTitular),
-        Some(texto) if texto == cnpj.as_str() => Ok(()),
-        Some(texto) => Err(ErroCertificado::TitularIncompativel {
-            esperado: cnpj.as_str().to_owned(),
-            encontrado: texto,
-        }),
-    }
+fn titular_validado(folha: &X509Certificate<'_>) -> Result<Cnpj, ErroCertificado> {
+    let texto = cnpj_do_titular(folha)?.ok_or(ErroCertificado::SemCnpjTitular)?;
+    Cnpj::parse(&texto).map_err(|_| ErroCertificado::CertificadoInvalido)
+}
+
+#[cfg(all(feature = "nfe-sha1", feature = "fachada"))]
+pub(crate) fn cnpj_do_der(der: &[u8]) -> Result<Cnpj, ErroCertificado> {
+    let (_, folha) = parse(der)?;
+    titular_validado(&folha)
 }
 
 fn cnpj_do_titular(folha: &X509Certificate<'_>) -> Result<Option<String>, ErroCertificado> {
