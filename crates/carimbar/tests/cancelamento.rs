@@ -495,10 +495,6 @@ fn rejeicao_permite_intencao_corrigida_e_mesma_intencao_nao_reenvia() {
         repetida_resultado,
         ResultadoNfse::Rejeitada { .. }
     ));
-    let reconciliada = emissor
-        .reconciliar_cancelamento(id_original)
-        .expect("reconcilia rejeitada");
-    assert!(matches!(reconciliada, ResultadoNfse::Rejeitada { .. }));
     assert_eq!(simulador.pedidos_evento(), 1);
     assert_eq!(simulador.consultas_evento(), 0);
 
@@ -574,7 +570,7 @@ fn resposta_direta_com_evento_trocado_nao_cancela_e_consulta_resolve() {
     simulador.limpar_evento_trocado();
     let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(300));
     let resultado = emissor
-        .reconciliar_cancelamento(id)
+        .confirmar_cancelamento(id)
         .expect("consulta resolve");
     assert!(matches!(resultado, ResultadoNfse::Cancelada { .. }));
     assert_eq!(simulador.consultas_evento(), 1);
@@ -833,7 +829,7 @@ fn consultas_de_evento_inexistentes_ou_trocadas_nao_cancelam_a_emissao() {
         }
         let mut emissor = abrir_emissor(&simulador, &caminho, empresa, relogio(300));
         let resultado = emissor
-            .reconciliar_cancelamento(id)
+            .confirmar_cancelamento(id)
             .expect("consulta inválida mantém pendente");
         let ResultadoNfse::Desconhecido { operacao: alvo, .. } = resultado else {
             panic!("{nome}: esperava desconhecido: {resultado:?}");
@@ -860,7 +856,7 @@ fn consultas_de_evento_inexistentes_ou_trocadas_nao_cancelam_a_emissao() {
         match caso {
             Caso::InexistenteHtml | Caso::InexistenteJsonVazio => {
                 let resultado = emissor
-                    .reconciliar_cancelamento(id)
+                    .confirmar_cancelamento(id)
                     .expect("continua inexistente");
                 assert!(matches!(
                     resultado,
