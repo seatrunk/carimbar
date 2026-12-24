@@ -2225,89 +2225,194 @@ fn salto_dps_legado_preserva_numero_anterior_como_possivel_envio() {
     let _ = std::fs::remove_file(&caminho);
 }
 
-fn assinatura_estado_invariante(
-    op: &carimbar::Operacao,
-    tentativas: &[carimbar::TentativaEnvio],
-) -> String {
-    let mut texto = format!("{}|{}", op.estado.as_str(), op.chave_operacao);
-    for tentativa in tentativas {
-        texto.push_str(&format!(
-            "|{}:{}:{}",
-            tentativa.identidade_fiscal,
-            tentativa.numero_tentativa,
-            tentativa.estado.as_str()
-        ));
-    }
-    texto
+#[derive(Clone, Copy)]
+enum PassoInvariante {
+    Reservar,
+    Reivindicar,
+    ConcluirDesconhecida(usize),
+    ConcluirNaoEncontrada(usize),
+    ConcluirFalha(usize),
+    MarcarFalha,
+    MarcarDesconhecida,
+    MarcarNaoEncontrada,
+    Salto,
 }
 
-fn estado_terminal(estado: EstadoOperacao) -> bool {
-    matches!(
-        estado,
-        EstadoOperacao::Autorizada
-            | EstadoOperacao::Rejeitada
-            | EstadoOperacao::Denegada
-            | EstadoOperacao::Cancelada
-    )
-}
-
-fn registrar_no_invariante(
-    caminho: PathBuf,
+fn aplicar_passo_invariante(
+    journal: &mut Journal,
     id: i64,
+    chave_salto: &str,
     tempo: i64,
-    fila: &mut std::collections::VecDeque<(PathBuf, i64)>,
-    vistos: &mut std::collections::HashSet<String>,
+    passo: PassoInvariante,
 ) {
-    let (op, tentativas) = {
-        let journal = Journal::abrir(&caminho).expect("abre nó do invariante");
-        (
-            journal.operacao(id).expect("operação do invariante"),
+    use carimbar::DesfechoTentativaNfse;
+    match passo {
+        PassoInvariante::Reservar => {
             journal
-                .tentativas_envio(id)
-                .expect("tentativas do invariante"),
-        )
-    };
-    if estado_terminal(op.estado) {
-        let _ = std::fs::remove_file(&caminho);
-        return;
+                .reservar_envio_nfse(id, "<xml-invariante/>", tempo)
+                .expect("reserva do invariante");
+        }
+        PassoInvariante::Reivindicar => {
+            assert!(
+                journal
+                    .reivindicar_envio(id, "<xml-reivindicado/>")
+                    .expect("reivindica no invariante")
+            );
+        }
+        PassoInvariante::ConcluirDesconhecida(indice) => {
+            let tentativa_id = journal.tentativas_envio(id).expect("tentativas")[indice].id;
+            assert!(
+                journal
+                    .concluir_tentativa_nfse(
+                        tentativa_id,
+                        DesfechoTentativaNfse::Desconhecida {
+                            erro: "consulta-invariante".to_owned(),
+                        },
+                        tempo,
+                    )
+                    .expect("consulta desconhecida no invariante")
+            );
+        }
+        PassoInvariante::ConcluirNaoEncontrada(indice) => {
+            let tentativa_id = journal.tentativas_envio(id).expect("tentativas")[indice].id;
+            assert!(
+                journal
+                    .concluir_tentativa_nfse(
+                        tentativa_id,
+                        DesfechoTentativaNfse::NaoEncontrada {
+                            detalhe: "ausencia-invariante".to_owned(),
+                        },
+                        tempo,
+                    )
+                    .expect("não encontrada no invariante")
+            );
+        }
+        PassoInvariante::ConcluirFalha(indice) => {
+            let tentativa_id = journal.tentativas_envio(id).expect("tentativas")[indice].id;
+            assert!(
+                journal
+                    .concluir_tentativa_nfse(
+                        tentativa_id,
+                        DesfechoTentativaNfse::FalhaAntesDaTransmissao {
+                            erro: "transmissao-invariante".to_owned(),
+                        },
+                        tempo,
+                    )
+                    .expect("falha antes no invariante")
+            );
+        }
+        PassoInvariante::MarcarFalha => {
+            journal
+                .marcar_falha_antes_envio(id, "falha-invariante")
+                .expect("marca falha no invariante");
+        }
+        PassoInvariante::MarcarDesconhecida => {
+            journal
+                .marcar_desconhecida(id, "desconhecida-invariante")
+                .expect("marca desconhecida no invariante");
+        }
+        PassoInvariante::MarcarNaoEncontrada => {
+            journal
+                .marcar_nao_encontrada(id, "nao-encontrada-invariante")
+                .expect("marca não encontrada no invariante");
+        }
+        PassoInvariante::Salto => {
+            journal
+                .registrar_salto_dps(
+                    id,
+                    1,
+                    1500,
+                    1510,
+                    "E0014",
+                    chave_salto,
+                    "<DPS salto invariante/>",
+                    "<DPS assinado salto invariante/>",
+                )
+                .expect("salto no invariante");
+        }
     }
-    if vistos.contains(&assinatura_estado_invariante(&op, &tentativas)) {
-        let _ = std::fs::remove_file(&caminho);
-        return;
-    }
-    fila.push_back((caminho, tempo));
-}
-
-fn executar_filho_invariante<F>(
-    origem: &Path,
-    nome: &str,
-    id: i64,
-    tempo: i64,
-    aplicar: F,
-    fila: &mut std::collections::VecDeque<(PathBuf, i64)>,
-    vistos: &mut std::collections::HashSet<String>,
-) where
-    F: FnOnce(&mut Journal) -> bool,
-{
-    let destino = caminho_unico(nome);
-    std::fs::copy(origem, &destino).expect("copia journal do invariante");
-    let aplicou = {
-        let mut journal = Journal::abrir(&destino).expect("abre filho do invariante");
-        aplicar(&mut journal)
-    };
-    if !aplicou {
-        let _ = std::fs::remove_file(&destino);
-        return;
-    }
-    registrar_no_invariante(destino, id, tempo, fila, vistos);
 }
 
 #[test]
 fn toda_reconciliacao_concedida_tem_conclusao_aceita() {
-    use carimbar::{DesfechoTentativaNfse, EstadoTentativa, ReservaEnvioNfse};
-    use std::collections::{BTreeSet, HashSet, VecDeque};
+    use PassoInvariante::{
+        ConcluirDesconhecida, ConcluirFalha, ConcluirNaoEncontrada, MarcarDesconhecida, MarcarFalha,
+        MarcarNaoEncontrada, Reivindicar, Reservar, Salto,
+    };
+    use carimbar::{DesfechoTentativaNfse, ReservaEnvioNfse};
+    use std::collections::BTreeSet;
 
-    const MAX_TENTATIVAS: usize = 2;
+    let passos: &[&[PassoInvariante]] = &[
+        &[Reservar, ConcluirDesconhecida(0)],
+        &[Reservar, MarcarDesconhecida],
+        &[Reservar, Salto, ConcluirDesconhecida(1)],
+        &[Reservar, Salto, MarcarDesconhecida],
+        &[Reservar, ConcluirFalha(0), Reservar, ConcluirDesconhecida(1)],
+        &[Reservar, ConcluirFalha(0), Reservar, MarcarDesconhecida],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar, ConcluirDesconhecida(1)],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar, MarcarDesconhecida],
+        &[Reservar, MarcarFalha, Reivindicar, ConcluirDesconhecida(1)],
+        &[Reservar, MarcarFalha, Reivindicar, MarcarDesconhecida],
+        &[Reservar, Reservar, Salto, ConcluirDesconhecida(1)],
+        &[Reservar, Reservar, Salto, MarcarDesconhecida],
+        &[
+            Reservar,
+            ConcluirNaoEncontrada(0),
+            Reivindicar,
+            ConcluirFalha(1),
+            ConcluirDesconhecida(0),
+        ],
+        &[Reservar],
+        &[Reservar, Reservar],
+        &[Reservar, Salto],
+        &[Reservar, ConcluirFalha(0), Reservar],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar],
+        &[Reservar, MarcarFalha, Reivindicar],
+        &[Reservar, Reservar, Salto],
+        &[Reservar, Salto, Reservar],
+        &[Reservar, ConcluirFalha(0), Reservar, Reservar],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar, Reservar],
+        &[Reservar, MarcarFalha, Reivindicar, Reservar],
+        &[Reservar, Reservar, Salto, Reservar],
+        &[Reservar, ConcluirFalha(0)],
+        &[Reservar, MarcarFalha],
+        &[Reservar, Reservar, MarcarFalha],
+        &[Reservar, Salto, ConcluirFalha(1)],
+        &[Reservar, Salto, MarcarFalha],
+        &[Reservar, ConcluirFalha(0), Reservar, ConcluirFalha(1)],
+        &[Reservar, ConcluirFalha(0), Reservar, MarcarFalha],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar, ConcluirFalha(1)],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar, MarcarFalha],
+        &[Reservar, MarcarFalha, Reivindicar, ConcluirFalha(1)],
+        &[Reservar, MarcarFalha, Reivindicar, MarcarFalha],
+        &[Reservar, Reservar, Salto, ConcluirFalha(1)],
+        &[Reservar, Reservar, Salto, MarcarFalha],
+        &[Reservar, Salto, Reservar, MarcarFalha],
+        &[Reservar, ConcluirFalha(0), Reservar, Reservar, MarcarFalha],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar, Reservar, MarcarFalha],
+        &[Reservar, MarcarFalha, Reivindicar, Reservar, MarcarFalha],
+        &[Reservar, Reservar, Salto, Reservar, MarcarFalha],
+        &[Reservar, ConcluirNaoEncontrada(0)],
+        &[Reservar, MarcarNaoEncontrada],
+        &[Reservar, Salto, ConcluirNaoEncontrada(1)],
+        &[Reservar, Salto, MarcarNaoEncontrada],
+        &[Reservar, ConcluirFalha(0), Reservar, ConcluirNaoEncontrada(1)],
+        &[Reservar, ConcluirFalha(0), Reservar, MarcarNaoEncontrada],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar, ConcluirNaoEncontrada(1)],
+        &[Reservar, ConcluirNaoEncontrada(0), Reivindicar, MarcarNaoEncontrada],
+        &[Reservar, MarcarFalha, Reivindicar, ConcluirNaoEncontrada(1)],
+        &[Reservar, MarcarFalha, Reivindicar, MarcarNaoEncontrada],
+        &[Reservar, Reservar, Salto, ConcluirNaoEncontrada(1)],
+        &[Reservar, Reservar, Salto, MarcarNaoEncontrada],
+        &[
+            Reservar,
+            ConcluirNaoEncontrada(0),
+            Reivindicar,
+            ConcluirFalha(1),
+            ConcluirNaoEncontrada(0),
+        ],
+        &[],
+    ];
     let cenarios = [
         (TipoOperacao::EmitirNfse, chave_dps(1500)),
         (
@@ -2316,204 +2421,54 @@ fn toda_reconciliacao_concedida_tem_conclusao_aceita() {
         ),
     ];
     for (indice, (tipo, chave_original)) in cenarios.into_iter().enumerate() {
-        let chave_salto = chave_dps(1510 + indice as u64);
-        let caminho_inicial = caminho_unico(&format!("invariante-{indice}"));
-        let id = {
-            let mut journal = Journal::abrir(&caminho_inicial).expect("journal invariante");
-            criar_operacao(&mut journal, tipo, &chave_original, "<DPS>invariante</DPS>")
+        let chave_salto = match tipo {
+            TipoOperacao::CancelarNfse => {
+                format!("EVT{}", &chave_dps(1510 + indice as u64)[3..])
+            }
+            _ => chave_dps(1510 + indice as u64),
         };
-        let mut vistos = HashSet::new();
-        let mut fila = VecDeque::new();
-        fila.push_back((caminho_inicial, 100_000_i64));
+        let base = 4_000_000_000_i64 + (indice as i64) * 10_000;
         let mut estados_vistos = BTreeSet::new();
         let mut estados_reconciliados = BTreeSet::new();
         let mut total_reconciliacoes = 0_usize;
-
-        while let Some((caminho, tempo)) = fila.pop_front() {
-            let (op, tentativas) = {
-                let journal = Journal::abrir(&caminho).expect("abre nó");
-                (
-                    journal.operacao(id).expect("operação"),
-                    journal.tentativas_envio(id).expect("tentativas"),
-                )
-            };
-            if !vistos.insert(assinatura_estado_invariante(&op, &tentativas)) {
-                let _ = std::fs::remove_file(&caminho);
-                continue;
+        for (cenario_indice, sequencia) in passos.iter().enumerate() {
+            let mut journal = Journal::em_memoria().expect("journal do invariante");
+            let id = criar_operacao(&mut journal, tipo, &chave_original, "<DPS>invariante</DPS>");
+            for (passo_indice, passo) in sequencia.iter().enumerate() {
+                let tempo = base + (passo_indice as i64 + 1) * 300;
+                aplicar_passo_invariante(&mut journal, id, &chave_salto, tempo, *passo);
             }
-            estados_vistos.insert(op.estado.as_str().to_owned());
-            let proximo = tempo + 300;
-
-            let tem_possivel = tentativas.iter().rev().any(|tentativa| {
-                tentativa.identidade_fiscal == op.chave_operacao
-                    && tentativa.estado != EstadoTentativa::FalhaAntesDaTransmissao
-            });
-            if tentativas.len() < MAX_TENTATIVAS || tem_possivel {
-                let destino = caminho_unico(&format!("invariante-reconc-{indice}"));
-                std::fs::copy(&caminho, &destino).expect("copia reconciliação");
-                let resultado = {
-                    let mut journal = Journal::abrir(&destino).expect("abre reconciliação");
+            let operacao = journal.operacao(id).expect("operação do cenário");
+            estados_vistos.insert(operacao.estado.as_str().to_owned());
+            let tempo_final = base + (sequencia.len() as i64 + 1) * 300;
+            let resultado = journal
+                .reservar_envio_nfse(id, "<xml-invariante/>", tempo_final)
+                .expect("reserva final do invariante");
+            if let ReservaEnvioNfse::Reconciliacao { tentativa, .. } = resultado {
+                total_reconciliacoes += 1;
+                estados_reconciliados.insert(operacao.estado.as_str().to_owned());
+                assert!(
                     journal
-                        .reservar_envio_nfse(id, "<xml-invariante/>", proximo)
-                        .expect("reserva do invariante")
-                };
-                if let ReservaEnvioNfse::Reconciliacao { tentativa, .. } = &resultado {
-                    total_reconciliacoes += 1;
-                    estados_reconciliados.insert(op.estado.as_str().to_owned());
-                    let sonda = caminho_unico(&format!("invariante-sonda-{indice}"));
-                    std::fs::copy(&destino, &sonda).expect("copia sonda");
-                    {
-                        let mut journal = Journal::abrir(&sonda).expect("abre sonda");
-                        assert!(
-                            journal
-                                .concluir_tentativa_nfse(
-                                    tentativa.id,
-                                    DesfechoTentativaNfse::Autorizada {
-                                        chave_nfse: "chave-invariante".to_owned(),
-                                        xml_retorno: "<NFSe invariante/>".to_owned(),
-                                        protocolo: Some("777".to_owned()),
-                                    },
-                                    proximo + 1,
-                                )
-                                .expect("conclusão do invariante"),
-                            "reconciliação concedida em {} sem conclusão aceita",
-                            op.estado.as_str()
-                        );
-                        let concluida = journal.operacao(id).expect("operação concluída");
-                        assert_eq!(concluida.estado, EstadoOperacao::Autorizada);
-                        assert_eq!(concluida.chave_nfse.as_deref(), Some("chave-invariante"));
-                        assert_eq!(concluida.xml_retorno.as_deref(), Some("<NFSe invariante/>"));
-                        assert_eq!(concluida.protocolo.as_deref(), Some("777"));
-                    }
-                    let _ = std::fs::remove_file(&sonda);
-                }
-                registrar_no_invariante(destino, id, proximo, &mut fila, &mut vistos);
-            }
-
-            if matches!(
-                op.estado,
-                EstadoOperacao::Preparada
-                    | EstadoOperacao::FalhaAntesDoEnvio
-                    | EstadoOperacao::NaoEncontrada
-            ) && tentativas.len() < MAX_TENTATIVAS
-            {
-                executar_filho_invariante(
-                    &caminho,
-                    &format!("invariante-reiv-{indice}"),
-                    id,
-                    proximo,
-                    |journal| {
-                        journal
-                            .reivindicar_envio(id, "<xml-reivindicado/>")
-                            .expect("reivindica")
-                    },
-                    &mut fila,
-                    &mut vistos,
+                        .concluir_tentativa_nfse(
+                            tentativa.id,
+                            DesfechoTentativaNfse::Autorizada {
+                                chave_nfse: "chave-invariante".to_owned(),
+                                xml_retorno: "<NFSe invariante/>".to_owned(),
+                                protocolo: Some("777".to_owned()),
+                            },
+                            tempo_final + 1,
+                        )
+                        .expect("conclusão do invariante"),
+                    "reconciliação concedida no cenário {} em {} sem conclusão aceita",
+                    cenario_indice,
+                    operacao.estado.as_str()
                 );
+                let concluida = journal.operacao(id).expect("operação concluída");
+                assert_eq!(concluida.estado, EstadoOperacao::Autorizada);
+                assert_eq!(concluida.chave_nfse.as_deref(), Some("chave-invariante"));
+                assert_eq!(concluida.xml_retorno.as_deref(), Some("<NFSe invariante/>"));
+                assert_eq!(concluida.protocolo.as_deref(), Some("777"));
             }
-            if op.estado == EstadoOperacao::Enviada {
-                executar_filho_invariante(
-                    &caminho,
-                    &format!("invariante-falha-{indice}"),
-                    id,
-                    proximo,
-                    |journal| {
-                        journal
-                            .marcar_falha_antes_envio(id, "falha-invariante")
-                            .is_ok()
-                    },
-                    &mut fila,
-                    &mut vistos,
-                );
-            }
-            if matches!(
-                op.estado,
-                EstadoOperacao::Enviada | EstadoOperacao::Desconhecida
-            ) {
-                executar_filho_invariante(
-                    &caminho,
-                    &format!("invariante-desconhecida-{indice}"),
-                    id,
-                    proximo,
-                    |journal| {
-                        journal
-                            .marcar_desconhecida(id, "desconhecida-invariante")
-                            .is_ok()
-                    },
-                    &mut fila,
-                    &mut vistos,
-                );
-                executar_filho_invariante(
-                    &caminho,
-                    &format!("invariante-nao-encontrada-{indice}"),
-                    id,
-                    proximo,
-                    |journal| {
-                        journal
-                            .marcar_nao_encontrada(id, "nao-encontrada-invariante")
-                            .is_ok()
-                    },
-                    &mut fila,
-                    &mut vistos,
-                );
-            }
-            for tentativa in &tentativas {
-                let tentativa_id = tentativa.id;
-                for desfecho in [
-                    DesfechoTentativaNfse::Desconhecida {
-                        erro: "consulta-invariante".to_owned(),
-                    },
-                    DesfechoTentativaNfse::NaoEncontrada {
-                        detalhe: "ausencia-invariante".to_owned(),
-                    },
-                    DesfechoTentativaNfse::FalhaAntesDaTransmissao {
-                        erro: "transmissao-invariante".to_owned(),
-                    },
-                ] {
-                    executar_filho_invariante(
-                        &caminho,
-                        &format!("invariante-conclusao-{indice}"),
-                        id,
-                        proximo,
-                        move |journal| {
-                            journal
-                                .concluir_tentativa_nfse(tentativa_id, desfecho, proximo)
-                                .expect("conclusão exploratória")
-                        },
-                        &mut fila,
-                        &mut vistos,
-                    );
-                }
-            }
-            if op.estado == EstadoOperacao::Enviada
-                && op.chave_operacao == chave_original
-                && tentativas.len() < MAX_TENTATIVAS
-            {
-                let chave_salto_filho = chave_salto.clone();
-                executar_filho_invariante(
-                    &caminho,
-                    &format!("invariante-salto-{indice}"),
-                    id,
-                    proximo,
-                    move |journal| {
-                        journal
-                            .registrar_salto_dps(
-                                id,
-                                1,
-                                1500 + indice as u64,
-                                1510 + indice as u64,
-                                "E0014",
-                                &chave_salto_filho,
-                                "<DPS salto invariante/>",
-                                "<DPS assinado salto invariante/>",
-                            )
-                            .is_ok()
-                    },
-                    &mut fila,
-                    &mut vistos,
-                );
-            }
-            let _ = std::fs::remove_file(&caminho);
         }
         for estado in [
             EstadoOperacao::Preparada,
