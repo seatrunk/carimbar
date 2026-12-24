@@ -28,6 +28,7 @@ use carimbar::{
     ResultadoNfse,
 };
 use std::collections::VecDeque;
+use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3867,4 +3868,498 @@ fn r5_r6_evento_classifica_e_estado_no_journal() {
         let resultado = emissor.confirmar_cancelamento(operacao);
         conferir_resultado_nfse(nome, resultado, esperado, &emissor, operacao, estado);
     }
+}
+
+fn escrever_debug<T: Debug>(valor: &T) -> String {
+    struct Envolto<'a, T: Debug>(&'a T);
+    impl<T: Debug> std::fmt::Display for Envolto<'_, T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            Debug::fmt(self.0, f)
+        }
+    }
+    format!("{}", Envolto(valor))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CorrupcaoAmbiente {
+    TextoDesconhecido,
+    LinhaApagada,
+    TabelaIlegivel,
+}
+
+macro_rules! sql_corrupcao {
+    ($corrupcao:expr) => {
+        match $corrupcao {
+            CorrupcaoAmbiente::TextoDesconhecido => {
+                "PRAGMA ignore_check_constraints = ON; UPDATE empresas SET ambiente = 'ambiente-invalido'"
+            }
+            CorrupcaoAmbiente::LinhaApagada => "DELETE FROM empresas",
+            CorrupcaoAmbiente::TabelaIlegivel => "DROP TABLE empresas",
+        }
+    };
+}
+
+impl CorrupcaoAmbiente {
+    fn sql(self) -> &'static str {
+        sql_corrupcao!(self)
+    }
+}
+
+struct KillSwitchAdultera {
+    caminho: PathBuf,
+    corrupcao: CorrupcaoAmbiente,
+    consultas: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl KillSwitch for KillSwitchAdultera {
+    fn producao_permitida(&self) -> bool {
+        let consulta = self.consultas.fetch_add(1, Ordering::SeqCst);
+        if consulta == 0 {
+            let sql = self.corrupcao.sql();
+            let conn = rusqlite::Connection::open(&self.caminho).expect("segunda conexão");
+            conn.execute_batch(sql).expect("corrompe ambiente");
+        }
+        true
+    }
+}
+
+struct KillSwitchRebaixa {
+    caminho: PathBuf,
+    liberado: bool,
+    consultas: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl KillSwitch for KillSwitchRebaixa {
+    fn producao_permitida(&self) -> bool {
+        let consulta = self.consultas.fetch_add(1, Ordering::SeqCst);
+        if consulta == 0 {
+            let conn = rusqlite::Connection::open(&self.caminho).expect("segunda conexão");
+            conn.execute_batch(
+                "UPDATE empresas SET ambiente = 'homologacao', certificado_id = NULL",
+            )
+            .expect("rebaixa empresa");
+        }
+        self.liberado
+    }
+}
+
+#[derive(Default)]
+struct ExecutorRegistra {
+    pedidos: Mutex<Vec<Requisicao>>,
+}
+
+impl ExecutorRegistra {
+    fn pedidos(&self) -> Vec<Requisicao> {
+        self.pedidos.lock().expect("pedidos").clone()
+    }
+}
+
+impl Executor for ExecutorRegistra {
+    fn executar(&self, requisicao: &Requisicao) -> Result<Resposta, ErroEnvio> {
+        self.pedidos
+            .lock()
+            .expect("pedidos")
+            .push(requisicao.clone());
+        Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Url(
+            "https://exemplo.invalid".to_owned(),
+        )))
+    }
+}
+
+fn snapshot_banco_journal(caminho: &Path, incluir_empresas: bool) -> String {
+    let conn = rusqlite::Connection::open(caminho).expect("snapshot sqlite");
+    let tabelas: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .expect("prepara tabelas");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("consulta tabelas")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("lê tabelas")
+    };
+    let mut conteudo = Vec::new();
+    for tabela in tabelas {
+        if !incluir_empresas && tabela == "empresas" {
+            continue;
+        }
+        conteudo.push(format!("T:{tabela}"));
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM \"{tabela}\""))
+            .expect("prepara conteúdo");
+        let colunas = stmt.column_count();
+        let linhas = stmt
+            .query_map([], |row| {
+                let mut campos = Vec::new();
+                for indice in 0..colunas {
+                    let valor: rusqlite::types::Value = row.get(indice)?;
+                    campos.push(format!("{valor:?}"));
+                }
+                Ok(campos.join("|"))
+            })
+            .expect("consulta conteúdo")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("lê conteúdo");
+        conteudo.extend(linhas);
+    }
+    carimbar::hash_conteudo(&conteudo.join("\n"))
+}
+
+fn preparar_journal_producao(caminho: &Path, empresa: &Cnpj) {
+    let _ = std::fs::remove_file(caminho);
+    let journal = Journal::abrir(caminho).expect("journal");
+    journal.garantir_empresa(empresa).expect("empresa");
+    journal
+        .promover_empresa(empresa, "a1")
+        .expect("promove produção");
+}
+
+fn emitir_nfse_producao_para_teste(
+    caminho: &Path,
+    empresa: &Cnpj,
+    pki: &Pki,
+    executor: &dyn Executor,
+) -> i64 {
+    let cofre = cofre_com_certificado(empresa, pki);
+    let journal = Journal::abrir(caminho).expect("journal preparação");
+    let mut emissor = Emissor::com_kill_switch(
+        cofre,
+        journal,
+        *empresa,
+        executor,
+        Box::new(KillSwitchFixo(true)),
+    )
+    .expect("emissor preparação");
+    emissor
+        .preparar_nfse(&dps(TpAmb::Producao))
+        .expect("prepara produção")
+        .id()
+}
+
+#[test]
+fn confirmar_nfse_nao_transmite_quando_ambiente_falha_apos_validacao() {
+    let pki = pki("confirmar-nfse-falha-ambiente");
+    let empresa = empresa();
+    let corrupcoes = [
+        CorrupcaoAmbiente::TextoDesconhecido,
+        CorrupcaoAmbiente::LinhaApagada,
+        CorrupcaoAmbiente::TabelaIlegivel,
+    ];
+    for (indice, corrupcao) in corrupcoes.into_iter().enumerate() {
+        let dir = diretorio("confirmar-nfse-falha-ambiente");
+        let caminho = dir.join(format!("journal-{indice}.db"));
+        preparar_journal_producao(&caminho, &empresa);
+        let executor_preparo = ExecutorFalso::default();
+        let id = emitir_nfse_producao_para_teste(&caminho, &empresa, &pki, &executor_preparo);
+        let antes = snapshot_banco_journal(&caminho, false);
+        let consultas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executor = ExecutorRegistra::default();
+        let mut emissor = Emissor::com_kill_switch(
+            cofre_com_certificado(&empresa, &pki),
+            Journal::abrir(&caminho).expect("journal confirmação"),
+            empresa,
+            &executor,
+            Box::new(KillSwitchAdultera {
+                caminho: caminho.clone(),
+                corrupcao,
+                consultas: Arc::clone(&consultas),
+            }),
+        )
+        .expect("emissor");
+        let erro = emissor.confirmar_nfse(id).expect_err("ambiente ilegível");
+        assert!(
+            matches!(
+                erro,
+                ErroEmissor::Journal(_) | ErroEmissor::EmpresaNaoEncontrada(_)
+            ),
+            "{corrupcao:?}: {erro:?}"
+        );
+        assert_eq!(consultas.load(Ordering::SeqCst), 1, "{corrupcao:?}");
+        assert!(executor.pedidos().is_empty(), "{corrupcao:?}");
+        assert_eq!(
+            snapshot_banco_journal(&caminho, false),
+            antes,
+            "{corrupcao:?}"
+        );
+    }
+}
+
+#[test]
+fn confirmar_cancelamento_nao_transmite_quando_ambiente_falha_apos_validacao() {
+    let pki = pki("confirmar-cancelamento-falha-ambiente");
+    let empresa = empresa();
+    let corrupcoes = [
+        CorrupcaoAmbiente::TextoDesconhecido,
+        CorrupcaoAmbiente::LinhaApagada,
+        CorrupcaoAmbiente::TabelaIlegivel,
+    ];
+    for (indice, corrupcao) in corrupcoes.into_iter().enumerate() {
+        let dir = diretorio("confirmar-cancelamento-falha-ambiente");
+        let caminho = dir.join(format!("journal-{indice}.db"));
+        preparar_journal_producao(&caminho, &empresa);
+        let executor_preparo = ExecutorFalso::default();
+        let id = {
+            let cofre = cofre_com_certificado(&empresa, &pki);
+            let journal = Journal::abrir(&caminho).expect("journal preparação");
+            let mut emissor = Emissor::com_kill_switch(
+                cofre,
+                journal,
+                empresa,
+                &executor_preparo,
+                Box::new(KillSwitchFixo(true)),
+            )
+            .expect("emissor preparação");
+            let mut evento = evento();
+            evento.ambiente = TpAmb::Producao;
+            evento.chave = chave_sintetica(TpAmb::Producao);
+            emissor
+                .preparar_cancelamento(&evento)
+                .expect("prepara cancelamento")
+                .id()
+        };
+        let antes = snapshot_banco_journal(&caminho, false);
+        let consultas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executor = ExecutorRegistra::default();
+        let mut emissor = Emissor::com_kill_switch(
+            cofre_com_certificado(&empresa, &pki),
+            Journal::abrir(&caminho).expect("journal confirmação"),
+            empresa,
+            &executor,
+            Box::new(KillSwitchAdultera {
+                caminho: caminho.clone(),
+                corrupcao,
+                consultas: Arc::clone(&consultas),
+            }),
+        )
+        .expect("emissor");
+        let erro = emissor
+            .confirmar_cancelamento(id)
+            .expect_err("ambiente ilegível");
+        assert!(
+            matches!(
+                erro,
+                ErroEmissor::Journal(_) | ErroEmissor::EmpresaNaoEncontrada(_)
+            ),
+            "{corrupcao:?}: {erro:?}"
+        );
+        assert_eq!(consultas.load(Ordering::SeqCst), 1, "{corrupcao:?}");
+        assert!(executor.pedidos().is_empty(), "{corrupcao:?}");
+        assert_eq!(
+            snapshot_banco_journal(&caminho, false),
+            antes,
+            "{corrupcao:?}"
+        );
+    }
+}
+
+#[test]
+fn rebaixamento_concorrente_bloqueia_producao_nfse() {
+    let pki = pki("rebaixamento-concorrente-nfse");
+    let empresa = empresa();
+    for (indice, liberado) in [false, true].into_iter().enumerate() {
+        let dir = diretorio("rebaixamento-concorrente-nfse");
+        let caminho = dir.join(format!("journal-{indice}.db"));
+        preparar_journal_producao(&caminho, &empresa);
+        let executor_preparo = ExecutorFalso::default();
+        let id = emitir_nfse_producao_para_teste(&caminho, &empresa, &pki, &executor_preparo);
+        let antes = snapshot_banco_journal(&caminho, false);
+        let consultas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executor = ExecutorRegistra::default();
+        let mut emissor = Emissor::com_kill_switch(
+            cofre_com_certificado(&empresa, &pki),
+            Journal::abrir(&caminho).expect("journal confirmação"),
+            empresa,
+            &executor,
+            Box::new(KillSwitchRebaixa {
+                caminho: caminho.clone(),
+                liberado,
+                consultas: Arc::clone(&consultas),
+            }),
+        )
+        .expect("emissor");
+        let erro = emissor
+            .confirmar_nfse(id)
+            .expect_err("rebaixamento bloqueia");
+        if liberado {
+            assert!(
+                matches!(erro, ErroEmissor::OperacaoDeOutraEmpresa(id_erro) if id_erro == id),
+                "{erro:?}"
+            );
+        } else {
+            assert!(matches!(erro, ErroEmissor::ProducaoBloqueada), "{erro:?}");
+        }
+        assert_eq!(consultas.load(Ordering::SeqCst), 1);
+        assert!(executor.pedidos().is_empty());
+        assert_eq!(snapshot_banco_journal(&caminho, false), antes);
+    }
+}
+
+#[test]
+fn ambiente_ilegivel_bloqueia_acoes_e_diagnostico_sem_rede_nem_gravacao() {
+    let pki = pki("ambiente-ilegivel-acoes");
+    let empresa = empresa();
+    let corrupcoes = [
+        CorrupcaoAmbiente::TextoDesconhecido,
+        CorrupcaoAmbiente::LinhaApagada,
+        CorrupcaoAmbiente::TabelaIlegivel,
+    ];
+    for (indice, corrupcao) in corrupcoes.into_iter().enumerate() {
+        let dir = diretorio("ambiente-ilegivel-acoes");
+        let caminho = dir.join(format!("journal-{indice}.db"));
+        let _ = std::fs::remove_file(&caminho);
+        let executor = ExecutorRegistra::default();
+        let sonda = SondaFalsa::responde_ok();
+        let cofre = cofre_com_perfil_mei(&empresa, &pki);
+        let journal = Journal::abrir(&caminho).expect("journal");
+        let mut emissor = Emissor::novo(cofre, journal, empresa, &executor)
+            .expect("emissor")
+            .com_sonda(&sonda);
+        let mut dps_manual = dps(TpAmb::Homologacao);
+        dps_manual.numero = NumeroDps::new(2).expect("número");
+        let emitir = emissor
+            .preparar_nfse(&dps_manual)
+            .expect("operação de emissão")
+            .id();
+        let cancelar = emissor
+            .preparar_cancelamento(&evento())
+            .expect("operação de cancelamento")
+            .id();
+        let pedido = emissor
+            .preparar_pedido(&pedido_json("venda-guarda").to_string())
+            .expect("pedido")
+            .id();
+        let conn = rusqlite::Connection::open(&caminho).expect("segunda conexão");
+        conn.execute_batch(sql_corrupcao!(corrupcao))
+            .expect("corrompe ambiente");
+        drop(conn);
+        assert!(emissor.ambiente().eh_producao());
+        let debug = escrever_debug(&emissor);
+        assert!(debug.contains("Emissor"), "{debug}");
+        assert!(debug.contains("ambiente: None"), "{debug}");
+        assert!(!debug.contains("Homologacao"), "{debug}");
+        let antes = snapshot_banco_journal(&caminho, true);
+        let erros = [
+            emissor
+                .preparar_nfse(&dps(TpAmb::Homologacao))
+                .expect_err("preparar_nfse"),
+            emissor
+                .preparar_nfse_xml(&dps_xml(TpAmb::Homologacao))
+                .expect_err("preparar_nfse_xml"),
+            emissor
+                .preparar_pedido(&pedido_json("venda-bloqueada").to_string())
+                .expect_err("preparar_pedido"),
+            emissor
+                .preparar_cancelamento(&evento())
+                .expect_err("preparar_cancelamento"),
+            emissor
+                .consultar_nfse(&chave_sintetica(TpAmb::Homologacao))
+                .expect_err("consultar_nfse"),
+            emissor
+                .consultar_convenio(MUNICIPIO, true)
+                .expect_err("consultar_convenio"),
+            emissor
+                .consultar_aliquota(MUNICIPIO, "010101", "2026-11", true)
+                .expect_err("consultar_aliquota"),
+            emissor.sincronizar_adn(1).expect_err("sincronizar_adn"),
+            emissor.documentos_adn().expect_err("documentos_adn"),
+            emissor.confirmar_nfse(emitir).expect_err("confirmar_nfse"),
+            emissor
+                .reconciliar_nfse(emitir)
+                .expect_err("reconciliar_nfse"),
+            emissor.gerar_danfse(emitir).expect_err("gerar_danfse"),
+            emissor
+                .confirmar_cancelamento(cancelar)
+                .expect_err("confirmar_cancelamento"),
+            emissor
+                .id_venda_da_operacao(pedido)
+                .expect_err("id_venda_da_operacao"),
+            emissor
+                .operacao_conferida(pedido)
+                .expect_err("operacao_conferida"),
+        ];
+        for erro in erros {
+            assert!(
+                matches!(
+                    erro,
+                    ErroEmissor::Journal(_) | ErroEmissor::EmpresaNaoEncontrada(_)
+                ),
+                "{corrupcao:?}: {erro:?}"
+            );
+        }
+        let relatorio = emissor.diagnosticar();
+        assert!(!relatorio.ok);
+        assert_eq!(relatorio.ambiente, "producao");
+        assert_eq!(relatorio.verificacoes.len(), 7);
+        let ambiente = relatorio.verificacao(CHAVE_AMBIENTE).expect("ambiente");
+        assert_eq!(ambiente.status, StatusVerificacao::Falha);
+        assert!(
+            ambiente.detalhe.contains("ambiente indeterminado"),
+            "{}",
+            ambiente.detalhe
+        );
+        assert!(relatorio.falhou(CHAVE_CONVENIO));
+        assert!(relatorio.falhou(CHAVE_SEFIN));
+        assert!(relatorio.falhou(CHAVE_ADN));
+        assert!(executor.pedidos().is_empty());
+        assert!(sonda.urls().is_empty());
+        assert_eq!(snapshot_banco_journal(&caminho, true), antes);
+    }
+}
+
+#[test]
+fn consulta_sem_cadastro_usa_homologacao_sem_gravar() {
+    let pki = pki("consulta-sem-cadastro");
+    let empresa = empresa();
+    let cofre = cofre_com_certificado(&empresa, &pki);
+    let caminho = diretorio("consulta-sem-cadastro").join("journal.db");
+    let _ = std::fs::remove_file(&caminho);
+    let journal = Journal::abrir(&caminho).expect("journal");
+    let executor = ExecutorRegistra::default();
+    let emissor = Emissor::para_consulta(cofre, journal, empresa, &executor);
+    assert_eq!(
+        emissor.ambiente_persistido().expect("padrão de consulta"),
+        TpAmb::Homologacao
+    );
+    assert!(!emissor.ambiente().eh_producao());
+    assert!(matches!(
+        emissor.journal().ambiente_empresa(&empresa),
+        Err(ErroEmissor::EmpresaNaoEncontrada(_))
+    ));
+    let erro = emissor
+        .consultar_convenio(MUNICIPIO, true)
+        .expect_err("sem resposta");
+    assert!(matches!(erro, ErroEmissor::Nfse(_)), "{erro:?}");
+    assert_eq!(executor.pedidos().len(), 1);
+}
+
+#[test]
+fn producao_promovida_com_trava_liberada_confirma_nfse() {
+    let pki = pki("producao-nfse-liberada");
+    let empresa = empresa();
+    let cofre = cofre_com_certificado(&empresa, &pki);
+    let journal = Journal::em_memoria().expect("journal");
+    let executor = ExecutorFalso::com(vec![Ok(resposta(201, corpo_autorizacao(TpAmb::Producao)))]);
+    let mut emissor = Emissor::com_kill_switch(
+        cofre,
+        journal,
+        empresa,
+        &executor,
+        Box::new(KillSwitchFixo(true)),
+    )
+    .expect("emissor");
+    emissor
+        .promover_producao(ConfirmacaoProducao::new(empresa), "a1")
+        .expect("promove");
+    assert!(emissor.ambiente().eh_producao());
+    assert_eq!(
+        emissor.ambiente_persistido().expect("ambiente persistido"),
+        TpAmb::Producao
+    );
+    let resultado = emissor
+        .executar_nfse(&dps(TpAmb::Producao))
+        .expect("emissão produção");
+    assert!(matches!(resultado, ResultadoNfse::Autorizada { .. }));
+    assert_eq!(executor.pedidos().len(), 1);
 }

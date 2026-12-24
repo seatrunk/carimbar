@@ -255,6 +255,7 @@ pub struct Emissor<'a> {
     relogio: Option<SystemTime>,
     sonda: Option<&'a dyn SondaMtls>,
     urls_sonda: UrlsSonda,
+    consulta: bool,
     #[cfg(feature = "nfe-sha1")]
     assinante: Option<&'a dyn crate::dsig::Signer>,
 }
@@ -263,7 +264,7 @@ impl std::fmt::Debug for Emissor<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Emissor")
             .field("empresa", &self.empresa)
-            .field("ambiente", &self.ambiente())
+            .field("ambiente", &self.ambiente_persistido().ok())
             .field("certificado_id", &self.certificado_id)
             .finish_non_exhaustive()
     }
@@ -301,7 +302,14 @@ impl<'a> Emissor<'a> {
             }
             Err(erro) => return Err(erro),
         }
-        Ok(Self::montar(cofre, journal, empresa, executor, kill_switch))
+        Ok(Self::montar(
+            cofre,
+            journal,
+            empresa,
+            executor,
+            kill_switch,
+            false,
+        ))
     }
 
     /// Cria a fachada para consulta sem gravar a empresa no journal.
@@ -318,6 +326,7 @@ impl<'a> Emissor<'a> {
             empresa,
             executor,
             Box::new(KillSwitchAmbiente),
+            true,
         )
     }
 
@@ -327,6 +336,7 @@ impl<'a> Emissor<'a> {
         empresa: Cnpj,
         executor: &'a dyn Executor,
         kill_switch: Box<dyn KillSwitch>,
+        consulta: bool,
     ) -> Self {
         Self {
             empresa,
@@ -339,6 +349,7 @@ impl<'a> Emissor<'a> {
             relogio: None,
             sonda: None,
             urls_sonda: UrlsSonda::default(),
+            consulta,
             #[cfg(feature = "nfe-sha1")]
             assinante: None,
         }
@@ -386,12 +397,17 @@ impl<'a> Emissor<'a> {
     /// completo: a falha de um item nunca esconde os seguintes. A consulta de
     /// convênio e as sondas são de leitura, sem efeito fiscal.
     pub fn diagnosticar(&self) -> RelatorioDiagnostico {
+        let (ambiente, falha_ambiente) = match self.ambiente_persistido() {
+            Ok(ambiente) => (ambiente, None),
+            Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
+        };
         let mut diagnostico = Diagnostico::novo(
             self.empresa,
-            self.ambiente().tp_amb(),
+            ambiente,
             self.kill_switch.as_ref(),
             self.relogio(),
         );
+        diagnostico.falha_ambiente = falha_ambiente;
         diagnostico.certificado = self.certificado_id.as_deref();
         diagnostico.cofre = Some(&self.cofre);
         diagnostico.executor = Some(self.executor);
@@ -401,8 +417,10 @@ impl<'a> Emissor<'a> {
     }
 
     /// Identificador da venda persistido para a operação, se houver.
+    ///
+    /// Confere a empresa e o ambiente antes de devolver o dado.
     pub fn id_venda_da_operacao(&self, operacao: i64) -> Result<Option<String>, ErroEmissor> {
-        Ok(self.journal.operacao(operacao)?.id_venda)
+        Ok(self.operacao_conferida(operacao)?.id_venda)
     }
 
     /// Empresa emitente.
@@ -410,15 +428,46 @@ impl<'a> Emissor<'a> {
         &self.empresa
     }
 
-    /// Ambiente atual, derivado do journal e da promoção explícita.
-    pub fn ambiente(&self) -> Ambiente {
+    /// Ambiente persistido para a empresa, sem degradar para homologação.
+    ///
+    /// Na fachada de consulta, empresa ainda não cadastrada devolve
+    /// homologação, o padrão definido por [`Journal::garantir_empresa`]. Fora
+    /// dela, empresa sem linha, texto desconhecido e falha de leitura são
+    /// erros.
+    pub fn ambiente_persistido(&self) -> Result<TpAmb, ErroEmissor> {
         match self.journal.ambiente_empresa(&self.empresa) {
-            Ok(TpAmb::Producao) => Ambiente::producao(ConfirmacaoProducao::new(self.empresa)),
-            Ok(TpAmb::Homologacao) | Err(_) => Ambiente::Homologacao,
+            Err(ErroEmissor::EmpresaNaoEncontrada(_)) if self.consulta => Ok(TpAmb::Homologacao),
+            resultado => resultado,
         }
     }
 
+    /// Ambiente atual, derivado do journal e da promoção explícita.
+    ///
+    /// Em falha de leitura devolve a opção mais restritiva, produção, que
+    /// exige trava e confirmação, nunca homologação. Decisões do núcleo usam
+    /// [`Emissor::ambiente_persistido`].
+    pub fn ambiente(&self) -> Ambiente {
+        match self.ambiente_persistido() {
+            Ok(TpAmb::Homologacao) => Ambiente::Homologacao,
+            Ok(TpAmb::Producao) | Err(_) => {
+                Ambiente::producao(ConfirmacaoProducao::new(self.empresa))
+            }
+        }
+    }
+
+    /// Lê a operação pelo identificador local conferindo empresa e ambiente.
+    ///
+    /// Devolve [`ErroEmissor::OperacaoNaoEncontrada`] para id inexistente e
+    /// [`ErroEmissor::OperacaoDeOutraEmpresa`] quando a empresa ou o ambiente
+    /// não correspondem ao emissor. Falha ao ler o ambiente bloqueia a leitura.
+    pub fn operacao_conferida(&self, id: i64) -> Result<Operacao, ErroEmissor> {
+        self.carregar_operacao(id, |_| true)
+    }
+
     /// Journal subjacente, para consulta de operações e auditoria.
+    ///
+    /// Não confere a empresa nem o ambiente do emissor; para ler uma operação
+    /// vinculada use [`Emissor::operacao_conferida`].
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
@@ -519,7 +568,7 @@ impl<'a> Emissor<'a> {
     /// Não assina nem envia. A operação fica persistida no estado
     /// `preparada`; repetir com o mesmo conteúdo devolve a operação existente.
     pub fn preparar_nfse(&mut self, dps: &Dps) -> Result<OperacaoPreparada, ErroEmissor> {
-        let ambiente = self.ambiente().tp_amb();
+        let ambiente = self.ambiente_persistido()?;
         if dps.ambiente != ambiente {
             return Err(ErroEmissor::Divergencia { campo: "dps.tpAmb" });
         }
@@ -551,6 +600,7 @@ impl<'a> Emissor<'a> {
     /// XSD do chamador. O XML pode estar assinado; nesse caso a assinatura é
     /// verificada no envio e precisa ser do certificado atual.
     pub fn preparar_nfse_xml(&mut self, xml: &str) -> Result<OperacaoPreparada, ErroEmissor> {
+        let ambiente = self.ambiente_persistido()?;
         let documento = Documento::parse(xml.as_bytes())?;
         if documento.raiz().nome().local() != "DPS" {
             return Err(ErroEmissor::Divergencia {
@@ -564,7 +614,6 @@ impl<'a> Emissor<'a> {
         let id = inf.atributo("Id").ok_or(ErroEmissor::Divergencia {
             campo: "infDPS/@Id",
         })?;
-        let ambiente = self.ambiente().tp_amb();
         let id = IdDps::parse(id, ambiente)?;
         let tp_amb = inf
             .primeiro_filho("tpAmb")
@@ -606,7 +655,7 @@ impl<'a> Emissor<'a> {
     /// retorna [`ErroEmissor::ConflitoIdempotencia`]. As regras fiscais são
     /// validadas antes de qualquer registro no journal.
     pub fn preparar_pedido(&mut self, pedido_json: &str) -> Result<OperacaoPreparada, ErroEmissor> {
-        let ambiente = self.ambiente().tp_amb();
+        let ambiente = self.ambiente_persistido()?;
         let (pedido, canonico) = ler_pedido(pedido_json)?;
         let identidade = identidade_pedido(&canonico, &self.empresa, ambiente);
         if let Some(existente) =
@@ -694,8 +743,7 @@ impl<'a> Emissor<'a> {
     /// recebem numeração nova e reenvio automático quando a Sefin responde
     /// HTTP 400 ou 409 com E0014, limitados a cinco saltos.
     pub fn confirmar_nfse(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::EmitirNfse)?;
+        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
         match operacao.estado {
             EstadoOperacao::Autorizada => return self.resultado_autorizada(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada(&operacao)),
@@ -713,7 +761,7 @@ impl<'a> Emissor<'a> {
                 });
             }
         }
-        self.exigir_producao_permitida()?;
+        self.exigir_producao_permitida(&operacao)?;
         let certificado = self.certificado_atual()?;
         let xml = match xml_enviado_retransmitivel(
             &operacao,
@@ -741,8 +789,9 @@ impl<'a> Emissor<'a> {
                 }
             }
         };
+        self.exigir_producao_permitida(&operacao)?;
         if !self.journal.reivindicar_envio(id, &xml)? {
-            let atual = self.journal.operacao(id)?;
+            let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
             return match atual.estado {
                 EstadoOperacao::Autorizada => self.resultado_autorizada(&atual),
                 EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada(&atual)),
@@ -857,8 +906,7 @@ impl<'a> Emissor<'a> {
     /// autorizado. Se a DPS não existir, marca a operação como não encontrada e
     /// só então um novo `confirmar_nfse` pode reenviar.
     pub fn reconciliar_nfse(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::EmitirNfse)?;
+        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
         match operacao.estado {
             EstadoOperacao::Autorizada => return self.resultado_autorizada(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada(&operacao)),
@@ -906,8 +954,7 @@ impl<'a> Emissor<'a> {
 
     /// Gera o DANFE de uma NF-e autorizada persistida no journal.
     pub fn gerar_danfe_nfe(&self, id: i64) -> Result<Vec<u8>, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::EmitirNfe)?;
+        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfe)?;
         if operacao.estado != EstadoOperacao::Autorizada {
             return Err(ErroEmissor::EstadoInvalido {
                 id,
@@ -927,8 +974,7 @@ impl<'a> Emissor<'a> {
     /// O PDF é montado a partir do XML autorizado persistido no journal; não
     /// há nova chamada à Sefin nem recálculo de tributos.
     pub fn gerar_danfse(&self, id: i64) -> Result<Vec<u8>, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::EmitirNfse)?;
+        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
         if operacao.estado != EstadoOperacao::Autorizada {
             return Err(ErroEmissor::EstadoInvalido {
                 id,
@@ -945,7 +991,8 @@ impl<'a> Emissor<'a> {
 
     /// Consulta uma NFS-e pela chave.
     pub fn consultar_nfse(&self, chave: &ChaveNfse) -> Result<String, ErroEmissor> {
-        let cliente = ClienteSefin::new(self.ambiente().tp_amb(), self.executor);
+        let ambiente = self.ambiente_persistido()?;
+        let cliente = ClienteSefin::new(ambiente, self.executor);
         Ok(cliente.consultar(chave)?.xml_nfse)
     }
 
@@ -954,7 +1001,7 @@ impl<'a> Emissor<'a> {
         &mut self,
         evento: &EventoCancelamento,
     ) -> Result<OperacaoPreparada, ErroEmissor> {
-        let ambiente = self.ambiente().tp_amb();
+        let ambiente = self.ambiente_persistido()?;
         if evento.ambiente != ambiente {
             return Err(ErroEmissor::Divergencia {
                 campo: "evento.tpAmb",
@@ -981,8 +1028,7 @@ impl<'a> Emissor<'a> {
 
     /// Confirma o cancelamento, assinando e enviando no máximo uma vez.
     pub fn confirmar_cancelamento(&mut self, id: i64) -> Result<ResultadoNfse, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::CancelarNfse)?;
+        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfse)?;
         match operacao.estado {
             EstadoOperacao::Cancelada => {
                 return Ok(ResultadoNfse::Cancelada {
@@ -1005,7 +1051,7 @@ impl<'a> Emissor<'a> {
                 });
             }
         }
-        self.exigir_producao_permitida()?;
+        self.exigir_producao_permitida(&operacao)?;
         let certificado = self.certificado_atual()?;
         let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
         let xml = if documento.caminhos_por_local("Signature").is_empty() {
@@ -1023,6 +1069,7 @@ impl<'a> Emissor<'a> {
             }
             operacao.xml_preparado.clone()
         };
+        self.exigir_producao_permitida(&operacao)?;
         if !self.journal.reivindicar_envio(id, &xml)? {
             return Err(ErroEmissor::EmAndamento(id));
         }
@@ -1078,11 +1125,8 @@ impl<'a> Emissor<'a> {
         codigo_municipio: &str,
         forcar_atualizacao: bool,
     ) -> Result<ParametrosConvenio, ErroEmissor> {
-        let cliente = ClienteParametros::new(
-            self.ambiente().tp_amb(),
-            self.executor,
-            Some(&self.cache_parametros),
-        );
+        let ambiente = self.ambiente_persistido()?;
+        let cliente = ClienteParametros::new(ambiente, self.executor, Some(&self.cache_parametros));
         Ok(cliente.consultar_convenio(codigo_municipio, forcar_atualizacao)?)
     }
 
@@ -1094,11 +1138,8 @@ impl<'a> Emissor<'a> {
         competencia: &str,
         forcar_atualizacao: bool,
     ) -> Result<crate::nfse::ConsultaAliquotas, ErroEmissor> {
-        let cliente = ClienteParametros::new(
-            self.ambiente().tp_amb(),
-            self.executor,
-            Some(&self.cache_parametros),
-        );
+        let ambiente = self.ambiente_persistido()?;
+        let cliente = ClienteParametros::new(ambiente, self.executor, Some(&self.cache_parametros));
         Ok(cliente.consultar_aliquota(
             codigo_municipio,
             codigo_servico,
@@ -1122,7 +1163,7 @@ impl<'a> Emissor<'a> {
         limite_paginas: u32,
     ) -> Result<ResultadoSincronizacao, ErroEmissor> {
         let empresa = self.empresa;
-        let ambiente = self.ambiente().tp_amb();
+        let ambiente = self.ambiente_persistido()?;
         let inicio = self.journal.adn_cursor(&empresa, ambiente)?;
         let inicio_nsu = u64::try_from(inicio)
             .map_err(|_| ErroEmissor::Journal("cursor negativo".to_owned()))?;
@@ -1160,19 +1201,20 @@ impl<'a> Emissor<'a> {
     pub fn documentos_adn(
         &self,
     ) -> Result<Vec<crate::journal::DocumentoAdnArmazenado>, ErroEmissor> {
-        self.journal
-            .adn_documentos(&self.empresa, self.ambiente().tp_amb())
+        let ambiente = self.ambiente_persistido()?;
+        self.journal.adn_documentos(&self.empresa, ambiente)
     }
 
     /// Reserva o próximo número da NF-e para a série informada.
     pub fn reservar_numero_nfe(&mut self, serie: u32) -> Result<u64, ErroEmissor> {
-        let ambiente = self.ambiente().tp_amb();
+        let ambiente = self.ambiente_persistido()?;
         self.journal
             .reservar_numero_nfe(&self.empresa, ambiente, serie)
     }
 
     /// Prepara uma NF-e serializada em XML.
     pub fn preparar_nfe_xml(&mut self, xml: &str) -> Result<OperacaoPreparada, ErroEmissor> {
+        let ambiente = self.ambiente_persistido()?;
         let documento = Documento::parse(xml.as_bytes())?;
         if documento.raiz().nome().local() != "NFe" {
             return Err(ErroEmissor::Divergencia {
@@ -1196,7 +1238,6 @@ impl<'a> Emissor<'a> {
             });
         }
         validar_serie_numero_nfe(&documento, &chave)?;
-        let ambiente = self.ambiente().tp_amb();
         let tp_amb = inf
             .primeiro_filho("ide")
             .and_then(|ide| ide.primeiro_filho("tpAmb"))
@@ -1228,14 +1269,21 @@ impl<'a> Emissor<'a> {
     /// Confirma a NF-e, assinando com o perfil SHA-1 e enviando uma vez.
     #[cfg(feature = "nfe-sha1")]
     pub fn confirmar_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
+        let operacao = self.carregar_operacao(id, |tipo| {
+            matches!(
+                tipo,
+                TipoOperacao::EmitirNfe
+                    | TipoOperacao::CancelarNfe
+                    | TipoOperacao::CceNfe
+                    | TipoOperacao::InutilizarNfe
+            )
+        })?;
         if matches!(
             operacao.tipo,
             TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
         ) {
             return self.confirmar_evento_nfe_operacao(id);
         }
-        self.conferir_operacao(&operacao, TipoOperacao::EmitirNfe)?;
         match operacao.estado {
             EstadoOperacao::Autorizada => return self.resultado_autorizada_nfe(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada_nfe(&operacao)),
@@ -1257,7 +1305,7 @@ impl<'a> Emissor<'a> {
                 });
             }
         }
-        self.exigir_producao_permitida()?;
+        self.exigir_producao_permitida(&operacao)?;
         let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
         let chave = ChaveAcesso::parse(&operacao.chave_operacao)
             .map_err(|erro| ErroEmissor::Nfe(erro.into()))?;
@@ -1294,11 +1342,12 @@ impl<'a> Emissor<'a> {
             }
         };
         let estado_anterior = operacao.estado;
+        self.exigir_producao_permitida(&operacao)?;
         if !self
             .journal
             .reivindicar_nfe(id, &self.empresa, operacao.ambiente, serie, numero)?
         {
-            let atual = self.journal.operacao(id)?;
+            let atual = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfe)?;
             return match atual.estado {
                 EstadoOperacao::Autorizada => self.resultado_autorizada_nfe(&atual),
                 EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada_nfe(&atual)),
@@ -1450,7 +1499,7 @@ impl<'a> Emissor<'a> {
         &mut self,
         evento: &EventoCancelamentoNfe,
     ) -> Result<OperacaoPreparada, ErroEmissor> {
-        let ambiente = self.ambiente().tp_amb();
+        let ambiente = self.ambiente_persistido()?;
         if evento.ambiente != ambiente {
             return Err(ErroEmissor::Divergencia {
                 campo: "evento.tpAmb",
@@ -1461,7 +1510,7 @@ impl<'a> Emissor<'a> {
                 campo: "evento.CNPJ",
             });
         }
-        self.exigir_producao_permitida()?;
+        self.exigir_producao_liberada(ambiente)?;
         evento.validar().map_err(ErroEmissor::Nfe)?;
         let xml = evento.para_xml()?;
         let chave = evento.chave_operacao();
@@ -1483,7 +1532,7 @@ impl<'a> Emissor<'a> {
         &mut self,
         evento: &EventoCceNfe,
     ) -> Result<OperacaoPreparada, ErroEmissor> {
-        let ambiente = self.ambiente().tp_amb();
+        let ambiente = self.ambiente_persistido()?;
         if evento.ambiente != ambiente {
             return Err(ErroEmissor::Divergencia {
                 campo: "evento.tpAmb",
@@ -1494,7 +1543,7 @@ impl<'a> Emissor<'a> {
                 campo: "evento.CNPJ",
             });
         }
-        self.exigir_producao_permitida()?;
+        self.exigir_producao_liberada(ambiente)?;
         evento.validar().map_err(ErroEmissor::Nfe)?;
         let xml = evento.para_xml()?;
         let chave = evento.chave_operacao();
@@ -1525,7 +1574,7 @@ impl<'a> Emissor<'a> {
         &mut self,
         inutilizacao: &InutilizacaoNfe,
     ) -> Result<OperacaoPreparada, ErroEmissor> {
-        let ambiente = self.ambiente().tp_amb();
+        let ambiente = self.ambiente_persistido()?;
         if inutilizacao.ambiente != ambiente {
             return Err(ErroEmissor::Divergencia {
                 campo: "inutilizacao.tpAmb",
@@ -1536,7 +1585,7 @@ impl<'a> Emissor<'a> {
                 campo: "inutilizacao.CNPJ",
             });
         }
-        self.exigir_producao_permitida()?;
+        self.exigir_producao_liberada(ambiente)?;
         inutilizacao.validar().map_err(ErroEmissor::Nfe)?;
         let xml = inutilizacao.para_xml()?;
         let chave = inutilizacao.chave_operacao();
@@ -1555,16 +1604,14 @@ impl<'a> Emissor<'a> {
     /// Confirma o cancelamento de NF-e preparado, assinando e enviando uma vez.
     #[cfg(feature = "nfe-sha1")]
     pub fn confirmar_cancelamento_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::CancelarNfe)?;
+        let _ = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfe)?;
         self.confirmar_evento_nfe_operacao(id)
     }
 
     /// Confirma a carta de correção preparada, assinando e enviando uma vez.
     #[cfg(feature = "nfe-sha1")]
     pub fn confirmar_cce_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::CceNfe)?;
+        let _ = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CceNfe)?;
         self.confirmar_evento_nfe_operacao(id)
     }
 
@@ -1577,8 +1624,7 @@ impl<'a> Emissor<'a> {
     /// Confirma a inutilização preparada, assinando e enviando uma vez.
     #[cfg(feature = "nfe-sha1")]
     pub fn confirmar_inutilizacao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::InutilizarNfe)?;
+        let _ = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::InutilizarNfe)?;
         self.confirmar_evento_nfe_operacao(id)
     }
 
@@ -1618,16 +1664,14 @@ impl<'a> Emissor<'a> {
     /// Reconcilia o cancelamento de NF-e reenviando o XML assinado salvo.
     #[cfg(feature = "nfe-sha1")]
     pub fn reconciliar_cancelamento_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::CancelarNfe)?;
+        let _ = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CancelarNfe)?;
         self.reconciliar_evento_nfe_operacao(id)
     }
 
     /// Reconcilia a carta de correção reenviando o XML assinado salvo.
     #[cfg(feature = "nfe-sha1")]
     pub fn reconciliar_cce_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::CceNfe)?;
+        let _ = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::CceNfe)?;
         self.reconciliar_evento_nfe_operacao(id)
     }
 
@@ -1640,8 +1684,7 @@ impl<'a> Emissor<'a> {
     /// Reconcilia a inutilização reenviando o XML assinado salvo.
     #[cfg(feature = "nfe-sha1")]
     pub fn reconciliar_inutilizacao_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao(&operacao, TipoOperacao::InutilizarNfe)?;
+        let _ = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::InutilizarNfe)?;
         self.reconciliar_evento_nfe_operacao(id)
     }
 
@@ -1653,8 +1696,12 @@ impl<'a> Emissor<'a> {
 
     #[cfg(feature = "nfe-sha1")]
     fn confirmar_evento_nfe_operacao(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao_evento_nfe(&operacao)?;
+        let operacao = self.carregar_operacao(id, |tipo| {
+            matches!(
+                tipo,
+                TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+            )
+        })?;
         match operacao.estado {
             EstadoOperacao::Autorizada => return self.resultado_evento_nfe(&operacao),
             EstadoOperacao::Rejeitada => return Ok(self.resultado_rejeitada_evento_nfe(&operacao)),
@@ -1672,11 +1719,17 @@ impl<'a> Emissor<'a> {
                 });
             }
         }
-        self.exigir_producao_permitida()?;
+        self.exigir_producao_permitida(&operacao)?;
         let certificado = self.certificado_atual()?;
         let xml_enviado = self.assinar_evento_nfe(&operacao, &certificado)?;
+        self.exigir_producao_permitida(&operacao)?;
         if !self.journal.reivindicar_envio(id, &xml_enviado)? {
-            let atual = self.journal.operacao(id)?;
+            let atual = self.carregar_operacao(id, |tipo| {
+                matches!(
+                    tipo,
+                    TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+                )
+            })?;
             return match atual.estado {
                 EstadoOperacao::Autorizada => self.resultado_evento_nfe(&atual),
                 EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada_evento_nfe(&atual)),
@@ -1696,8 +1749,12 @@ impl<'a> Emissor<'a> {
 
     #[cfg(feature = "nfe-sha1")]
     fn reconciliar_evento_nfe_operacao(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
-        self.conferir_operacao_evento_nfe(&operacao)?;
+        let operacao = self.carregar_operacao(id, |tipo| {
+            matches!(
+                tipo,
+                TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
+            )
+        })?;
         if !matches!(
             operacao.estado,
             EstadoOperacao::Enviada | EstadoOperacao::Desconhecida
@@ -1708,28 +1765,15 @@ impl<'a> Emissor<'a> {
                 acao: "reconciliar evento de NF-e",
             });
         }
-        self.exigir_producao_permitida()?;
+        self.exigir_producao_permitida(&operacao)?;
         let xml_enviado = operacao
             .xml_enviado
             .clone()
             .ok_or_else(|| ErroEmissor::Journal("operação sem XML assinado enviado".to_owned()))?;
         let uf = uf_do_evento_nfe(&operacao.xml_preparado)?;
         let cliente = ClienteNfe::novo(operacao.ambiente, uf, Contingencia::Normal, self.executor);
+        self.exigir_producao_permitida(&operacao)?;
         self.enviar_evento_nfe_operacao(id, &operacao, &cliente, &xml_enviado, true)
-    }
-
-    #[cfg(feature = "nfe-sha1")]
-    fn conferir_operacao_evento_nfe(&self, operacao: &Operacao) -> Result<(), ErroEmissor> {
-        if operacao.empresa != self.empresa
-            || operacao.ambiente != self.ambiente().tp_amb()
-            || !matches!(
-                operacao.tipo,
-                TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
-            )
-        {
-            return Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id));
-        }
-        Ok(())
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -1989,14 +2033,21 @@ impl<'a> Emissor<'a> {
     /// encontrada e libera reenvio, e os demais casos gravam desconhecida.
     #[cfg(feature = "nfe-sha1")]
     pub fn reconciliar_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
+        let operacao = self.carregar_operacao(id, |tipo| {
+            matches!(
+                tipo,
+                TipoOperacao::EmitirNfe
+                    | TipoOperacao::CancelarNfe
+                    | TipoOperacao::CceNfe
+                    | TipoOperacao::InutilizarNfe
+            )
+        })?;
         if matches!(
             operacao.tipo,
             TipoOperacao::CancelarNfe | TipoOperacao::CceNfe | TipoOperacao::InutilizarNfe
         ) {
             return self.reconciliar_evento_nfe_operacao(id);
         }
-        self.conferir_operacao(&operacao, TipoOperacao::EmitirNfe)?;
         if !matches!(
             operacao.estado,
             EstadoOperacao::Enviada | EstadoOperacao::Desconhecida
@@ -2107,12 +2158,8 @@ impl<'a> Emissor<'a> {
     ) -> Result<crate::nfe::ResultadoConsulta, ErroEmissor> {
         let uf = Uf::from_codigo(&chave.as_str()[0..2])
             .map_err(|erro| ErroEmissor::Nfe(crate::nfe::ErroNfe::Endpoint(erro)))?;
-        let cliente = ClienteNfe::novo(
-            self.ambiente().tp_amb(),
-            uf,
-            Contingencia::Normal,
-            self.executor,
-        );
+        let ambiente = self.ambiente_persistido()?;
+        let cliente = ClienteNfe::novo(ambiente, uf, Contingencia::Normal, self.executor);
         Ok(cliente.consultar(chave.as_str())?)
     }
 
@@ -2254,7 +2301,7 @@ impl<'a> Emissor<'a> {
         motivo: &str,
         certificado: &CertificadoA1,
     ) -> Result<String, ErroEmissor> {
-        let operacao = self.journal.operacao(id)?;
+        let operacao = self.carregar_operacao(id, |tipo| tipo == TipoOperacao::EmitirNfse)?;
         let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
         let mut dps = Dps::ler(&documento)?;
         let numero_anterior = dps.numero.get();
@@ -2297,8 +2344,20 @@ impl<'a> Emissor<'a> {
         }
     }
 
-    fn exigir_producao_permitida(&self) -> Result<(), ErroEmissor> {
-        if self.ambiente().eh_producao() && !self.kill_switch.producao_permitida() {
+    #[cfg(feature = "nfe-sha1")]
+    fn exigir_producao_liberada(&self, ambiente: TpAmb) -> Result<(), ErroEmissor> {
+        if ambiente == TpAmb::Producao && !self.kill_switch.producao_permitida() {
+            return Err(ErroEmissor::ProducaoBloqueada);
+        }
+        Ok(())
+    }
+
+    fn exigir_producao_permitida(&self, operacao: &Operacao) -> Result<(), ErroEmissor> {
+        let ambiente = self.ambiente_persistido()?;
+        if operacao.ambiente != ambiente {
+            return Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id));
+        }
+        if ambiente == TpAmb::Producao && !self.kill_switch.producao_permitida() {
             return Err(ErroEmissor::ProducaoBloqueada);
         }
         Ok(())
@@ -2318,18 +2377,20 @@ impl<'a> Emissor<'a> {
         Ok(certificado)
     }
 
-    fn conferir_operacao(
+    fn carregar_operacao(
         &self,
-        operacao: &Operacao,
-        tipo: TipoOperacao,
-    ) -> Result<(), ErroEmissor> {
-        if operacao.empresa != self.empresa
-            || operacao.ambiente != self.ambiente().tp_amb()
-            || operacao.tipo != tipo
-        {
-            return Err(ErroEmissor::OperacaoDeOutraEmpresa(operacao.id));
+        id: i64,
+        aceita_tipo: impl FnOnce(TipoOperacao) -> bool,
+    ) -> Result<Operacao, ErroEmissor> {
+        let operacao = self.journal.operacao(id)?;
+        if operacao.empresa != self.empresa {
+            return Err(ErroEmissor::OperacaoDeOutraEmpresa(id));
         }
-        Ok(())
+        let ambiente = self.ambiente_persistido()?;
+        if operacao.ambiente != ambiente || !aceita_tipo(operacao.tipo) {
+            return Err(ErroEmissor::OperacaoDeOutraEmpresa(id));
+        }
+        Ok(operacao)
     }
 
     fn resultado_autorizada(&self, operacao: &Operacao) -> Result<ResultadoNfse, ErroEmissor> {
