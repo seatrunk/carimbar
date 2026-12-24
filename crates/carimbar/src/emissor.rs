@@ -3197,12 +3197,16 @@ fn comprovante_evento_indisponivel_nfe(operacao: &Operacao) -> Option<(u16, Stri
         let (codigo, motivo) = codigo_e_motivo_evento_nfe(xml);
         return matches!(codigo, 563 | 573).then_some((codigo, motivo));
     }
-    if operacao.protocolo.is_none() {
-        if operacao.xml_retorno.is_none() {
-            let erro = operacao.erro.as_deref()?;
-            let (codigo, motivo) = crate::journal::codigo_e_motivo_erro_nfe(erro);
-            return matches!(codigo, 563 | 573).then_some((codigo, motivo));
-        }
+    if matches!(
+        (
+            operacao.protocolo.as_deref(),
+            operacao.xml_retorno.as_deref()
+        ),
+        (None, None)
+    ) {
+        let erro = operacao.erro.as_deref()?;
+        let (codigo, motivo) = crate::journal::codigo_e_motivo_erro_nfe(erro);
+        return matches!(codigo, 563 | 573).then_some((codigo, motivo));
     }
     None
 }
