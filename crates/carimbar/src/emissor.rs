@@ -2637,7 +2637,8 @@ impl<'a> Emissor<'a> {
     /// `protNFe` tem a chave da operação e o `infProt/cStat` pertence ao mesmo
     /// grupo do `cStat` externo. A consulta decide o cancelamento por 101, 135,
     /// 151 e 155, 217 marca não encontrada e libera reenvio, e os demais casos
-    /// gravam desconhecida.
+    /// gravam desconhecida. Emissão já cancelada devolve o cancelamento
+    /// persistido com o protocolo, sem consulta.
     #[cfg(feature = "nfe-sha1")]
     pub fn reconciliar_nfe(&mut self, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
         let operacao = self.carregar_operacao(id, |tipo| {
@@ -2663,12 +2664,15 @@ impl<'a> Emissor<'a> {
                 EstadoOperacao::Autorizada => self.resultado_autorizada_nfe(&operacao),
                 EstadoOperacao::Rejeitada => Ok(self.resultado_rejeitada_nfe(&operacao)),
                 EstadoOperacao::Denegada => self.resultado_denegada_nfe(&operacao),
+                EstadoOperacao::Cancelada => Ok(ResultadoNfe::Cancelada {
+                    operacao: id,
+                    protocolo: operacao.protocolo,
+                }),
                 EstadoOperacao::Preparada
                 | EstadoOperacao::Enviada
                 | EstadoOperacao::FalhaAntesDoEnvio
                 | EstadoOperacao::Desconhecida
-                | EstadoOperacao::NaoEncontrada
-                | EstadoOperacao::Cancelada => Err(ErroEmissor::EstadoInvalido {
+                | EstadoOperacao::NaoEncontrada => Err(ErroEmissor::EstadoInvalido {
                     id,
                     estado: operacao.estado.as_str(),
                     acao: "reconciliar NF-e",
