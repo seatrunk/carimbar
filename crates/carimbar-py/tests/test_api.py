@@ -3073,6 +3073,16 @@ def gatilho_quebra_empresas(diretorio: Path) -> None:
         conexao.close()
 
 
+def reabrir_empresas(diretorio: Path) -> None:
+    conexao = sqlite3.connect(diretorio / "journal.db")
+    try:
+        conexao.execute("DROP TRIGGER quebra_empresas")
+        conexao.execute("UPDATE empresas SET cnpj = ?1", (CNPJ,))
+        conexao.commit()
+    finally:
+        conexao.close()
+
+
 @pytest.mark.replay
 def test_falha_de_leitura_depois_da_confirmacao_preserva_resultado_e_id(
     tmp_path, monkeypatch
@@ -3101,12 +3111,20 @@ def test_falha_de_leitura_depois_da_confirmacao_preserva_resultado_e_id(
     emissao_dir.mkdir()
     criar_cofre(emissao_dir, monkeypatch)
     gatilho_quebra_empresas(emissao_dir)
-    autorizada = emissor_nfse(emissao_dir, replay_nfse(emissao_dir)).emitir(dps_xml())
-    assert autorizada["operacao"] == 1
-    assert autorizada["estado"] == "autorizada"
-    assert autorizada["chave"] == CHAVE_NFSE
-    assert autorizada["acao"] is None
+    with pytest.raises(carimbar.ErroCarimbar) as quebrada:
+        emissor_nfse(emissao_dir, replay_nfse(emissao_dir)).emitir(dps_xml())
+    conferir_atributos(quebrada, 1, None, None, None)
     assert operacoes_no_journal(emissao_dir)[0]["estado"] == "autorizada"
+
+    reabrir_empresas(emissao_dir)
+    recuperada = emissor_nfse(
+        emissao_dir, replay_vazio(emissao_dir, "replay-vazio-emissao.json")
+    ).reconciliar_nfse(1)
+    assert recuperada["operacao"] == 1
+    assert recuperada["estado"] == "autorizada"
+    assert recuperada["chave"] == CHAVE_NFSE
+    assert recuperada["acao"] == "nenhuma"
+    assert len(operacoes_no_journal(emissao_dir)) == 1
 
     nfe_autorizada_dir = tmp_path / "nfe-autorizada"
     nfe_autorizada_dir.mkdir()
