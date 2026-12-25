@@ -2380,7 +2380,7 @@ def test_reconciliar_nfse_recusa_operacao_sem_contexto(tmp_path, monkeypatch):
     assert adiantada.value.estado == "preparada"
     assert adiantada.value.chave is None
     assert adiantada.value.acao == "confirmar"
-    assert adiantada.value.codigo == "validacao"
+    assert adiantada.value.codigo == "conflito"
     assert journal.read_bytes() == bytes_antes
 
     estado_preparada = emissor.estado_operacao(preparada["operacao"])
