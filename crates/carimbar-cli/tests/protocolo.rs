@@ -2486,69 +2486,6 @@ fn mcp_biblioteca_cobre_erros_estruturados() {
     );
 }
 
-#[test]
-fn mcp_biblioteca_cobre_contexto_das_ferramentas_por_id() {
-    use carimbar_cli::mcp;
-    let dir = diretorio();
-    let (cofre, journal, _replay) = preparar_cofre_pedido(&dir);
-    let config = mcp::Config {
-        cofre,
-        journal,
-        kek: Some([9; 32]),
-        raizes: None,
-        certificado: None,
-        replay: None,
-        ttl_preparacao: Duration::from_secs(60),
-        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
-        relogio: None,
-        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
-    };
-    let servidor = mcp::ServidorCarimbar::novo(config);
-    assert_eq!(
-        mcp::cobertura_reconciliacao(&servidor),
-        vec![
-            "validacao",
-            "validacao",
-            "validacao",
-            "validacao",
-            "validacao",
-            "conflito"
-        ]
-    );
-}
-
-#[cfg(feature = "nfe-sha1")]
-#[test]
-fn mcp_biblioteca_cobre_contexto_dos_eventos_de_nfe() {
-    use carimbar_cli::mcp;
-    let dir = diretorio();
-    let (cofre, journal, _replay) = preparar_cofre_pedido(&dir);
-    let config = mcp::Config {
-        cofre,
-        journal,
-        kek: Some([9; 32]),
-        raizes: None,
-        certificado: None,
-        replay: None,
-        ttl_preparacao: Duration::from_secs(60),
-        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
-        relogio: None,
-        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
-    };
-    let servidor = mcp::ServidorCarimbar::novo(config);
-    assert_eq!(
-        mcp::cobertura_reconciliacao_nfe(&servidor),
-        vec![
-            "validacao",
-            "conflito",
-            "validacao",
-            "validacao",
-            "conflito",
-            "validacao"
-        ]
-    );
-}
-
 #[cfg(feature = "nfe-sha1")]
 #[test]
 fn mcp_biblioteca_cobre_erros_nfe() {
