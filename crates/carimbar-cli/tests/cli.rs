@@ -4390,6 +4390,26 @@ fn reconciliar_nfse_de_operacao_terminal_nao_consulta_a_rede() {
     let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
     assert_eq!(erro["erro"]["estado"], "rejeitada");
     assert_eq!(erro["erro"]["acao"], "corrigir");
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(3), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("corrija os dados e repita o comando"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("operação 1"), "{stderr}");
 }
 
 #[test]
