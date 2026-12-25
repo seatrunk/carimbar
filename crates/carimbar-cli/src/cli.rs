@@ -1289,9 +1289,14 @@ fn executar_fiscal(
         Comando::DanfeNfe { operacao, saida } => {
             let contexto = conferir(&emissor, operacao);
             let pdf = emissor.gerar_danfe_nfe(operacao).map_err(|erro| {
-                ErroCli::from(erro).contextualizado(contexto.clone().map(Contexto::recuperavel))
+                ErroCli::from(erro)
+                    .contextualizado(contexto.clone().map(|contexto| contexto.recuperavel()))
             })?;
-            gravar_arquivo(&saida, &pdf, contexto.clone().map(Contexto::recuperavel))?;
+            gravar_arquivo(
+                &saida,
+                &pdf,
+                contexto.clone().map(|contexto| contexto.recuperavel()),
+            )?;
             imprimir(
                 cli.json,
                 &contextualizar(
@@ -1543,9 +1548,14 @@ fn executar_fiscal(
         Comando::Danfse { operacao, saida } => {
             let contexto = conferir(&emissor, operacao);
             let pdf = emissor.gerar_danfse(operacao).map_err(|erro| {
-                ErroCli::from(erro).contextualizado(contexto.clone().map(Contexto::recuperavel))
+                ErroCli::from(erro)
+                    .contextualizado(contexto.clone().map(|contexto| contexto.recuperavel()))
             })?;
-            gravar_arquivo(&saida, &pdf, contexto.clone().map(Contexto::recuperavel))?;
+            gravar_arquivo(
+                &saida,
+                &pdf,
+                contexto.clone().map(|contexto| contexto.recuperavel()),
+            )?;
             imprimir(
                 cli.json,
                 &contextualizar(
@@ -1749,7 +1759,7 @@ fn gravar_comprovante(
     gravar_arquivo(
         caminho,
         xml.as_bytes(),
-        contexto.cloned().map(Contexto::recuperavel),
+        contexto.cloned().map(|contexto| contexto.recuperavel()),
     )?;
     Ok(Some(caminho.display().to_string()))
 }
@@ -1782,14 +1792,19 @@ fn imprimir_emissao_nfse(
                 gravar_arquivo(
                     caminho,
                     xml_nfse.as_bytes(),
-                    contexto.clone().map(Contexto::recuperavel),
+                    contexto.clone().map(|contexto| contexto.recuperavel()),
                 )?;
             }
             if let Some(caminho) = pdf_saida {
                 let pdf = emissor.gerar_danfse(operacao).map_err(|erro| {
-                    ErroCli::from(erro).contextualizado(contexto.clone().map(Contexto::recuperavel))
+                    ErroCli::from(erro)
+                        .contextualizado(contexto.clone().map(|contexto| contexto.recuperavel()))
                 })?;
-                gravar_arquivo(caminho, &pdf, contexto.clone().map(Contexto::recuperavel))?;
+                gravar_arquivo(
+                    caminho,
+                    &pdf,
+                    contexto.clone().map(|contexto| contexto.recuperavel()),
+                )?;
             }
             imprimir(
                 json_modo,
@@ -1912,7 +1927,7 @@ fn imprimir_emissao_nfe(
                 gravar_arquivo(
                     caminho,
                     xml.as_bytes(),
-                    contexto.clone().map(Contexto::recuperavel),
+                    contexto.clone().map(|contexto| contexto.recuperavel()),
                 )?;
             }
             imprimir(
