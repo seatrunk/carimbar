@@ -8,7 +8,6 @@ use carimbar::diagnostico::{
 };
 #[cfg(feature = "nfe-sha1")]
 use carimbar::endpoints::Uf;
-use carimbar::journal::{EstadoOperacao, Operacao, SituacaoEnvio, TipoOperacao};
 #[cfg(feature = "nfe-sha1")]
 use carimbar::nfe::{
     EventoCancelamento as EventoCancelamentoNfe, EventoCce as EventoCceNfe,
@@ -27,7 +26,8 @@ use carimbar::vault::{
 };
 use carimbar::xml::Documento;
 use carimbar::{
-    CodigoErro, Emissor, ErroEmissor, KillSwitchAmbiente, ResultadoNfse, codigo_de_erro,
+    CodigoErro, Emissor, ErroEmissor, EstadoOperacao, KillSwitchAmbiente, Operacao, ResultadoNfse,
+    SituacaoEnvio, TipoOperacao, codigo_de_erro,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
