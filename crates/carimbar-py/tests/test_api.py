@@ -653,18 +653,6 @@ def operacoes_no_journal(diretorio: Path) -> list[dict]:
         conexao.close()
 
 
-def tentativas_no_journal(diretorio: Path) -> list[dict]:
-    conexao = sqlite3.connect(diretorio / "journal.db")
-    conexao.row_factory = sqlite3.Row
-    try:
-        return [
-            dict(linha)
-            for linha in conexao.execute("SELECT * FROM tentativas_envio ORDER BY id")
-        ]
-    finally:
-        conexao.close()
-
-
 def replay_rejeicao_e_autorizacao(diretorio: Path) -> Path:
     rejeicao = json.dumps(
         {
@@ -2508,7 +2496,9 @@ def test_nfe_429_e_656_nao_repetem_a_transmissao(tmp_path, monkeypatch):
         assert erro.value.acao == "reconciliar", rotulo
         assert erro.value.chave == CHAVE_NFE, rotulo
         assert emissor.estado_operacao(1)["estado"] == "desconhecida", rotulo
-        assert len(tentativas_no_journal(diretorio)) == 1, rotulo
+        linhas = operacoes_no_journal(diretorio)
+        assert len(linhas) == 1, rotulo
+        assert linhas[0]["xml_enviado"], rotulo
 
 
 CENARIOS_EVENTO_NFE = (
