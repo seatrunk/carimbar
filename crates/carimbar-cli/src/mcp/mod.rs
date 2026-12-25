@@ -1266,9 +1266,7 @@ impl ServidorCarimbar {
             ) {
                 Ok(sonda) => Some(sonda),
                 Err(erro) => {
-                    if certificado.is_some() || falha_sonda.is_none() {
-                        falha_sonda = Some(erro.to_string());
-                    }
+                    falha_sonda.get_or_insert_with(|| erro.to_string());
                     None
                 }
             }
