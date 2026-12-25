@@ -261,21 +261,17 @@ struct ContextoOperacao {
 }
 
 impl ContextoOperacao {
-    fn novo(emissor: &Emissor<'_>, operacao: Operacao) -> Self {
-        let chave = chave_da_operacao(&operacao);
-        let acao = acao_da_operacao(emissor, &operacao);
-        Self {
-            operacao,
-            chave,
-            acao,
-        }
-    }
-
     fn inserir(&self, objeto: &mut serde_json::Map<String, Value>) {
-        objeto.insert("operacao".to_owned(), json!(self.operacao.id));
-        objeto.insert("estado".to_owned(), json!(self.operacao.estado.as_str()));
+        objeto
+            .entry("operacao".to_owned())
+            .or_insert_with(|| json!(self.operacao.id));
+        objeto
+            .entry("estado".to_owned())
+            .or_insert_with(|| json!(self.operacao.estado.as_str()));
         if let Some(chave) = &self.chave {
-            objeto.insert("chave".to_owned(), json!(chave));
+            objeto
+                .entry("chave".to_owned())
+                .or_insert_with(|| json!(chave));
         }
         objeto.insert("acao".to_owned(), json!(self.acao));
     }
@@ -348,10 +344,12 @@ fn acao_da_operacao(emissor: &Emissor<'_>, operacao: &Operacao) -> &'static str 
 }
 
 fn contexto_da_operacao(emissor: &Emissor<'_>, id: i64) -> Result<ContextoOperacao, ErroEmissor> {
-    Ok(ContextoOperacao::novo(
-        emissor,
-        emissor.operacao_conferida(id)?,
-    ))
+    let operacao = emissor.operacao_conferida(id)?;
+    Ok(ContextoOperacao {
+        chave: chave_da_operacao(&operacao),
+        acao: acao_da_operacao(emissor, &operacao),
+        operacao,
+    })
 }
 
 fn valor_com_contexto(mut valor: Value, contexto: Option<&ContextoOperacao>) -> Value {
@@ -1126,7 +1124,7 @@ impl ServidorCarimbar {
             .executar_por_id(empresa, operacao, |emissor| {
                 Ok(emissor.gerar_danfse(operacao)?)
             })
-            .map_err(ErroFerramenta::com_recuperacao)?;
+            .map_err(|erro| erro.com_recuperacao())?;
         let mut valor = json!({
             "operacao": operacao,
             "pdf_base64": base64::engine::general_purpose::STANDARD.encode(pdf),
@@ -1425,7 +1423,7 @@ impl ServidorCarimbar {
             .executar_por_id(empresa, operacao, |emissor| {
                 Ok(emissor.gerar_danfe_nfe(operacao)?)
             })
-            .map_err(ErroFerramenta::com_recuperacao)?;
+            .map_err(|erro| erro.com_recuperacao())?;
         let mut valor = json!({
             "operacao": operacao,
             "pdf_base64": base64::engine::general_purpose::STANDARD.encode(pdf),
@@ -2056,6 +2054,97 @@ pub fn cobertura_erros_nfe(servidor: &ServidorCarimbar) -> Vec<&'static str> {
     codigos
 }
 
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn cobertura_reconciliacao(servidor: &ServidorCarimbar) -> Vec<&'static str> {
+    let mut codigos = Vec::new();
+    if let Err(erro) = servidor.reconciliar_nfse(Parameters(ReconciliarNfseReq {
+        empresa: "invalido".to_owned(),
+        operacao: 1,
+    })) {
+        let _ = erro.json();
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.gerar_danfse(Parameters(GerarDanfseReq {
+        empresa: "invalido".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.estado_operacao(Parameters(EstadoOperacaoReq {
+        empresa: "invalido".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.diagnosticar(Parameters(DiagnosticarReq {
+        empresa: "invalido".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_emissao(Parameters(PrepararEmissaoReq {
+        empresa: "invalido".to_owned(),
+        dps_xml: None,
+        pedido: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_emissao(Parameters(ConfirmarEmissaoReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    codigos
+}
+
+#[cfg(all(debug_assertions, feature = "nfe-sha1"))]
+#[doc(hidden)]
+pub fn cobertura_reconciliacao_nfe(servidor: &ServidorCarimbar) -> Vec<&'static str> {
+    let mut codigos = Vec::new();
+    if let Err(erro) = servidor.preparar_emissao_nfe(Parameters(PrepararEmissaoNfeReq {
+        empresa: "invalido".to_owned(),
+        nfe_xml: "<NFe/>".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_emissao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.gerar_danfe_nfe(Parameters(GerarDanfeNfeReq {
+        empresa: "invalido".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_cce_nfe(Parameters(PrepararCceNfeReq {
+        empresa: "invalido".to_owned(),
+        chave: "invalida".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        seq_evento: None,
+        dh_evento: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.confirmar_cce_nfe(Parameters(ConfirmarEmissaoNfeReq {
+        token: "desconhecido".to_owned(),
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.reconciliar_nfe(Parameters(ReconciliarNfeReq {
+        empresa: "invalido".to_owned(),
+        operacao: 1,
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    codigos
+}
+
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
@@ -2600,10 +2689,18 @@ mod tests {
 
         let mut valor = json!({"operacao": 1, "pdf_base64": "abc"});
         contexto.inserir_em(&mut valor);
-        assert_eq!(valor["operacao"], json!(7));
+        assert_eq!(valor["operacao"], json!(1));
         assert_eq!(valor["estado"], json!("autorizada"));
         assert_eq!(valor["chave"], json!("chave-nfse"));
+        assert_eq!(valor["acao"], json!("nenhuma"));
         assert_eq!(valor["pdf_base64"], json!("abc"));
+
+        let mut cancelada = json!({"operacao": 7, "estado": "cancelada"});
+        contexto.inserir_em(&mut cancelada);
+        assert_eq!(cancelada["estado"], json!("cancelada"));
+        assert_eq!(cancelada["chave"], json!("chave-nfse"));
+        assert_eq!(cancelada["acao"], json!("nenhuma"));
+
         let sem_contexto = valor_com_contexto(json!({"operacao": 9}), None);
         assert_eq!(sem_contexto, json!({"operacao": 9}));
     }
