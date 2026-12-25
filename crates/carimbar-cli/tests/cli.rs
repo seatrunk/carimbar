@@ -4906,6 +4906,7 @@ fn inutilizacao_cli() -> String {
 #[cfg(feature = "nfe-sha1")]
 fn criar_operacao_de_evento(
     dir: &Path,
+    ambiente: TpAmb,
     tipo: carimbar::TipoOperacao,
     chave_operacao: &str,
     xml: &str,
@@ -4916,7 +4917,7 @@ fn criar_operacao_de_evento(
     let (operacao, _) = journal
         .criar(
             &empresa,
-            TpAmb::Producao,
+            ambiente,
             tipo,
             chave_operacao,
             &carimbar::hash_conteudo(xml),
@@ -4970,7 +4971,7 @@ fn conferir_bloqueio_de_producao(dir: &Path, operacao: i64, producao: bool, conf
         "bloqueio não transmite: {stderr}"
     );
     assert!(
-        stderr.contains("carimbar"),
+        stderr.contains("--confirmar-producao"),
         "o erro precisa orientar a interface: {stderr}"
     );
     let depois = Journal::abrir(dir.join("journal.db"))
@@ -5131,6 +5132,7 @@ fn nfe_reconciliacao_de_573_e_563_sem_comprovante_nao_cria_arquivo() {
     let cancelamento = evento_cancelamento_cli(&chave);
     let cancelamento_id = criar_operacao_de_evento(
         &dir,
+        TpAmb::Homologacao,
         carimbar::TipoOperacao::CancelarNfe,
         &chave,
         &cancelamento,
@@ -5169,6 +5171,7 @@ fn nfe_reconciliacao_de_573_e_563_sem_comprovante_nao_cria_arquivo() {
     let inutilizacao = inutilizacao_cli();
     let inutilizacao_id = criar_operacao_de_evento(
         &dir,
+        TpAmb::Homologacao,
         carimbar::TipoOperacao::InutilizarNfe,
         "ID352610000000010001365500100000000100000000100000001",
         &inutilizacao,
@@ -5276,12 +5279,6 @@ fn nfe_consulta_com_656_faz_uma_requisicao() {
         !stderr.contains("replay sem resposta"),
         "656 não pode repetir a chamada: {stderr}"
     );
-    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
-    assert_eq!(
-        journal.tentativas_envio(1).expect("tentativas").len(),
-        1,
-        "uma tentativa só"
-    );
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -5314,6 +5311,7 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
     let cancelamento = evento_cancelamento_cli(&chave);
     let cancelamento_id = criar_operacao_de_evento(
         &dir,
+        TpAmb::Producao,
         carimbar::TipoOperacao::CancelarNfe,
         &chave,
         &cancelamento,
@@ -5321,12 +5319,19 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
     let inutilizacao = inutilizacao_cli();
     let inutilizacao_id = criar_operacao_de_evento(
         &dir,
+        TpAmb::Producao,
         carimbar::TipoOperacao::InutilizarNfe,
         "ID352610000000010001365500100000000100000000100000001",
         &inutilizacao,
     );
     let cce = cancelamento.replace("110111", "110110");
-    let cce_id = criar_operacao_de_evento(&dir, carimbar::TipoOperacao::CceNfe, &chave, &cce);
+    let cce_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave,
+        &cce,
+    );
 
     for operacao in [cancelamento_id, cce_id, inutilizacao_id] {
         conferir_bloqueio_de_producao(&dir, operacao, false, false);

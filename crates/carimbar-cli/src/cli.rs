@@ -152,13 +152,27 @@ fn conferir(emissor: &Emissor<'_>, operacao: i64) -> Option<Contexto> {
 
 /// Chave de acesso conhecida da operação.
 fn chave_do_contexto(operacao: &Operacao) -> Option<String> {
-    if operacao.chave_nfse.is_some() {
-        return operacao.chave_nfse.clone();
-    }
     if operacao.tipo == TipoOperacao::EmitirNfe {
         return Some(operacao.chave_operacao.clone());
     }
-    None
+    if operacao.tipo == TipoOperacao::CancelarNfe || operacao.tipo == TipoOperacao::CceNfe {
+        return chave_da_nota_do_evento(&operacao.xml_preparado)
+            .or_else(|| operacao.chave_nfse.clone());
+    }
+    operacao.chave_nfse.clone()
+}
+
+/// Chave da nota citada no evento, quando o XML preparado a traz.
+fn chave_da_nota_do_evento(xml: &str) -> Option<String> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    let chave = documento
+        .raiz()
+        .primeiro_filho("infEvento")?
+        .primeiro_filho("chNFe")?
+        .texto()
+        .trim()
+        .to_owned();
+    if chave.is_empty() { None } else { Some(chave) }
 }
 
 /// Ação possível para o estado persistido da operação.
@@ -192,14 +206,16 @@ fn acao_do_contexto(emissor: &Emissor<'_>, operacao: &Operacao) -> &'static str 
     }
 }
 
-/// Acrescenta os campos do contexto a um objeto JSON de resultado.
+/// Acrescenta os campos do contexto que o resultado ainda não traz.
 fn contextualizar(valor: Value, contexto: Option<&Contexto>) -> Value {
     let mut valor = valor;
     if let (Some(objeto), Some(contexto)) = (valor.as_object_mut(), contexto)
         && let Value::Object(campos) = contexto.campos()
     {
         for (chave, campo) in campos {
-            objeto.insert(chave, campo);
+            if !objeto.contains_key(&chave) {
+                objeto.insert(chave, campo);
+            }
         }
     }
     valor
