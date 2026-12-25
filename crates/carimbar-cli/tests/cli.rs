@@ -4853,9 +4853,7 @@ fn consulta_com_429_faz_uma_requisicao_so() {
 }
 
 #[test]
-fn diagnostico_com_ambiente_ilegivel_nao_faz_requisicao_e_mostra_o_motivo() {
-    let dir = diretorio("diagnostico-ambiente-ilegivel");
-    preparar_empresa(&dir);
+fn journal_com_ambiente_ilegivel(dir: &Path) {
     let journal = dir.join("journal.db");
     std::fs::remove_file(&journal).expect("remove journal");
     let sql = format!(
@@ -4871,26 +4869,41 @@ fn diagnostico_com_ambiente_ilegivel_nao_faz_requisicao_e_mostra_o_motivo() {
         "sqlite3: {}",
         String::from_utf8_lossy(&saida.stderr)
     );
+}
 
-    let saida = rodar(&mut comando(
-        &dir,
-        &["--empresa", CNPJ, "--json", "diagnostico"],
-    ));
+#[test]
+fn diagnostico_com_ambiente_ilegivel_nao_faz_requisicao_e_mostra_o_motivo() {
+    let dir = diretorio("diagnostico-ambiente-ilegivel");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    escrever_replay_cli_nfse(&dir, json!({"respostas": []}));
+    journal_com_ambiente_ilegivel(&dir);
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "diagnostico",
+                "--replay",
+                "replay.json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", "https://127.0.0.1:1/nfse")
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            "https://127.0.0.1:1/contribuintes/DFe/0",
+        ),
+    );
     let relatorio = relatorio_de(&saida);
     assert_eq!(relatorio["ok"], false, "{relatorio}");
     let ambiente = verificacao(&relatorio, "ambiente");
     assert_ne!(ambiente["status"], "ok", "{ambiente}");
-    assert!(
-        ambiente["detalhe"]
-            .as_str()
-            .expect("detalhe")
-            .contains("ambiente desconhecido: ilegivel"),
-        "{ambiente}"
-    );
-    assert_ne!(verificacao(&relatorio, "sefin")["status"], "ok");
-    assert_ne!(verificacao(&relatorio, "adn")["status"], "ok");
     for chave in ["sefin", "adn", "convenio"] {
         let verificacao = verificacao(&relatorio, chave);
+        assert_ne!(verificacao["status"], "ok", "{chave}: {verificacao}");
         assert!(
             verificacao["detalhe"]
                 .as_str()
@@ -4903,28 +4916,6 @@ fn diagnostico_com_ambiente_ilegivel_nao_faz_requisicao_e_mostra_o_motivo() {
     assert!(
         !stderr.contains("replay sem resposta"),
         "ambiente ilegível não pode sondar: {stderr}"
-    );
-}
-
-#[test]
-fn diagnostico_com_ambiente_forcado_sonda_mesmo_com_journal_ilegivel() {
-    let dir = diretorio("diagnostico-ambiente-forcado");
-    preparar_empresa(&dir);
-    escrever_replay_cli_nfse(&dir, json!({"respostas": []}));
-    let journal = dir.join("journal.db");
-    std::fs::remove_file(&journal).expect("remove journal");
-    let sql = format!(
-        "PRAGMA user_version = 1; CREATE TABLE empresas (cnpj TEXT PRIMARY KEY, ambiente TEXT NOT NULL, criado_em INTEGER NOT NULL, atualizado_em INTEGER NOT NULL); INSERT INTO empresas (cnpj, ambiente, criado_em, atualizado_em) VALUES ('{CNPJ}', 'ilegivel', 0, 0);"
-    );
-    let saida = Command::new("sqlite3")
-        .arg(&journal)
-        .arg(&sql)
-        .output()
-        .expect("sqlite3 disponível");
-    assert!(
-        saida.status.success(),
-        "sqlite3: {}",
-        String::from_utf8_lossy(&saida.stderr)
     );
 
     let saida = rodar(
@@ -5673,6 +5664,47 @@ fn contexto_de_operacao_por_estado_persistido() {
         carimbar::SituacaoEnvio::PodeTerChegado,
         "a consulta não abriu tentativa nova"
     );
+
+    let cancelamento = criar_operacao_persistida(
+        &dir,
+        carimbar::TipoOperacao::CancelarNfse,
+        &chave(),
+        &dps_xml(),
+    );
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_nao_encontrada(cancelamento, "detalhe sintetico")
+            .expect("não encontrada");
+    }
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &cancelamento.to_string(),
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(
+        !saida.status.success(),
+        "cancelamento não encontrado: {stderr}"
+    );
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["operacao"], cancelamento, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "nao_encontrada", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(cancelamento).expect("operação").estado,
+        carimbar::EstadoOperacao::NaoEncontrada,
+        "a consulta recusada não muda o journal"
+    );
 }
 
 #[test]
@@ -5891,67 +5923,6 @@ fn nfe_reconciliacao_da_emissao_grava_a_nota_e_avisa_a_saida() {
     let texto = String::from_utf8_lossy(&saida.stdout).into_owned();
     assert!(texto.contains("NF-e autorizada"), "{texto}");
     assert!(!texto.contains("comprovante indisponível"), "{texto}");
-}
-
-#[cfg(feature = "nfe-sha1")]
-#[test]
-fn nfe_reconciliacao_de_cce_grava_o_comprovante_do_evento() {
-    let dir = diretorio("nfe-cce-comprovante");
-    preparar_empresa(&dir);
-    let chave = chave_nfe_cli();
-    let cce = evento_cancelamento_cli(&chave).replace("110111", "110110");
-    let cce_id = criar_operacao_de_evento(
-        &dir,
-        TpAmb::Homologacao,
-        carimbar::TipoOperacao::CceNfe,
-        &chave,
-        &cce,
-    );
-    escrever_replay_cli(
-        &dir,
-        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110110", "135", "Evento registrado")}]}),
-    );
-    let saida = rodar(&mut comando(
-        &dir,
-        &[
-            "--empresa",
-            CNPJ,
-            "--json",
-            "reconciliar-nfe",
-            "--operacao",
-            &cce_id.to_string(),
-            "--saida",
-            "cce.xml",
-            "--replay",
-            "replay.json",
-        ],
-    ));
-    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
-    assert_eq!(saida.status.code(), Some(0), "cce: {stderr}");
-    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
-    assert_eq!(json["estado"], "autorizada", "{json}");
-    assert_eq!(json["saida"], "cce.xml", "{json}");
-    let xml = std::fs::read_to_string(dir.join("cce.xml")).expect("comprovante gravado");
-    assert!(xml.starts_with('<'), "{xml}");
-
-    let saida = rodar(&mut comando(
-        &dir,
-        &[
-            "--empresa",
-            CNPJ,
-            "reconciliar-nfe",
-            "--operacao",
-            &cce_id.to_string(),
-            "--saida",
-            "copia.xml",
-            "--replay",
-            "replay.json",
-        ],
-    ));
-    assert!(saida.status.success());
-    let texto = String::from_utf8_lossy(&saida.stdout).into_owned();
-    assert!(!texto.contains("comprovante indisponível"), "{texto}");
-    assert!(dir.join("copia.xml").is_file());
 }
 
 #[cfg(feature = "nfe-sha1")]

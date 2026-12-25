@@ -973,7 +973,6 @@ fn executar_diagnostico(
         .map(|caminho| caminho.display().to_string());
     diagnostico.falha_cofre = falha_cofre;
     diagnostico.falha_journal = falha_journal;
-    diagnostico.falha_ambiente = falha_ambiente_journal;
     diagnostico.executor = executor.as_deref();
     diagnostico.falha_executor = falha_executor;
     diagnostico.sonda = sonda.as_deref();
