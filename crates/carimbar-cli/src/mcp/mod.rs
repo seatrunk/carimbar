@@ -10,8 +10,11 @@
 
 use base64::Engine;
 #[cfg(feature = "nfe-sha1")]
+use carimbar::Operacao;
+#[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
+use carimbar::contexto_operacao::{ContextoOperacao, operacao_do_erro};
 use carimbar::diagnostico::{Diagnostico, UrlsSonda, resolver_certificado_diagnostico};
 use carimbar::endpoints::ErroEndpoints;
 #[cfg(feature = "nfe-sha1")]
@@ -32,7 +35,7 @@ use carimbar::vault::{ErroCofre, SystemChaveiro};
 use carimbar::xml::Documento;
 use carimbar::{
     CodigoErro, Emissor, ErroEmissor, EstadoOperacao, KillSwitch, KillSwitchAmbiente,
-    ResultadoNfse, codigo_de_erro,
+    ResultadoNfse, TipoOperacao, codigo_de_erro,
 };
 use rmcp::ErrorData;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -164,6 +167,8 @@ impl Config {
 pub struct ErroFerramenta {
     codigo: CodigoErro,
     mensagem: String,
+    contexto: Option<Box<ContextoOperacao>>,
+    operacao: Option<i64>,
 }
 
 impl ErroFerramenta {
@@ -171,6 +176,8 @@ impl ErroFerramenta {
         Self {
             codigo,
             mensagem: mensagem.into(),
+            contexto: None,
+            operacao: None,
         }
     }
     fn uso(mensagem: impl Into<String>) -> Self {
@@ -182,13 +189,38 @@ impl ErroFerramenta {
     fn interno(mensagem: impl Into<String>) -> Self {
         Self::novo(CodigoErro::Interno, mensagem)
     }
+
+    /// Anexa o contexto da operação conferida, quando ele é conhecido.
+    fn com_contexto(mut self, contexto: Option<ContextoOperacao>) -> Self {
+        self.contexto = contexto.map(Box::new);
+        self
+    }
+
+    /// Anexa o id quando a leitura do contexto falha depois do efeito fiscal.
+    fn com_operacao(mut self, operacao: Option<i64>) -> Self {
+        self.operacao = operacao;
+        self
+    }
+
+    /// Falha local de PDF de operação autorizada: a saída é recuperável.
+    fn com_falha_local(mut self) -> Self {
+        if let Some(contexto) = self.contexto.take() {
+            self.contexto = Some(Box::new(contexto.com_falha_local()));
+        }
+        self
+    }
+
     fn json(&self) -> Value {
-        json!({
-            "erro": {
-                "codigo": self.codigo.as_str(),
-                "mensagem": self.mensagem,
-            }
-        })
+        let mut objeto = serde_json::Map::new();
+        objeto.insert("codigo".to_owned(), json!(self.codigo.as_str()));
+        objeto.insert("mensagem".to_owned(), json!(self.mensagem));
+        inserir_contexto(&mut objeto, self.contexto.as_deref());
+        if let Some(operacao) = self.operacao {
+            objeto
+                .entry("operacao".to_owned())
+                .or_insert_with(|| json!(operacao));
+        }
+        json!({ "erro": Value::Object(objeto) })
     }
 }
 
@@ -231,6 +263,122 @@ impl From<ErroEndpoints> for ErroFerramenta {
 impl IntoCallToolResult for ErroFerramenta {
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
         Ok(CallToolResult::structured_error(self.json()).into())
+    }
+}
+
+/// Monta o contexto no objeto sem sobrescrever campo já presente no resultado
+/// e sem inventar `chave` quando ela não é conhecida.
+fn inserir_contexto(
+    objeto: &mut serde_json::Map<String, Value>,
+    contexto: Option<&ContextoOperacao>,
+) {
+    let Some(contexto) = contexto else {
+        return;
+    };
+    objeto
+        .entry("operacao".to_owned())
+        .or_insert_with(|| json!(contexto.operacao));
+    objeto
+        .entry("estado".to_owned())
+        .or_insert_with(|| json!(contexto.estado.as_str()));
+    if let Some(chave) = &contexto.chave {
+        objeto
+            .entry("chave".to_owned())
+            .or_insert_with(|| json!(chave));
+    }
+    objeto.insert("acao".to_owned(), json!(contexto.acao.as_str()));
+}
+
+/// Contexto depois da chamada e o id de melhor esforço.
+///
+/// O núcleo recusa o id em [`ErroEmissor::OperacaoDeOutraEmpresa`] e
+/// [`ErroEmissor::OperacaoNaoEncontrada`], e aí não há nem contexto nem id. Em
+/// qualquer outro erro o id foi aceito e continua valendo, mesmo que a leitura
+/// do contexto falhe depois do efeito fiscal.
+fn contexto_do_resultado(
+    emissor: &Emissor<'_>,
+    id: i64,
+    erro: Option<&ErroEmissor>,
+) -> (Option<ContextoOperacao>, Option<i64>) {
+    let Some(erro) = erro else {
+        return (emissor.contexto_operacao(id).ok(), None);
+    };
+    (
+        emissor.contexto_do_erro(id, erro),
+        operacao_do_erro(id, erro),
+    )
+}
+
+fn valor_com_contexto(mut valor: Value, contexto: Option<&ContextoOperacao>) -> Value {
+    if let Some(objeto) = valor.as_object_mut() {
+        inserir_contexto(objeto, contexto);
+    }
+    valor
+}
+
+fn concluir<T>(
+    resultado: Result<T, ErroEmissor>,
+    contexto: Option<ContextoOperacao>,
+    operacao: Option<i64>,
+) -> Result<(T, Option<ContextoOperacao>), ErroFerramenta> {
+    match resultado {
+        Ok(valor) => Ok((valor, contexto)),
+        Err(erro) => Err(ErroFerramenta::from(erro)
+            .com_contexto(contexto)
+            .com_operacao(operacao)),
+    }
+}
+
+fn concluir_json<T>(
+    resultado: Result<T, ErroEmissor>,
+    contexto: Option<ContextoOperacao>,
+    operacao: Option<i64>,
+    valor: fn(&T) -> Value,
+) -> Result<Json<Value>, ErroFerramenta> {
+    let (resultado, contexto) = concluir(resultado, contexto, operacao)?;
+    Ok(Json(valor_com_contexto(
+        valor(&resultado),
+        contexto.as_ref(),
+    )))
+}
+
+/// Reconciliação de evento em produção exige a confirmação da interface.
+///
+/// `autorizada` e `rejeitada` são terminais e só devolvem o que está no
+/// journal: os demais estados podem mudar entre a conferência e a chamada.
+#[cfg(feature = "nfe-sha1")]
+fn evento_exige_confirmacao(
+    operacao: &Operacao,
+    confirmar_producao: Option<bool>,
+) -> Result<(), ErroFerramenta> {
+    if operacao.ambiente != TpAmb::Producao {
+        return Ok(());
+    }
+    let evento = operacao.tipo == TipoOperacao::CancelarNfe
+        || operacao.tipo == TipoOperacao::CceNfe
+        || operacao.tipo == TipoOperacao::InutilizarNfe;
+    if !evento {
+        return Ok(());
+    }
+    let terminal = operacao.estado == EstadoOperacao::Autorizada
+        || operacao.estado == EstadoOperacao::Rejeitada;
+    if terminal {
+        return Ok(());
+    }
+    if confirmar_producao == Some(true) {
+        return Ok(());
+    }
+    Err(ErroFerramenta::novo(
+        CodigoErro::ProducaoBloqueada,
+        "reconciliação de evento de NF-e em produção exige confirmar_producao=true: o evento pode ser retransmitido",
+    ))
+}
+
+fn ambiente_do_diagnostico(resultado: Result<TpAmb, ErroEmissor>) -> (TpAmb, Option<String>) {
+    match resultado {
+        Ok(ambiente) => (ambiente, None),
+        Err(ErroEmissor::EmpresaNaoEncontrada(_)) => (TpAmb::Homologacao, None),
+        Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
     }
 }
 
@@ -415,7 +563,7 @@ impl ServidorCarimbar {
         f(&mut emissor).map_err(ErroFerramenta::from)
     }
 
-    #[cfg(feature = "nfe-sha1")]
+    /// Abre a fachada de consulta, que nunca cadastra a empresa no journal.
     fn com_emissor_consulta<T>(
         &self,
         empresa: Cnpj,
@@ -445,6 +593,38 @@ impl ServidorCarimbar {
             emissor = emissor.com_relogio(relogio);
         }
         f(&mut emissor).map_err(ErroFerramenta::from)
+    }
+
+    /// Executa uma ação por identificador e devolve o contexto conferido
+    /// depois da chamada, usado tanto no sucesso quanto no erro.
+    #[cfg(feature = "nfe-sha1")]
+    fn executar_por_id<T>(
+        &self,
+        empresa: Cnpj,
+        id: i64,
+        f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
+    ) -> Result<(T, Option<ContextoOperacao>), ErroFerramenta> {
+        let (resultado, contexto, operacao) = self.com_emissor(empresa, |emissor| {
+            let resultado = f(emissor);
+            let (contexto, operacao) = contexto_do_resultado(emissor, id, resultado.as_ref().err());
+            Ok((resultado, contexto, operacao))
+        })?;
+        concluir(resultado, contexto, operacao)
+    }
+
+    /// Igual a [`ServidorCarimbar::executar_por_id`], na fachada de consulta.
+    fn consultar_por_id<T>(
+        &self,
+        empresa: Cnpj,
+        id: i64,
+        f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
+    ) -> Result<(T, Option<ContextoOperacao>), ErroFerramenta> {
+        let (resultado, contexto, operacao) = self.com_emissor_consulta(empresa, |emissor| {
+            let resultado = f(emissor);
+            let (contexto, operacao) = contexto_do_resultado(emissor, id, resultado.as_ref().err());
+            Ok((resultado, contexto, operacao))
+        })?;
+        concluir(resultado, contexto, operacao)
     }
 }
 
@@ -545,6 +725,14 @@ struct EstadoOperacaoReq {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ReconciliarNfseReq {
+    #[schemars(description = "CNPJ da empresa")]
+    empresa: String,
+    #[schemars(description = "Identificador local da emissão ou do cancelamento de NFS-e")]
+    operacao: i64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PerfilEmpresaReq {
     #[schemars(description = "CNPJ da empresa")]
     empresa: String,
@@ -585,6 +773,11 @@ struct GerarDanfeNfeReq {
 struct ReconciliarNfeReq {
     empresa: String,
     operacao: i64,
+    #[schemars(
+        description = "Confirmação humana explícita para reconciliar evento de NF-e em produção; dispensada quando o evento já está autorizado ou rejeitado"
+    )]
+    #[serde(default)]
+    confirmar_producao: Option<bool>,
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -640,11 +833,12 @@ impl ServidorCarimbar {
         let empresa = parse_empresa(&req.empresa)?;
         match (req.dps_xml, req.pedido) {
             (Some(dps_xml), None) => {
-                let (operacao, estado, ambiente) = self.com_emissor(empresa, |emissor| {
+                let (operacao, estado, acao, ambiente) = self.com_emissor(empresa, |emissor| {
                     let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
                     Ok((
                         preparada.id(),
                         preparada.estado(),
+                        emissor.contexto_operacao(preparada.id())?.acao.as_str(),
                         emissor.ambiente().tp_amb(),
                     ))
                 })?;
@@ -655,6 +849,7 @@ impl ServidorCarimbar {
                     "token": token,
                     "operacao": operacao,
                     "estado": estado.as_str(),
+                    "acao": acao,
                     "empresa": empresa.as_str(),
                     "ambiente": ambiente_texto(ambiente),
                     "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
@@ -662,7 +857,7 @@ impl ServidorCarimbar {
             }
             (None, Some(pedido)) => {
                 let pedido = pedido.to_string();
-                let (operacao, estado, nova, chave, numero_dps, id_venda, ambiente) = self
+                let (operacao, estado, acao, nova, chave, numero_dps, id_venda, ambiente) = self
                     .com_emissor(empresa, |emissor| {
                         let preparada = emissor.preparar_pedido(&pedido)?;
                         let numero_dps = numero_dps_do_xml(&preparada.operacao.xml_preparado)
@@ -672,6 +867,7 @@ impl ServidorCarimbar {
                         Ok((
                             preparada.id(),
                             preparada.estado().as_str(),
+                            emissor.contexto_operacao(preparada.id())?.acao.as_str(),
                             preparada.nova,
                             preparada.operacao.chave_operacao.clone(),
                             numero_dps,
@@ -686,6 +882,7 @@ impl ServidorCarimbar {
                     "token": token,
                     "operacao": operacao,
                     "estado": estado,
+                    "acao": acao,
                     "nova": nova,
                     "chave": chave,
                     "numero_dps": numero_dps,
@@ -718,61 +915,48 @@ impl ServidorCarimbar {
         let preparacao = self.preparacoes.retirar(&req.token)?;
         match payload {
             Payload::Emissao(dps_xml) => {
-                let resultado = self.com_emissor(preparacao.empresa, |emissor| {
-                    let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
-                    emissor.confirmar_nfse(preparada.id())
-                })?;
-                Ok(Json(resultado_nfse(&resultado)))
+                let (resultado, contexto, operacao) =
+                    self.com_emissor(preparacao.empresa, |emissor| {
+                        let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
+                        let resultado = emissor.confirmar_nfse(preparada.id());
+                        let (contexto, operacao) = contexto_do_resultado(
+                            emissor,
+                            preparada.id(),
+                            resultado.as_ref().err(),
+                        );
+                        Ok((resultado, contexto, operacao))
+                    })?;
+                concluir_json(resultado, contexto, operacao, resultado_nfse)
             }
             Payload::EmissaoPedido(operacao_id) => {
-                let (resultado, id_venda, numero_dps) =
+                let (resultado, contexto, operacao, id_venda, numero_dps) =
                     self.com_emissor(preparacao.empresa, |emissor| {
-                        let operacao = emissor.journal().operacao(operacao_id)?;
-                        let resultado = match operacao.estado {
-                            EstadoOperacao::Preparada
-                            | EstadoOperacao::FalhaAntesDoEnvio
-                            | EstadoOperacao::NaoEncontrada => {
-                                emissor.confirmar_nfse(operacao_id)?
-                            }
-                            EstadoOperacao::Autorizada => {
-                                resultado_autorizada_da_operacao(&operacao)?
-                            }
-                            EstadoOperacao::Rejeitada => ResultadoNfse::Rejeitada {
-                                operacao: operacao.id,
-                                erros: Vec::new(),
-                                detalhe: operacao.erro.clone().unwrap_or_else(|| {
-                                    "rejeição sem detalhe persistido".to_owned()
-                                }),
-                            },
-                            EstadoOperacao::Cancelada => ResultadoNfse::Cancelada {
-                                operacao: operacao.id,
-                                xml_evento: operacao.xml_retorno.clone().unwrap_or_default(),
-                            },
-                            EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {
-                                ResultadoNfse::Desconhecido {
-                                    operacao: operacao.id,
-                                    detalhe: operacao
-                                        .erro
-                                        .clone()
-                                        .unwrap_or_else(|| "operação já enviada".to_owned()),
-                                }
-                            }
-                            EstadoOperacao::Denegada => {
-                                return Err(ErroEmissor::EstadoInvalido {
-                                    id: operacao.id,
-                                    estado: operacao.estado.as_str(),
-                                    acao: "confirmar emissão",
-                                });
-                            }
+                        let conferida = emissor.operacao_conferida(operacao_id)?;
+                        let resultado = if conferida.estado == EstadoOperacao::Enviada
+                            || conferida.estado == EstadoOperacao::Desconhecida
+                        {
+                            Ok(ResultadoNfse::Desconhecido {
+                                operacao: conferida.id,
+                                detalhe: conferida
+                                    .erro
+                                    .clone()
+                                    .unwrap_or_else(|| "operação já enviada".to_owned()),
+                            })
+                        } else {
+                            emissor.confirmar_nfse(operacao_id)
                         };
-                        let atual = emissor.journal().operacao(operacao_id)?;
-                        let numero_dps =
-                            numero_dps_do_xml(&atual.xml_preparado).ok_or_else(|| {
-                                ErroEmissor::Journal("operação sem número de DPS".to_owned())
-                            })?;
-                        Ok((resultado, atual.id_venda, numero_dps))
+                        let (contexto, operacao) =
+                            contexto_do_resultado(emissor, operacao_id, resultado.as_ref().err());
+                        Ok((
+                            resultado,
+                            contexto,
+                            operacao,
+                            conferida.id_venda.clone(),
+                            numero_dps_do_xml(&conferida.xml_preparado),
+                        ))
                     })?;
-                let mut valor = resultado_nfse(&resultado);
+                let (resultado, contexto) = concluir(resultado, contexto, operacao)?;
+                let mut valor = valor_com_contexto(resultado_nfse(&resultado), contexto.as_ref());
                 if let Some(objeto) = valor.as_object_mut() {
                     objeto.insert("id_venda".to_owned(), json!(id_venda));
                     objeto.insert("numero_dps".to_owned(), json!(numero_dps));
@@ -810,7 +994,7 @@ impl ServidorCarimbar {
         let empresa = parse_empresa(&req.empresa)?;
         let motivo = motivo_cancelamento(req.motivo)?;
         let descricao = req.descricao;
-        let (operacao, ambiente, evento) = self.com_emissor(empresa, |emissor| {
+        let (operacao, estado, acao, ambiente, evento) = self.com_emissor(empresa, |emissor| {
             let ambiente = emissor.ambiente().tp_amb();
             let evento = EventoCancelamento {
                 ambiente,
@@ -823,7 +1007,13 @@ impl ServidorCarimbar {
                 descricao,
             };
             let preparada = emissor.preparar_cancelamento(&evento)?;
-            Ok((preparada.id(), ambiente, evento))
+            Ok((
+                preparada.id(),
+                preparada.estado().as_str(),
+                emissor.contexto_operacao(preparada.id())?.acao.as_str(),
+                ambiente,
+                evento,
+            ))
         })?;
         let token = self
             .preparacoes
@@ -831,7 +1021,8 @@ impl ServidorCarimbar {
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
-            "estado": "preparada",
+            "estado": estado,
+            "acao": acao,
             "empresa": empresa.as_str(),
             "ambiente": ambiente_texto(ambiente),
             "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
@@ -852,11 +1043,38 @@ impl ServidorCarimbar {
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
-        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
+        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
             let preparada = emissor.preparar_cancelamento(&evento)?;
-            emissor.confirmar_cancelamento(preparada.id())
+            let resultado = emissor.confirmar_cancelamento(preparada.id());
+            let (contexto, operacao) =
+                contexto_do_resultado(emissor, preparada.id(), resultado.as_ref().err());
+            Ok((resultado, contexto, operacao))
         })?;
-        Ok(Json(resultado_nfse(&resultado)))
+        concluir_json(resultado, contexto, operacao, resultado_nfse)
+    }
+
+    /// Reconcilia uma emissão ou um cancelamento de NFS-e.
+    #[tool(
+        description = "Reconcilia uma emissão ou um cancelamento de NFS-e pelo identificador local. Só consulta o serviço: nunca emite, nunca transmite e não consome autorização para emitir."
+    )]
+    fn reconciliar_nfse(
+        &self,
+        Parameters(req): Parameters<ReconciliarNfseReq>,
+    ) -> Result<Json<Value>, ErroFerramenta> {
+        let empresa = parse_empresa(&req.empresa)?;
+        let id = req.operacao;
+        let (resultado, contexto) = self.consultar_por_id(empresa, id, |emissor| {
+            let tipo = emissor.operacao_conferida(id)?.tipo;
+            if tipo == TipoOperacao::CancelarNfse {
+                emissor.reconciliar_cancelamento(id)
+            } else {
+                emissor.reconciliar_nfse(id)
+            }
+        })?;
+        Ok(Json(valor_com_contexto(
+            resultado_nfse(&resultado),
+            contexto.as_ref(),
+        )))
     }
 
     /// Gera o DANFSe de uma operação autorizada.
@@ -868,11 +1086,18 @@ impl ServidorCarimbar {
         Parameters(req): Parameters<GerarDanfseReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
-        let pdf = self.com_emissor(empresa, |emissor| emissor.gerar_danfse(req.operacao))?;
-        Ok(Json(json!({
-            "operacao": req.operacao,
+        let operacao = req.operacao;
+        let (pdf, contexto) = self
+            .consultar_por_id(empresa, operacao, |emissor| emissor.gerar_danfse(operacao))
+            .map_err(|erro| erro.com_falha_local())?;
+        let mut valor = json!({
+            "operacao": operacao,
             "pdf_base64": base64::engine::general_purpose::STANDARD.encode(pdf),
-        })))
+        });
+        if let Some(objeto) = valor.as_object_mut() {
+            inserir_contexto(objeto, contexto.as_ref());
+        }
+        Ok(Json(valor))
     }
 
     /// Sincroniza documentos do ADN.
@@ -927,14 +1152,19 @@ impl ServidorCarimbar {
         Parameters(req): Parameters<EstadoOperacaoReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
-        let operacao =
-            self.com_emissor(empresa, |emissor| emissor.journal().operacao(req.operacao))?;
+        let operacao_id = req.operacao;
+        let (operacao, contexto) = self.com_emissor_consulta(empresa, |emissor| {
+            let operacao = emissor.operacao_conferida(operacao_id)?;
+            let contexto = emissor.contexto_operacao(operacao_id)?;
+            Ok((operacao, contexto))
+        })?;
         Ok(Json(json!({
             "operacao": operacao.id,
             "estado": operacao.estado.as_str(),
-            "chave": operacao.chave_nfse,
+            "chave": contexto.chave,
             "tipo": operacao.tipo.as_str(),
             "erro": operacao.erro,
+            "acao": contexto.acao.as_str(),
         })))
     }
 
@@ -961,10 +1191,11 @@ impl ServidorCarimbar {
             Ok(journal) => (Some(journal), None),
             Err(erro) => (None, Some(erro.to_string())),
         };
-        let ambiente = journal
-            .as_ref()
-            .and_then(|journal| journal.ambiente_empresa(&empresa).ok())
-            .unwrap_or(TpAmb::Homologacao);
+        let ambiente = match journal.as_ref() {
+            Some(journal) => journal.ambiente_empresa(&empresa),
+            None => Err(ErroEmissor::EmpresaNaoEncontrada(empresa)),
+        };
+        let (ambiente, falha_ambiente) = ambiente_do_diagnostico(ambiente);
         let resolucao = resolver_certificado_diagnostico(
             cofre.as_ref(),
             journal.as_ref(),
@@ -979,26 +1210,33 @@ impl ServidorCarimbar {
             Err(erro) => Some(erro.clone()),
             Ok(_) => None,
         };
-        let (executor, falha_executor) = match bootstrap.criar_executor_diagnostico(
-            cofre.as_ref(),
-            &empresa,
-            certificado.as_deref(),
-        ) {
-            Ok(executor) => (Some(executor), None),
-            Err(erro) => (None, Some(erro.to_string())),
-        };
-        let sonda = match bootstrap.criar_sonda_diagnostico(
-            cofre.as_ref(),
-            &empresa,
-            certificado.as_deref(),
-        ) {
-            Ok(sonda) => Some(sonda),
-            Err(erro) => {
-                if certificado.is_some() || falha_sonda.is_none() {
-                    falha_sonda = Some(erro.to_string());
-                }
-                None
+        let ambiente_conhecido = falha_ambiente.is_none();
+        let (executor, falha_executor) = if ambiente_conhecido {
+            match bootstrap.criar_executor_diagnostico(
+                cofre.as_ref(),
+                &empresa,
+                certificado.as_deref(),
+            ) {
+                Ok(executor) => (Some(executor), None),
+                Err(erro) => (None, Some(erro.to_string())),
             }
+        } else {
+            (None, None)
+        };
+        let sonda = if ambiente_conhecido {
+            match bootstrap.criar_sonda_diagnostico(
+                cofre.as_ref(),
+                &empresa,
+                certificado.as_deref(),
+            ) {
+                Ok(sonda) => Some(sonda),
+                Err(erro) => {
+                    falha_sonda.get_or_insert_with(|| erro.to_string());
+                    None
+                }
+            }
+        } else {
+            None
         };
         if sonda.is_none() && falha_sonda.is_none() {
             falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
@@ -1010,6 +1248,7 @@ impl ServidorCarimbar {
         let relogio = SystemTime::now();
         let mut diagnostico = Diagnostico::novo(empresa, ambiente, kill_switch, relogio);
         diagnostico.certificado = certificado.as_deref();
+        diagnostico.falha_ambiente = falha_ambiente;
         diagnostico.cofre = cofre.as_ref();
         diagnostico.cofre_caminho = bootstrap
             .resolver_cofre()
@@ -1090,9 +1329,14 @@ impl ServidorCarimbar {
     ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
         let nfe_xml = req.nfe_xml;
-        let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
+        let (operacao, estado, acao, ambiente) = self.com_emissor(empresa, |emissor| {
             let preparada = emissor.preparar_nfe_xml(&nfe_xml)?;
-            Ok((preparada.id(), emissor.ambiente().tp_amb()))
+            Ok((
+                preparada.id(),
+                preparada.estado().as_str(),
+                emissor.contexto_operacao(preparada.id())?.acao.as_str(),
+                emissor.ambiente().tp_amb(),
+            ))
         })?;
         let token = self
             .preparacoes
@@ -1100,7 +1344,8 @@ impl ServidorCarimbar {
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
-            "estado": "preparada",
+            "estado": estado,
+            "acao": acao,
             "empresa": empresa.as_str(),
             "ambiente": ambiente_texto(ambiente),
             "expira_em_segundos": self.config.ttl_preparacao.as_secs(),
@@ -1121,10 +1366,13 @@ impl ServidorCarimbar {
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
-        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
-            emissor.confirmar_nfe(operacao)
+        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
+            let resultado = emissor.confirmar_nfe(operacao);
+            let (contexto, operacao) =
+                contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
+            Ok((resultado, contexto, operacao))
         })?;
-        Ok(Json(resultado_nfe(&resultado)))
+        concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
     /// Gera o DANFE de uma NF-e autorizada.
@@ -1134,11 +1382,20 @@ impl ServidorCarimbar {
         Parameters(req): Parameters<GerarDanfeNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
-        let pdf = self.com_emissor(empresa, |emissor| emissor.gerar_danfe_nfe(req.operacao))?;
-        Ok(Json(json!({
-            "operacao": req.operacao,
+        let operacao = req.operacao;
+        let (pdf, contexto) = self
+            .consultar_por_id(empresa, operacao, |emissor| {
+                emissor.gerar_danfe_nfe(operacao)
+            })
+            .map_err(|erro| erro.com_falha_local())?;
+        let mut valor = json!({
+            "operacao": operacao,
             "pdf_base64": base64::engine::general_purpose::STANDARD.encode(pdf),
-        })))
+        });
+        if let Some(objeto) = valor.as_object_mut() {
+            inserir_contexto(objeto, contexto.as_ref());
+        }
+        Ok(Json(valor))
     }
 
     /// Consulta uma NF-e pela chave.
@@ -1187,7 +1444,7 @@ impl ServidorCarimbar {
         let protocolo = req.protocolo;
         let justificativa = req.justificativa;
         let chave_texto = chave.as_str().to_owned();
-        let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
+        let (operacao, estado, acao, ambiente) = self.com_emissor(empresa, |emissor| {
             let ambiente = emissor.ambiente().tp_amb();
             let evento = EventoCancelamentoNfe {
                 ambiente,
@@ -1200,7 +1457,12 @@ impl ServidorCarimbar {
                 n_seq_evento: seq,
             };
             let preparada = emissor.preparar_cancelamento_nfe(&evento)?;
-            Ok((preparada.id(), ambiente))
+            Ok((
+                preparada.id(),
+                preparada.estado().as_str(),
+                emissor.contexto_operacao(preparada.id())?.acao.as_str(),
+                ambiente,
+            ))
         })?;
         let token = self
             .preparacoes
@@ -1208,7 +1470,8 @@ impl ServidorCarimbar {
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
-            "estado": "preparada",
+            "estado": estado,
+            "acao": acao,
             "tipo": "cancelamento",
             "chave": chave.as_str(),
             "empresa": empresa.as_str(),
@@ -1231,10 +1494,13 @@ impl ServidorCarimbar {
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
-        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
-            emissor.confirmar_cancelamento_nfe(operacao)
+        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
+            let resultado = emissor.confirmar_cancelamento_nfe(operacao);
+            let (contexto, operacao) =
+                contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
+            Ok((resultado, contexto, operacao))
         })?;
-        Ok(Json(resultado_nfe(&resultado)))
+        concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
     /// Prepara a carta de correção da NF-e sem enviar.
@@ -1257,7 +1523,7 @@ impl ServidorCarimbar {
         let seq = req.seq_evento.unwrap_or(1);
         let correcao = req.correcao;
         let chave_texto = chave.as_str().to_owned();
-        let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
+        let (operacao, estado, acao, ambiente) = self.com_emissor(empresa, |emissor| {
             let ambiente = emissor.ambiente().tp_amb();
             let evento = EventoCceNfe {
                 ambiente,
@@ -1269,7 +1535,12 @@ impl ServidorCarimbar {
                 n_seq_evento: seq,
             };
             let preparada = emissor.preparar_cce_nfe(&evento)?;
-            Ok((preparada.id(), ambiente))
+            Ok((
+                preparada.id(),
+                preparada.estado().as_str(),
+                emissor.contexto_operacao(preparada.id())?.acao.as_str(),
+                ambiente,
+            ))
         })?;
         let token = self
             .preparacoes
@@ -1277,7 +1548,8 @@ impl ServidorCarimbar {
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
-            "estado": "preparada",
+            "estado": estado,
+            "acao": acao,
             "tipo": "cce",
             "chave": chave.as_str(),
             "empresa": empresa.as_str(),
@@ -1302,10 +1574,13 @@ impl ServidorCarimbar {
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
-        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
-            emissor.confirmar_cce_nfe(operacao)
+        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
+            let resultado = emissor.confirmar_cce_nfe(operacao);
+            let (contexto, operacao) =
+                contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
+            Ok((resultado, contexto, operacao))
         })?;
-        Ok(Json(resultado_nfe(&resultado)))
+        concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
     /// Prepara a inutilização de NF-e sem enviar.
@@ -1320,7 +1595,7 @@ impl ServidorCarimbar {
         let uf = Uf::from_sigla(&req.uf)
             .or_else(|_| Uf::from_codigo(req.uf.trim()))
             .map_err(ErroFerramenta::from)?;
-        let (operacao, ambiente) = self.com_emissor(empresa, |emissor| {
+        let (operacao, estado, acao, ambiente) = self.com_emissor(empresa, |emissor| {
             let ambiente = emissor.ambiente().tp_amb();
             let inutilizacao = InutilizacaoNfe {
                 ambiente,
@@ -1333,7 +1608,12 @@ impl ServidorCarimbar {
                 justificativa: req.justificativa,
             };
             let preparada = emissor.preparar_inutilizacao_nfe(&inutilizacao)?;
-            Ok((preparada.id(), ambiente))
+            Ok((
+                preparada.id(),
+                preparada.estado().as_str(),
+                emissor.contexto_operacao(preparada.id())?.acao.as_str(),
+                ambiente,
+            ))
         })?;
         let token = self
             .preparacoes
@@ -1341,7 +1621,8 @@ impl ServidorCarimbar {
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
-            "estado": "preparada",
+            "estado": estado,
+            "acao": acao,
             "tipo": "inutilizacao",
             "empresa": empresa.as_str(),
             "ambiente": ambiente_texto(ambiente),
@@ -1363,31 +1644,46 @@ impl ServidorCarimbar {
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
         let preparacao = self.preparacoes.retirar(&req.token)?;
-        let resultado = self.com_emissor(preparacao.empresa, |emissor| {
-            emissor.confirmar_inutilizacao_nfe(operacao)
+        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
+            let resultado = emissor.confirmar_inutilizacao_nfe(operacao);
+            let (contexto, operacao) =
+                contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
+            Ok((resultado, contexto, operacao))
         })?;
-        Ok(Json(resultado_nfe(&resultado)))
+        concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
     /// Reconcilia uma operação de NF-e enviada ou desconhecida.
     #[tool(
-        description = "Reconcilia uma operação de NF-e pelo identificador local, reenviando o XML assinado salvo quando necessário."
+        description = "Reconcilia uma operação de NF-e pelo identificador local. Cancelamento, carta de correção e inutilização podem ser retransmitidos; em produção, informe confirmar_producao=true enquanto o evento não está autorizado nem rejeitado, porque esses dois estados só devolvem o journal. A emissão só consulta."
     )]
     fn reconciliar_nfe(
         &self,
         Parameters(req): Parameters<ReconciliarNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
         let empresa = parse_empresa(&req.empresa)?;
-        let resultado =
-            self.com_emissor(empresa, |emissor| emissor.reconciliar_nfe(req.operacao))?;
-        Ok(Json(resultado_nfe(&resultado)))
+        let operacao = req.operacao;
+        let confirmar_producao = req.confirmar_producao;
+        let (conferida, contexto) = self.com_emissor_consulta(empresa, |emissor| {
+            let conferida = emissor.operacao_conferida(operacao)?;
+            Ok((conferida, emissor.contexto_operacao(operacao).ok()))
+        })?;
+        evento_exige_confirmacao(&conferida, confirmar_producao)
+            .map_err(|erro| erro.com_contexto(contexto))?;
+        let (resultado, contexto) = self.executar_por_id(empresa, operacao, |emissor| {
+            emissor.reconciliar_nfe(operacao)
+        })?;
+        Ok(Json(valor_com_contexto(
+            resultado_nfe(&resultado),
+            contexto.as_ref(),
+        )))
     }
 }
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ServidorCarimbar {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Ferramentas fiscais do carimbar. Operações com efeito fiscal usam preparar_*/confirmar_*; confirmações são de uso único, expiram e não sobrevivem ao reinício. Produção exige confirmar_producao=true. O perfil fiscal da empresa é somente leitura no MCP.",
+            "Ferramentas fiscais do carimbar. Operações com efeito fiscal usam preparar_*/confirmar_*; confirmações são de uso único, expiram e não sobrevivem ao reinício. Produção exige confirmar_producao=true. O campo acao diz o que fazer: confirmar é preparar de novo os mesmos dados e confirmar com o token novo, com o mesmo id; reconciliar é a ferramenta reconciliar_*; corrigir é um novo documento corrigido; recuperar é gerar de novo a saída, sem reemitir; nenhuma é operação encerrada. O perfil fiscal da empresa é somente leitura no MCP.",
         )
     }
 }
@@ -1420,25 +1716,6 @@ fn numero_dps_do_xml(xml: &str) -> Option<u64> {
     let documento = Documento::parse(xml.as_bytes()).ok()?;
     let inf = documento.raiz().primeiro_filho("infDPS")?;
     inf.primeiro_filho("nDPS")?.texto().parse().ok()
-}
-
-fn resultado_autorizada_da_operacao(
-    operacao: &carimbar::Operacao,
-) -> Result<ResultadoNfse, ErroEmissor> {
-    let chave = operacao
-        .chave_nfse
-        .as_deref()
-        .ok_or_else(|| ErroEmissor::Journal("operação autorizada sem chave".to_owned()))?;
-    let chave = ChaveNfse::parse(chave, operacao.ambiente).map_err(ErroEmissor::Nfse)?;
-    let xml_nfse = operacao
-        .xml_retorno
-        .clone()
-        .ok_or_else(|| ErroEmissor::Journal("operação autorizada sem XML".to_owned()))?;
-    Ok(ResultadoNfse::Autorizada {
-        operacao: operacao.id,
-        chave,
-        xml_nfse,
-    })
 }
 
 fn resultado_nfse(resultado: &ResultadoNfse) -> Value {
@@ -1547,6 +1824,7 @@ pub fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
             "estado": "cancelada",
             "operacao": operacao,
             "protocolo": protocolo,
+            "comprovante_disponivel": protocolo.is_some(),
         }),
         ResultadoNfe::EventoRegistrado {
             operacao,
@@ -1560,6 +1838,7 @@ pub fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
             "codigo": codigo,
             "motivo": motivo,
             "protocolo": protocolo,
+            "comprovante_disponivel": !xml.is_empty(),
             "xml": xml,
         }),
     }
@@ -1668,6 +1947,24 @@ pub fn cobertura_erros(servidor: &ServidorCarimbar) -> Vec<&'static str> {
     })) {
         codigos.push(erro.codigo.as_str());
     }
+    if let Err(erro) = servidor.reconciliar_nfse(Parameters(ReconciliarNfseReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.estado_operacao(Parameters(EstadoOperacaoReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.gerar_danfse(Parameters(GerarDanfseReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
     codigos
 }
 
@@ -1735,6 +2032,25 @@ pub fn cobertura_erros_nfe(servidor: &ServidorCarimbar) -> Vec<&'static str> {
     })) {
         codigos.push(erro.codigo.as_str());
     }
+    if let Err(erro) = servidor.preparar_emissao_nfe(Parameters(PrepararEmissaoNfeReq {
+        empresa: "invalido".to_owned(),
+        nfe_xml: "<NFe/>".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.reconciliar_nfe(Parameters(ReconciliarNfeReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.gerar_danfe_nfe(Parameters(GerarDanfeNfeReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
     codigos
 }
 
@@ -1743,6 +2059,7 @@ mod tests {
     use super::*;
     use carimbar::Journal;
     use carimbar::KillSwitchFixo;
+    use carimbar::contexto_operacao::AcaoOperacao;
     use carimbar::nfse::comprimir_b64;
     use carimbar::vault::{ChaveMestra, Cofre};
     use std::path::Path;
@@ -2095,6 +2412,169 @@ mod tests {
         assert_eq!(ErroFerramenta::interno("x").codigo, CodigoErro::Interno);
     }
 
+    #[cfg(feature = "nfe-sha1")]
+    pub(super) fn operacao_de(estado: EstadoOperacao, tipo: TipoOperacao) -> Operacao {
+        Operacao {
+            id: 7,
+            empresa: cnpj(),
+            ambiente: TpAmb::Homologacao,
+            tipo,
+            chave_operacao: "chave-operacao".to_owned(),
+            hash_conteudo: "0".repeat(64),
+            estado,
+            xml_preparado: "<DPS/>".to_owned(),
+            xml_enviado: None,
+            xml_retorno: None,
+            chave_nfse: None,
+            protocolo: None,
+            erro: None,
+            criado_em: 0,
+            atualizado_em: 0,
+            id_venda: None,
+            identidade_pedido: None,
+        }
+    }
+
+    fn contexto_de(
+        estado: EstadoOperacao,
+        tipo: TipoOperacao,
+        chave: Option<&str>,
+        acao: AcaoOperacao,
+    ) -> ContextoOperacao {
+        ContextoOperacao {
+            operacao: 7,
+            tipo,
+            estado,
+            chave: chave.map(str::to_owned),
+            acao,
+        }
+    }
+
+    #[test]
+    fn erro_ferramenta_carrega_contexto_e_marca_falha_local() {
+        let preparada = contexto_de(
+            EstadoOperacao::Preparada,
+            TipoOperacao::EmitirNfse,
+            None,
+            AcaoOperacao::Confirmar,
+        );
+        let erro = ErroFerramenta::from(ErroEmissor::EmAndamento(7))
+            .com_contexto(Some(preparada))
+            .json();
+        assert_eq!(erro["erro"]["codigo"], "conflito");
+        assert_eq!(erro["erro"]["operacao"], json!(7));
+        assert_eq!(erro["erro"]["estado"], json!("preparada"));
+        assert_eq!(erro["erro"]["acao"], json!("confirmar"));
+        assert!(
+            !erro["erro"]
+                .as_object()
+                .expect("erro")
+                .contains_key("chave")
+        );
+
+        let autorizada = contexto_de(
+            EstadoOperacao::Autorizada,
+            TipoOperacao::EmitirNfse,
+            Some("chave-nfse"),
+            AcaoOperacao::Nenhuma,
+        );
+        let erro = ErroFerramenta::interno("falha de PDF")
+            .com_contexto(Some(autorizada))
+            .com_falha_local()
+            .json();
+        assert_eq!(erro["erro"]["codigo"], "interno");
+        assert_eq!(erro["erro"]["estado"], json!("autorizada"));
+        assert_eq!(erro["erro"]["chave"], json!("chave-nfse"));
+        assert_eq!(erro["erro"]["acao"], json!("recuperar"));
+
+        let preparada = contexto_de(
+            EstadoOperacao::Preparada,
+            TipoOperacao::EmitirNfse,
+            None,
+            AcaoOperacao::Confirmar,
+        );
+        let erro = ErroFerramenta::interno("falha de PDF")
+            .com_contexto(Some(preparada))
+            .com_falha_local()
+            .json();
+        assert_eq!(erro["erro"]["acao"], json!("confirmar"));
+
+        let sem_operacao = ErroFerramenta::uso("token desconhecido")
+            .com_contexto(None)
+            .com_falha_local()
+            .com_operacao(None)
+            .json();
+        assert_eq!(sem_operacao["erro"]["codigo"], "uso");
+        assert!(
+            !sem_operacao["erro"]
+                .as_object()
+                .expect("erro")
+                .contains_key("operacao")
+        );
+
+        let sem_contexto = ErroFerramenta::interno("falha de PDF")
+            .com_contexto(None)
+            .com_operacao(Some(7))
+            .com_falha_local()
+            .json();
+        assert_eq!(sem_contexto["erro"]["operacao"], json!(7));
+        assert!(
+            !sem_contexto["erro"]
+                .as_object()
+                .expect("erro")
+                .contains_key("acao")
+        );
+        assert!(
+            !sem_contexto["erro"]
+                .as_object()
+                .expect("erro")
+                .contains_key("estado")
+        );
+    }
+
+    #[test]
+    fn contexto_nao_sobrescreve_campo_do_resultado() {
+        let contexto = contexto_de(
+            EstadoOperacao::Enviada,
+            TipoOperacao::EmitirNfse,
+            Some("chave-nfse"),
+            AcaoOperacao::Reconciliar,
+        );
+        let valor = valor_com_contexto(
+            json!({"estado": "recibo", "operacao": 9, "recibo": "135"}),
+            Some(&contexto),
+        );
+        assert_eq!(valor["estado"], json!("recibo"));
+        assert_eq!(valor["operacao"], json!(9));
+        assert_eq!(valor["chave"], json!("chave-nfse"));
+        assert_eq!(valor["acao"], json!("reconciliar"));
+        assert_eq!(valor["recibo"], json!("135"));
+
+        let sem_contexto = valor_com_contexto(json!({"operacao": 9}), None);
+        assert_eq!(sem_contexto, json!({"operacao": 9}));
+    }
+
+    #[test]
+    fn ambiente_do_diagnostico_nao_degrada_falha_de_leitura() {
+        assert_eq!(
+            ambiente_do_diagnostico(Ok(TpAmb::Producao)),
+            (TpAmb::Producao, None)
+        );
+        assert_eq!(
+            ambiente_do_diagnostico(Err(ErroEmissor::EmpresaNaoEncontrada(cnpj()))),
+            (TpAmb::Homologacao, None)
+        );
+        let (ambiente, falha) =
+            ambiente_do_diagnostico(Err(ErroEmissor::Journal("leitura ilegivel".to_owned())));
+        assert_eq!(ambiente, TpAmb::Producao);
+        assert!(
+            falha
+                .as_deref()
+                .unwrap_or_default()
+                .contains("leitura ilegivel")
+        );
+    }
+
     #[test]
     fn matriz_de_conversoes_entrega_codigo_e_exigencia() {
         let empresa = cnpj();
@@ -2410,5 +2890,132 @@ mod tests_nfe {
         assert_eq!(valor["protocolo"], "135260000000001");
         assert_eq!(valor["codigo"], "110");
         assert_eq!(valor["motivo"], "Uso Denegado");
+    }
+}
+
+#[cfg(all(test, debug_assertions, feature = "nfe-sha1"))]
+mod testes_evento_nfe {
+    use super::tests::*;
+    use super::*;
+
+    fn operacao_evento(ambiente: TpAmb, tipo: TipoOperacao) -> Operacao {
+        let mut operacao = operacao_de(EstadoOperacao::Enviada, tipo);
+        operacao.ambiente = ambiente;
+        operacao
+    }
+
+    fn evento_em_producao_no_estado(estado: EstadoOperacao, tipo: TipoOperacao) -> Operacao {
+        let mut operacao = operacao_de(estado, tipo);
+        operacao.ambiente = TpAmb::Producao;
+        operacao
+    }
+
+    #[test]
+    fn evento_de_nfe_em_producao_exige_confirmacao_explicita() {
+        let producao = [
+            TipoOperacao::CancelarNfe,
+            TipoOperacao::CceNfe,
+            TipoOperacao::InutilizarNfe,
+        ];
+        for tipo in producao {
+            let operacao = operacao_evento(TpAmb::Producao, tipo);
+            for (confirmar, permitido) in [(None, false), (Some(false), false), (Some(true), true)]
+            {
+                let resultado = evento_exige_confirmacao(&operacao, confirmar);
+                assert_eq!(resultado.is_ok(), permitido, "{tipo:?} {confirmar:?}");
+                if let Err(erro) = resultado {
+                    assert_eq!(erro.codigo, CodigoErro::ProducaoBloqueada);
+                    assert!(erro.mensagem.contains("confirmar_producao"));
+                }
+            }
+            for estado in [EstadoOperacao::Autorizada, EstadoOperacao::Rejeitada] {
+                let operacao = evento_em_producao_no_estado(estado, tipo);
+                for confirmar in [None, Some(false)] {
+                    assert!(
+                        evento_exige_confirmacao(&operacao, confirmar).is_ok(),
+                        "{tipo:?} {estado:?} {confirmar:?}"
+                    );
+                }
+            }
+            for estado in [
+                EstadoOperacao::Preparada,
+                EstadoOperacao::Enviada,
+                EstadoOperacao::Desconhecida,
+                EstadoOperacao::FalhaAntesDoEnvio,
+                EstadoOperacao::NaoEncontrada,
+            ] {
+                let operacao = evento_em_producao_no_estado(estado, tipo);
+                for confirmar in [None, Some(false)] {
+                    assert_eq!(
+                        evento_exige_confirmacao(&operacao, confirmar)
+                            .expect_err("estado não terminal em produção exige confirmação")
+                            .codigo,
+                        CodigoErro::ProducaoBloqueada,
+                        "{tipo:?} {estado:?} {confirmar:?}"
+                    );
+                }
+            }
+        }
+        for tipo in [
+            TipoOperacao::EmitirNfe,
+            TipoOperacao::EmitirNfse,
+            TipoOperacao::CancelarNfse,
+        ] {
+            assert!(
+                evento_exige_confirmacao(&operacao_evento(TpAmb::Producao, tipo), None).is_ok(),
+                "{tipo:?}"
+            );
+        }
+        for tipo in [
+            TipoOperacao::EmitirNfe,
+            TipoOperacao::CancelarNfe,
+            TipoOperacao::CceNfe,
+            TipoOperacao::InutilizarNfe,
+            TipoOperacao::EmitirNfse,
+            TipoOperacao::CancelarNfse,
+        ] {
+            assert!(
+                evento_exige_confirmacao(&operacao_evento(TpAmb::Homologacao, tipo), None).is_ok(),
+                "{tipo:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn comprovante_disponivel_distingue_xml_vazio_de_recuperado() {
+        let sem_comprovante = ResultadoNfe::EventoRegistrado {
+            operacao: 7,
+            codigo: 573,
+            motivo: "Duplicidade de evento".to_owned(),
+            protocolo: None,
+            xml: String::new(),
+        };
+        let valor = resultado_nfe(&sem_comprovante);
+        assert_eq!(valor["comprovante_disponivel"], false);
+        assert_eq!(valor["xml"], "");
+        assert_eq!(valor["codigo"], 573);
+        assert_eq!(valor["motivo"], "Duplicidade de evento");
+
+        let com_comprovante = ResultadoNfe::EventoRegistrado {
+            operacao: 7,
+            codigo: 135,
+            motivo: "Evento registrado".to_owned(),
+            protocolo: Some("135260000000001".to_owned()),
+            xml: "<procEventoNFe/>".to_owned(),
+        };
+        let valor = resultado_nfe(&com_comprovante);
+        assert_eq!(valor["comprovante_disponivel"], true);
+        assert_eq!(valor["xml"], "<procEventoNFe/>");
+
+        let cancelada = ResultadoNfe::Cancelada {
+            operacao: 7,
+            protocolo: None,
+        };
+        assert_eq!(resultado_nfe(&cancelada)["comprovante_disponivel"], false);
+        let cancelada = ResultadoNfe::Cancelada {
+            operacao: 7,
+            protocolo: Some("135260000000002".to_owned()),
+        };
+        assert_eq!(resultado_nfe(&cancelada)["comprovante_disponivel"], true);
     }
 }
