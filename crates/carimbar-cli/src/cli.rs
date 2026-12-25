@@ -3,6 +3,7 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap};
+use carimbar::contexto_operacao::{AcaoOperacao, ContextoOperacao, operacao_do_erro};
 use carimbar::diagnostico::{
     Diagnostico, UrlsSonda, ambiente_de_texto, resolver_certificado_diagnostico,
 };
@@ -26,8 +27,8 @@ use carimbar::vault::{
 };
 use carimbar::xml::Documento;
 use carimbar::{
-    CodigoErro, Emissor, ErroEmissor, EstadoOperacao, KillSwitchAmbiente, Operacao, ResultadoNfse,
-    SituacaoEnvio, TipoOperacao, codigo_de_erro,
+    CodigoErro, Emissor, ErroEmissor, EstadoOperacao, KillSwitchAmbiente, ResultadoNfse,
+    TipoOperacao, codigo_de_erro,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -47,72 +48,114 @@ const CODIGO_TRANSPORTE: u8 = 4;
 const CODIGO_PRODUCAO: u8 = 5;
 const CODIGO_CONFLITO: u8 = 6;
 
-const ACAO_CONFIRMAR: &str = "confirmar";
-const ACAO_RECONCILIAR: &str = "reconciliar";
-const ACAO_CORRIGIR: &str = "corrigir";
-const ACAO_NENHUMA: &str = "nenhuma";
-const ACAO_RECUPERAR: &str = "recuperar";
-
-/// Contexto da operação conferida no journal.
+/// Contexto anotado ao resultado ou ao erro de um comando por id.
 ///
-/// Alimenta o sucesso e o erro de todo comando que atua por id: a leitura é
-/// única, feita por [`Emissor::operacao_conferida`], e dela saem o id, o estado
-/// persistido, a chave conhecida e a ação possível.
-#[derive(Clone, Debug)]
-struct Contexto {
-    operacao: i64,
-    tipo: TipoOperacao,
-    estado: &'static str,
-    chave: Option<String>,
-    acao: &'static str,
+/// O id sai sempre que a operação é do emissor; estado, chave e ação saem
+/// quando a leitura deu certo, que pode falhar depois do efeito fiscal.
+#[derive(Clone, Debug, Default)]
+struct ContextoAnotado {
+    operacao: Option<i64>,
+    contexto: Option<ContextoOperacao>,
 }
 
-impl Contexto {
-    /// Troca a ação por `recuperar`, usada quando a saída falha depois de
-    /// autorizada.
-    fn recuperavel(self) -> Self {
+impl ContextoAnotado {
+    /// Contexto de melhor esforço de uma operação já concluída.
+    fn melhor_esforco(emissor: &Emissor<'_>, operacao: i64) -> Self {
         Self {
-            acao: ACAO_RECUPERAR,
+            operacao: Some(operacao),
+            contexto: emissor.contexto_operacao(operacao).ok(),
+        }
+    }
+
+    /// Contexto do erro do núcleo, que pode ter recusado o id.
+    fn do_erro(emissor: &Emissor<'_>, operacao: i64, erro: &ErroEmissor) -> Self {
+        Self {
+            operacao: operacao_do_erro(operacao, erro),
+            contexto: emissor.contexto_do_erro(operacao, erro),
+        }
+    }
+
+    /// Marca a falha como leitura de artefato já emitido.
+    fn com_falha_local(self) -> Self {
+        Self {
+            contexto: self.contexto.map(ContextoOperacao::com_falha_local),
             ..self
         }
+    }
+
+    /// `true` quando o estado ainda admite resultado desconhecido.
+    fn pendente(&self) -> bool {
+        match &self.contexto {
+            Some(contexto) => {
+                contexto.estado == EstadoOperacao::Enviada
+                    || contexto.estado == EstadoOperacao::Desconhecida
+            }
+            None => false,
+        }
+    }
+
+    /// Chave de acesso conhecida da operação.
+    fn chave(&self) -> Option<&str> {
+        self.contexto.as_ref()?.chave.as_deref()
     }
 
     /// Campos do contexto no JSON, só com os valores conhecidos.
     fn campos(&self) -> Value {
         let mut objeto = serde_json::Map::new();
-        objeto.insert("operacao".to_owned(), json!(self.operacao));
-        objeto.insert("estado".to_owned(), json!(self.estado));
-        if let Some(chave) = &self.chave {
-            objeto.insert("chave".to_owned(), json!(chave));
+        let Some(operacao) = self.operacao else {
+            return Value::Object(objeto);
+        };
+        objeto.insert("operacao".to_owned(), json!(operacao));
+        if let Some(contexto) = &self.contexto {
+            objeto.insert("estado".to_owned(), json!(contexto.estado.as_str()));
+            if let Some(chave) = &contexto.chave {
+                objeto.insert("chave".to_owned(), json!(chave));
+            }
+            objeto.insert("acao".to_owned(), json!(contexto.acao.as_str()));
         }
-        objeto.insert("acao".to_owned(), json!(self.acao));
         Value::Object(objeto)
     }
 
     /// Texto humano com o id, a chave e o próximo comando.
-    fn resumo(&self) -> String {
-        let mut texto = format!("operação {}", self.operacao);
-        if let Some(chave) = &self.chave {
+    fn resumo(&self) -> Option<String> {
+        let operacao = self.operacao?;
+        let mut texto = format!("operação {operacao}");
+        let Some(contexto) = &self.contexto else {
+            return Some(texto);
+        };
+        if let Some(chave) = &contexto.chave {
             texto.push_str(&format!(", chave {chave}"));
         }
-        let instrucao = match self.acao {
-            ACAO_CONFIRMAR => "repita o mesmo comando com o mesmo arquivo".to_owned(),
-            ACAO_RECONCILIAR => format!(
-                "use carimbar {} --operacao {}",
-                comando_de_reconciliacao(self.tipo),
-                self.operacao
+        let instrucao = match contexto.acao {
+            AcaoOperacao::Confirmar => format!(
+                "use carimbar {} com os mesmos dados",
+                comando_de_emissao(contexto.tipo)
             ),
-            ACAO_CORRIGIR => "corrija os dados e repita o comando".to_owned(),
-            ACAO_RECUPERAR => format!(
-                "use carimbar {} --operacao {} --saida para o XML e carimbar {} --operacao {} --saida para o PDF",
-                comando_de_reconciliacao(self.tipo),
-                self.operacao,
-                comando_de_pdf(self.tipo),
-                self.operacao
+            AcaoOperacao::Reconciliar => format!(
+                "use carimbar {} --operacao {operacao}",
+                comando_de_reconciliacao(contexto.tipo)
             ),
-            _ => "nenhuma ação necessária".to_owned(),
+            AcaoOperacao::Corrigir => "corrija os dados e repita o comando".to_owned(),
+            AcaoOperacao::Recuperar => format!(
+                "use carimbar {} --operacao {operacao} --saida para o XML e carimbar {} --operacao {operacao} --saida para o PDF",
+                comando_de_reconciliacao(contexto.tipo),
+                comando_de_pdf(contexto.tipo)
+            ),
+            AcaoOperacao::Nenhuma => "nenhuma ação necessária".to_owned(),
         };
-        format!("{texto}: {instrucao}")
+        Some(format!("{texto}: {instrucao}"))
+    }
+}
+
+/// Comando que pede os mesmos dados de novo, pelo tipo da operação.
+fn comando_de_emissao(tipo: TipoOperacao) -> &'static str {
+    match tipo {
+        TipoOperacao::EmitirNfse => "emitir",
+        TipoOperacao::CancelarNfse => "cancelar",
+        TipoOperacao::EmitirNfe => "emitir-nfe",
+        TipoOperacao::CancelarNfe => "cancelar-nfe",
+        TipoOperacao::CceNfe => "cce-nfe",
+        TipoOperacao::InutilizarNfe => "inutilizar-nfe",
     }
 }
 
@@ -138,82 +181,39 @@ fn comando_de_pdf(tipo: TipoOperacao) -> &'static str {
     }
 }
 
-/// Lê a operação conferida e monta o contexto, ou nada quando a leitura falha.
-fn conferir(emissor: &Emissor<'_>, operacao: i64) -> Option<Contexto> {
-    let conferida = emissor.operacao_conferida(operacao).ok()?;
-    Some(Contexto {
-        operacao: conferida.id,
-        tipo: conferida.tipo,
-        estado: conferida.estado.as_str(),
-        chave: chave_do_contexto(&conferida),
-        acao: acao_do_contexto(emissor, &conferida),
-    })
-}
-
-/// Chave de acesso conhecida da operação.
-fn chave_do_contexto(operacao: &Operacao) -> Option<String> {
-    if operacao.tipo == TipoOperacao::EmitirNfe {
-        return Some(operacao.chave_operacao.clone());
+/// Erro do núcleo com o contexto da operação que ele ainda descreve.
+///
+/// Ponto único onde o contexto entra no erro: um HTTP que deixa a operação
+/// pendente é falha de transporte, e o código estável do JSON não muda.
+fn erro_do_nucleo(emissor: &Emissor<'_>, operacao: i64, erro: ErroEmissor) -> ErroCli {
+    let contexto = ContextoAnotado::do_erro(emissor, operacao, &erro);
+    let http = matches!(
+        &erro,
+        ErroEmissor::Nfse(ErroNfse::Http { .. })
+            | ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { .. })
+    );
+    let mut erro = ErroCli::from(erro);
+    if http && contexto.pendente() {
+        erro.codigo = CODIGO_TRANSPORTE;
     }
-    if operacao.tipo == TipoOperacao::CancelarNfe || operacao.tipo == TipoOperacao::CceNfe {
-        return chave_da_nota_do_evento(&operacao.xml_preparado)
-            .or_else(|| operacao.chave_nfse.clone());
-    }
-    operacao.chave_nfse.clone()
+    erro.com_contexto(contexto)
 }
 
-/// Chave da nota citada no evento, quando o XML preparado a traz.
-fn chave_da_nota_do_evento(xml: &str) -> Option<String> {
-    let documento = Documento::parse(xml.as_bytes()).ok()?;
-    let chave = documento
-        .raiz()
-        .primeiro_filho("infEvento")?
-        .primeiro_filho("chNFe")?
-        .texto()
-        .trim()
-        .to_owned();
-    if chave.is_empty() { None } else { Some(chave) }
+/// Erro local depois do efeito fiscal, com o contexto da operação.
+fn erro_local(emissor: &Emissor<'_>, operacao: i64, erro: ErroCli) -> ErroCli {
+    erro.com_contexto(ContextoAnotado::melhor_esforco(emissor, operacao))
+        .com_falha_local()
 }
 
-/// Ação possível para o estado persistido da operação.
-fn acao_do_contexto(emissor: &Emissor<'_>, operacao: &Operacao) -> &'static str {
-    match operacao.estado {
-        EstadoOperacao::Preparada => ACAO_CONFIRMAR,
-        EstadoOperacao::FalhaAntesDoEnvio => {
-            let situacao = emissor.journal().situacao_envio_atual(operacao.id);
-            if operacao.tipo == TipoOperacao::CancelarNfse
-                && situacao.ok() == Some(SituacaoEnvio::PodeTerChegado)
-            {
-                ACAO_RECONCILIAR
-            } else {
-                ACAO_CONFIRMAR
-            }
-        }
-        EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => ACAO_RECONCILIAR,
-        EstadoOperacao::NaoEncontrada => {
-            if operacao.tipo == TipoOperacao::EmitirNfe
-                || operacao.tipo == TipoOperacao::CancelarNfse
-            {
-                ACAO_RECONCILIAR
-            } else {
-                ACAO_CONFIRMAR
-            }
-        }
-        EstadoOperacao::Rejeitada => ACAO_CORRIGIR,
-        EstadoOperacao::Autorizada | EstadoOperacao::Cancelada | EstadoOperacao::Denegada => {
-            ACAO_NENHUMA
-        }
-    }
-}
-
-/// Acrescenta os campos do contexto que o resultado ainda não traz.
-fn contextualizar(valor: Value, contexto: Option<&Contexto>) -> Value {
+/// Acrescenta os campos do contexto que o resultado ainda não traz: campo
+/// ausente ou nulo recebe o valor conhecido pela operação.
+fn contextualizar(valor: Value, contexto: &ContextoAnotado) -> Value {
     let mut valor = valor;
-    if let (Some(objeto), Some(contexto)) = (valor.as_object_mut(), contexto)
+    if let Some(objeto) = valor.as_object_mut()
         && let Value::Object(campos) = contexto.campos()
     {
         for (chave, campo) in campos {
-            if !objeto.contains_key(&chave) {
+            if objeto.get(&chave).is_none_or(Value::is_null) {
                 objeto.insert(chave, campo);
             }
         }
@@ -227,7 +227,7 @@ pub struct ErroCli {
     mensagem: String,
     codigo: u8,
     codigo_erro: CodigoErro,
-    contexto: Option<Contexto>,
+    contexto: ContextoAnotado,
 }
 
 impl ErroCli {
@@ -236,12 +236,17 @@ impl ErroCli {
             mensagem: mensagem.into(),
             codigo,
             codigo_erro,
-            contexto: None,
+            contexto: ContextoAnotado::default(),
         }
     }
-    /// Anexa o contexto da operação conferida.
-    fn contextualizado(mut self, contexto: Option<Contexto>) -> Self {
+    /// Anexa o contexto da operação.
+    fn com_contexto(mut self, contexto: ContextoAnotado) -> Self {
         self.contexto = contexto;
+        self
+    }
+    /// Marca a falha como leitura de artefato já emitido.
+    fn com_falha_local(mut self) -> Self {
+        self.contexto = self.contexto.com_falha_local();
         self
     }
     fn operacional(mensagem: impl Into<String>) -> Self {
@@ -287,8 +292,8 @@ impl ErroCli {
 impl fmt::Display for ErroCli {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.mensagem)?;
-        match &self.contexto {
-            Some(contexto) => write!(f, " ({})", contexto.resumo()),
+        match self.contexto.resumo() {
+            Some(resumo) => write!(f, " ({resumo})"),
             None => Ok(()),
         }
     }
@@ -768,9 +773,8 @@ pub fn erro_json(codigo: &str, mensagem: &str) -> Value {
 /// Envelope JSON do erro, com o contexto da operação dentro de `erro`.
 fn erro_json_com_contexto(erro: &ErroCli) -> Value {
     let mut valor = erro_json(erro.codigo_erro(), &erro.mensagem);
-    if let Some(contexto) = &erro.contexto
-        && let Some(objeto) = valor.get_mut("erro").and_then(Value::as_object_mut)
-        && let Value::Object(campos) = contexto.campos()
+    if let Some(objeto) = valor.get_mut("erro").and_then(Value::as_object_mut)
+        && let Value::Object(campos) = erro.contexto.campos()
     {
         for (chave, campo) in campos {
             objeto.insert(chave, campo);
@@ -910,9 +914,7 @@ fn executar_diagnostico(
             Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
         },
     };
-    // Ambiente ilegível sem escolha explícita impede montar executor e sonda:
-    // o motivo acompanha as verificações de rede em vez de virar homologação.
-    let bloqueio_ambiente = match &falha_ambiente_journal {
+    let falha_ambiente = match &falha_ambiente_journal {
         Some(motivo) if forcado.is_none() => Some(motivo.clone()),
         _ => None,
     };
@@ -930,18 +932,18 @@ fn executar_diagnostico(
         Err(erro) => Some(erro.clone()),
         Ok(_) => None,
     };
-    let mut falha_executor = bloqueio_ambiente.clone();
+    let mut falha_executor = None;
     let mut executor: Option<Box<dyn Executor>> = None;
-    if bloqueio_ambiente.is_none() {
+    if falha_ambiente.is_none() {
         match bootstrap.criar_executor_diagnostico(cofre.as_ref(), &empresa, certificado.as_deref())
         {
             Ok(criado) => executor = Some(criado),
             Err(erro) => falha_executor = Some(erro.to_string()),
         }
     }
-    let mut falha_sonda = bloqueio_ambiente.or(falha_certificado);
+    let mut falha_sonda = falha_certificado;
     let mut sonda: Option<Box<dyn SondaMtls>> = None;
-    if falha_sonda.is_none()
+    if falha_ambiente.is_none()
         && let Some(id) = certificado.as_deref()
     {
         match bootstrap.criar_sonda_diagnostico(cofre.as_ref(), &empresa, Some(id)) {
@@ -949,7 +951,7 @@ fn executar_diagnostico(
             Err(erro) => falha_sonda = Some(erro.to_string()),
         }
     }
-    if sonda.is_none() && falha_sonda.is_none() {
+    if falha_ambiente.is_none() && sonda.is_none() && falha_sonda.is_none() {
         falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
     }
 
@@ -973,6 +975,7 @@ fn executar_diagnostico(
         .map(|caminho| caminho.display().to_string());
     diagnostico.falha_cofre = falha_cofre;
     diagnostico.falha_journal = falha_journal;
+    diagnostico.falha_ambiente = falha_ambiente;
     diagnostico.executor = executor.as_deref();
     diagnostico.falha_executor = falha_executor;
     diagnostico.sonda = sonda.as_deref();
@@ -1198,10 +1201,17 @@ fn executar_fiscal(
     #[cfg(feature = "nfe-sha1")]
     let consulta = matches!(
         &comando,
-        Comando::ReconciliarNfse { .. } | Comando::ConsultarNfe { .. }
+        Comando::ReconciliarNfse { .. }
+            | Comando::ConsultarNfe { .. }
+            | Comando::ReconciliarNfe { .. }
+            | Comando::Danfse { .. }
+            | Comando::DanfeNfe { .. }
     );
     #[cfg(not(feature = "nfe-sha1"))]
-    let consulta = matches!(&comando, Comando::ReconciliarNfse { .. });
+    let consulta = matches!(
+        &comando,
+        Comando::ReconciliarNfse { .. } | Comando::Danfse { .. }
+    );
     let mut emissor = if consulta {
         Emissor::para_consulta(cofre, journal, empresa, executor.as_ref())
     } else {
@@ -1229,15 +1239,16 @@ fn executar_fiscal(
                 let preparada = emissor.preparar_nfse_xml(&xml)?;
                 let operacao = preparada.id();
                 let numero_dps = numero_dps_da_operacao(&emissor, operacao)?;
-                let resultado = emissor.confirmar_nfse(operacao).map_err(|erro| {
-                    ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
-                })?;
+                let resultado = emissor
+                    .confirmar_nfse(operacao)
+                    .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro))?;
                 imprimir_emissao_nfse(
                     cli.json,
                     &emissor,
                     operacao,
                     resultado,
                     (None, numero_dps),
+                    OrigemEmissao::Dps,
                     (xml_saida.as_ref(), pdf_saida.as_ref()),
                 )
             }
@@ -1257,9 +1268,9 @@ fn executar_fiscal(
                                 .unwrap_or_else(|| "operação já enviada".to_owned()),
                         }
                     }
-                    _ => emissor.confirmar_nfse(operacao).map_err(|erro| {
-                        ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
-                    })?,
+                    _ => emissor
+                        .confirmar_nfse(operacao)
+                        .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro))?,
                 };
                 imprimir_emissao_nfse(
                     cli.json,
@@ -1267,6 +1278,7 @@ fn executar_fiscal(
                     operacao,
                     resultado,
                     (id_venda, numero_dps),
+                    OrigemEmissao::Pedido,
                     (xml_saida.as_ref(), pdf_saida.as_ref()),
                 )
             }
@@ -1279,28 +1291,23 @@ fn executar_fiscal(
             })?;
             let preparada = emissor.preparar_nfe_xml(&xml)?;
             let operacao = preparada.id();
-            let resultado = emissor.confirmar_nfe(operacao).map_err(|erro| {
-                ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
-            })?;
+            let resultado = emissor
+                .confirmar_nfe(operacao)
+                .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro))?;
             imprimir_emissao_nfe(cli.json, &emissor, operacao, resultado, saida.as_ref())
         }
         #[cfg(feature = "nfe-sha1")]
         Comando::DanfeNfe { operacao, saida } => {
-            let contexto = conferir(&emissor, operacao);
-            let pdf = emissor.gerar_danfe_nfe(operacao).map_err(|erro| {
-                ErroCli::from(erro)
-                    .contextualizado(contexto.clone().map(|contexto| contexto.recuperavel()))
-            })?;
-            gravar_arquivo(
-                &saida,
-                &pdf,
-                contexto.clone().map(|contexto| contexto.recuperavel()),
-            )?;
+            let contexto = ContextoAnotado::melhor_esforco(&emissor, operacao);
+            let pdf = emissor
+                .gerar_danfe_nfe(operacao)
+                .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro).com_falha_local())?;
+            gravar_arquivo(&saida, &pdf, contexto.clone())?;
             imprimir(
                 cli.json,
                 &contextualizar(
                     json!({"operacao": operacao, "pdf": saida.display().to_string()}),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &format!("DANFE gravado em {}", saida.display()),
             );
@@ -1375,9 +1382,7 @@ fn executar_fiscal(
             let operacao = preparada.id();
             let resultado = emissor
                 .confirmar_cancelamento_nfe(operacao)
-                .map_err(|erro| {
-                    ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
-                })?;
+                .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro))?;
             imprimir_resultado_nfe_evento(
                 cli.json,
                 &emissor,
@@ -1418,9 +1423,9 @@ fn executar_fiscal(
             };
             let preparada = emissor.preparar_cce_nfe(&evento)?;
             let operacao = preparada.id();
-            let resultado = emissor.confirmar_cce_nfe(operacao).map_err(|erro| {
-                ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
-            })?;
+            let resultado = emissor
+                .confirmar_cce_nfe(operacao)
+                .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro))?;
             imprimir_resultado_nfe_evento(
                 cli.json,
                 &emissor,
@@ -1463,9 +1468,7 @@ fn executar_fiscal(
             let operacao = preparada.id();
             let resultado = emissor
                 .confirmar_inutilizacao_nfe(operacao)
-                .map_err(|erro| {
-                    ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
-                })?;
+                .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro))?;
             imprimir_resultado_nfe_evento(
                 cli.json,
                 &emissor,
@@ -1485,9 +1488,9 @@ fn executar_fiscal(
             confirmar_producao,
         } => {
             exigir_confirmacao_de_producao(&emissor, operacao, confirmar_producao)?;
-            let resultado = emissor.reconciliar_nfe(operacao).map_err(|erro| {
-                ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
-            })?;
+            let resultado = emissor
+                .reconciliar_nfe(operacao)
+                .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro))?;
             imprimir_resultado_nfe_evento(
                 cli.json,
                 &emissor,
@@ -1539,27 +1542,22 @@ fn executar_fiscal(
             };
             let preparada = emissor.preparar_cancelamento(&evento)?;
             let operacao = preparada.id();
-            let resultado = emissor.confirmar_cancelamento(operacao).map_err(|erro| {
-                ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
-            })?;
+            let resultado = emissor
+                .confirmar_cancelamento(operacao)
+                .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro))?;
             imprimir_cancelamento_nfse(cli.json, &emissor, operacao, chave, resultado)
         }
         Comando::Danfse { operacao, saida } => {
-            let contexto = conferir(&emissor, operacao);
-            let pdf = emissor.gerar_danfse(operacao).map_err(|erro| {
-                ErroCli::from(erro)
-                    .contextualizado(contexto.clone().map(|contexto| contexto.recuperavel()))
-            })?;
-            gravar_arquivo(
-                &saida,
-                &pdf,
-                contexto.clone().map(|contexto| contexto.recuperavel()),
-            )?;
+            let contexto = ContextoAnotado::melhor_esforco(&emissor, operacao);
+            let pdf = emissor
+                .gerar_danfse(operacao)
+                .map_err(|erro| erro_do_nucleo(&emissor, operacao, erro).com_falha_local())?;
+            gravar_arquivo(&saida, &pdf, contexto.clone())?;
             imprimir(
                 cli.json,
                 &contextualizar(
                     json!({"operacao": operacao, "pdf": saida.display().to_string()}),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &format!("DANFSe gravado em {}", saida.display()),
             );
@@ -1707,10 +1705,17 @@ fn metadados_da_operacao(
     emissor: &Emissor<'_>,
     operacao: i64,
 ) -> Result<(Option<String>, u64), ErroCli> {
-    let operacao = emissor.operacao_conferida(operacao)?;
-    let numero = numero_dps_do_xml(&operacao.xml_preparado)
-        .ok_or_else(|| ErroCli::journal("operação sem número de DPS"))?;
-    Ok((operacao.id_venda, numero))
+    let conferida = emissor
+        .operacao_conferida(operacao)
+        .map_err(|erro| erro_do_nucleo(emissor, operacao, erro))?;
+    let numero = numero_dps_do_xml(&conferida.xml_preparado).ok_or_else(|| {
+        erro_local(
+            emissor,
+            operacao,
+            ErroCli::journal("operação sem número de DPS"),
+        )
+    })?;
+    Ok((conferida.id_venda, numero))
 }
 
 fn numero_dps_da_operacao(emissor: &Emissor<'_>, operacao: i64) -> Result<u64, ErroCli> {
@@ -1721,14 +1726,15 @@ fn numero_dps_da_operacao(emissor: &Emissor<'_>, operacao: i64) -> Result<u64, E
 fn gravar_arquivo(
     caminho: &std::path::Path,
     bytes: &[u8],
-    contexto: Option<Contexto>,
+    contexto: ContextoAnotado,
 ) -> Result<(), ErroCli> {
     fs::write(caminho, bytes).map_err(|erro| {
         ErroCli::arquivo(format!(
             "não foi possível gravar {}: {erro}",
             caminho.display()
         ))
-        .contextualizado(contexto)
+        .com_contexto(contexto)
+        .com_falha_local()
     })
 }
 
@@ -1739,7 +1745,7 @@ fn gravar_comprovante(
     operacao: i64,
     saida: Option<&PathBuf>,
     disponivel: bool,
-    contexto: Option<&Contexto>,
+    contexto: &ContextoAnotado,
 ) -> Result<Option<String>, ErroCli> {
     let Some(caminho) = saida else {
         return Ok(None);
@@ -1747,19 +1753,13 @@ fn gravar_comprovante(
     if !disponivel {
         return Ok(None);
     }
-    let Some(xml) = emissor
+    let conferida = emissor
         .operacao_conferida(operacao)
-        .ok()
-        .and_then(|conferida| conferida.xml_retorno)
-        .filter(|xml| !xml.is_empty())
-    else {
+        .map_err(|erro| erro_do_nucleo(emissor, operacao, erro).com_falha_local())?;
+    let Some(xml) = conferida.xml_retorno.filter(|xml| !xml.is_empty()) else {
         return Ok(None);
     };
-    gravar_arquivo(
-        caminho,
-        xml.as_bytes(),
-        contexto.cloned().map(|contexto| contexto.recuperavel()),
-    )?;
+    gravar_arquivo(caminho, xml.as_bytes(), contexto.clone())?;
     Ok(Some(caminho.display().to_string()))
 }
 
@@ -1771,6 +1771,13 @@ fn mensagem_com_saida(base: &str, saida: Option<&PathBuf>, gravado: &Option<Stri
     base.to_owned()
 }
 
+/// Origem da emissão de NFS-e, que muda o texto humano da nota autorizada.
+#[derive(Clone, Copy)]
+enum OrigemEmissao {
+    Dps,
+    Pedido,
+}
+
 /// Imprime o resultado de uma emissão de NFS-e, gravando XML e PDF pedidos.
 fn imprimir_emissao_nfse(
     json_modo: bool,
@@ -1778,9 +1785,10 @@ fn imprimir_emissao_nfse(
     operacao: i64,
     resultado: ResultadoNfse,
     metadados: (Option<String>, u64),
+    origem: OrigemEmissao,
     saidas: (Option<&PathBuf>, Option<&PathBuf>),
 ) -> Result<(), ErroCli> {
-    let contexto = conferir(emissor, operacao);
+    let contexto = ContextoAnotado::melhor_esforco(emissor, operacao);
     let (id_venda, numero_dps) = metadados;
     let (xml_saida, pdf_saida) = saidas;
     match resultado {
@@ -1788,23 +1796,21 @@ fn imprimir_emissao_nfse(
             chave, xml_nfse, ..
         } => {
             if let Some(caminho) = xml_saida {
-                gravar_arquivo(
-                    caminho,
-                    xml_nfse.as_bytes(),
-                    contexto.clone().map(|contexto| contexto.recuperavel()),
-                )?;
+                gravar_arquivo(caminho, xml_nfse.as_bytes(), contexto.clone())?;
             }
             if let Some(caminho) = pdf_saida {
-                let pdf = emissor.gerar_danfse(operacao).map_err(|erro| {
-                    ErroCli::from(erro)
-                        .contextualizado(contexto.clone().map(|contexto| contexto.recuperavel()))
-                })?;
-                gravar_arquivo(
-                    caminho,
-                    &pdf,
-                    contexto.clone().map(|contexto| contexto.recuperavel()),
-                )?;
+                let pdf = emissor
+                    .gerar_danfse(operacao)
+                    .map_err(|erro| erro_local(emissor, operacao, ErroCli::from(erro)))?;
+                gravar_arquivo(caminho, &pdf, contexto.clone())?;
             }
+            let texto = match origem {
+                OrigemEmissao::Dps => format!("NFS-e autorizada: {chave} (operação {operacao})"),
+                OrigemEmissao::Pedido => format!(
+                    "NFS-e autorizada: {chave} (operação {operacao}, DPS {numero_dps}, venda {})",
+                    id_venda.as_deref().unwrap_or_default()
+                ),
+            };
             imprimir(
                 json_modo,
                 &contextualizar(
@@ -1817,16 +1823,14 @@ fn imprimir_emissao_nfse(
                         "xml_saida": xml_saida.map(|caminho| caminho.display().to_string()),
                         "pdf_saida": pdf_saida.map(|caminho| caminho.display().to_string()),
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
-                &format!("NFS-e autorizada: {chave} (operação {operacao})"),
+                &texto,
             );
             Ok(())
         }
         ResultadoNfse::Cancelada { .. } => {
-            let chave = contexto
-                .as_ref()
-                .and_then(|contexto| contexto.chave.clone());
+            let chave = contexto.chave().map(str::to_owned);
             imprimir(
                 json_modo,
                 &contextualizar(
@@ -1837,7 +1841,7 @@ fn imprimir_emissao_nfse(
                         "numero_dps": numero_dps,
                         "id_venda": id_venda,
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &format!(
                     "NFS-e cancelada: {} (operação {operacao})",
@@ -1847,16 +1851,16 @@ fn imprimir_emissao_nfse(
             Ok(())
         }
         ResultadoNfse::Rejeitada { detalhe, .. } => {
-            Err(ErroCli::fiscal(format!("NFS-e rejeitada: {detalhe}")).contextualizado(contexto))
+            Err(ErroCli::fiscal(format!("NFS-e rejeitada: {detalhe}")).com_contexto(contexto))
         }
         ResultadoNfse::Desconhecido { detalhe, .. } => Err(ErroCli::transporte(format!(
             "resultado desconhecido na operação {operacao}: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
             "operação {operacao} não encontrada na reconciliação: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
     }
 }
 
@@ -1915,7 +1919,7 @@ fn imprimir_emissao_nfe(
     resultado: ResultadoNfe,
     saida: Option<&PathBuf>,
 ) -> Result<(), ErroCli> {
-    let contexto = conferir(emissor, operacao_pedida);
+    let contexto = ContextoAnotado::melhor_esforco(emissor, operacao_pedida);
     match resultado {
         ResultadoNfe::Autorizada {
             operacao,
@@ -1923,11 +1927,7 @@ fn imprimir_emissao_nfe(
             xml,
         } => {
             if let Some(caminho) = saida {
-                gravar_arquivo(
-                    caminho,
-                    xml.as_bytes(),
-                    contexto.clone().map(|contexto| contexto.recuperavel()),
-                )?;
+                gravar_arquivo(caminho, xml.as_bytes(), contexto.clone())?;
             }
             imprimir(
                 json_modo,
@@ -1937,7 +1937,7 @@ fn imprimir_emissao_nfe(
                         "estado": "autorizada",
                         "chave": chave.as_str(),
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &format!("NF-e autorizada: {chave} (operação {operacao})"),
             );
@@ -1947,9 +1947,7 @@ fn imprimir_emissao_nfe(
             operacao,
             protocolo,
         } => {
-            let chave = contexto
-                .as_ref()
-                .and_then(|contexto| contexto.chave.clone());
+            let chave = contexto.chave().map(str::to_owned);
             imprimir(
                 json_modo,
                 &contextualizar(
@@ -1960,7 +1958,7 @@ fn imprimir_emissao_nfe(
                         "protocolo": protocolo.as_deref(),
                         "comprovante_disponivel": protocolo.is_some(),
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &format!(
                     "NF-e cancelada: {} (operação {operacao})",
@@ -1972,19 +1970,19 @@ fn imprimir_emissao_nfe(
         ResultadoNfe::Recibo { recibo, .. } => Err(ErroCli::transporte(format!(
             "lote recebido; consulte o recibo {recibo}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfe::Rejeitada { codigo, motivo, .. } => Err(ErroCli::fiscal(format!(
             "NF-e rejeitada: {codigo} {motivo}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfe::Desconhecida { detalhe, .. } => Err(ErroCli::transporte(format!(
             "resultado desconhecido: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfe::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
             "NF-e não encontrada: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfe::Denegada {
             operacao,
             chave,
@@ -2004,16 +2002,16 @@ fn imprimir_emissao_nfe(
                         "codigo": codigo,
                         "motivo": motivo,
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &mensagem,
             );
-            Err(ErroCli::fiscal(mensagem).contextualizado(contexto))
+            Err(ErroCli::fiscal(mensagem).com_contexto(contexto))
         }
         ResultadoNfe::EventoRegistrado { .. } => Err(ErroCli::operacional(
             "operação de emissão retornou evento de NF-e",
         )
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
     }
 }
 
@@ -2026,7 +2024,7 @@ fn imprimir_resultado_nfe_evento(
     rotulo: RotuloEvento<'_>,
     resultado: ResultadoNfe,
 ) -> Result<(), ErroCli> {
-    let contexto = conferir(emissor, operacao_pedida);
+    let contexto = ContextoAnotado::melhor_esforco(emissor, operacao_pedida);
     match resultado {
         ResultadoNfe::Autorizada {
             operacao,
@@ -2038,7 +2036,7 @@ fn imprimir_resultado_nfe_evento(
                 operacao_pedida,
                 rotulo.saida,
                 !xml.is_empty(),
-                contexto.as_ref(),
+                &contexto,
             )?;
             imprimir(
                 json_modo,
@@ -2050,7 +2048,7 @@ fn imprimir_resultado_nfe_evento(
                         "xml": xml,
                         "saida": gravado.as_deref(),
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &mensagem_com_saida(
                     &format!("NF-e autorizada: {chave} (operação {operacao})"),
@@ -2073,9 +2071,8 @@ fn imprimir_resultado_nfe_evento(
                 operacao_pedida,
                 rotulo.saida,
                 disponivel,
-                contexto.as_ref(),
+                &contexto,
             )?;
-            let comprovante = if disponivel { json!(xml) } else { Value::Null };
             imprimir(
                 json_modo,
                 &contextualizar(
@@ -2087,11 +2084,11 @@ fn imprimir_resultado_nfe_evento(
                         "codigo": codigo,
                         "motivo": motivo,
                         "protocolo": protocolo.as_deref(),
-                        "xml": comprovante,
+                        "xml": xml,
                         "comprovante_disponivel": disponivel,
                         "saida": gravado.as_deref(),
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &mensagem_com_saida(
                     &format!("evento {} autorizado (operação {operacao})", rotulo.nome),
@@ -2111,13 +2108,12 @@ fn imprimir_resultado_nfe_evento(
                 operacao_pedida,
                 rotulo.saida,
                 disponivel,
-                contexto.as_ref(),
+                &contexto,
             )?;
-            let chave = rotulo.chave.map(str::to_owned).or_else(|| {
-                contexto
-                    .as_ref()
-                    .and_then(|contexto| contexto.chave.clone())
-            });
+            let chave = rotulo
+                .chave
+                .map(str::to_owned)
+                .or_else(|| contexto.chave().map(str::to_owned));
             imprimir(
                 json_modo,
                 &contextualizar(
@@ -2130,7 +2126,7 @@ fn imprimir_resultado_nfe_evento(
                         "comprovante_disponivel": disponivel,
                         "saida": gravado.as_deref(),
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &mensagem_com_saida(
                     &format!(
@@ -2149,19 +2145,19 @@ fn imprimir_resultado_nfe_evento(
         ResultadoNfe::Recibo { recibo, .. } => Err(ErroCli::transporte(format!(
             "lote recebido; consulte o recibo {recibo}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfe::Rejeitada { codigo, motivo, .. } => Err(ErroCli::fiscal(format!(
             "NF-e rejeitada: {codigo} {motivo}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfe::Desconhecida { detalhe, .. } => Err(ErroCli::transporte(format!(
             "resultado desconhecido: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfe::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
             "NF-e não encontrada: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfe::Denegada {
             operacao,
             chave,
@@ -2181,11 +2177,11 @@ fn imprimir_resultado_nfe_evento(
                         "codigo": codigo,
                         "motivo": motivo,
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &mensagem,
             );
-            Err(ErroCli::fiscal(mensagem).contextualizado(contexto))
+            Err(ErroCli::fiscal(mensagem).com_contexto(contexto))
         }
     }
 }
@@ -2198,14 +2194,14 @@ fn imprimir_cancelamento_nfse(
     chave: String,
     resultado: ResultadoNfse,
 ) -> Result<(), ErroCli> {
-    let contexto = conferir(emissor, operacao);
+    let contexto = ContextoAnotado::melhor_esforco(emissor, operacao);
     match resultado {
         ResultadoNfse::Cancelada { .. } => {
             imprimir(
                 json_modo,
                 &contextualizar(
                     json!({"operacao": operacao, "estado": "cancelada", "chave": chave.as_str()}),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &format!("cancelamento registrado para {chave} (operação {operacao})"),
             );
@@ -2214,15 +2210,15 @@ fn imprimir_cancelamento_nfse(
         ResultadoNfse::Rejeitada { detalhe, .. } => Err(ErroCli::fiscal(format!(
             "cancelamento rejeitado: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfse::Desconhecido { detalhe, .. } => Err(ErroCli::transporte(format!(
             "resultado desconhecido no cancelamento: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         outro => Err(ErroCli::operacional(format!(
             "resultado inesperado do cancelamento: {outro:?}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
     }
 }
 
@@ -2235,7 +2231,7 @@ fn reconciliar_nfse(
 ) -> Result<(), ErroCli> {
     let tipo = emissor
         .operacao_conferida(operacao)
-        .map_err(ErroCli::from)?
+        .map_err(|erro| erro_do_nucleo(emissor, operacao, erro))?
         .tipo;
     let resultado = if tipo == TipoOperacao::CancelarNfse {
         emissor.reconciliar_cancelamento(operacao)
@@ -2244,12 +2240,12 @@ fn reconciliar_nfse(
     };
     let resultado = match resultado {
         Ok(resultado) => resultado,
-        Err(erro) => return Err(ErroCli::from(erro).contextualizado(conferir(emissor, operacao))),
+        Err(erro) => return Err(erro_do_nucleo(emissor, operacao, erro)),
     };
-    let contexto = conferir(emissor, operacao);
+    let contexto = ContextoAnotado::melhor_esforco(emissor, operacao);
     match resultado {
         ResultadoNfse::Autorizada { chave, .. } => {
-            let gravado = gravar_comprovante(emissor, operacao, saida, true, contexto.as_ref())?;
+            let gravado = gravar_comprovante(emissor, operacao, saida, true, &contexto)?;
             imprimir(
                 json_modo,
                 &contextualizar(
@@ -2259,7 +2255,7 @@ fn reconciliar_nfse(
                         "chave": chave.as_str(),
                         "saida": gravado.as_deref(),
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &mensagem_com_saida(
                     &format!("NFS-e autorizada: {chave} (operação {operacao})"),
@@ -2270,10 +2266,8 @@ fn reconciliar_nfse(
             Ok(())
         }
         ResultadoNfse::Cancelada { .. } => {
-            let chave = contexto
-                .as_ref()
-                .and_then(|contexto| contexto.chave.clone());
-            let gravado = gravar_comprovante(emissor, operacao, saida, true, contexto.as_ref())?;
+            let chave = contexto.chave().map(str::to_owned);
+            let gravado = gravar_comprovante(emissor, operacao, saida, true, &contexto)?;
             imprimir(
                 json_modo,
                 &contextualizar(
@@ -2283,7 +2277,7 @@ fn reconciliar_nfse(
                         "chave": chave.as_deref(),
                         "saida": gravado.as_deref(),
                     }),
-                    contexto.as_ref(),
+                    &contexto,
                 ),
                 &mensagem_com_saida(
                     &format!(
@@ -2300,16 +2294,21 @@ fn reconciliar_nfse(
             Ok(())
         }
         ResultadoNfse::Rejeitada { detalhe, .. } => {
-            Err(ErroCli::fiscal(format!("NFS-e rejeitada: {detalhe}")).contextualizado(contexto))
+            let rotulo = if tipo == TipoOperacao::CancelarNfse {
+                "cancelamento rejeitado"
+            } else {
+                "NFS-e rejeitada"
+            };
+            Err(ErroCli::fiscal(format!("{rotulo}: {detalhe}")).com_contexto(contexto))
         }
         ResultadoNfse::Desconhecido { detalhe, .. } => Err(ErroCli::transporte(format!(
             "resultado desconhecido na operação {operacao}: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
         ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(ErroCli::transporte(format!(
             "operação {operacao} não encontrada na reconciliação: {detalhe}"
         ))
-        .contextualizado(contexto)),
+        .com_contexto(contexto)),
     }
 }
 
@@ -2325,7 +2324,7 @@ fn exigir_confirmacao_de_producao(
     }
     let conferida = emissor
         .operacao_conferida(operacao)
-        .map_err(ErroCli::from)?;
+        .map_err(|erro| erro_do_nucleo(emissor, operacao, erro))?;
     if conferida.ambiente != TpAmb::Producao || !evento_de_nfe(conferida.tipo) {
         return Ok(());
     }
@@ -2333,7 +2332,8 @@ fn exigir_confirmacao_de_producao(
         "produção bloqueada: reconciliar evento de NF-e em produção exige --confirmar-producao",
         CODIGO_PRODUCAO,
         CodigoErro::ProducaoBloqueada,
-    ))
+    )
+    .com_contexto(ContextoAnotado::melhor_esforco(emissor, operacao)))
 }
 
 /// `true` quando o tipo é um evento de NF-e que pode retransmitir.
