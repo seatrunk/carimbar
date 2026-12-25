@@ -1746,7 +1746,18 @@ impl Journal {
         xml_retorno: &str,
         protocolo: Option<&str>,
     ) -> Result<(), ErroEmissor> {
-        let instante = agora();
+        self.marcar_autorizada_em(id, chave_nfse, Some(xml_retorno), protocolo, None, agora())
+    }
+
+    pub(crate) fn marcar_autorizada_em(
+        &mut self,
+        id: i64,
+        chave_nfse: &str,
+        xml_retorno: Option<&str>,
+        protocolo: Option<&str>,
+        erro: Option<&str>,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1772,14 +1783,17 @@ impl Journal {
         let alteradas = tx.execute(
             "UPDATE operacoes
              SET estado = ?2, chave_nfse = ?3, xml_retorno = ?4, protocolo = ?5,
-                 erro = NULL, atualizado_em = ?6
-             WHERE id = ?1 AND estado IN ('preparada','enviada','desconhecida')",
+                 erro = ?6, atualizado_em = ?7
+             WHERE id = ?1
+               AND (estado IN ('enviada','desconhecida')
+                    OR (estado = 'preparada' AND ?4 IS NOT NULL))",
             params![
                 id,
                 estado_final,
                 chave_nfse,
                 xml_retorno,
                 protocolo,
+                erro,
                 instante
             ],
         )?;
@@ -1878,22 +1892,40 @@ impl Journal {
 
     /// Persiste que a operação não foi encontrada na reconciliação.
     pub fn marcar_nao_encontrada(&mut self, id: i64, detalhe: &str) -> Result<(), ErroEmissor> {
+        self.marcar_nao_encontrada_em(id, detalhe, agora())
+    }
+
+    pub(crate) fn marcar_nao_encontrada_em(
+        &mut self,
+        id: i64,
+        detalhe: &str,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
         let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'nao_encontrada', erro = ?2, atualizado_em = ?3
              WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
-            params![id, detalhe, agora()],
+            params![id, detalhe, instante],
         )?;
         self.exigir_transicao(id, alteradas, "marcar não encontrada")
     }
 
     /// Persiste um evento de cancelamento registrado.
     pub fn marcar_cancelada(&mut self, id: i64, xml_evento: &str) -> Result<(), ErroEmissor> {
+        self.marcar_cancelada_em(id, xml_evento, agora())
+    }
+
+    pub(crate) fn marcar_cancelada_em(
+        &mut self,
+        id: i64,
+        xml_evento: &str,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
         let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'cancelada', xml_retorno = ?2, erro = NULL, atualizado_em = ?3
              WHERE id = ?1 AND estado IN ('autorizada','enviada','desconhecida')",
-            params![id, xml_evento, agora()],
+            params![id, xml_evento, instante],
         )?;
         self.exigir_transicao(id, alteradas, "marcar cancelada")
     }
@@ -1936,8 +1968,9 @@ impl Journal {
     pub(crate) fn marcar_cancelamento_nfe_confirmado(
         &mut self,
         id: i64,
-        xml_evento: &str,
+        xml_evento: Option<&str>,
         protocolo: Option<&str>,
+        erro: Option<&str>,
         instante: i64,
     ) -> Result<(), ErroEmissor> {
         let tx = self
@@ -1987,9 +2020,11 @@ impl Journal {
         let alteradas = tx.execute(
             "UPDATE operacoes
              SET estado = 'autorizada', chave_nfse = ?2, xml_retorno = ?3, protocolo = ?4,
-                 erro = NULL, atualizado_em = ?5
-             WHERE id = ?1 AND estado IN ('preparada','enviada','desconhecida')",
-            params![id, id_evento, xml_evento, protocolo, instante],
+                 erro = ?5, atualizado_em = ?6
+             WHERE id = ?1
+               AND (estado IN ('enviada','desconhecida')
+                    OR (estado = 'preparada' AND ?3 IS NOT NULL))",
+            params![id, id_evento, xml_evento, protocolo, erro, instante],
         )?;
         if alteradas != 1 {
             let estado: Option<String> = tx
@@ -2038,12 +2073,23 @@ impl Journal {
         protocolo: Option<&str>,
         erro: &str,
     ) -> Result<(), ErroEmissor> {
+        self.marcar_denegada_em(id, chave, protocolo, erro, agora())
+    }
+
+    pub(crate) fn marcar_denegada_em(
+        &mut self,
+        id: i64,
+        chave: &str,
+        protocolo: Option<&str>,
+        erro: &str,
+        instante: i64,
+    ) -> Result<(), ErroEmissor> {
         let alteradas = self.conn.execute(
             "UPDATE operacoes
              SET estado = 'denegada', chave_nfse = ?2, protocolo = ?3, erro = ?4,
                  atualizado_em = ?5
              WHERE id = ?1 AND estado IN ('enviada','desconhecida')",
-            params![id, chave, protocolo, erro, agora()],
+            params![id, chave, protocolo, erro, instante],
         )?;
         self.exigir_transicao(id, alteradas, "marcar denegada")
     }
@@ -2745,22 +2791,75 @@ fn cancelamento_nfe_confirmado(
     chave: &str,
 ) -> Result<bool, ErroEmissor> {
     let prefixo = format!("ID110111{chave}");
-    let xmls = {
+    let linhas = {
         let mut stmt = conn.prepare(
-            "SELECT xml_retorno FROM operacoes
+            "SELECT xml_retorno, protocolo, erro FROM operacoes
              WHERE empresa = ?1 AND ambiente = ?2 AND tipo = 'nfe:cancelar'
-               AND estado IN ('autorizada','cancelada') AND xml_retorno IS NOT NULL
+               AND estado IN ('autorizada','cancelada')
                AND substr(chave_operacao, 1, length(?3)) = ?3",
         )?;
         stmt.query_map(
             params![empresa.as_str(), ambiente_str(ambiente), prefixo],
-            |row| row.get::<_, String>(0),
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
         )?
         .collect::<Result<Vec<_>, _>>()?
     };
-    Ok(xmls
-        .iter()
-        .any(|xml| crate::danfe::evento_cancela_nfe(xml, chave)))
+    Ok(linhas.into_iter().any(|(xml, protocolo, erro)| {
+        let evento_valido = xml
+            .as_deref()
+            .is_some_and(|xml| crate::danfe::evento_cancela_nfe(xml, chave));
+        let duplicidade = match protocolo.as_deref() {
+            Some("") => xml
+                .as_deref()
+                .is_some_and(|xml| duplicidade_cancelamento_nfe(xml, chave)),
+            None => {
+                xml.is_none()
+                    && codigo_e_motivo_erro_nfe(erro.as_deref().unwrap_or_default()).0 == 573
+            }
+            Some(_) => false,
+        };
+        evento_valido || duplicidade
+    }))
+}
+
+fn duplicidade_cancelamento_nfe(xml: &str, chave: &str) -> bool {
+    let Ok(documento) = Documento::parse(xml.as_bytes()) else {
+        return false;
+    };
+    documento
+        .caminhos_por_local("retEvento")
+        .into_iter()
+        .filter_map(|caminho| documento.elemento_em(&caminho))
+        .filter_map(|ret| ret.primeiro_filho("infEvento"))
+        .any(|inf| {
+            texto_filho(inf, "cStat").as_deref() == Some("573")
+                && texto_filho(inf, "tpEvento").as_deref() == Some("110111")
+                && texto_filho(inf, "chNFe").as_deref() == Some(chave)
+        })
+}
+
+#[cfg(feature = "nfe-sha1")]
+pub(crate) fn codigo_retorno_nfe(xml: &str) -> Option<u16> {
+    let documento = Documento::parse(xml.as_bytes()).ok()?;
+    let inf = inf_evento_nfe(&documento).or_else(|| elemento_local(&documento, "infInut"));
+    let valor = inf
+        .and_then(|inf| inf.primeiro_filho("cStat"))
+        .or_else(|| documento.raiz().primeiro_filho("cStat"))
+        .map(crate::xml::Elemento::texto)?;
+    valor.trim().parse().ok()
+}
+
+pub(crate) fn codigo_e_motivo_erro_nfe(detalhe: &str) -> (u16, String) {
+    match detalhe.split_once(": ") {
+        Some((codigo, motivo)) => (codigo.trim().parse().unwrap_or(0), motivo.to_owned()),
+        None => (0, detalhe.to_owned()),
+    }
 }
 
 fn reconciliar_cancelamentos_nfse_legados(conn: &mut Connection) -> Result<(), ErroEmissor> {
@@ -4442,5 +4541,63 @@ mod testes_emissao_prazos {
             .pode_saltar_inicial_dps(outro, to.id)
             .expect("estado");
         assert!(!pode_estado);
+    }
+}
+
+#[cfg(all(test, feature = "nfe-sha1"))]
+mod tests_cancelamento_nfe_confirmado {
+    use super::*;
+
+    const EVENTO: &str = r#"<evento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><infEvento Id="ID11011135261100000001000136550010000000001123456780"><chNFe>35261100000001000136550010000000001123456780</chNFe><tpEvento>110111</tpEvento></infEvento></evento>"#;
+
+    fn criar_cancelamento(journal: &mut Journal) -> i64 {
+        let empresa = Cnpj::parse("00000001000136").expect("CNPJ sintetico");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                TipoOperacao::CancelarNfe,
+                "ID11011135261100000001000136550010000000001123456780",
+                &hash_conteudo(EVENTO),
+                EVENTO,
+            )
+            .expect("cria cancelamento");
+        assert_eq!(operacao.estado, EstadoOperacao::Preparada);
+        operacao.id
+    }
+
+    #[test]
+    fn sem_xml_nao_conclui_cancelamento_nfe_a_partir_de_preparada() {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = criar_cancelamento(&mut journal);
+        let erro = journal
+            .marcar_cancelamento_nfe_confirmado(id, None, None, Some("573: Motivo 573"), 100)
+            .expect_err("sem xml nao conclui preparada");
+        assert!(matches!(
+            erro,
+            ErroEmissor::EstadoInvalido {
+                estado: "preparada",
+                ..
+            }
+        ));
+        let persistida = journal.operacao(id).expect("op");
+        assert_eq!(persistida.estado, EstadoOperacao::Preparada);
+        assert!(persistida.xml_retorno.is_none());
+        assert!(persistida.protocolo.is_none());
+    }
+
+    #[test]
+    fn com_xml_conclui_cancelamento_nfe_a_partir_de_preparada() {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = criar_cancelamento(&mut journal);
+        let retorno = r#"<retEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><infEvento><cStat>135</cStat><xMotivo>Evento registrado</xMotivo></infEvento></retEvento>"#;
+        journal
+            .marcar_cancelamento_nfe_confirmado(id, Some(retorno), Some("135"), None, 100)
+            .expect("com xml conclui preparada");
+        let persistida = journal.operacao(id).expect("op");
+        assert_eq!(persistida.estado, EstadoOperacao::Autorizada);
+        assert_eq!(persistida.xml_retorno.as_deref(), Some(retorno));
+        assert_eq!(persistida.protocolo.as_deref(), Some("135"));
     }
 }

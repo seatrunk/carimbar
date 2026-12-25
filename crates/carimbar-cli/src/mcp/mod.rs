@@ -2229,6 +2229,8 @@ mod tests_nfe {
         let ret_evento = format!(
             r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>135</cStat><xMotivo>Evento registrado</xMotivo><chNFe>{chave}</chNFe><tpEvento>110111</tpEvento><nProt>135260000000001</nProt></infEvento></retEvento></retEnvEvento>"#
         );
+        let ret_evento_cce =
+            ret_evento.replace("<tpEvento>110111</tpEvento>", "<tpEvento>110110</tpEvento>");
         let ret_inut = r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135260000000002</nProt></infInut></retInutNFe>"#;
         let replay = json!({
             "respostas": [
@@ -2287,6 +2289,13 @@ mod tests_nfe {
                 .contains("Signature")
         );
 
+        let replay = json!({
+            "respostas": [
+                {"url_contem": "recepcaoevento", "status": 200, "corpo": ret_evento_cce},
+                {"url_contem": "nfeinutilizacao4", "status": 200, "corpo": ret_inut}
+            ]
+        });
+        std::fs::write(dir.join("replay.json"), replay.to_string()).expect("replay CC-e");
         let preparada = servidor
             .preparar_cce_nfe(Parameters(PrepararCceNfeReq {
                 empresa: CNPJ.to_owned(),

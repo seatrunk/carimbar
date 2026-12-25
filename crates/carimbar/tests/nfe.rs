@@ -334,17 +334,31 @@ fn motivo_consulta(cstat: &str) -> &'static str {
     }
 }
 
-fn resposta_consulta_com(cstat: &str, protocolo: Option<(Option<&str>, &str, &str)>) -> Resposta {
-    let protocolo = protocolo.map(protocolo_teste_xml).unwrap_or_default();
-    let motivo = motivo_consulta(cstat);
+fn resposta_consulta_campos(
+    cstat: &str,
+    motivo: &str,
+    ambiente: &str,
+    chave_externa: Option<&str>,
+    protocolo: &str,
+    extras: &str,
+) -> Resposta {
+    let chave_externa = chave_externa
+        .map(|chave| format!("<chNFe>{chave}</chNFe>"))
+        .unwrap_or_default();
     let corpo = format!(
-        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>teste</verAplic><cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}</retConsSitNFe>"#
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>{ambiente}</tpAmb><verAplic>teste</verAplic>{chave_externa}<cStat>{cstat}</cStat><xMotivo>{motivo}</xMotivo><cUF>35</cUF><dhRecbto>2026-11-09T10:00:00-03:00</dhRecbto>{protocolo}{extras}</retConsSitNFe>"#
     );
     Resposta {
         status: 200,
         cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
         corpo: corpo.into_bytes(),
     }
+}
+
+fn resposta_consulta_com(cstat: &str, protocolo: Option<(Option<&str>, &str, &str)>) -> Resposta {
+    let protocolo = protocolo.map(protocolo_teste_xml).unwrap_or_default();
+    let motivo = motivo_consulta(cstat);
+    resposta_consulta_campos(cstat, motivo, "2", None, &protocolo, "")
 }
 
 fn resposta_consulta(cstat: &str, chave: &str, cstat_protocolo: Option<&str>) -> Resposta {
@@ -3466,14 +3480,84 @@ fn inutilizacao_nf() -> Inutilizacao {
     }
 }
 
-fn resposta_evento_nf(cstat_lote: u16, cstat_inf: u16, chave: &str) -> Resposta {
+fn resposta_evento_nf_com(
+    cstat_lote: u16,
+    cstat_inf: u16,
+    chave: Option<&str>,
+    tp_evento: Option<&str>,
+    n_seq_evento: Option<u8>,
+    tp_amb: Option<&str>,
+) -> Resposta {
     let protocolo = if matches!(cstat_inf, 135 | 136 | 155) {
         "<nProt>135260000000001</nProt>"
     } else {
         ""
     };
+    let chave = chave
+        .map(|chave| format!("<chNFe>{chave}</chNFe>"))
+        .unwrap_or_default();
+    let tp_evento = tp_evento
+        .map(|tp_evento| format!("<tpEvento>{tp_evento}</tpEvento>"))
+        .unwrap_or_default();
+    let n_seq_evento = n_seq_evento
+        .map(|seq| format!("<nSeqEvento>{seq}</nSeqEvento>"))
+        .unwrap_or_default();
+    let tp_amb = tp_amb
+        .map(|tp_amb| format!("<tpAmb>{tp_amb}</tpAmb>"))
+        .unwrap_or_default();
     let corpo = format!(
-        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>{cstat_lote}</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>{cstat_inf}</cStat><xMotivo>Motivo {cstat_inf}</xMotivo><chNFe>{chave}</chNFe><tpEvento>110111</tpEvento>{protocolo}</infEvento></retEvento></retEnvEvento>"#
+        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>{cstat_lote}</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>{cstat_inf}</cStat><xMotivo>Motivo {cstat_inf}</xMotivo>{chave}{tp_evento}{n_seq_evento}{tp_amb}{protocolo}</infEvento></retEvento></retEnvEvento>"#
+    );
+    Resposta {
+        status: 200,
+        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+        corpo: corpo.into_bytes(),
+    }
+}
+
+fn resposta_evento_nf(cstat_lote: u16, cstat_inf: u16, chave: &str) -> Resposta {
+    resposta_evento_nf_com(
+        cstat_lote,
+        cstat_inf,
+        Some(chave),
+        Some("110111"),
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resposta_inutilizacao_nf_com(
+    cstat: u16,
+    cnpj: Option<&str>,
+    serie: Option<&str>,
+    n_nf_ini: Option<&str>,
+    n_nf_fin: Option<&str>,
+    ano: Option<&str>,
+    modulo: Option<&str>,
+    c_uf: Option<&str>,
+    tp_amb: Option<&str>,
+) -> Resposta {
+    let protocolo = if cstat == 102 {
+        "<nProt>135260000000001</nProt>"
+    } else {
+        ""
+    };
+    let campo = |nome: &str, valor: Option<&str>| {
+        valor
+            .map(|valor| format!("<{nome}>{valor}</{nome}>"))
+            .unwrap_or_default()
+    };
+    let cnpj = campo("CNPJ", cnpj);
+    let serie = campo("serie", serie);
+    let n_nf_ini = campo("nNFIni", n_nf_ini);
+    let n_nf_fin = campo("nNFFin", n_nf_fin);
+    let ano = campo("ano", ano);
+    let modulo = campo("mod", modulo);
+    let c_uf = campo("cUF", c_uf);
+    let tp_amb = campo("tpAmb", tp_amb);
+    let corpo = format!(
+        r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut>{tp_amb}{c_uf}{ano}{cnpj}{modulo}{serie}{n_nf_ini}{n_nf_fin}<cStat>{cstat}</cStat><xMotivo>Motivo {cstat}</xMotivo>{protocolo}</infInut></retInutNFe>"#
     );
     Resposta {
         status: 200,
@@ -3483,19 +3567,17 @@ fn resposta_evento_nf(cstat_lote: u16, cstat_inf: u16, chave: &str) -> Resposta 
 }
 
 fn resposta_inutilizacao_nf(cstat: u16) -> Resposta {
-    let protocolo = if cstat == 102 {
-        "<nProt>135260000000001</nProt>"
-    } else {
-        ""
-    };
-    let corpo = format!(
-        r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><cStat>{cstat}</cStat><xMotivo>Motivo {cstat}</xMotivo>{protocolo}</infInut></retInutNFe>"#
-    );
-    Resposta {
-        status: 200,
-        cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
-        corpo: corpo.into_bytes(),
-    }
+    resposta_inutilizacao_nf_com(
+        cstat,
+        Some(CNPJ),
+        Some("1"),
+        Some("1"),
+        Some("2"),
+        Some("26"),
+        Some("55"),
+        Some("35"),
+        Some("2"),
+    )
 }
 
 fn criar_emissao_local_nfe(journal: &mut Journal, chave: &str, estado: EstadoOperacao) -> i64 {
@@ -3637,7 +3719,14 @@ fn cce_135_autoriza_operacao_de_evento() {
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
     let cofre = cofre_com_a1(&dir, &empresa);
     let journal = Journal::em_memoria().expect("journal");
-    let executor = ExecutorFalso::com(vec![resposta_evento_nf(128, 135, CHAVE_EVENTO)]);
+    let executor = ExecutorFalso::com(vec![resposta_evento_nf_com(
+        128,
+        135,
+        Some(CHAVE_EVENTO),
+        Some("110110"),
+        None,
+        None,
+    )]);
     let mut emissor = Emissor::novo(cofre, journal, empresa, &executor).expect("emissor");
     let preparada = emissor
         .preparar_cce_nfe(&evento_cce_nf(3))
@@ -3682,6 +3771,33 @@ fn cce_135_autoriza_operacao_de_evento() {
         erro,
         ErroEmissor::OperacaoDeOutraEmpresa(alvo) if alvo == preparada.id()
     ));
+
+    let executor = ExecutorFalso::com(vec![resposta_evento_nf(128, 135, CHAVE_EVENTO)]);
+    let mut emissor = Emissor::novo(
+        cofre_com_a1(&dir, &empresa),
+        Journal::em_memoria().expect("journal"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let preparada = emissor
+        .preparar_cce_nfe(&evento_cce_nf(3))
+        .expect("prepara CC-e");
+    let resultado = emissor
+        .confirmar_cce_nfe(preparada.id())
+        .expect("confirma CC-e com tipo divergente");
+    assert!(
+        matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+        "{resultado:?}"
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(preparada.id())
+            .expect("op")
+            .estado,
+        EstadoOperacao::Desconhecida
+    );
 }
 
 #[test]
@@ -3733,7 +3849,7 @@ fn inutilizacao_envio_inicial_102_563_e_256() {
 }
 
 #[test]
-fn reconciliacao_evento_573_reenvia_mesmo_xml_e_autoriza_protocolo_vazio() {
+fn reconciliacao_evento_573_reenvia_mesmo_xml_e_marca_comprovante_indisponivel() {
     for criar in [false, true] {
         let dir = diretorio();
         let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
@@ -3771,21 +3887,31 @@ fn reconciliacao_evento_573_reenvia_mesmo_xml_e_autoriza_protocolo_vazio() {
         let resultado = emissor
             .reconciliar_cancelamento_nfe(preparada.id())
             .expect("reconcilia");
-        assert!(matches!(resultado, ResultadoNfe::Cancelada { .. }));
+        assert!(matches!(
+            &resultado,
+            ResultadoNfe::Cancelada {
+                protocolo: None,
+                ..
+            }
+        ));
         let operacao = emissor.journal().operacao(preparada.id()).expect("op");
         assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
-        assert_eq!(operacao.protocolo.as_deref(), Some(""));
-        assert!(
-            operacao
-                .xml_retorno
-                .as_deref()
-                .unwrap_or_default()
-                .contains("573")
-        );
+        assert!(operacao.protocolo.is_none());
+        assert!(operacao.xml_retorno.is_none());
+        assert_eq!(operacao.erro.as_deref(), Some("573: Motivo 573"));
         let pedidos = executor.pedidos();
         assert_eq!(pedidos.len(), 2);
         assert_eq!(pedidos[0].corpo, pedidos[1].corpo);
         assert!(String::from_utf8_lossy(&pedidos[1].corpo).contains("<nSeqEvento>2</nSeqEvento>"));
+        let repetido = emissor
+            .confirmar_cancelamento_nfe(preparada.id())
+            .expect("releitura");
+        assert_eq!(repetido, resultado);
+        let reconciliado = emissor
+            .reconciliar_cancelamento_nfe(preparada.id())
+            .expect("releitura reconciliação");
+        assert_eq!(reconciliado, resultado);
+        assert_eq!(executor.pedidos().len(), 2);
         if let Some(id) = emissao_id {
             let emissao = emissor.journal().operacao(id).expect("emissão");
             assert_eq!(emissao.estado, EstadoOperacao::Cancelada);
@@ -3794,7 +3920,7 @@ fn reconciliacao_evento_573_reenvia_mesmo_xml_e_autoriza_protocolo_vazio() {
 }
 
 #[test]
-fn reconciliacao_inutilizacao_563_autoriza_e_256_rejeita() {
+fn reconciliacao_inutilizacao_563_marca_comprovante_indisponivel_e_256_rejeita() {
     for (codigo, autorizada) in [(563_u16, true), (256, false)] {
         let dir = diretorio();
         let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
@@ -3822,15 +3948,21 @@ fn reconciliacao_inutilizacao_563_autoriza_e_256_rejeita() {
             let ResultadoNfe::EventoRegistrado {
                 protocolo,
                 codigo: retorno,
+                motivo,
+                xml,
                 ..
-            } = resultado
+            } = &resultado
             else {
                 panic!("563 autoriza na reconciliação: {resultado:?}");
             };
-            assert_eq!(retorno, 563);
-            assert_eq!(protocolo.as_deref(), Some(""));
+            assert_eq!(*retorno, 563);
+            assert_eq!(motivo, "Motivo 563");
+            assert_eq!(protocolo.as_deref(), None);
+            assert!(xml.is_empty());
             assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
-            assert_eq!(operacao.protocolo.as_deref(), Some(""));
+            assert!(operacao.protocolo.is_none());
+            assert!(operacao.xml_retorno.is_none());
+            assert_eq!(operacao.erro.as_deref(), Some("563: Motivo 563"));
         } else {
             let ResultadoNfe::Rejeitada {
                 codigo: retorno, ..
@@ -6486,9 +6618,2840 @@ fn cancelamento_nfe_573_em_operacao_com_sufixo_grava_id_natural_do_xml() {
     let resultado = emissor
         .reconciliar_cancelamento_nfe(id_sufixo)
         .expect("reconcilia 573");
-    assert!(matches!(resultado, ResultadoNfe::Cancelada { .. }));
+    assert!(matches!(
+        &resultado,
+        ResultadoNfe::Cancelada {
+            protocolo: None,
+            ..
+        }
+    ));
     let operacao = emissor.journal().operacao(id_sufixo).expect("operação");
     let id_natural = format!("ID110111{CHAVE_EVENTO}01");
     assert_ne!(operacao.chave_operacao, id_natural);
     assert_eq!(operacao.chave_nfse.as_deref(), Some(id_natural.as_str()));
+    assert!(operacao.protocolo.is_none());
+    assert!(operacao.xml_retorno.is_none());
+    assert_eq!(operacao.erro.as_deref(), Some("573: Motivo 573"));
+}
+
+const OUTRA_CHAVE_EVENTO: &str = "35261100000001000136550010000000002123456789";
+
+fn resposta_http(status: u16) -> Resposta {
+    Resposta {
+        status,
+        cabecalhos: vec![("retry-after".to_owned(), "1".to_owned())],
+        corpo: b"limite".to_vec(),
+    }
+}
+
+fn proc_evento_consulta(
+    chave: &str,
+    tp_evento: &str,
+    tp_amb_retorno: Option<&str>,
+    cstat: &str,
+) -> String {
+    let amb_retorno = tp_amb_retorno
+        .map(|valor| format!("<tpAmb>{valor}</tpAmb>"))
+        .unwrap_or_default();
+    format!(
+        r#"<procEventoNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><evento versao="1.00"><infEvento Id="ID{tp_evento}{chave}01"><cOrgao>35</cOrgao><CNPJ>{CNPJ}</CNPJ><chNFe>{chave}</chNFe><tpEvento>{tp_evento}</tpEvento></infEvento></evento><retEvento versao="1.00"><infEvento>{amb_retorno}<cStat>{cstat}</cStat><xMotivo>Motivo {cstat}</xMotivo><chNFe>{chave}</chNFe><tpEvento>{tp_evento}</tpEvento><nProt>135260000000001</nProt></infEvento></retEvento></procEventoNFe>"#
+    )
+}
+
+#[test]
+fn cstat_204_no_lote_inf_prot_e_recibo_fica_desconhecido_sem_consulta() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    for (rotulo, respostas, detalhe_esperado, total_pedidos) in [
+        (
+            "lote",
+            vec![resposta_lote_cstat("204", "Lote 204")],
+            "204: Lote 204".to_owned(),
+            1,
+        ),
+        (
+            "inf_prot",
+            vec![resposta_autorizacao_com(Some((
+                Some(chave.as_str()),
+                "204",
+                "135260000000001",
+            )))],
+            "204: Rejeicao do protocolo".to_owned(),
+            1,
+        ),
+        (
+            "recibo_inf_prot",
+            vec![
+                resposta_lote_recibo(),
+                resposta_recibo_com(Some((Some(chave.as_str()), "204", "135260000000001"))),
+            ],
+            "204: Rejeicao do protocolo".to_owned(),
+            2,
+        ),
+        (
+            "recibo_lote",
+            vec![resposta_lote_recibo(), resposta_consulta_recibo("204")],
+            "204: Lote processado".to_owned(),
+            2,
+        ),
+    ] {
+        let executor = ExecutorFalso::com(respostas);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::em_memoria().expect("journal"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor.preparar_nfe_xml(&xml).expect("prepara").id();
+        let resultado = emissor.confirmar_nfe(id).expect("confirma");
+        let ResultadoNfe::Desconhecida { operacao, detalhe } = resultado else {
+            panic!("{rotulo}: 204 deveria desconhecer: {resultado:?}");
+        };
+        assert_eq!(operacao, id, "{rotulo}");
+        assert_eq!(detalhe, detalhe_esperado, "{rotulo}");
+        let persistida = emissor.journal().operacao(id).expect("op");
+        assert_eq!(persistida.estado, EstadoOperacao::Desconhecida, "{rotulo}");
+        assert_eq!(
+            persistida.erro.as_deref(),
+            Some(detalhe_esperado.as_str()),
+            "{rotulo}"
+        );
+        assert_eq!(persistida.chave_operacao, chave.as_str(), "{rotulo}");
+        assert!(persistida.chave_nfse.is_none(), "{rotulo}");
+        assert!(persistida.protocolo.is_none(), "{rotulo}");
+        assert!(persistida.xml_retorno.is_none(), "{rotulo}");
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), total_pedidos, "{rotulo}");
+        assert!(
+            !pedidos.iter().any(|pedido| pedido
+                .url
+                .to_ascii_lowercase()
+                .contains("nfeconsultaprotocolo4")),
+            "{rotulo}: 204 não pode consultar automaticamente"
+        );
+    }
+}
+
+#[test]
+fn cstat_204_reconciliacao_consulta_pela_chave_original() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    let numero = "135260000000001";
+    let numero_b = "999999999999999";
+    for caso in [
+        "100",
+        "150",
+        "151",
+        "110",
+        "217_sem",
+        "217_com",
+        "outra_chave",
+        "transitoria",
+    ] {
+        let resposta = match caso {
+            "100" => resposta_consulta("100", chave.as_str(), Some("100")),
+            "150" => resposta_consulta("150", chave.as_str(), Some("150")),
+            "151" => resposta_consulta("151", chave.as_str(), None),
+            "110" => resposta_consulta("110", chave.as_str(), Some("110")),
+            "217_sem" => resposta_consulta("217", chave.as_str(), None),
+            "217_com" => resposta_consulta_com("217", Some((Some(chave.as_str()), "100", numero))),
+            "outra_chave" => {
+                resposta_consulta_com("100", Some((Some(OUTRA_CHAVE_EVENTO), "100", numero_b)))
+            }
+            "transitoria" => resposta_consulta("108", chave.as_str(), None),
+            _ => unreachable!(),
+        };
+        let mut respostas = vec![resposta_lote_cstat("204", "Lote 204"), resposta];
+        if caso == "217_sem" {
+            respostas.push(resposta_autorizacao(chave.as_str(), "100"));
+        }
+        let executor = ExecutorFalso::com(respostas);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::em_memoria().expect("journal"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor.preparar_nfe_xml(&xml).expect("prepara").id();
+        let inicial = emissor.confirmar_nfe(id).expect("confirma 204");
+        assert!(
+            matches!(inicial, ResultadoNfe::Desconhecida { .. }),
+            "{caso}: {inicial:?}"
+        );
+        assert_eq!(executor.pedidos().len(), 1, "{caso}");
+
+        let resultado = emissor.confirmar_nfe(id).expect("reconcilia");
+        let pedidos = executor.pedidos();
+        assert!(
+            pedidos[1]
+                .url
+                .to_ascii_lowercase()
+                .contains("nfeconsultaprotocolo4"),
+            "{caso}: segundo pedido deve consultar"
+        );
+        assert!(
+            String::from_utf8_lossy(&pedidos[1].corpo)
+                .contains(&format!("<chNFe>{}</chNFe>", chave.as_str())),
+            "{caso}: consulta deve usar a chave original"
+        );
+        let mut envios_autorizacao = pedidos
+            .iter()
+            .filter(|pedido| pedido.url.to_ascii_lowercase().contains("nfeautorizacao4"))
+            .count();
+        let operacao = emissor.journal().operacao(id).expect("op");
+        match caso {
+            "100" | "150" => {
+                let ResultadoNfe::Autorizada {
+                    chave: retorno,
+                    xml: retorno_xml,
+                    ..
+                } = &resultado
+                else {
+                    panic!("{caso}: deveria autorizar: {resultado:?}");
+                };
+                assert_eq!(retorno.as_str(), chave.as_str(), "{caso}");
+                assert!(retorno_xml.contains("<nfeProc"), "{caso}");
+                assert_eq!(operacao.estado, EstadoOperacao::Autorizada, "{caso}");
+                assert_eq!(operacao.chave_nfse.as_deref(), Some(chave.as_str()));
+                assert_eq!(pedidos.len(), 2, "{caso}");
+            }
+            "151" => {
+                assert!(
+                    matches!(resultado, ResultadoNfe::Cancelada { .. }),
+                    "{caso}: {resultado:?}"
+                );
+                assert_eq!(operacao.estado, EstadoOperacao::Cancelada, "{caso}");
+                assert_eq!(pedidos.len(), 2, "{caso}");
+            }
+            "110" => {
+                assert!(
+                    matches!(resultado, ResultadoNfe::Denegada { .. }),
+                    "{caso}: {resultado:?}"
+                );
+                assert_eq!(operacao.estado, EstadoOperacao::Denegada, "{caso}");
+                assert_eq!(pedidos.len(), 2, "{caso}");
+            }
+            "217_sem" => {
+                assert!(
+                    matches!(resultado, ResultadoNfe::NaoEncontrada { .. }),
+                    "{caso}: {resultado:?}"
+                );
+                assert_eq!(operacao.estado, EstadoOperacao::NaoEncontrada, "{caso}");
+                let resultado = emissor.confirmar_nfe(id).expect("reenvia mesma chave");
+                assert!(
+                    matches!(resultado, ResultadoNfe::Autorizada { .. }),
+                    "{caso}: {resultado:?}"
+                );
+                let pedidos = executor.pedidos();
+                assert_eq!(pedidos.len(), 3, "{caso}");
+                assert_eq!(pedidos[0].corpo, pedidos[2].corpo, "{caso}");
+                envios_autorizacao = pedidos
+                    .iter()
+                    .filter(|pedido| pedido.url.to_ascii_lowercase().contains("nfeautorizacao4"))
+                    .count();
+                assert_eq!(envios_autorizacao, 2, "{caso}");
+                assert_eq!(
+                    emissor.journal().operacao(id).expect("op").estado,
+                    EstadoOperacao::Autorizada,
+                    "{caso}"
+                );
+            }
+            "217_com" | "outra_chave" | "transitoria" => {
+                let ResultadoNfe::Desconhecida { detalhe, .. } = &resultado else {
+                    panic!("{caso}: deveria desconhecer: {resultado:?}");
+                };
+                assert_eq!(operacao.estado, EstadoOperacao::Desconhecida, "{caso}");
+                assert_eq!(pedidos.len(), 2, "{caso}");
+                if caso == "transitoria" {
+                    assert!(detalhe.contains("108"), "{caso}: {detalhe}");
+                }
+                if caso == "outra_chave" {
+                    assert!(!detalhe.contains(OUTRA_CHAVE_EVENTO), "{caso}");
+                    assert!(!detalhe.contains(numero_b), "{caso}");
+                }
+                assert!(operacao.chave_nfse.is_none(), "{caso}");
+                assert!(operacao.protocolo.is_none(), "{caso}");
+                assert!(operacao.xml_retorno.is_none(), "{caso}");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            envios_autorizacao,
+            if caso == "217_sem" { 2 } else { 1 },
+            "{caso}: envios de autorização"
+        );
+        assert_eq!(operacao.chave_operacao, chave.as_str(), "{caso}");
+    }
+}
+
+#[test]
+fn consulta_151_cancela_com_e_sem_protocolo_e_nao_cancela_em_outras_etapas() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    for protocolo in [None, Some("151")] {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+        let executor =
+            ExecutorFalso::com(vec![resposta_consulta("151", chave.as_str(), protocolo)]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let resultado = emissor.reconciliar_nfe(id).expect("reconcilia 151");
+        assert!(
+            matches!(resultado, ResultadoNfe::Cancelada { .. }),
+            "{protocolo:?}: {resultado:?}"
+        );
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Cancelada,
+            "{protocolo:?}"
+        );
+    }
+
+    for via_recibo in [false, true] {
+        let respostas = if via_recibo {
+            vec![
+                resposta_lote_recibo(),
+                resposta_recibo_com(Some((Some(chave.as_str()), "151", "135260000000001"))),
+            ]
+        } else {
+            vec![resposta_autorizacao_com(Some((
+                Some(chave.as_str()),
+                "151",
+                "135260000000001",
+            )))]
+        };
+        let executor = ExecutorFalso::com(respostas);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::em_memoria().expect("journal"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor.preparar_nfe_xml(&xml).expect("prepara").id();
+        let resultado = emissor.confirmar_nfe(id).expect("confirma");
+        let ResultadoNfe::Rejeitada { codigo, .. } = resultado else {
+            panic!("via_recibo={via_recibo}: 151 não cancela: {resultado:?}");
+        };
+        assert_eq!(codigo, "151");
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Rejeitada
+        );
+    }
+
+    let mut journal = Journal::em_memoria().expect("journal");
+    let emissao_id =
+        criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada);
+    let executor = ExecutorFalso::com(vec![resposta_evento_nf_com(
+        128,
+        151,
+        Some(CHAVE_EVENTO),
+        Some("110111"),
+        None,
+        None,
+    )]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let preparada = emissor
+        .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+        .expect("prepara");
+    let resultado = emissor
+        .confirmar_cancelamento_nfe(preparada.id())
+        .expect("confirma");
+    let ResultadoNfe::Rejeitada { codigo, .. } = resultado else {
+        panic!("151 em evento não cancela: {resultado:?}");
+    };
+    assert_eq!(codigo, "151");
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(preparada.id())
+            .expect("op")
+            .estado,
+        EstadoOperacao::Rejeitada
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(emissao_id)
+            .expect("emissão")
+            .estado,
+        EstadoOperacao::Autorizada
+    );
+}
+
+#[test]
+fn consulta_com_chave_ou_ambiente_externo_divergente_e_inconclusiva() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    let numero = "135260000000001";
+    let numero_b = "999999999999999";
+    for cstat in ["100", "101", "217"] {
+        for divergencia in ["chave", "ambiente"] {
+            let protocolo = if cstat == "100" {
+                protocolo_teste_xml((Some(chave.as_str()), "100", numero))
+            } else {
+                String::new()
+            };
+            let resposta = match divergencia {
+                "chave" => resposta_consulta_campos(
+                    cstat,
+                    motivo_consulta(cstat),
+                    "2",
+                    Some(OUTRA_CHAVE_EVENTO),
+                    &protocolo,
+                    "",
+                ),
+                "ambiente" => resposta_consulta_campos(
+                    cstat,
+                    motivo_consulta(cstat),
+                    "1",
+                    Some(chave.as_str()),
+                    &protocolo,
+                    "",
+                ),
+                _ => unreachable!(),
+            };
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            let executor = ExecutorFalso::com(vec![resposta]);
+            let mut emissor = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                journal,
+                empresa,
+                &executor,
+            )
+            .expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            assert!(
+                matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+                "{cstat} {divergencia}: {resultado:?}"
+            );
+            let operacao = emissor.journal().operacao(id).expect("op");
+            assert_eq!(
+                operacao.estado,
+                EstadoOperacao::Desconhecida,
+                "{cstat} {divergencia}"
+            );
+            assert!(operacao.chave_nfse.is_none());
+            assert!(operacao.protocolo.is_none());
+            assert!(operacao.xml_retorno.is_none());
+            for coluna in [
+                operacao.chave_operacao.as_str(),
+                operacao.xml_preparado.as_str(),
+                operacao.xml_enviado.as_deref().unwrap_or_default(),
+                operacao.xml_retorno.as_deref().unwrap_or_default(),
+                operacao.chave_nfse.as_deref().unwrap_or_default(),
+                operacao.protocolo.as_deref().unwrap_or_default(),
+                operacao.erro.as_deref().unwrap_or_default(),
+            ] {
+                assert!(!coluna.contains(OUTRA_CHAVE_EVENTO));
+                assert!(!coluna.contains(numero_b));
+            }
+            assert_eq!(executor.pedidos().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn consulta_135_e_155_com_proc_evento_exige_cancelamento_proprio() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    for cstat in ["135", "155"] {
+        for (rotulo, extras, cancela) in [
+            (
+                "cancelamento_proprio",
+                proc_evento_consulta(chave.as_str(), "110111", None, "135"),
+                true,
+            ),
+            (
+                "cce",
+                proc_evento_consulta(chave.as_str(), "110110", None, "135"),
+                false,
+            ),
+            (
+                "outra_chave",
+                proc_evento_consulta(OUTRA_CHAVE_EVENTO, "110111", None, "135"),
+                false,
+            ),
+            (
+                "outro_ambiente_retorno",
+                proc_evento_consulta(chave.as_str(), "110111", Some("1"), "135"),
+                false,
+            ),
+            (
+                "retorno_rejeitado",
+                proc_evento_consulta(chave.as_str(), "110111", None, "573"),
+                false,
+            ),
+        ] {
+            let mut journal = Journal::em_memoria().expect("journal");
+            let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+            let executor = ExecutorFalso::com(vec![resposta_consulta_campos(
+                cstat,
+                motivo_consulta(cstat),
+                "2",
+                None,
+                "",
+                &extras,
+            )]);
+            let mut emissor = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                journal,
+                empresa,
+                &executor,
+            )
+            .expect("emissor");
+            let resultado = emissor.reconciliar_nfe(id).expect("reconcilia");
+            let operacao = emissor.journal().operacao(id).expect("op");
+            if cancela {
+                assert!(
+                    matches!(resultado, ResultadoNfe::Cancelada { .. }),
+                    "{cstat} {rotulo}: {resultado:?}"
+                );
+                assert_eq!(
+                    operacao.estado,
+                    EstadoOperacao::Cancelada,
+                    "{cstat} {rotulo}"
+                );
+            } else {
+                assert!(
+                    matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+                    "{cstat} {rotulo}: {resultado:?}"
+                );
+                assert_eq!(
+                    operacao.estado,
+                    EstadoOperacao::Desconhecida,
+                    "{cstat} {rotulo}"
+                );
+                assert!(operacao.chave_nfse.is_none());
+                assert!(operacao.protocolo.is_none());
+                assert!(operacao.xml_retorno.is_none());
+            }
+            assert_eq!(executor.pedidos().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn retorno_135_com_identidade_divergente_fica_desconhecido_sem_mudar_emissao() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    for (rotulo, chave, tp_evento, n_seq, tp_amb, cancela) in [
+        (
+            "valido",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(1),
+            Some("2"),
+            true,
+        ),
+        (
+            "outra_chave",
+            Some(OUTRA_CHAVE_EVENTO),
+            Some("110111"),
+            Some(1),
+            Some("2"),
+            false,
+        ),
+        (
+            "outro_tipo",
+            Some(CHAVE_EVENTO),
+            Some("110110"),
+            Some(1),
+            Some("2"),
+            false,
+        ),
+        (
+            "outra_sequencia",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(2),
+            Some("2"),
+            false,
+        ),
+        (
+            "outro_ambiente",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(1),
+            Some("1"),
+            false,
+        ),
+        ("sem_chave", None, Some("110111"), Some(1), Some("2"), false),
+        (
+            "sem_tipo",
+            Some(CHAVE_EVENTO),
+            None,
+            Some(1),
+            Some("2"),
+            false,
+        ),
+    ] {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let emissao_id =
+            criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada);
+        let executor = ExecutorFalso::com(vec![resposta_evento_nf_com(
+            128, 135, chave, tp_evento, n_seq, tp_amb,
+        )]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let preparada = emissor
+            .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+            .expect("prepara");
+        let resultado = emissor
+            .confirmar_cancelamento_nfe(preparada.id())
+            .expect("confirma");
+        let operacao = emissor.journal().operacao(preparada.id()).expect("op");
+        let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+        if cancela {
+            assert!(
+                matches!(resultado, ResultadoNfe::Cancelada { .. }),
+                "{rotulo}: {resultado:?}"
+            );
+            assert_eq!(operacao.estado, EstadoOperacao::Autorizada);
+            assert_eq!(emissao.estado, EstadoOperacao::Cancelada);
+        } else {
+            assert!(
+                matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+                "{rotulo}: {resultado:?}"
+            );
+            assert_eq!(operacao.estado, EstadoOperacao::Desconhecida, "{rotulo}");
+            assert!(operacao.chave_nfse.is_none());
+            assert!(operacao.protocolo.is_none());
+            assert!(operacao.xml_retorno.is_none());
+            assert_eq!(
+                operacao.erro.as_deref(),
+                Some("135: retorno diverge do evento enviado")
+            );
+            assert_eq!(
+                emissao.estado,
+                EstadoOperacao::Autorizada,
+                "{rotulo}: emissão intacta"
+            );
+        }
+        assert_eq!(executor.pedidos().len(), 1, "{rotulo}");
+    }
+}
+
+#[test]
+fn reconciliacao_cancelamento_573_valida_vinculo_e_releitura_sem_rede() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let evento = evento_cancelamento_nf(2);
+    let casos = [
+        (
+            "vinculo_completo",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(2),
+            Some("2"),
+            true,
+        ),
+        (
+            "sem_sequencia",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            None,
+            Some("2"),
+            true,
+        ),
+        (
+            "sem_ambiente",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(2),
+            None,
+            true,
+        ),
+        ("sem_chave", None, Some("110111"), Some(2), Some("2"), false),
+        (
+            "outra_chave",
+            Some(OUTRA_CHAVE_EVENTO),
+            Some("110111"),
+            Some(2),
+            Some("2"),
+            false,
+        ),
+        (
+            "sem_tipo",
+            Some(CHAVE_EVENTO),
+            None,
+            Some(2),
+            Some("2"),
+            false,
+        ),
+        (
+            "outro_tipo",
+            Some(CHAVE_EVENTO),
+            Some("110110"),
+            Some(2),
+            Some("2"),
+            false,
+        ),
+        (
+            "outra_sequencia",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(3),
+            Some("2"),
+            false,
+        ),
+        (
+            "outro_ambiente",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(2),
+            Some("1"),
+            false,
+        ),
+    ];
+    for (indice, (rotulo, chave, tp_evento, n_seq, tp_amb, provado)) in
+        casos.into_iter().enumerate()
+    {
+        let caminho = dir.join(format!("journal-573-cancel-{indice}.db"));
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        let emissao_id =
+            criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada);
+        let executor = ExecutorFalso::com_resultados(vec![
+            Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                "leitura",
+            ))),
+            Ok(resposta_evento_nf_com(
+                128, 573, chave, tp_evento, n_seq, tp_amb,
+            )),
+        ]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let preparada = emissor.preparar_cancelamento_nfe(&evento).expect("prepara");
+        let id = preparada.id();
+        let inicial = emissor
+            .confirmar_cancelamento_nfe(id)
+            .expect("envio incerto");
+        assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+        let resultado = emissor
+            .reconciliar_cancelamento_nfe(id)
+            .expect("reconcilia");
+        let operacao = emissor.journal().operacao(id).expect("operação");
+        let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+        if provado {
+            assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::Cancelada {
+                        protocolo: None,
+                        ..
+                    }
+                ),
+                "{rotulo}: {resultado:?}"
+            );
+            assert_eq!(operacao.estado, EstadoOperacao::Autorizada, "{rotulo}");
+            assert!(operacao.protocolo.is_none(), "{rotulo}");
+            assert!(operacao.xml_retorno.is_none(), "{rotulo}");
+            assert_eq!(
+                operacao.erro.as_deref(),
+                Some("573: Motivo 573"),
+                "{rotulo}"
+            );
+            assert_eq!(emissao.estado, EstadoOperacao::Cancelada, "{rotulo}");
+        } else {
+            assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::Desconhecida { detalhe, .. } if detalhe == "573: Motivo 573"
+                ),
+                "{rotulo}: {resultado:?}"
+            );
+            assert_eq!(operacao.estado, EstadoOperacao::Desconhecida, "{rotulo}");
+            assert!(operacao.protocolo.is_none(), "{rotulo}");
+            assert!(operacao.xml_retorno.is_none(), "{rotulo}");
+            assert_eq!(
+                operacao.erro.as_deref(),
+                Some("573: Motivo 573"),
+                "{rotulo}"
+            );
+            assert_eq!(emissao.estado, EstadoOperacao::Autorizada, "{rotulo}");
+        }
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 2, "{rotulo}");
+        assert_eq!(pedidos[0].corpo, pedidos[1].corpo, "{rotulo}");
+        drop(emissor);
+        if provado {
+            let executor_releitura = ExecutorFalso::com(vec![]);
+            let mut reaberto = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::abrir(&caminho).expect("journal reaberto"),
+                empresa,
+                &executor_releitura,
+            )
+            .expect("emissor reaberto");
+            let repetido = reaberto.confirmar_cancelamento_nfe(id).expect("releitura");
+            assert_eq!(repetido, resultado, "{rotulo}");
+            let reconciliado = reaberto
+                .reconciliar_cancelamento_nfe(id)
+                .expect("releitura reconciliação");
+            assert_eq!(reconciliado, resultado, "{rotulo}");
+            assert!(executor_releitura.pedidos().is_empty(), "{rotulo}");
+        }
+    }
+}
+
+#[test]
+fn reconciliacao_cce_573_valida_vinculo_e_nao_muda_emissao() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let emissao_id =
+            criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada);
+        let executor = ExecutorFalso::com(vec![resposta_evento_nf(128, 573, CHAVE_EVENTO)]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor
+            .preparar_cce_nfe(&evento_cce_nf(3))
+            .expect("prepara CC-e")
+            .id();
+        let resultado = emissor.confirmar_cce_nfe(id).expect("confirma CC-e");
+        let ResultadoNfe::Rejeitada { codigo, .. } = resultado else {
+            panic!("573 inicial rejeita: {resultado:?}");
+        };
+        assert_eq!(codigo, "573");
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Rejeitada
+        );
+        assert_eq!(
+            emissor
+                .journal()
+                .operacao(emissao_id)
+                .expect("emissão")
+                .estado,
+            EstadoOperacao::Autorizada
+        );
+    }
+    let evento = evento_cce_nf(3);
+    let casos = [
+        (
+            "vinculo_completo",
+            Some(CHAVE_EVENTO),
+            Some("110110"),
+            Some(3),
+            Some("2"),
+            true,
+        ),
+        (
+            "sem_ambiente",
+            Some(CHAVE_EVENTO),
+            Some("110110"),
+            Some(3),
+            None,
+            true,
+        ),
+        (
+            "sem_sequencia",
+            Some(CHAVE_EVENTO),
+            Some("110110"),
+            None,
+            Some("2"),
+            false,
+        ),
+        ("sem_chave", None, Some("110110"), Some(3), Some("2"), false),
+        (
+            "outra_chave",
+            Some(OUTRA_CHAVE_EVENTO),
+            Some("110110"),
+            Some(3),
+            Some("2"),
+            false,
+        ),
+        (
+            "sem_tipo",
+            Some(CHAVE_EVENTO),
+            None,
+            Some(3),
+            Some("2"),
+            false,
+        ),
+        (
+            "outro_tipo",
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(3),
+            Some("2"),
+            false,
+        ),
+        (
+            "outra_sequencia",
+            Some(CHAVE_EVENTO),
+            Some("110110"),
+            Some(4),
+            Some("2"),
+            false,
+        ),
+        (
+            "outro_ambiente",
+            Some(CHAVE_EVENTO),
+            Some("110110"),
+            Some(3),
+            Some("1"),
+            false,
+        ),
+    ];
+    for (indice, (rotulo, chave, tp_evento, n_seq, tp_amb, provado)) in
+        casos.into_iter().enumerate()
+    {
+        let caminho = dir.join(format!("journal-573-cce-{indice}.db"));
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        let emissao_id =
+            criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada);
+        let executor = ExecutorFalso::com_resultados(vec![
+            Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                "leitura",
+            ))),
+            Ok(resposta_evento_nf_com(
+                128, 573, chave, tp_evento, n_seq, tp_amb,
+            )),
+        ]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let preparada = emissor.preparar_cce_nfe(&evento).expect("prepara CC-e");
+        let id = preparada.id();
+        let inicial = emissor.confirmar_cce_nfe(id).expect("envio incerto");
+        assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+        let resultado = emissor.reconciliar_cce_nfe(id).expect("reconcilia");
+        let operacao = emissor.journal().operacao(id).expect("operação");
+        let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+        if provado {
+            let ResultadoNfe::EventoRegistrado {
+                codigo,
+                motivo,
+                protocolo,
+                xml,
+                ..
+            } = &resultado
+            else {
+                panic!("{rotulo}: {resultado:?}");
+            };
+            assert_eq!(*codigo, 573, "{rotulo}");
+            assert_eq!(motivo, "Motivo 573", "{rotulo}");
+            assert!(protocolo.is_none(), "{rotulo}");
+            assert!(xml.is_empty(), "{rotulo}");
+            assert_eq!(operacao.estado, EstadoOperacao::Autorizada, "{rotulo}");
+            assert!(operacao.protocolo.is_none(), "{rotulo}");
+            assert!(operacao.xml_retorno.is_none(), "{rotulo}");
+            assert_eq!(
+                operacao.erro.as_deref(),
+                Some("573: Motivo 573"),
+                "{rotulo}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::Desconhecida { detalhe, .. } if detalhe == "573: Motivo 573"
+                ),
+                "{rotulo}: {resultado:?}"
+            );
+            assert_eq!(operacao.estado, EstadoOperacao::Desconhecida, "{rotulo}");
+            assert_eq!(
+                operacao.erro.as_deref(),
+                Some("573: Motivo 573"),
+                "{rotulo}"
+            );
+        }
+        assert_eq!(
+            emissao.estado,
+            EstadoOperacao::Autorizada,
+            "{rotulo}: CC-e nunca muda a emissão"
+        );
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 2, "{rotulo}");
+        assert_eq!(pedidos[0].corpo, pedidos[1].corpo, "{rotulo}");
+        drop(emissor);
+        if provado {
+            let executor_releitura = ExecutorFalso::com(vec![]);
+            let mut reaberto = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::abrir(&caminho).expect("journal reaberto"),
+                empresa,
+                &executor_releitura,
+            )
+            .expect("emissor reaberto");
+            let repetido = reaberto.confirmar_cce_nfe(id).expect("releitura");
+            assert_eq!(repetido, resultado, "{rotulo}");
+            assert!(executor_releitura.pedidos().is_empty(), "{rotulo}");
+        }
+    }
+}
+
+#[test]
+fn reconciliacao_inutilizacao_563_valida_vinculo_e_campos() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let inutilizacao = inutilizacao_nf();
+    let casos = [
+        (
+            "vinculo_completo",
+            Some(CNPJ),
+            Some("1"),
+            Some("1"),
+            Some("2"),
+            Some("26"),
+            Some("55"),
+            Some("35"),
+            Some("2"),
+            true,
+        ),
+        (
+            "sem_opcionais",
+            Some(CNPJ),
+            Some("1"),
+            Some("1"),
+            Some("2"),
+            None,
+            None,
+            None,
+            None,
+            true,
+        ),
+        (
+            "sem_cnpj",
+            None,
+            Some("1"),
+            Some("1"),
+            Some("2"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "outro_cnpj",
+            Some("00000002000180"),
+            Some("1"),
+            Some("1"),
+            Some("2"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "sem_serie",
+            Some(CNPJ),
+            None,
+            Some("1"),
+            Some("2"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "outra_serie",
+            Some(CNPJ),
+            Some("2"),
+            Some("1"),
+            Some("2"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "sem_n_nf_ini",
+            Some(CNPJ),
+            Some("1"),
+            None,
+            Some("2"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "outro_n_nf_ini",
+            Some(CNPJ),
+            Some("1"),
+            Some("3"),
+            Some("2"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "sem_n_nf_fin",
+            Some(CNPJ),
+            Some("1"),
+            Some("1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "outro_n_nf_fin",
+            Some(CNPJ),
+            Some("1"),
+            Some("1"),
+            Some("4"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "outro_ano",
+            Some(CNPJ),
+            Some("1"),
+            Some("1"),
+            Some("2"),
+            Some("27"),
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "outro_mod",
+            Some(CNPJ),
+            Some("1"),
+            Some("1"),
+            Some("2"),
+            None,
+            Some("65"),
+            None,
+            None,
+            false,
+        ),
+        (
+            "outra_cuf",
+            Some(CNPJ),
+            Some("1"),
+            Some("1"),
+            Some("2"),
+            None,
+            None,
+            Some("34"),
+            None,
+            false,
+        ),
+        (
+            "outro_ambiente",
+            Some(CNPJ),
+            Some("1"),
+            Some("1"),
+            Some("2"),
+            None,
+            None,
+            None,
+            Some("1"),
+            false,
+        ),
+    ];
+    for (indice, (rotulo, cnpj, serie, n_nf_ini, n_nf_fin, ano, modulo, c_uf, tp_amb, provado)) in
+        casos.into_iter().enumerate()
+    {
+        let caminho = dir.join(format!("journal-563-{indice}.db"));
+        let journal = Journal::abrir(&caminho).expect("journal");
+        let executor = ExecutorFalso::com_resultados(vec![
+            Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                "leitura",
+            ))),
+            Ok(resposta_inutilizacao_nf_com(
+                563, cnpj, serie, n_nf_ini, n_nf_fin, ano, modulo, c_uf, tp_amb,
+            )),
+        ]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let preparada = emissor
+            .preparar_inutilizacao_nfe(&inutilizacao)
+            .expect("prepara");
+        let id = preparada.id();
+        let inicial = emissor
+            .confirmar_inutilizacao_nfe(id)
+            .expect("envio incerto");
+        assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+        let resultado = emissor
+            .reconciliar_inutilizacao_nfe(id)
+            .expect("reconcilia");
+        let operacao = emissor.journal().operacao(id).expect("operação");
+        if provado {
+            let ResultadoNfe::EventoRegistrado {
+                codigo,
+                motivo,
+                protocolo,
+                xml,
+                ..
+            } = &resultado
+            else {
+                panic!("{rotulo}: {resultado:?}");
+            };
+            assert_eq!(*codigo, 563, "{rotulo}");
+            assert_eq!(motivo, "Motivo 563", "{rotulo}");
+            assert!(protocolo.is_none(), "{rotulo}");
+            assert!(xml.is_empty(), "{rotulo}");
+            assert_eq!(operacao.estado, EstadoOperacao::Autorizada, "{rotulo}");
+            assert!(operacao.protocolo.is_none(), "{rotulo}");
+            assert!(operacao.xml_retorno.is_none(), "{rotulo}");
+            assert_eq!(
+                operacao.erro.as_deref(),
+                Some("563: Motivo 563"),
+                "{rotulo}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::Desconhecida { detalhe, .. } if detalhe == "563: Motivo 563"
+                ),
+                "{rotulo}: {resultado:?}"
+            );
+            assert_eq!(operacao.estado, EstadoOperacao::Desconhecida, "{rotulo}");
+            assert_eq!(
+                operacao.erro.as_deref(),
+                Some("563: Motivo 563"),
+                "{rotulo}"
+            );
+        }
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 2, "{rotulo}");
+        assert_eq!(pedidos[0].corpo, pedidos[1].corpo, "{rotulo}");
+        drop(emissor);
+        if provado {
+            let executor_releitura = ExecutorFalso::com(vec![]);
+            let mut reaberto = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::abrir(&caminho).expect("journal reaberto"),
+                empresa,
+                &executor_releitura,
+            )
+            .expect("emissor reaberto");
+            let repetido = reaberto.confirmar_inutilizacao_nfe(id).expect("releitura");
+            assert_eq!(repetido, resultado, "{rotulo}");
+            assert!(executor_releitura.pedidos().is_empty(), "{rotulo}");
+        }
+    }
+}
+
+#[test]
+fn duplicidade_573_falha_na_segunda_gravacao_desfaz_operacao_e_emissao() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let caminho = dir.join("journal-duplicidade-gatilho.db");
+    let mut journal = Journal::abrir(&caminho).expect("journal");
+    let emissao_id =
+        criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada);
+    let executor = ExecutorFalso::com_resultados(vec![
+        Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+            "leitura",
+        ))),
+        Ok(resposta_evento_nf_com(
+            128,
+            573,
+            Some(CHAVE_EVENTO),
+            Some("110111"),
+            Some(2),
+            Some("2"),
+        )),
+    ]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let id = emissor
+        .preparar_cancelamento_nfe(&evento_cancelamento_nf(2))
+        .expect("prepara")
+        .id();
+    let inicial = emissor
+        .confirmar_cancelamento_nfe(id)
+        .expect("envio incerto");
+    assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+    let operacao_antes = emissor.journal().operacao(id).expect("operação antes");
+    let emissao_antes = emissor
+        .journal()
+        .operacao(emissao_id)
+        .expect("emissão antes");
+    let antes = snapshot_banco_nfe(&caminho, false);
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch(
+            "CREATE TRIGGER falha_duplicidade_nfe_emissao
+             BEFORE UPDATE OF estado ON operacoes
+             FOR EACH ROW WHEN NEW.tipo = 'nfe:emitir' AND NEW.estado = 'cancelada'
+             BEGIN SELECT RAISE(ABORT, 'falha sintetica'); END;",
+        )
+        .expect("cria gatilho");
+    }
+    let erro = emissor
+        .reconciliar_cancelamento_nfe(id)
+        .expect_err("falha de persistência");
+    assert!(matches!(erro, ErroEmissor::Journal(_)), "{erro:?}");
+    let operacao = emissor.journal().operacao(id).expect("operação");
+    let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+    assert_eq!(operacao, operacao_antes);
+    assert_eq!(emissao, emissao_antes);
+    assert_eq!(operacao.estado, EstadoOperacao::Desconhecida);
+    assert!(operacao.xml_retorno.is_none());
+    assert!(operacao.protocolo.is_none());
+    assert_eq!(snapshot_banco_nfe(&caminho, false), antes);
+    assert_eq!(executor.pedidos().len(), 2);
+}
+
+#[test]
+fn linha_legada_com_protocolo_vazio_le_comprovante_indisponivel() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    for (indice, tipo) in [
+        carimbar::TipoOperacao::CancelarNfe,
+        carimbar::TipoOperacao::CceNfe,
+        carimbar::TipoOperacao::InutilizarNfe,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let caminho = dir.join(format!("journal-legado-nfe-{indice}.db"));
+        let retorno = match tipo {
+            carimbar::TipoOperacao::InutilizarNfe => {
+                String::from_utf8(resposta_inutilizacao_nf(563).corpo).expect("XML")
+            }
+            _ => String::from_utf8(resposta_evento_nf(128, 573, CHAVE_EVENTO).corpo).expect("XML"),
+        };
+        let id = {
+            let mut journal = Journal::abrir(&caminho).expect("journal");
+            journal.garantir_empresa(&empresa).expect("empresa");
+            let chave = match tipo {
+                carimbar::TipoOperacao::InutilizarNfe => {
+                    "ID35260000000100013655001000000001000000002".to_owned()
+                }
+                _ => format!("ID110111{CHAVE_EVENTO}01"),
+            };
+            let (operacao, _) = journal
+                .criar(
+                    &empresa,
+                    TpAmb::Homologacao,
+                    tipo,
+                    &chave,
+                    &carimbar::hash_conteudo("<evento/>"),
+                    "<evento/>",
+                )
+                .expect("operação legada");
+            assert!(
+                journal
+                    .reivindicar_envio(operacao.id, "<enviado/>")
+                    .expect("reivindica")
+            );
+            journal
+                .marcar_autorizada(operacao.id, &chave, &retorno, Some(""))
+                .expect("legado autorizado");
+            operacao.id
+        };
+        let antes = snapshot_banco_nfe(&caminho, false);
+        let executor = ExecutorFalso::com(vec![]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::abrir(&caminho).expect("journal leitura"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let resultado = match tipo {
+            carimbar::TipoOperacao::CancelarNfe => emissor
+                .confirmar_cancelamento_nfe(id)
+                .expect("releitura cancelamento"),
+            carimbar::TipoOperacao::CceNfe => {
+                emissor.confirmar_cce_nfe(id).expect("releitura CC-e")
+            }
+            carimbar::TipoOperacao::InutilizarNfe => emissor
+                .confirmar_inutilizacao_nfe(id)
+                .expect("releitura inutilização"),
+            _ => unreachable!(),
+        };
+        match tipo {
+            carimbar::TipoOperacao::CancelarNfe => assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::Cancelada {
+                        protocolo: None,
+                        ..
+                    }
+                ),
+                "{resultado:?}"
+            ),
+            carimbar::TipoOperacao::CceNfe => assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::EventoRegistrado {
+                        codigo: 573,
+                        motivo,
+                        protocolo: None,
+                        xml,
+                        ..
+                    } if motivo == "Motivo 573" && xml.is_empty()
+                ),
+                "{resultado:?}"
+            ),
+            carimbar::TipoOperacao::InutilizarNfe => assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::EventoRegistrado {
+                        codigo: 563,
+                        motivo,
+                        protocolo: None,
+                        xml,
+                        ..
+                    } if motivo == "Motivo 563" && xml.is_empty()
+                ),
+                "{resultado:?}"
+            ),
+            _ => unreachable!(),
+        }
+        let reconciliado = match tipo {
+            carimbar::TipoOperacao::CancelarNfe => emissor
+                .reconciliar_cancelamento_nfe(id)
+                .expect("reconciliação cancelamento"),
+            carimbar::TipoOperacao::CceNfe => {
+                emissor.reconciliar_cce_nfe(id).expect("reconciliação CC-e")
+            }
+            carimbar::TipoOperacao::InutilizarNfe => emissor
+                .reconciliar_inutilizacao_nfe(id)
+                .expect("reconciliação inutilização"),
+            _ => unreachable!(),
+        };
+        assert_eq!(reconciliado, resultado);
+        assert!(executor.pedidos().is_empty());
+        drop(emissor);
+        assert_eq!(snapshot_banco_nfe(&caminho, false), antes);
+        if tipo == carimbar::TipoOperacao::CancelarNfe {
+            let mut journal = Journal::abrir(&caminho).expect("journal emissão tardia");
+            let xml_nfe = "<NFe/>";
+            let (emissao, _) = journal
+                .criar(
+                    &empresa,
+                    TpAmb::Homologacao,
+                    carimbar::TipoOperacao::EmitirNfe,
+                    CHAVE_EVENTO,
+                    &carimbar::hash_conteudo(xml_nfe),
+                    xml_nfe,
+                )
+                .expect("emissão tardia");
+            assert!(
+                journal
+                    .reivindicar_envio(emissao.id, xml_nfe)
+                    .expect("reivindica emissão tardia")
+            );
+            journal
+                .marcar_autorizada(emissao.id, CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+                .expect("autoriza emissão tardia");
+            assert_eq!(
+                journal.operacao(emissao.id).expect("emissão").estado,
+                EstadoOperacao::Cancelada
+            );
+        }
+    }
+    let caminho = dir.join("journal-legado-protocolo-preenchido-sem-xml.db");
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let chave = format!("ID110111{CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &chave,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("operação legada sem XML");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<enviado/>")
+                .expect("reivindica")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &chave, "<evento/>", Some("135"))
+            .expect("legado autorizado");
+        operacao.id
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute(
+            "UPDATE operacoes SET xml_retorno = NULL, erro = ?2 WHERE id = ?1",
+            rusqlite::params![id, "573: Motivo 573"],
+        )
+        .expect("remove XML legado");
+    }
+    let executor = ExecutorFalso::com(vec![]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        Journal::abrir(&caminho).expect("journal leitura"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let resultado = emissor
+        .confirmar_cancelamento_nfe(id)
+        .expect("releitura cancelamento sem XML");
+    assert!(
+        matches!(
+            resultado,
+            ResultadoNfe::Cancelada {
+                protocolo: Some(ref protocolo),
+                ..
+            } if protocolo == "135"
+        ),
+        "{resultado:?}"
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn linha_legada_573_com_cstat_na_raiz_le_comprovante_indisponivel() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let caminho = dir.join("journal-legado-573-raiz.db");
+    let retorno = r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><cStat>573</cStat><xMotivo>Motivo 573</xMotivo></retEnvEvento>"#.to_owned();
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let chave = format!("ID110111{CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &chave,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("operação legada");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<enviado/>")
+                .expect("reivindica")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &chave, &retorno, Some(""))
+            .expect("legado autorizado");
+        operacao.id
+    };
+    let executor = ExecutorFalso::com(vec![]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        Journal::abrir(&caminho).expect("journal leitura"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let resultado = emissor
+        .confirmar_cancelamento_nfe(id)
+        .expect("releitura cancelamento");
+    assert!(
+        matches!(
+            resultado,
+            ResultadoNfe::Cancelada {
+                protocolo: None,
+                ..
+            }
+        ),
+        "{resultado:?}"
+    );
+    drop(emissor);
+    let mut journal = Journal::abrir(&caminho).expect("journal emissão");
+    let (emissao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            CHAVE_EVENTO,
+            &carimbar::hash_conteudo("<NFe/>"),
+            "<NFe/>",
+        )
+        .expect("emissão");
+    assert!(
+        journal
+            .reivindicar_envio(emissao.id, "<NFe/>")
+            .expect("reivindica")
+    );
+    journal
+        .marcar_autorizada(emissao.id, CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+        .expect("autoriza");
+    assert_eq!(
+        journal.operacao(emissao.id).expect("emissão").estado,
+        EstadoOperacao::Autorizada
+    );
+    assert!(executor.pedidos().is_empty());
+}
+
+#[test]
+fn cancelamento_nfe_legado_avalia_evento_valido_e_duplicidade_com_tipo_e_chave() {
+    let dir = diretorio();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let evento_valido = evento_nfe_autoriza_cancelamento(CHAVE_EVENTO, "135", "110111");
+    let duplicidade_valida = String::from_utf8(resposta_evento_nf(128, 573, CHAVE_EVENTO).corpo)
+        .expect("XML de duplicidade valida");
+    let duplicidade_outra_chave =
+        String::from_utf8(resposta_evento_nf(128, 573, OUTRA_CHAVE_EVENTO).corpo)
+            .expect("XML de outra chave");
+    let duplicidade_sem_chave = r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><cStat>128</cStat><xMotivo>Lote processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>573</cStat><xMotivo>Motivo 573</xMotivo><tpEvento>110111</tpEvento></infEvento></retEvento></retEnvEvento>"#.to_owned();
+    let duplicidade_sem_tipo = format!(
+        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><cStat>128</cStat><xMotivo>Lote processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>573</cStat><xMotivo>Motivo 573</xMotivo><chNFe>{CHAVE_EVENTO}</chNFe></infEvento></retEvento></retEnvEvento>"#
+    );
+    let duplicidade_cstat_nao_registrado = format!(
+        r#"<procEventoNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><evento versao="1.00"><infEvento><cStat>573</cStat><chNFe>{CHAVE_EVENTO}</chNFe><tpEvento>110111</tpEvento></infEvento></evento><retEvento versao="1.00"><infEvento><cStat>539</cStat><xMotivo>Motivo 539</xMotivo><chNFe>{CHAVE_EVENTO}</chNFe><tpEvento>110111</tpEvento></infEvento></retEvento></procEventoNFe>"#
+    );
+    let duplicidade_cstat_539 = String::from_utf8(resposta_evento_nf(128, 539, CHAVE_EVENTO).corpo)
+        .expect("XML de cStat 539");
+    for (indice, (rotulo, retorno, cancela)) in [
+        ("evento_valido", evento_valido, true),
+        ("duplicidade_valida", duplicidade_valida, true),
+        ("duplicidade_outra_chave", duplicidade_outra_chave, false),
+        ("duplicidade_sem_chave", duplicidade_sem_chave, false),
+        ("duplicidade_sem_tipo", duplicidade_sem_tipo, false),
+        (
+            "duplicidade_cstat_nao_registrado",
+            duplicidade_cstat_nao_registrado,
+            false,
+        ),
+        ("duplicidade_cstat_539", duplicidade_cstat_539, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let caminho = dir.join(format!("journal-legado-cancelamento-{indice}.db"));
+        {
+            let mut journal = Journal::abrir(&caminho).expect("journal legado");
+            journal.garantir_empresa(&empresa).expect("empresa");
+            let chave_evento = format!("ID110111{CHAVE_EVENTO}01");
+            let (operacao, _) = journal
+                .criar(
+                    &empresa,
+                    TpAmb::Homologacao,
+                    carimbar::TipoOperacao::CancelarNfe,
+                    &chave_evento,
+                    &carimbar::hash_conteudo("<evento/>"),
+                    "<evento/>",
+                )
+                .expect("cancelamento legado");
+            assert!(
+                journal
+                    .reivindicar_envio(operacao.id, "<enviado/>")
+                    .expect("reivindica cancelamento")
+            );
+            journal
+                .marcar_autorizada(operacao.id, &chave_evento, &retorno, Some(""))
+                .expect("autoriza legado");
+        }
+        let mut journal = Journal::abrir(&caminho).expect("journal emissão");
+        let (emissao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::EmitirNfe,
+                CHAVE_EVENTO,
+                &carimbar::hash_conteudo("<NFe/>"),
+                "<NFe/>",
+            )
+            .expect("emissão");
+        assert!(
+            journal
+                .reivindicar_envio(emissao.id, "<NFe/>")
+                .expect("reivindica emissão")
+        );
+        journal
+            .marcar_autorizada(emissao.id, CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+            .expect("autoriza emissão");
+        let esperado = if cancela {
+            EstadoOperacao::Cancelada
+        } else {
+            EstadoOperacao::Autorizada
+        };
+        assert_eq!(
+            journal.operacao(emissao.id).expect("emissão").estado,
+            esperado,
+            "{rotulo}"
+        );
+    }
+    let caminho = dir.join("journal-legado-cancelamento-protocolo-sem-xml.db");
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal legado sem xml");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let chave_evento = format!("ID110111{CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &chave_evento,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("cancelamento legado sem xml");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<enviado/>")
+                .expect("reivindica cancelamento sem xml")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &chave_evento, "<evento/>", Some("135"))
+            .expect("autoriza legado sem xml");
+        operacao.id
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite legado sem xml");
+        conn.execute(
+            "UPDATE operacoes SET xml_retorno = NULL WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .expect("remove xml legado");
+    }
+    let mut journal = Journal::abrir(&caminho).expect("journal emissão sem xml");
+    let (emissao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            CHAVE_EVENTO,
+            &carimbar::hash_conteudo("<NFe/>"),
+            "<NFe/>",
+        )
+        .expect("emissão sem xml");
+    assert!(
+        journal
+            .reivindicar_envio(emissao.id, "<NFe/>")
+            .expect("reivindica emissão sem xml")
+    );
+    journal
+        .marcar_autorizada(emissao.id, CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+        .expect("autoriza emissão sem xml");
+    assert_eq!(
+        journal.operacao(emissao.id).expect("emissão").estado,
+        EstadoOperacao::Autorizada
+    );
+
+    let caminho = dir.join("journal-legado-cancelamento-protocolo-nulo-erro-nao-573.db");
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal legado nulo");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        let chave_evento = format!("ID110111{CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &chave_evento,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("cancelamento legado nulo");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<enviado/>")
+                .expect("reivindica cancelamento nulo")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &chave_evento, "<evento/>", Some("135"))
+            .expect("autoriza legado nulo");
+        operacao.id
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite legado nulo");
+        conn.execute(
+            "UPDATE operacoes SET xml_retorno = NULL, protocolo = NULL, erro = ?2 WHERE id = ?1",
+            rusqlite::params![id, "539: Motivo 539"],
+        )
+        .expect("remove xml e protocolo legado");
+    }
+    let mut journal = Journal::abrir(&caminho).expect("journal emissão nulo");
+    let (emissao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            carimbar::TipoOperacao::EmitirNfe,
+            CHAVE_EVENTO,
+            &carimbar::hash_conteudo("<NFe/>"),
+            "<NFe/>",
+        )
+        .expect("emissão nula");
+    assert!(
+        journal
+            .reivindicar_envio(emissao.id, "<NFe/>")
+            .expect("reivindica emissão nula")
+    );
+    journal
+        .marcar_autorizada(emissao.id, CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+        .expect("autoriza emissão nula");
+    assert_eq!(
+        journal.operacao(emissao.id).expect("emissão").estado,
+        EstadoOperacao::Autorizada
+    );
+}
+
+#[test]
+fn reconciliacao_563_le_identidade_dentro_do_corpo_soap() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let retorno = String::from_utf8(resposta_inutilizacao_nf(563).corpo).expect("XML");
+    let corpo = format!(
+        r#"<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body>{retorno}</soap:Body></soap:Envelope>"#
+    )
+    .into_bytes();
+    let executor = ExecutorFalso::com_resultados(vec![
+        Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+            "leitura",
+        ))),
+        Ok(Resposta {
+            status: 200,
+            cabecalhos: vec![("content-type".to_owned(), "application/soap+xml".to_owned())],
+            corpo,
+        }),
+    ]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        Journal::em_memoria().expect("journal"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let id = emissor
+        .preparar_inutilizacao_nfe(&inutilizacao_nf())
+        .expect("prepara inutilização")
+        .id();
+    let inicial = emissor
+        .confirmar_inutilizacao_nfe(id)
+        .expect("envio incerto");
+    assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+    let resultado = emissor
+        .reconciliar_inutilizacao_nfe(id)
+        .expect("reconcilia inutilização");
+    assert!(
+        matches!(
+            &resultado,
+            ResultadoNfe::EventoRegistrado {
+                codigo: 563,
+                protocolo: None,
+                xml,
+                ..
+            } if xml.is_empty()
+        ),
+        "{resultado:?}"
+    );
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::Autorizada
+    );
+}
+
+#[derive(Clone, Copy)]
+enum EventoNfeProducao {
+    Cancelamento,
+    Cce,
+    Inutilizacao,
+}
+
+const EVENTOS_NFE_PRODUCAO: [EventoNfeProducao; 3] = [
+    EventoNfeProducao::Cancelamento,
+    EventoNfeProducao::Cce,
+    EventoNfeProducao::Inutilizacao,
+];
+
+impl EventoNfeProducao {
+    fn preparar(
+        self,
+        caminho: &Path,
+        empresa: &Cnpj,
+        pfx_bytes: &[u8],
+        executor: &dyn Executor,
+    ) -> i64 {
+        let mut emissor = Emissor::com_kill_switch(
+            cofre_para(pfx_bytes, empresa),
+            Journal::abrir(caminho).expect("journal preparação"),
+            *empresa,
+            executor,
+            Box::new(KillSwitchFixo(true)),
+        )
+        .expect("emissor preparação");
+        match self {
+            Self::Cancelamento => {
+                let mut evento = evento_cancelamento_nf(1);
+                evento.ambiente = TpAmb::Producao;
+                emissor
+                    .preparar_cancelamento_nfe(&evento)
+                    .expect("prepara cancelamento")
+                    .id()
+            }
+            Self::Cce => {
+                let mut evento = evento_cce_nf(1);
+                evento.ambiente = TpAmb::Producao;
+                emissor
+                    .preparar_cce_nfe(&evento)
+                    .expect("prepara CC-e")
+                    .id()
+            }
+            Self::Inutilizacao => {
+                let mut inutilizacao = inutilizacao_nf();
+                inutilizacao.ambiente = TpAmb::Producao;
+                emissor
+                    .preparar_inutilizacao_nfe(&inutilizacao)
+                    .expect("prepara inutilização")
+                    .id()
+            }
+        }
+    }
+
+    fn reconciliar(self, emissor: &mut Emissor<'_>, id: i64) -> Result<ResultadoNfe, ErroEmissor> {
+        match self {
+            Self::Cancelamento => emissor.reconciliar_cancelamento_nfe(id),
+            Self::Cce => emissor.reconciliar_cce_nfe(id),
+            Self::Inutilizacao => emissor.reconciliar_inutilizacao_nfe(id),
+        }
+    }
+
+    fn resposta(self) -> Resposta {
+        match self {
+            Self::Cancelamento => resposta_evento_nf_com(
+                128,
+                573,
+                Some(CHAVE_EVENTO),
+                Some("110111"),
+                Some(1),
+                Some("1"),
+            ),
+            Self::Cce => resposta_evento_nf_com(
+                128,
+                573,
+                Some(CHAVE_EVENTO),
+                Some("110110"),
+                Some(1),
+                Some("1"),
+            ),
+            Self::Inutilizacao => resposta_inutilizacao_nf_com(
+                563,
+                Some(CNPJ),
+                Some("1"),
+                Some("1"),
+                Some("2"),
+                Some("26"),
+                Some("55"),
+                Some("35"),
+                Some("1"),
+            ),
+        }
+    }
+}
+
+fn marcar_evento_producao_desconhecido(caminho: &Path, id: i64) {
+    let mut journal = Journal::abrir(caminho).expect("journal estado");
+    assert!(
+        journal
+            .reivindicar_envio(id, "<evento/>")
+            .expect("reivindica")
+    );
+    journal
+        .marcar_desconhecida(id, "timeout")
+        .expect("marca desconhecida");
+}
+
+#[test]
+fn reconciliacao_evento_producao_exige_trava_sem_consumir_tentativa() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    for (indice, tipo) in EVENTOS_NFE_PRODUCAO.into_iter().enumerate() {
+        let caminho = dir.join(format!("journal-trava-evento-{indice}.db"));
+        preparar_journal_producao_nfe(&caminho, &empresa);
+        let executor_preparo = ExecutorFalso::com(vec![]);
+        let id = tipo.preparar(&caminho, &empresa, &pfx_bytes, &executor_preparo);
+        marcar_evento_producao_desconhecido(&caminho, id);
+        let antes = snapshot_banco_nfe(&caminho, false);
+        let executor = ExecutorFalso::com(vec![]);
+        {
+            let mut emissor = Emissor::com_kill_switch(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::abrir(&caminho).expect("journal bloqueado"),
+                empresa,
+                &executor,
+                Box::new(KillSwitchFixo(false)),
+            )
+            .expect("emissor bloqueado");
+            let erro = tipo
+                .reconciliar(&mut emissor, id)
+                .expect_err("trava desligada bloqueia");
+            assert!(
+                matches!(erro, ErroEmissor::ProducaoBloqueada),
+                "{indice}: {erro:?}"
+            );
+            assert!(executor.pedidos().is_empty(), "{indice}");
+        }
+        assert_eq!(snapshot_banco_nfe(&caminho, false), antes, "{indice}");
+        let executor_ok = ExecutorFalso::com(vec![tipo.resposta()]);
+        let mut emissor = Emissor::com_kill_switch(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::abrir(&caminho).expect("journal liberado"),
+            empresa,
+            &executor_ok,
+            Box::new(KillSwitchFixo(true)),
+        )
+        .expect("emissor liberado");
+        let resultado = tipo
+            .reconciliar(&mut emissor, id)
+            .expect("conclui com trava ligada");
+        match tipo {
+            EventoNfeProducao::Cancelamento => assert!(
+                matches!(
+                    resultado,
+                    ResultadoNfe::Cancelada {
+                        protocolo: None,
+                        ..
+                    }
+                ),
+                "{indice}: {resultado:?}"
+            ),
+            EventoNfeProducao::Cce => assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::EventoRegistrado {
+                        codigo: 573,
+                        protocolo: None,
+                        xml,
+                        ..
+                    } if xml.is_empty()
+                ),
+                "{indice}: {resultado:?}"
+            ),
+            EventoNfeProducao::Inutilizacao => assert!(
+                matches!(
+                    &resultado,
+                    ResultadoNfe::EventoRegistrado {
+                        codigo: 563,
+                        protocolo: None,
+                        xml,
+                        ..
+                    } if xml.is_empty()
+                ),
+                "{indice}: {resultado:?}"
+            ),
+        }
+        let operacao = emissor.journal().operacao(id).expect("op");
+        assert_eq!(operacao.estado, EstadoOperacao::Autorizada, "{indice}");
+        assert!(operacao.protocolo.is_none(), "{indice}");
+        assert!(operacao.xml_retorno.is_none(), "{indice}");
+        assert_eq!(executor_ok.pedidos().len(), 1, "{indice}");
+    }
+    for (indice, tipo) in EVENTOS_NFE_PRODUCAO.into_iter().enumerate() {
+        for (corrupcao_indice, corrupcao) in [
+            CorrupcaoAmbienteNfe::TextoDesconhecido,
+            CorrupcaoAmbienteNfe::LinhaApagada,
+            CorrupcaoAmbienteNfe::TabelaIlegivel,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let caminho = dir.join(format!(
+                "journal-falha-evento-{indice}-{corrupcao_indice}.db"
+            ));
+            preparar_journal_producao_nfe(&caminho, &empresa);
+            let executor_preparo = ExecutorFalso::com(vec![]);
+            let id = tipo.preparar(&caminho, &empresa, &pfx_bytes, &executor_preparo);
+            marcar_evento_producao_desconhecido(&caminho, id);
+            let antes = snapshot_banco_nfe(&caminho, false);
+            let consultas = Arc::new(AtomicUsize::new(0));
+            let executor = ExecutorRegistraNfe::default();
+            let mut emissor = Emissor::com_kill_switch(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::abrir(&caminho).expect("journal falha"),
+                empresa,
+                &executor,
+                Box::new(KillSwitchAdulteraNfe {
+                    caminho: caminho.clone(),
+                    corrupcao,
+                    consultas: Arc::clone(&consultas),
+                }),
+            )
+            .expect("emissor falha");
+            let erro = tipo
+                .reconciliar(&mut emissor, id)
+                .expect_err("ambiente ilegível");
+            assert!(
+                matches!(
+                    erro,
+                    ErroEmissor::Journal(_) | ErroEmissor::EmpresaNaoEncontrada(_)
+                ),
+                "{indice}/{corrupcao_indice}: {erro:?}"
+            );
+            assert_eq!(consultas.load(Ordering::SeqCst), 1);
+            assert!(executor.pedidos().is_empty());
+            assert_eq!(snapshot_banco_nfe(&caminho, false), antes);
+        }
+    }
+}
+
+#[test]
+fn reconciliacao_emissao_producao_so_consulta_com_trava_desligada() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let caminho = dir.join("journal-reconcilia-emissao-producao.db");
+    preparar_journal_producao_nfe(&caminho, &empresa);
+    let executor_preparo = ExecutorFalso::com(vec![]);
+    let id = preparar_nfe_producao_para_teste(&caminho, &empresa, &pfx_bytes, &executor_preparo);
+    {
+        let mut journal = Journal::abrir(&caminho).expect("journal estado");
+        let xml = journal.operacao(id).expect("operação").xml_preparado;
+        assert!(journal.reivindicar_envio(id, &xml).expect("reivindica"));
+        journal
+            .marcar_desconhecida(id, "timeout")
+            .expect("marca desconhecida");
+    }
+    let resposta = resposta_consulta_campos("151", "Cancelamento homologado", "1", None, "", "");
+    let executor = ExecutorFalso::com(vec![resposta]);
+    let mut emissor = Emissor::com_kill_switch(
+        cofre_para(&pfx_bytes, &empresa),
+        Journal::abrir(&caminho).expect("journal reconciliação"),
+        empresa,
+        &executor,
+        Box::new(KillSwitchFixo(false)),
+    )
+    .expect("emissor");
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia emissão");
+    assert!(matches!(resultado, ResultadoNfe::Cancelada { .. }));
+    assert_eq!(
+        emissor.journal().operacao(id).expect("op").estado,
+        EstadoOperacao::Cancelada
+    );
+    assert_eq!(executor.pedidos().len(), 1);
+    assert!(
+        executor.pedidos()[0]
+            .url
+            .to_ascii_lowercase()
+            .contains("nfeconsultaprotocolo4")
+    );
+}
+
+#[test]
+fn http_429_nao_repete_em_autorizacao_recibo_consulta_evento_e_inutilizacao() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+
+    {
+        let executor = ExecutorFalso::com(vec![
+            resposta_lote_cstat("204", "Lote 204"),
+            resposta_http(429),
+        ]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::em_memoria().expect("journal"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor.preparar_nfe_xml(&xml).expect("prepara").id();
+        let inicial = emissor.confirmar_nfe(id).expect("confirma 204");
+        assert!(
+            matches!(inicial, ResultadoNfe::Desconhecida { .. }),
+            "{inicial:?}"
+        );
+        let erro = emissor
+            .confirmar_nfe(id)
+            .expect_err("429 na consulta após 204");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { status: 429, .. })
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+    {
+        let executor = ExecutorFalso::com(vec![resposta_http(429)]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::em_memoria().expect("journal"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor.preparar_nfe_xml(&xml).expect("prepara").id();
+        let erro = emissor.confirmar_nfe(id).expect_err("429 na autorização");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { status: 429, .. })
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(executor.pedidos().len(), 1);
+    }
+    {
+        let executor = ExecutorFalso::com(vec![resposta_lote_recibo(), resposta_http(429)]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::em_memoria().expect("journal"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor.preparar_nfe_xml(&xml).expect("prepara").id();
+        let erro = emissor.confirmar_nfe(id).expect_err("429 no recibo");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { status: 429, .. })
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        let pedidos = executor.pedidos();
+        assert_eq!(pedidos.len(), 2);
+        assert!(
+            pedidos[1]
+                .url
+                .to_ascii_lowercase()
+                .contains("retautorizacao")
+        );
+    }
+    {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+        journal
+            .marcar_desconhecida(id, "timeout")
+            .expect("desconhecida");
+        let executor = ExecutorFalso::com(vec![resposta_http(429)]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let erro = emissor.reconciliar_nfe(id).expect_err("429 na consulta");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { status: 429, .. })
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(executor.pedidos().len(), 1);
+    }
+    {
+        let executor = ExecutorFalso::com(vec![resposta_http(429), resposta_http(429)]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::em_memoria().expect("journal"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor
+            .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+            .expect("prepara evento")
+            .id();
+        let erro = emissor
+            .confirmar_cancelamento_nfe(id)
+            .expect_err("429 no evento");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { status: 429, .. })
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(executor.pedidos().len(), 1);
+        let erro = emissor
+            .reconciliar_cancelamento_nfe(id)
+            .expect_err("429 na reconciliação do evento");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { status: 429, .. })
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+    {
+        let executor = ExecutorFalso::com(vec![resposta_http(429), resposta_http(429)]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            Journal::em_memoria().expect("journal"),
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor
+            .preparar_inutilizacao_nfe(&inutilizacao_nf())
+            .expect("prepara inutilização")
+            .id();
+        let erro = emissor
+            .confirmar_inutilizacao_nfe(id)
+            .expect_err("429 na inutilização");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { status: 429, .. })
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(executor.pedidos().len(), 1);
+        let erro = emissor
+            .reconciliar_inutilizacao_nfe(id)
+            .expect_err("429 na reconciliação da inutilização");
+        assert!(matches!(
+            erro,
+            ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { status: 429, .. })
+        ));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(executor.pedidos().len(), 2);
+    }
+    {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+        journal
+            .marcar_desconhecida(id, "timeout")
+            .expect("desconhecida");
+        let executor = ExecutorFalso::com(vec![resposta_consulta("656", chave.as_str(), None)]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let resultado = emissor.reconciliar_nfe(id).expect("consulta 656");
+        assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }));
+        assert_eq!(
+            emissor.journal().operacao(id).expect("op").estado,
+            EstadoOperacao::Desconhecida
+        );
+        assert_eq!(executor.pedidos().len(), 1);
+    }
+}
+
+#[test]
+fn codigos_incertos_em_evento_e_inutilizacao_ficam_desconhecidos() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    for codigo in ["108", "109", "656", "999"] {
+        let numero: u16 = codigo.parse().expect("código numérico");
+        {
+            let executor = ExecutorFalso::com(vec![resposta_evento_nf_com(
+                128,
+                numero,
+                Some(CHAVE_EVENTO),
+                Some("110111"),
+                None,
+                None,
+            )]);
+            let mut emissor = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::em_memoria().expect("journal"),
+                empresa,
+                &executor,
+            )
+            .expect("emissor");
+            let id = emissor
+                .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+                .expect("prepara evento")
+                .id();
+            let resultado = emissor
+                .confirmar_cancelamento_nfe(id)
+                .expect("confirma evento");
+            let ResultadoNfe::Desconhecida { detalhe, .. } = resultado else {
+                panic!("{codigo}: evento deveria desconhecer: {resultado:?}");
+            };
+            assert_eq!(detalhe, format!("{codigo}: Motivo {codigo}"));
+            assert_eq!(
+                emissor.journal().operacao(id).expect("op").estado,
+                EstadoOperacao::Desconhecida
+            );
+            assert_eq!(executor.pedidos().len(), 1);
+        }
+        {
+            let executor = ExecutorFalso::com_resultados(vec![
+                Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                    "leitura",
+                ))),
+                Ok(resposta_evento_nf_com(
+                    128,
+                    numero,
+                    Some(CHAVE_EVENTO),
+                    Some("110111"),
+                    None,
+                    None,
+                )),
+            ]);
+            let mut emissor = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::em_memoria().expect("journal"),
+                empresa,
+                &executor,
+            )
+            .expect("emissor");
+            let id = emissor
+                .preparar_cancelamento_nfe(&evento_cancelamento_nf(1))
+                .expect("prepara evento")
+                .id();
+            let inicial = emissor
+                .confirmar_cancelamento_nfe(id)
+                .expect("envio incerto");
+            assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+            let resultado = emissor
+                .reconciliar_cancelamento_nfe(id)
+                .expect("reconcilia evento");
+            assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }));
+            assert_eq!(
+                emissor.journal().operacao(id).expect("op").estado,
+                EstadoOperacao::Desconhecida
+            );
+            assert_eq!(executor.pedidos().len(), 2);
+        }
+        {
+            let executor = ExecutorFalso::com(vec![resposta_inutilizacao_nf(numero)]);
+            let mut emissor = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::em_memoria().expect("journal"),
+                empresa,
+                &executor,
+            )
+            .expect("emissor");
+            let id = emissor
+                .preparar_inutilizacao_nfe(&inutilizacao_nf())
+                .expect("prepara inutilização")
+                .id();
+            let resultado = emissor
+                .confirmar_inutilizacao_nfe(id)
+                .expect("confirma inutilização");
+            let ResultadoNfe::Desconhecida { detalhe, .. } = resultado else {
+                panic!("{codigo}: inutilização deveria desconhecer: {resultado:?}");
+            };
+            assert_eq!(detalhe, format!("{codigo}: Motivo {codigo}"));
+            assert_eq!(
+                emissor.journal().operacao(id).expect("op").estado,
+                EstadoOperacao::Desconhecida
+            );
+            assert_eq!(executor.pedidos().len(), 1);
+        }
+        {
+            let executor = ExecutorFalso::com_resultados(vec![
+                Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                    "leitura",
+                ))),
+                Ok(resposta_inutilizacao_nf(numero)),
+            ]);
+            let mut emissor = Emissor::novo(
+                cofre_para(&pfx_bytes, &empresa),
+                Journal::em_memoria().expect("journal"),
+                empresa,
+                &executor,
+            )
+            .expect("emissor");
+            let id = emissor
+                .preparar_inutilizacao_nfe(&inutilizacao_nf())
+                .expect("prepara inutilização")
+                .id();
+            let inicial = emissor
+                .confirmar_inutilizacao_nfe(id)
+                .expect("envio incerto");
+            assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+            let resultado = emissor
+                .reconciliar_inutilizacao_nfe(id)
+                .expect("reconcilia inutilização");
+            assert!(matches!(resultado, ResultadoNfe::Desconhecida { .. }));
+            assert_eq!(
+                emissor.journal().operacao(id).expect("op").estado,
+                EstadoOperacao::Desconhecida
+            );
+            assert_eq!(executor.pedidos().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn emissao_autorizada_depois_de_573_provado_termina_cancelada() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    let executor = ExecutorFalso::com_resultados(vec![
+        Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+            "leitura",
+        ))),
+        Ok(resposta_evento_nf_com(
+            128,
+            573,
+            Some(chave.as_str()),
+            Some("110111"),
+            Some(1),
+            Some("2"),
+        )),
+        Ok(resposta_autorizacao(chave.as_str(), "100")),
+    ]);
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        Journal::em_memoria().expect("journal"),
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let cancelamento_id = emissor
+        .preparar_cancelamento_nfe(&evento_nfe_para_chave(1, chave.as_str()))
+        .expect("prepara cancelamento")
+        .id();
+    let inicial = emissor
+        .confirmar_cancelamento_nfe(cancelamento_id)
+        .expect("envio incerto");
+    assert!(matches!(inicial, ResultadoNfe::Desconhecida { .. }));
+    let reconciliado = emissor
+        .reconciliar_cancelamento_nfe(cancelamento_id)
+        .expect("reconcilia 573");
+    assert!(matches!(
+        reconciliado,
+        ResultadoNfe::Cancelada {
+            protocolo: None,
+            ..
+        }
+    ));
+    let emissao_id = emissor
+        .preparar_nfe_xml(&xml)
+        .expect("prepara emissão")
+        .id();
+    let resultado = emissor.confirmar_nfe(emissao_id).expect("confirma emissão");
+    assert!(
+        matches!(resultado, ResultadoNfe::Cancelada { .. }),
+        "{resultado:?}"
+    );
+    assert_eq!(
+        emissor
+            .journal()
+            .operacao(emissao_id)
+            .expect("emissão")
+            .estado,
+        EstadoOperacao::Cancelada
+    );
+    assert_eq!(executor.pedidos().len(), 3);
+    let caminho_conflito = dir.join("journal-573-erro-com-comprovante.db");
+    let cancelar_id = {
+        let mut journal = Journal::abrir(&caminho_conflito).expect("journal conflito");
+        journal
+            .garantir_empresa(&empresa)
+            .expect("empresa conflito");
+        let id_evento = format!("ID110111{OUTRA_CHAVE_EVENTO}01");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::CancelarNfe,
+                &id_evento,
+                &carimbar::hash_conteudo("<evento/>"),
+                "<evento/>",
+            )
+            .expect("cancelamento conflito");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<evento/>")
+                .expect("reivindica conflito")
+        );
+        journal
+            .marcar_autorizada(operacao.id, &id_evento, "<evento/>", Some("135"))
+            .expect("autoriza evento conflito");
+        operacao.id
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho_conflito).expect("sqlite conflito");
+        conn.execute(
+            "UPDATE operacoes SET erro = ?2 WHERE id = ?1",
+            rusqlite::params![cancelar_id, "573: Motivo 573"],
+        )
+        .expect("grava erro conflito");
+    }
+    let emissao_conflito = {
+        let mut journal = Journal::abrir(&caminho_conflito).expect("journal emissao conflito");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::EmitirNfe,
+                OUTRA_CHAVE_EVENTO,
+                &carimbar::hash_conteudo("<NFe/>"),
+                "<NFe/>",
+            )
+            .expect("emissao conflito");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<NFe/>")
+                .expect("reivindica emissao conflito")
+        );
+        journal
+            .marcar_autorizada(operacao.id, OUTRA_CHAVE_EVENTO, "<nfeProc/>", Some("135"))
+            .expect("autoriza emissao conflito");
+        operacao.id
+    };
+    let journal = Journal::abrir(&caminho_conflito).expect("journal resultado conflito");
+    assert_eq!(
+        journal
+            .operacao(emissao_conflito)
+            .expect("emissao conflito estado")
+            .estado,
+        EstadoOperacao::Autorizada
+    );
+}
+
+#[test]
+fn consulta_nao_degrada_para_homologacao_na_leitura_por_id() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    let caminho = dir.join("journal-consulta-sem-empresa.db");
+    let id = {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        operacao_enviada(&mut journal, chave.as_str(), &xml)
+    };
+    {
+        let conn = rusqlite::Connection::open(&caminho).expect("sqlite");
+        conn.execute_batch("DELETE FROM empresas")
+            .expect("remove empresa");
+    }
+    let executor = ExecutorFalso::com(vec![]);
+    let mut emissor = Emissor::para_consulta(
+        cofre_para(&pfx_bytes, &empresa),
+        Journal::abrir(&caminho).expect("journal leitura"),
+        empresa,
+        &executor,
+    );
+    let erro = emissor
+        .operacao_conferida(id)
+        .expect_err("leitura por id exige ambiente persistido");
+    assert!(
+        matches!(
+            erro,
+            ErroEmissor::Journal(_) | ErroEmissor::EmpresaNaoEncontrada(_)
+        ),
+        "{erro:?}"
+    );
+    let erro = emissor
+        .id_venda_da_operacao(id)
+        .expect_err("venda por id exige ambiente persistido");
+    assert!(
+        matches!(
+            erro,
+            ErroEmissor::Journal(_) | ErroEmissor::EmpresaNaoEncontrada(_)
+        ),
+        "{erro:?}"
+    );
+    let erro = emissor
+        .reconciliar_nfe(id)
+        .expect_err("reconciliação por id exige ambiente persistido");
+    assert!(
+        matches!(
+            erro,
+            ErroEmissor::Journal(_) | ErroEmissor::EmpresaNaoEncontrada(_)
+        ),
+        "{erro:?}"
+    );
+    assert!(executor.pedidos().is_empty());
+    let mut journal = Journal::em_memoria().expect("journal publico");
+    journal.garantir_empresa(&empresa).expect("empresa publica");
+    for (chave, denegar) in [
+        ("operacao-denegada-publica", true),
+        ("operacao-nao-encontrada-publica", false),
+    ] {
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::EmitirNfe,
+                chave,
+                &carimbar::hash_conteudo("<NFe/>"),
+                "<NFe/>",
+            )
+            .expect("operacao publica");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, "<NFe/>")
+                .expect("reivindica publica")
+        );
+        if denegar {
+            journal
+                .marcar_denegada(operacao.id, CHAVE_EVENTO, Some("135"), "302: denegada")
+                .expect("marca denegada publica");
+            assert_eq!(
+                journal.operacao(operacao.id).expect("op").estado,
+                EstadoOperacao::Denegada
+            );
+        } else {
+            journal
+                .marcar_nao_encontrada(operacao.id, "217: nao encontrada")
+                .expect("marca nao encontrada publica");
+            assert_eq!(
+                journal.operacao(operacao.id).expect("op").estado,
+                EstadoOperacao::NaoEncontrada
+            );
+        }
+    }
+}
+
+#[test]
+fn cce_135_exige_tp_evento_correto_e_nao_muda_emissao() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    for (rotulo, tp_evento, n_seq, tp_amb, autoriza) in [
+        ("correto_sem_opcionais", "110110", None, None, true),
+        ("divergente_sem_opcionais", "110111", None, None, false),
+        (
+            "divergente_com_opcionais",
+            "110111",
+            Some(3),
+            Some("2"),
+            false,
+        ),
+    ] {
+        let mut journal = Journal::em_memoria().expect("journal");
+        let emissao_id =
+            criar_emissao_local_nfe(&mut journal, CHAVE_EVENTO, EstadoOperacao::Autorizada);
+        let emissao_antes = journal.operacao(emissao_id).expect("emissão antes");
+        let executor = ExecutorFalso::com(vec![resposta_evento_nf_com(
+            128,
+            135,
+            Some(CHAVE_EVENTO),
+            Some(tp_evento),
+            n_seq,
+            tp_amb,
+        )]);
+        let mut emissor = Emissor::novo(
+            cofre_para(&pfx_bytes, &empresa),
+            journal,
+            empresa,
+            &executor,
+        )
+        .expect("emissor");
+        let id = emissor
+            .preparar_cce_nfe(&evento_cce_nf(3))
+            .expect("prepara CC-e")
+            .id();
+        let resultado = emissor.confirmar_cce_nfe(id).expect("confirma CC-e");
+        let operacao = emissor.journal().operacao(id).expect("op");
+        let emissao = emissor.journal().operacao(emissao_id).expect("emissão");
+        if autoriza {
+            assert!(
+                matches!(resultado, ResultadoNfe::EventoRegistrado { .. }),
+                "{rotulo}: {resultado:?}"
+            );
+            assert_eq!(operacao.estado, EstadoOperacao::Autorizada, "{rotulo}");
+        } else {
+            assert!(
+                matches!(resultado, ResultadoNfe::Desconhecida { .. }),
+                "{rotulo}: {resultado:?}"
+            );
+            assert_eq!(operacao.estado, EstadoOperacao::Desconhecida, "{rotulo}");
+            assert_eq!(
+                operacao.erro.as_deref(),
+                Some("135: retorno diverge do evento enviado"),
+                "{rotulo}"
+            );
+        }
+        assert_eq!(emissao, emissao_antes, "{rotulo}: emissão intacta");
+        assert_eq!(executor.pedidos().len(), 1, "{rotulo}");
+    }
 }
