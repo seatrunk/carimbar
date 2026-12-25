@@ -4082,17 +4082,21 @@ fn replay_desconhecido(dir: &Path) {
     );
 }
 
+fn chave_da_reconciliacao() -> String {
+    format!("{}{}{}{}{}", "3550308", "2", "1", CNPJ, "0".repeat(27))
+}
+
 fn nfse_reconciliada(dps: &str) -> String {
     format!(
         r#"<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infNFSe Id="NFS{}"><xLocEmi>Sao Paulo</xLocEmi><xLocPrestacao>Sao Paulo</xLocPrestacao><nNFSe>123</nNFSe><cStat>100</cStat><dhProc>2026-11-09T10:00:00-03:00</dhProc><nDFSe>1</nDFSe><emit><CNPJ>{CNPJ}</CNPJ><IM>12345</IM><xNome>Empresa Sintetica</xNome><enderNac><xLgr>Rua A</xLgr><nro>1</nro><xBairro>Centro</xBairro><cMun>3550308</cMun><UF>SP</UF><CEP>01001000</CEP></enderNac></emit><valores><vBC>10.00</vBC><pAliqAplic>2.00</pAliqAplic><vISSQN>0.20</vISSQN><vLiq>9.80</vLiq></valores>{dps}</infNFSe></NFSe>"#,
-        chave(),
+        chave_da_reconciliacao(),
     )
 }
 
 fn replay_reconciliacao_da_emissao(dir: &Path, dps: &str) {
-    let dps_localizada = json!({"idDps": ID_DPS, "chaveAcesso": chave()});
+    let dps_localizada = json!({"idDps": ID_DPS, "chaveAcesso": chave_da_reconciliacao()});
     let nfse = json!({
-        "chaveAcesso": chave(),
+        "chaveAcesso": chave_da_reconciliacao(),
         "nfseXmlGZipB64": comprimir_b64(&nfse_reconciliada(dps)).expect("gzip"),
     });
     escrever_replay_cli_nfse(
@@ -4173,7 +4177,7 @@ fn reconciliar_nfse_recupera_emissao_pendente_com_o_xml_da_operacao() {
     let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
     assert_eq!(json["operacao"], operacao);
     assert_eq!(json["estado"], "autorizada");
-    assert_eq!(json["chave"], chave());
+    assert_eq!(json["chave"], chave_da_reconciliacao());
     assert_eq!(json["acao"], "nenhuma");
     assert_eq!(json["saida"], "recuperada.xml");
     let xml = std::fs::read_to_string(dir.join("recuperada.xml")).expect("XML recuperado");
@@ -4208,7 +4212,7 @@ fn reconciliar_nfse_recupera_emissao_pendente_com_o_xml_da_operacao() {
     assert!(saida.status.success(), "reconciliação humana: {stderr}");
     let texto = String::from_utf8_lossy(&saida.stdout).into_owned();
     assert!(texto.contains("NFS-e autorizada"), "{texto}");
-    assert!(texto.contains(&chave()), "{texto}");
+    assert!(texto.contains(&chave_da_reconciliacao()), "{texto}");
 }
 
 #[test]
@@ -4626,7 +4630,7 @@ fn falha_de_escrita_apos_autorizar_informa_chave_e_permite_recuperar() {
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
     assert_eq!(saida.status.code(), Some(1), "escrita humana: {stderr}");
     assert!(stderr.contains("reconciliar-nfse"), "{stderr}");
-    assert!(stderr.contains("recuperar"), "{stderr}");
+    assert!(stderr.contains("danfse"), "{stderr}");
 
     replay_vazio(&dir);
     let saida = rodar(&mut comando(
