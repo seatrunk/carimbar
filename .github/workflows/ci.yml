@@ -110,19 +110,27 @@ jobs:
         with:
           command: check advisories bans licenses sources
 
-  wheel:
+  build-wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - directory: dist
+            args: --release --out dist
+          - directory: dist-replay
+            args: --release --features nfe-sha1,replay --out dist-replay
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Constrói o wheel de release sem replay
+      - name: Compila o wheel (${{ matrix.directory }})
         uses: PyO3/maturin-action@v1
         with:
           working-directory: crates/carimbar-py
           command: build
-          args: --release --out dist
+          args: ${{ matrix.args }}
           manylinux: auto
           before-script-linux: |
             if command -v dnf >/dev/null 2>&1; then
@@ -130,28 +138,45 @@ jobs:
             else
               yum install -y perl-IPC-Cmd perl-Time-Piece
             fi
-      - name: Instala o wheel de release e roda os testes compatíveis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.directory }}
+          path: crates/carimbar-py/${{ matrix.directory }}/*.whl
+          if-no-files-found: error
+          overwrite: true
+
+  # Mesmo ambiente Python nas duas instalações, inclusive a reinstalação com replay.
+  wheel:
+    needs: build-wheel
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Exige sucesso das duas compilações
+        if: needs.build-wheel.result != 'success'
+        run: exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-dist
+          path: crates/carimbar-py/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-dist-replay
+          path: crates/carimbar-py/dist-replay
+      - name: Instala o wheel de release e o pytest
+        run: python -m pip --disable-pip-version-check install pytest crates/carimbar-py/dist/*.whl
+      - name: Testa o wheel sem replay
         run: |
-          python -m pip install pytest crates/carimbar-py/dist/*.whl
           python -m pytest crates/carimbar-py/tests -q -m "not replay"
           python -m pytest crates/carimbar-py/tests -q -m sem_replay
           python -c "import carimbar as c; assert c.validar_cnpj('00.000.001/0001-36'); assert not c.validar_cnpj('00000001000137'); print('ok', c.__version__)"
-      - name: Constrói o build Python com replay
-        uses: PyO3/maturin-action@v1
-        with:
-          working-directory: crates/carimbar-py
-          command: build
-          args: --release --features nfe-sha1,replay --out dist-replay
-          manylinux: auto
-          before-script-linux: |
-            if command -v dnf >/dev/null 2>&1; then
-              dnf install -y perl-IPC-Cmd perl-Time-Piece
-            else
-              yum install -y perl-IPC-Cmd perl-Time-Piece
-            fi
-      - name: Instala o build com replay e roda a suíte completa
+      - name: Reinstala o wheel local com replay
+        run: python -m pip install --no-index --force-reinstall --no-deps crates/carimbar-py/dist-replay/*.whl
+      - name: Roda a suíte com replay
         run: |
-          python -m pip install --force-reinstall --no-deps crates/carimbar-py/dist-replay/*.whl
           python -m pytest crates/carimbar-py/tests -q -m "not sem_replay"
 
   instalacao-binario:
