@@ -1514,6 +1514,7 @@ fn emitir_pedido_arquivo_devolve_campos_e_xml_esperado() {
     assert_eq!(json["chave"], chave());
     assert_eq!(json["id_venda"], "venda-equivalencia");
     assert_eq!(json["numero_dps"], 1);
+    assert_eq!(json["acao"], "nenhuma");
     let operacao = json["operacao"].as_i64().expect("operação");
     assert_eq!(json["xml_saida"], "autorizada.xml");
     assert_eq!(json["pdf_saida"], "danfse.pdf");
@@ -5515,8 +5516,18 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
     let saida = rodar(&mut liberado);
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
     assert_eq!(saida.status.code(), Some(0), "cancelamento: {stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "cancelamento transmite uma vez: {stderr}"
+    );
     let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
     assert_eq!(json["estado"], "cancelada", "{json}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(cancelamento_id).expect("operação").estado,
+        carimbar::EstadoOperacao::Cancelada,
+        "cancelamento concluído no journal"
+    );
 
     escrever_replay_cli(
         &dir,
@@ -5540,8 +5551,18 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
     let saida = rodar(&mut liberado);
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
     assert_eq!(saida.status.code(), Some(0), "cce: {stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "CC-e transmite uma vez: {stderr}"
+    );
     let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
     assert_eq!(json["estado"], "autorizada", "{json}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(cce_id).expect("operação").estado,
+        carimbar::EstadoOperacao::Autorizada,
+        "CC-e concluída no journal"
+    );
 
     let retorno = retorno_inutilizacao_cli("1", "102", "Inutilizacao homologada");
     escrever_replay_cli(
@@ -5566,8 +5587,18 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
     let saida = rodar(&mut liberado);
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
     assert_eq!(saida.status.code(), Some(0), "inutilizacao: {stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "inutilização transmite uma vez: {stderr}"
+    );
     let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
     assert_eq!(json["codigo"], 102, "{json}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(inutilizacao_id).expect("operação").estado,
+        carimbar::EstadoOperacao::Autorizada,
+        "inutilização concluída no journal"
+    );
 }
 
 fn criar_operacao_persistida(
@@ -7086,6 +7117,29 @@ fn repeticao_de_emitir_depois_de_falha_antes_do_envio_conclui() {
     assert_eq!(erro["erro"]["estado"], "falha_antes_envio", "{stderr}");
     let operacao = erro["erro"]["operacao"].as_i64().expect("operação");
 
+    let mut texto = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    );
+    let saida = rodar(&mut texto);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("use carimbar emitir com os mesmos dados"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("operação {operacao}")), "{stderr}");
+
     replay_autorizado(&dir);
     let saida = rodar(&mut comando(&dir, &args));
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
@@ -7120,6 +7174,26 @@ fn repeticao_de_emitir_nfe_depois_de_falha_antes_do_envio_conclui() {
     let erro = erro_do_stderr(&saida);
     assert_eq!(erro["erro"]["estado"], "falha_antes_envio", "{stderr}");
     let operacao = erro["erro"]["operacao"].as_i64().expect("operação");
+
+    let mut texto = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    );
+    let saida = rodar(&mut texto);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("use carimbar emitir-nfe com os mesmos dados"),
+        "{stderr}"
+    );
 
     escrever_replay_cli(
         &dir,
@@ -7296,4 +7370,113 @@ fn reconciliar_nfse_com_xml_de_retorno_ilegivel_falha_com_erro() {
     let erro = erro_do_stderr(&saida);
     assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
     assert!(!dir.join("recuperada.xml").exists());
+}
+
+/// Reconcilia um evento terminal em produção, sem `--confirmar-producao`.
+#[cfg(feature = "nfe-sha1")]
+fn conferir_evento_terminal_sem_confirmacao(
+    dir: &Path,
+    operacao: i64,
+    trava: bool,
+    codigo: u8,
+    estado: &str,
+    acao: &str,
+) {
+    let numero = operacao.to_string();
+    let mut cmd = comando(
+        dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+        ],
+    );
+    if trava {
+        cmd.env("CARIMBAR_PRODUCAO", "1");
+    }
+    let antes = std::fs::read(dir.join("journal.db")).expect("journal");
+    let saida = rodar(&mut cmd);
+    let depois = std::fs::read(dir.join("journal.db")).expect("journal");
+    assert_eq!(antes, depois, "journal idêntico (trava {trava})");
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(i32::from(codigo)),
+        "{estado} com trava={trava}: {stderr}"
+    );
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "{estado} terminal não transmite: {stderr}"
+    );
+    let json: serde_json::Value = if codigo == 0 {
+        serde_json::from_slice(&saida.stdout).expect("JSON de saída")
+    } else {
+        erro_do_stderr(&saida)["erro"].clone()
+    };
+    assert_eq!(json["operacao"], operacao, "{estado}: {json}");
+    assert_eq!(json["estado"], estado, "{estado}: {json}");
+    assert_eq!(json["acao"], acao, "{estado}: {json}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_evento_terminal_em_producao_dispensa_confirmacao() {
+    let dir = diretorio("nfe-evento-terminal-producao");
+    preparar_empresa(&dir);
+    promover_producao(&dir);
+    let chave_nfe = chave_nfe_cli();
+    let cancelamento = evento_cancelamento_cli(&chave_nfe);
+    let cce = cancelamento.replace("110111", "110110");
+    let autorizada = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave_nfe,
+        &cce,
+    );
+    let rejeitada = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::CancelarNfe,
+        &chave_nfe,
+        &cancelamento,
+    );
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_autorizada(
+                autorizada,
+                &chave_nfe,
+                &retorno_evento_cli(&chave_nfe, "110110", "135", "Evento registrado"),
+                Some(PROTOCOLO_NFE_CLI),
+            )
+            .expect("autorizada");
+        journal
+            .marcar_rejeitada(rejeitada, "598: evento rejeitado")
+            .expect("rejeitada");
+    }
+    replay_vazio(&dir);
+    for trava in [false, true] {
+        conferir_evento_terminal_sem_confirmacao(
+            &dir,
+            autorizada,
+            trava,
+            0,
+            "autorizada",
+            "nenhuma",
+        );
+        conferir_evento_terminal_sem_confirmacao(
+            &dir,
+            rejeitada,
+            trava,
+            3,
+            "rejeitada",
+            "corrigir",
+        );
+    }
 }

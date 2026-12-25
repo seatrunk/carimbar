@@ -572,7 +572,8 @@ enum Comando {
         /// Onde gravar o XML retornado.
         #[arg(long)]
         saida: Option<PathBuf>,
-        /// Confirma a transmissão em produção dos eventos que podem retransmitir.
+        /// Confirma a transmissão em produção de evento de NF-e pendente;
+        /// resultado terminal no journal dispensa.
         #[arg(long)]
         confirmar_producao: bool,
     },
@@ -2312,7 +2313,12 @@ fn reconciliar_nfse(
     }
 }
 
-/// Exige a confirmação de produção para reconciliar eventos que retransmitem.
+/// Exige a confirmação de produção para reconciliar evento de NF-e que pode
+/// retransmitir.
+///
+/// Evento `autorizada` ou `rejeitada` só devolve o que está no journal, sem
+/// transmissão, e dispensa a confirmação; os demais estados continuam exigindo,
+/// porque outro processo pode mudá-los entre a conferência e a chamada.
 #[cfg(feature = "nfe-sha1")]
 fn exigir_confirmacao_de_producao(
     emissor: &Emissor<'_>,
@@ -2325,7 +2331,11 @@ fn exigir_confirmacao_de_producao(
     let conferida = emissor
         .operacao_conferida(operacao)
         .map_err(|erro| erro_do_nucleo(emissor, operacao, erro))?;
-    if conferida.ambiente != TpAmb::Producao || !evento_de_nfe(conferida.tipo) {
+    if conferida.ambiente != TpAmb::Producao
+        || !evento_de_nfe(conferida.tipo)
+        || conferida.estado == EstadoOperacao::Autorizada
+        || conferida.estado == EstadoOperacao::Rejeitada
+    {
         return Ok(());
     }
     Err(ErroCli::com_codigos(
