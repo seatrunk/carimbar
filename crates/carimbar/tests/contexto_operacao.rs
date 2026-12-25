@@ -195,13 +195,14 @@ fn acao_esperada(tipo: TipoOperacao, estado: EstadoOperacao) -> AcaoOperacao {
     }
 }
 
-#[test]
-fn texto_da_acao_e_estavel() {
-    assert_eq!(AcaoOperacao::Confirmar.as_str(), "confirmar");
-    assert_eq!(AcaoOperacao::Reconciliar.as_str(), "reconciliar");
-    assert_eq!(AcaoOperacao::Corrigir.as_str(), "corrigir");
-    assert_eq!(AcaoOperacao::Recuperar.as_str(), "recuperar");
-    assert_eq!(AcaoOperacao::Nenhuma.as_str(), "nenhuma");
+fn texto_esperado(acao: AcaoOperacao) -> &'static str {
+    match acao {
+        AcaoOperacao::Confirmar => "confirmar",
+        AcaoOperacao::Reconciliar => "reconciliar",
+        AcaoOperacao::Corrigir => "corrigir",
+        AcaoOperacao::Recuperar => "recuperar",
+        AcaoOperacao::Nenhuma => "nenhuma",
+    }
 }
 
 #[test]
@@ -231,9 +232,11 @@ fn matriz_de_estado_e_tipo_no_contexto() {
         assert_eq!(contexto.operacao, id);
         assert_eq!(contexto.tipo, tipo, "{tipo:?}");
         assert_eq!(contexto.estado, estado, "{tipo:?} {estado:?}");
+        let esperada = acao_esperada(tipo, estado);
+        assert_eq!(contexto.acao, esperada, "{tipo:?} {estado:?}");
         assert_eq!(
-            contexto.acao,
-            acao_esperada(tipo, estado),
+            contexto.acao.as_str(),
+            texto_esperado(esperada),
             "{tipo:?} {estado:?}"
         );
     }
