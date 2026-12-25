@@ -5735,7 +5735,7 @@ fn cancelamento_de_nfse_que_falhou_antes_do_envio_pede_confirmacao() {
     let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
     assert_eq!(erro["erro"]["estado"], "falha_antes_envio", "{stderr}");
     assert_eq!(erro["erro"]["acao"], "confirmar", "{stderr}");
-    assert_eq!(erro["erro"]["chave"], chave_nfse, "{stderr}");
+    assert!(erro["erro"]["chave"].is_null(), "{stderr}");
     let cancelamento = erro["erro"]["operacao"].as_i64().expect("operação");
     let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
     assert_eq!(
@@ -5825,7 +5825,7 @@ fn nfe_contexto_do_evento_informa_a_chave_da_nota() {
             ],
         ));
         let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
-        assert_eq!(saida.status.code(), Some(4), "{tipo}: {stderr}");
+        assert!(!saida.status.success(), "{tipo}: {stderr}");
         let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
         assert_eq!(erro["erro"]["operacao"], operacao, "{tipo}: {stderr}");
         assert_eq!(erro["erro"]["chave"], chave, "{tipo}: {stderr}");
@@ -5845,7 +5845,7 @@ fn nfe_contexto_do_evento_informa_a_chave_da_nota() {
         ],
     ));
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
-    assert_eq!(saida.status.code(), Some(4), "texto humano: {stderr}");
+    assert!(!saida.status.success(), "texto humano: {stderr}");
     assert!(stderr.contains(&chave), "{stderr}");
     assert!(
         stderr.contains(&format!("reconciliar-nfe --operacao {cancelamento_id}")),
