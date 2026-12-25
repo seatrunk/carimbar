@@ -3667,49 +3667,9 @@ fn mcp_tools_list_traz_confirmar_producao_em_reconciliar_nfe() {
 #[test]
 fn mcp_reconciliar_nfe_exige_o_par_completo_em_producao() {
     let dir = diretorio();
-    let (_cofre, journal, operacao) = operacao_evento_nfe(
-        &dir,
-        vec![resposta_simulada(500, "{}"), resposta_simulada(500, "{}")],
-    );
-    let antes = std::fs::read(&journal).expect("journal antes");
-    let casos: Vec<(&str, Option<bool>)> = vec![
-        ("0", None),
-        ("0", Some(false)),
-        ("0", Some(true)),
-        ("1", None),
-        ("1", Some(false)),
-    ];
-    for (trava, confirmar) in casos {
-        let replay = replay_vazio(&dir);
-        let (filho, recebido, mut entrada) = iniciar_com_ambiente(
-            &dir,
-            &[
-                ("CARIMBAR_PRODUCAO", trava.to_owned()),
-                ("CARIMBAR_REPLAY", replay.display().to_string()),
-            ],
-        );
-        abrir_sessao(&mut entrada, &recebido);
-        let mut argumentos = json!({"empresa": CNPJ, "operacao": operacao});
-        if let Some(confirmar) = confirmar {
-            argumentos["confirmar_producao"] = json!(confirmar);
-        }
-        let erro = conferir_erro_mcp(
-            &chamar_ferramenta(&mut entrada, &recebido, 2, "reconciliar_nfe", argumentos),
-            "producao_bloqueada",
-        );
-        assert_eq!(erro["erro"]["operacao"], operacao, "{erro}");
-        assert_eq!(erro["erro"]["acao"], "reconciliar", "{erro}");
-        assert!(
-            erro["erro"]["estado"].as_str().is_some(),
-            "estado ausente: {erro}"
-        );
-        encerrar(filho, entrada, recebido);
-        assert_eq!(
-            std::fs::read(&journal).expect("journal depois"),
-            antes,
-            "trava {trava} confirmação {confirmar:?} alterou o journal"
-        );
-    }
+    let (_journal, operacao) = conferir_matriz_de_producao(&dir, cancelamento_de_nfe_com_falha);
+    conferir_matriz_de_producao(&diretorio(), operacao_cce_nfe_em_producao);
+    conferir_matriz_de_producao(&diretorio(), inutilizacao_de_nfe_com_falha);
 
     let replay = replay_com(
         &dir,
@@ -3844,7 +3804,7 @@ fn mcp_reconciliar_nfe_duplicidade_nao_apresenta_comprovante() {
     );
     assert!(resultado["protocolo"].is_null(), "{resultado}");
     assert_eq!(resultado["comprovante_disponivel"], false, "{resultado}");
-    assert!(resultado.get("xml").is_none(), "{resultado}");
+    assert_eq!(resultado["xml"], "", "{resultado}");
     encerrar(filho, entrada, recebido);
 }
 
@@ -3877,5 +3837,725 @@ fn mcp_confirmar_emissao_nfe_timeout_devolve_contexto() {
     assert_eq!(erro["erro"]["codigo"], "transporte", "{erro}");
     conferir_contexto(&erro["erro"], operacao, "desconhecida", "reconciliar");
     assert_eq!(erro["erro"]["chave"], chave, "{erro}");
+    encerrar(filho, entrada, recebido);
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn operacao_nfse_em_producao(dir: &Path) -> (PathBuf, PathBuf, i64) {
+    let (cofre_path, journal_path) = cofre_e_journal(dir);
+    empresa_promovida(&journal_path, "a1");
+    let dps = dps_xml().replace("<tpAmb>2</tpAmb>", "<tpAmb>1</tpAmb>");
+    let executor = ExecutorFalso::com(Vec::new());
+    let id = {
+        let mut emissor = emissor_de(&cofre_path, &journal_path, &executor);
+        emissor.preparar_nfse_xml(&dps).expect("prepara").id()
+    };
+    (cofre_path, journal_path, id)
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn operacao_nfe_homologacao(dir: &Path) -> (PathBuf, PathBuf, i64) {
+    let (cofre_path, journal_path) = cofre_e_journal(dir);
+    let executor = ExecutorFalso::com(Vec::new());
+    let id = {
+        let mut emissor = emissor_de(&cofre_path, &journal_path, &executor);
+        emissor
+            .preparar_nfe_xml(&nfe_xml_mcp(&chave_nfe_mcp()))
+            .expect("prepara NF-e")
+            .id()
+    };
+    (cofre_path, journal_path, id)
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn operacao_cce_nfe_em_producao(dir: &Path) -> (PathBuf, PathBuf, i64) {
+    let (cofre_path, journal_path) = cofre_e_journal(dir);
+    empresa_promovida(&journal_path, "a1");
+    let chave = chave_nfe_mcp();
+    let uf = carimbar::endpoints::Uf::from_codigo(
+        carimbar::types::ChaveAcesso::parse(&chave)
+            .expect("chave")
+            .c_uf(),
+    )
+    .expect("UF");
+    let evento = carimbar::nfe::EventoCce {
+        ambiente: TpAmb::Producao,
+        uf,
+        cnpj: Cnpj::parse(CNPJ).expect("CNPJ"),
+        chave,
+        dh_evento: "2026-11-09T10:00:00-03:00".to_owned(),
+        correcao: "Correcao sintetica de teste".to_owned(),
+        n_seq_evento: 1,
+    };
+    let executor = ExecutorFalso::com(vec![
+        resposta_simulada(500, "{}"),
+        resposta_simulada(500, "{}"),
+    ]);
+    let id = {
+        let mut emissor = emissor_de(&cofre_path, &journal_path, &executor);
+        let id = emissor
+            .preparar_cce_nfe(&evento)
+            .expect("prepara CC-e")
+            .id();
+        let _ = emissor.confirmar_cce_nfe(id);
+        id
+    };
+    (cofre_path, journal_path, id)
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn cancelamento_de_nfe_com_falha(dir: &Path) -> (PathBuf, PathBuf, i64) {
+    operacao_evento_nfe(
+        dir,
+        vec![resposta_simulada(500, "{}"), resposta_simulada(500, "{}")],
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn inutilizacao_de_nfe_com_falha(dir: &Path) -> (PathBuf, PathBuf, i64) {
+    operacao_inutilizacao_nfe(
+        dir,
+        vec![resposta_simulada(500, "{}"), resposta_simulada(500, "{}")],
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn conferir_matriz_de_producao(
+    dir: &Path,
+    preparar: fn(&Path) -> (PathBuf, PathBuf, i64),
+) -> (PathBuf, i64) {
+    let (_cofre, journal, operacao) = preparar(dir);
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let casos: Vec<(&str, Option<bool>)> = vec![
+        ("0", None),
+        ("0", Some(false)),
+        ("0", Some(true)),
+        ("1", None),
+        ("1", Some(false)),
+    ];
+    for (trava, confirmar) in casos {
+        let replay = replay_vazio(dir);
+        let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+            dir,
+            &[
+                ("CARIMBAR_PRODUCAO", trava.to_owned()),
+                ("CARIMBAR_REPLAY", replay.display().to_string()),
+            ],
+        );
+        abrir_sessao(&mut entrada, &recebido);
+        let mut argumentos = json!({"empresa": CNPJ, "operacao": operacao});
+        if let Some(confirmar) = confirmar {
+            argumentos["confirmar_producao"] = json!(confirmar);
+        }
+        let erro = conferir_erro_mcp(
+            &chamar_ferramenta(&mut entrada, &recebido, 2, "reconciliar_nfe", argumentos),
+            "producao_bloqueada",
+        );
+        conferir_contexto(&erro["erro"], operacao, "desconhecida", "reconciliar");
+        encerrar(filho, entrada, recebido);
+        assert_eq!(
+            std::fs::read(&journal).expect("journal depois"),
+            antes,
+            "trava {trava} confirmação {confirmar:?} alterou o journal"
+        );
+    }
+    (journal, operacao)
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_ferramentas_de_nfse_recusam_id_de_nfe_sem_dados() {
+    let dir = diretorio();
+    let (cofre, journal, operacao) = operacao_nfe_homologacao(&dir);
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    for (id, ferramenta) in [(2_u64, "reconciliar_nfse"), (3, "gerar_danfse")] {
+        let erro = conferir_erro_mcp(
+            &chamar_ferramenta(
+                &mut entrada,
+                &recebido,
+                id,
+                ferramenta,
+                json!({"empresa": CNPJ, "operacao": operacao}),
+            ),
+            "validacao",
+        );
+        sem_dados_da_operacao(&erro);
+    }
+    assert_eq!(
+        std::fs::read(&journal).expect("journal depois"),
+        antes,
+        "id de outro tipo não pode transmitir nem escrever"
+    );
+    encerrar(filho, entrada, recebido);
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_reconciliar_nfe_recusa_id_de_nfse_sem_dados() {
+    let dir = diretorio();
+    let (cofre, journal, operacao, _posts) = operacao_nfse(&dir, Vec::new(), false);
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    for (id, ferramenta) in [(2_u64, "reconciliar_nfe"), (3, "gerar_danfe_nfe")] {
+        let erro = conferir_erro_mcp(
+            &chamar_ferramenta(
+                &mut entrada,
+                &recebido,
+                id,
+                ferramenta,
+                json!({"empresa": CNPJ, "operacao": operacao}),
+            ),
+            "validacao",
+        );
+        sem_dados_da_operacao(&erro);
+    }
+    assert_eq!(std::fs::read(&journal).expect("journal depois"), antes);
+    encerrar(filho, entrada, recebido);
+
+    let dir = diretorio();
+    let (_cofre, journal, operacao) = operacao_nfse_em_producao(&dir);
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            ("CARIMBAR_PRODUCAO", "0".to_owned()),
+            ("CARIMBAR_REPLAY", replay.display().to_string()),
+        ],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+    let erro = conferir_erro_mcp(
+        &chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            2,
+            "reconciliar_nfe",
+            json!({"empresa": CNPJ, "operacao": operacao}),
+        ),
+        "validacao",
+    );
+    sem_dados_da_operacao(&erro);
+    assert_eq!(
+        std::fs::read(&journal).expect("journal depois"),
+        antes,
+        "produção sem confirmação não pode transmitir nem escrever"
+    );
+    encerrar(filho, entrada, recebido);
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_estado_operacao_de_evento_devolve_chave_da_nota() {
+    let dir = diretorio();
+    let (cofre, journal, operacao) = cancelamento_de_nfe_com_falha(&dir);
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let estado = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "estado_operacao",
+        json!({"empresa": CNPJ, "operacao": operacao}),
+    ));
+    conferir_contexto(&estado, operacao, "desconhecida", "reconciliar");
+    assert_eq!(estado["chave"], chave_nfe_mcp(), "{estado}");
+    assert_eq!(estado["tipo"], "nfe:cancelar", "{estado}");
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_estado_operacao_de_cancelamento_nfse_devolve_chave_da_nota() {
+    let dir = diretorio();
+    let (cofre, journal, operacao) = operacao_cancelamento(&dir, true);
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let estado = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "estado_operacao",
+        json!({"empresa": CNPJ, "operacao": operacao}),
+    ));
+    conferir_contexto(&estado, operacao, "cancelada", "nenhuma");
+    assert_eq!(estado["chave"], chave_reconciliacao(), "{estado}");
+    assert_eq!(estado["tipo"], "nfse:cancelar", "{estado}");
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_tokens_recusados_nao_transmitem() {
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let preparada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_xml()}),
+    ));
+    let token = preparada["token"].as_str().expect("token").to_owned();
+    let confirmada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "confirmar_emissao",
+        json!({"token": token}),
+    ));
+    assert_eq!(confirmada["estado"], "autorizada", "{confirmada}");
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let usado = conferir_erro_mcp(
+        &chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            4,
+            "confirmar_emissao",
+            json!({"token": token}),
+        ),
+        "conflito",
+    );
+    sem_dados_da_operacao(&usado);
+    assert!(
+        usado["erro"]["mensagem"]
+            .as_str()
+            .is_some_and(|mensagem| mensagem.contains("já usado")),
+        "{usado}"
+    );
+    assert_eq!(
+        std::fs::read(&journal).expect("journal depois"),
+        antes,
+        "token usado não pode transmitir"
+    );
+    encerrar(filho, entrada, recebido);
+
+    let dir = diretorio();
+    let (_cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com_ambiente(
+        &dir,
+        &[
+            ("CARIMBAR_MCP_TTL_SEGUNDOS", "0".to_owned()),
+            ("CARIMBAR_REPLAY", replay.display().to_string()),
+        ],
+    );
+    abrir_sessao(&mut entrada, &recebido);
+    let preparada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_xml()}),
+    ));
+    let token = preparada["token"].as_str().expect("token").to_owned();
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let vencido = conferir_erro_mcp(
+        &chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            3,
+            "confirmar_emissao",
+            json!({"token": token}),
+        ),
+        "conflito",
+    );
+    sem_dados_da_operacao(&vencido);
+    assert!(
+        vencido["erro"]["mensagem"]
+            .as_str()
+            .is_some_and(|mensagem| mensagem.contains("expirado")),
+        "{vencido}"
+    );
+    assert_eq!(
+        std::fs::read(&journal).expect("journal depois"),
+        antes,
+        "token vencido não pode transmitir"
+    );
+    encerrar(filho, entrada, recebido);
+
+    let dir = diretorio();
+    let (cofre, journal) = cofre_e_journal(&dir);
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let preparado = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_cancelamento",
+        json!({
+            "empresa": CNPJ,
+            "chave": chave_reconciliacao(),
+            "motivo": 1,
+            "descricao": "Cancelamento sintetico de teste"
+        }),
+    ));
+    let token = preparado["token"].as_str().expect("token").to_owned();
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let outro_tipo = conferir_erro_mcp(
+        &chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            3,
+            "confirmar_emissao",
+            json!({"token": token}),
+        ),
+        "uso",
+    );
+    sem_dados_da_operacao(&outro_tipo);
+    assert_eq!(
+        std::fs::read(&journal).expect("journal depois"),
+        antes,
+        "token de outro tipo não pode transmitir"
+    );
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_preparar_de_novo_os_mesmos_dados_devolve_o_mesmo_id() {
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let primeira = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_xml()}),
+    ));
+    let operacao = primeira["operacao"].as_i64().expect("operação");
+    assert_eq!(primeira["acao"], "confirmar", "{primeira}");
+    let segunda = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "dps_xml": dps_xml()}),
+    ));
+    assert_eq!(segunda["operacao"], operacao, "{segunda}");
+    assert_eq!(segunda["estado"], "preparada", "{segunda}");
+    assert_eq!(segunda["acao"], "confirmar", "{segunda}");
+    let token = segunda["token"].as_str().expect("token");
+    assert_ne!(
+        token,
+        primeira["token"].as_str().expect("token"),
+        "{segunda}"
+    );
+    let confirmada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        4,
+        "confirmar_emissao",
+        json!({"token": token}),
+    ));
+    assert_eq!(confirmada["estado"], "autorizada", "{confirmada}");
+    conferir_contexto(&confirmada, operacao, "autorizada", "nenhuma");
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_confirmar_emissao_cancelada_devolve_o_evento() {
+    let relogio = "1794142800";
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let (filho, recebido, mut entrada) =
+        iniciar_com(&cofre, &journal, Some(relogio), Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let preparada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "pedido": pedido_equivalencia()}),
+    ));
+    let operacao = preparada["operacao"].as_i64().expect("operação");
+    let token = preparada["token"].as_str().expect("token").to_owned();
+    let confirmada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "confirmar_emissao",
+        json!({"token": token}),
+    ));
+    assert_eq!(confirmada["estado"], "autorizada", "{confirmada}");
+    let chave = confirmada["chave"].as_str().expect("chave").to_owned();
+    assert_eq!(chave, chave_nfse(), "{confirmada}");
+    encerrar(filho, entrada, recebido);
+
+    let evento = evento_registrado(&chave);
+    let executor = ExecutorFalso::com(vec![resposta_simulada(
+        200,
+        corpo_evento_reconciliacao(&evento),
+    )]);
+    {
+        let mut emissor = emissor_de(&cofre, &journal, &executor)
+            .com_relogio(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_794_142_800));
+        let cancelamento = EventoCancelamento {
+            ambiente: TpAmb::Homologacao,
+            chave: ChaveNfse::parse(&chave, TpAmb::Homologacao).expect("chave"),
+            autor: InscricaoFederal::parse(CNPJ).expect("autor"),
+            ver_aplic: "carimbar-teste".to_owned(),
+            dh_evento: DataHoraFiscal::parse("2026-11-09T10:00:00-03:00").expect("dhEvento"),
+            motivo: MotivoCancelamento::ErroEmissao,
+            descricao: "Cancelamento sintetico de teste".to_owned(),
+        };
+        let id = emissor
+            .preparar_cancelamento(&cancelamento)
+            .expect("prepara cancelamento")
+            .id();
+        let cancelada = emissor.confirmar_cancelamento(id).expect("confirma");
+        let carimbar::ResultadoNfse::Cancelada { xml_evento, .. } = cancelada else {
+            panic!("cancelamento sintético não registrado");
+        };
+        assert_eq!(xml_evento, evento);
+    }
+
+    std::fs::write(&replay, json!({"respostas": []}).to_string()).expect("replay vazio");
+    let (filho, recebido, mut entrada) =
+        iniciar_com(&cofre, &journal, Some(relogio), Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let reaberta = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "pedido": pedido_equivalencia()}),
+    ));
+    assert_eq!(reaberta["operacao"], operacao, "{reaberta}");
+    assert_eq!(reaberta["estado"], "cancelada", "{reaberta}");
+    assert_eq!(reaberta["acao"], "nenhuma", "{reaberta}");
+    let token = reaberta["token"].as_str().expect("token").to_owned();
+    let resultado = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "confirmar_emissao",
+        json!({"token": token}),
+    ));
+    assert_eq!(resultado["estado"], "cancelada", "{resultado}");
+    assert_eq!(resultado["xml_evento"], evento, "{resultado}");
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_confirmar_cancelamento_sem_resposta_devolve_chave_da_nota() {
+    let dir = diretorio();
+    let (cofre, journal) = cofre_e_journal(&dir);
+    let replay = dir.join("replay.json");
+    std::fs::write(
+        &replay,
+        json!({"respostas": [{"status": 500, "corpo": "{}"}, {"status": 500, "corpo": "{}"}]})
+            .to_string(),
+    )
+    .expect("replay de envio");
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let preparada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_cancelamento",
+        json!({
+            "empresa": CNPJ,
+            "chave": chave_reconciliacao(),
+            "motivo": 1,
+            "descricao": "Cancelamento sintetico de teste"
+        }),
+    ));
+    let operacao = preparada["operacao"].as_i64().expect("operação");
+    let token = preparada["token"].as_str().expect("token").to_owned();
+    let resultado = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "confirmar_cancelamento",
+        json!({"token": token}),
+    ));
+    assert_eq!(resultado["estado"], "desconhecida", "{resultado}");
+    conferir_contexto(&resultado, operacao, "desconhecida", "reconciliar");
+    assert_eq!(resultado["chave"], chave_reconciliacao(), "{resultado}");
+    encerrar(filho, entrada, recebido);
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_confirmar_emissao_nfe_nao_repete_apos_429_e_656() {
+    let chave = chave_nfe_mcp();
+    let autorizada = format!(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>104</cStat><xMotivo>Lote processado</xMotivo>{}</retEnviNFe>"#,
+        protocolo_nfe_mcp(Some(&chave), Some("135260000000001"), "100", "Autorizado")
+    );
+    let consumo_indevido = r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>656</cStat><xMotivo>Consumo Indevido</xMotivo></retEnviNFe>"#;
+    let casos: Vec<(&str, u16, &str, bool)> = vec![
+        ("429", 429, "{}", true),
+        ("656", 200, consumo_indevido, false),
+    ];
+    for (rotulo, status, corpo, erro) in casos {
+        let dir = diretorio();
+        let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
+        let replay = dir.join("replay.json");
+        std::fs::write(
+            &replay,
+            json!({"respostas": [
+                {"url_contem": "nfeautorizacao4", "status": status, "corpo": corpo},
+                {"url_contem": "nfeautorizacao4", "status": 200, "corpo": autorizada}
+            ]})
+            .to_string(),
+        )
+        .expect("replay");
+        let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+        abrir_sessao(&mut entrada, &recebido);
+        let (preparada, token) =
+            preparar_emissao_nfe_mcp(&mut entrada, &recebido, 2, &nfe_xml_mcp(&chave));
+        let operacao = preparada["operacao"].as_i64().expect("operação");
+        let resposta = chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            3,
+            "confirmar_emissao_nfe",
+            json!({"token": token}),
+        );
+        if erro {
+            let erro = erro_ferramenta_json(&resposta);
+            assert_eq!(erro["erro"]["codigo"], "transporte", "{rotulo}: {erro}");
+            conferir_contexto(&erro["erro"], operacao, "desconhecida", "reconciliar");
+        } else {
+            let resultado = conteudo_json(&resposta);
+            assert_eq!(resultado["estado"], "desconhecida", "{rotulo}: {resultado}");
+            assert!(
+                resultado["detalhe"]
+                    .as_str()
+                    .is_some_and(|detalhe| detalhe.contains("656")),
+                "{rotulo}: {resultado}"
+            );
+        }
+        let estado = conteudo_json(&chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            4,
+            "estado_operacao",
+            json!({"empresa": CNPJ, "operacao": operacao}),
+        ));
+        conferir_contexto(&estado, operacao, "desconhecida", "reconciliar");
+        encerrar(filho, entrada, recebido);
+    }
+}
+
+#[test]
+fn mcp_gerar_danfse_nao_cadastra_empresa_desconhecida() {
+    let dir = diretorio();
+    let (cofre, journal, operacao, _posts) = operacao_nfse(&dir, Vec::new(), false);
+    empresa_com_certificado_proprio(&dir, &cofre);
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let erro = conferir_erro_mcp(
+        &chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            2,
+            "gerar_danfse",
+            json!({"empresa": CNPJ_OUTRO, "operacao": operacao}),
+        ),
+        "validacao",
+    );
+    sem_dados_da_operacao(&erro);
+    assert_eq!(
+        std::fs::read(&journal).expect("journal depois"),
+        antes,
+        "empresa nunca cadastrada não pode entrar no journal"
+    );
+    encerrar(filho, entrada, recebido);
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn mcp_danfe_e_reconciliacao_de_nfe_nao_cadastram_empresa_desconhecida() {
+    let dir = diretorio();
+    let (cofre, journal, operacao) = operacao_nfe_homologacao(&dir);
+    empresa_com_certificado_proprio(&dir, &cofre);
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    for (id, ferramenta) in [(2_u64, "gerar_danfe_nfe"), (3, "reconciliar_nfe")] {
+        let erro = conferir_erro_mcp(
+            &chamar_ferramenta(
+                &mut entrada,
+                &recebido,
+                id,
+                ferramenta,
+                json!({"empresa": CNPJ_OUTRO, "operacao": operacao}),
+            ),
+            "validacao",
+        );
+        sem_dados_da_operacao(&erro);
+    }
+    assert_eq!(
+        std::fs::read(&journal).expect("journal depois"),
+        antes,
+        "empresa nunca cadastrada não pode entrar no journal"
+    );
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
+fn mcp_id_aceito_sobrevive_a_falha_de_leitura_do_contexto() {
+    let dir = diretorio();
+    let (cofre, journal) = cofre_e_journal(&dir);
+    empresa_com_certificado_proprio(&dir, &cofre);
+    let outra = Cnpj::parse(CNPJ_OUTRO).expect("CNPJ outro");
+    let operacao = {
+        let mut journal = Journal::abrir(&journal).expect("journal");
+        journal
+            .criar(
+                &outra,
+                TpAmb::Homologacao,
+                carimbar::TipoOperacao::EmitirNfse,
+                &chave_reconciliacao(),
+                &"0".repeat(64),
+                &dps_xml(),
+            )
+            .expect("operação sem empresa no journal")
+            .0
+            .id
+    };
+    let antes = std::fs::read(&journal).expect("journal antes");
+    let replay = replay_vazio(&dir);
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let erro = conferir_erro_mcp(
+        &chamar_ferramenta(
+            &mut entrada,
+            &recebido,
+            2,
+            "reconciliar_nfse",
+            json!({"empresa": CNPJ_OUTRO, "operacao": operacao}),
+        ),
+        "perfil_incompleto",
+    );
+    assert_eq!(erro["erro"]["operacao"], operacao, "{erro}");
+    for campo in ["estado", "chave", "acao"] {
+        assert!(
+            !erro["erro"]
+                .as_object()
+                .expect("erro objeto")
+                .contains_key(campo),
+            "{campo} em {erro}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&journal).expect("journal depois"),
+        antes,
+        "a leitura do contexto não pode escrever"
+    );
     encerrar(filho, entrada, recebido);
 }
