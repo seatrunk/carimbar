@@ -196,6 +196,15 @@ fn acao_esperada(tipo: TipoOperacao, estado: EstadoOperacao) -> AcaoOperacao {
 }
 
 #[test]
+fn texto_da_acao_e_estavel() {
+    assert_eq!(AcaoOperacao::Confirmar.as_str(), "confirmar");
+    assert_eq!(AcaoOperacao::Reconciliar.as_str(), "reconciliar");
+    assert_eq!(AcaoOperacao::Corrigir.as_str(), "corrigir");
+    assert_eq!(AcaoOperacao::Recuperar.as_str(), "recuperar");
+    assert_eq!(AcaoOperacao::Nenhuma.as_str(), "nenhuma");
+}
+
+#[test]
 fn matriz_de_estado_e_tipo_no_contexto() {
     let dir = diretorio("matriz");
     let caminho = dir.join("journal.db");
