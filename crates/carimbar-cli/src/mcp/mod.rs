@@ -316,40 +316,36 @@ fn valor_com_contexto(mut valor: Value, contexto: Option<&ContextoOperacao>) -> 
     valor
 }
 
-fn finalizar_nfse(
-    resultado: Result<ResultadoNfse, ErroEmissor>,
+fn concluir<T>(
+    resultado: Result<T, ErroEmissor>,
     contexto: Option<ContextoOperacao>,
     operacao: Option<i64>,
-) -> Result<Json<Value>, ErroFerramenta> {
+) -> Result<(T, Option<ContextoOperacao>), ErroFerramenta> {
     match resultado {
-        Ok(resultado) => Ok(Json(valor_com_contexto(
-            resultado_nfse(&resultado),
-            contexto.as_ref(),
-        ))),
+        Ok(valor) => Ok((valor, contexto)),
         Err(erro) => Err(ErroFerramenta::from(erro)
             .com_contexto(contexto)
             .com_operacao(operacao)),
     }
 }
 
-#[cfg(feature = "nfe-sha1")]
-fn finalizar_nfe(
-    resultado: Result<ResultadoNfe, ErroEmissor>,
+fn concluir_json<T>(
+    resultado: Result<T, ErroEmissor>,
     contexto: Option<ContextoOperacao>,
     operacao: Option<i64>,
+    valor: fn(&T) -> Value,
 ) -> Result<Json<Value>, ErroFerramenta> {
-    match resultado {
-        Ok(resultado) => Ok(Json(valor_com_contexto(
-            resultado_nfe(&resultado),
-            contexto.as_ref(),
-        ))),
-        Err(erro) => Err(ErroFerramenta::from(erro)
-            .com_contexto(contexto)
-            .com_operacao(operacao)),
-    }
+    let (resultado, contexto) = concluir(resultado, contexto, operacao)?;
+    Ok(Json(valor_com_contexto(
+        valor(&resultado),
+        contexto.as_ref(),
+    )))
 }
 
 /// Reconciliação de evento em produção exige a confirmação da interface.
+///
+/// `autorizada` e `rejeitada` são terminais e só devolvem o que está no
+/// journal: os demais estados podem mudar entre a conferência e a chamada.
 #[cfg(feature = "nfe-sha1")]
 fn evento_exige_confirmacao(
     operacao: &Operacao,
@@ -362,6 +358,11 @@ fn evento_exige_confirmacao(
         || operacao.tipo == TipoOperacao::CceNfe
         || operacao.tipo == TipoOperacao::InutilizarNfe;
     if !evento {
+        return Ok(());
+    }
+    let terminal = operacao.estado == EstadoOperacao::Autorizada
+        || operacao.estado == EstadoOperacao::Rejeitada;
+    if terminal {
         return Ok(());
     }
     if confirmar_producao == Some(true) {
@@ -608,12 +609,7 @@ impl ServidorCarimbar {
             let (contexto, operacao) = contexto_do_resultado(emissor, id, resultado.as_ref().err());
             Ok((resultado, contexto, operacao))
         })?;
-        match resultado {
-            Ok(valor) => Ok((valor, contexto)),
-            Err(erro) => Err(ErroFerramenta::from(erro)
-                .com_contexto(contexto)
-                .com_operacao(operacao)),
-        }
+        concluir(resultado, contexto, operacao)
     }
 
     /// Igual a [`ServidorCarimbar::executar_por_id`], na fachada de consulta.
@@ -628,12 +624,7 @@ impl ServidorCarimbar {
             let (contexto, operacao) = contexto_do_resultado(emissor, id, resultado.as_ref().err());
             Ok((resultado, contexto, operacao))
         })?;
-        match resultado {
-            Ok(valor) => Ok((valor, contexto)),
-            Err(erro) => Err(ErroFerramenta::from(erro)
-                .com_contexto(contexto)
-                .com_operacao(operacao)),
-        }
+        concluir(resultado, contexto, operacao)
     }
 }
 
@@ -783,7 +774,7 @@ struct ReconciliarNfeReq {
     empresa: String,
     operacao: i64,
     #[schemars(
-        description = "Confirmação humana explícita para reconciliar evento de NF-e em produção"
+        description = "Confirmação humana explícita para reconciliar evento de NF-e em produção; dispensada quando o evento já está autorizado ou rejeitado"
     )]
     #[serde(default)]
     confirmar_producao: Option<bool>,
@@ -935,7 +926,7 @@ impl ServidorCarimbar {
                         );
                         Ok((resultado, contexto, operacao))
                     })?;
-                finalizar_nfse(resultado, contexto, operacao)
+                concluir_json(resultado, contexto, operacao, resultado_nfse)
             }
             Payload::EmissaoPedido(operacao_id) => {
                 let (resultado, contexto, operacao, id_venda, numero_dps) =
@@ -964,14 +955,7 @@ impl ServidorCarimbar {
                             numero_dps_do_xml(&conferida.xml_preparado),
                         ))
                     })?;
-                let resultado = match resultado {
-                    Ok(resultado) => resultado,
-                    Err(erro) => {
-                        return Err(ErroFerramenta::from(erro)
-                            .com_contexto(contexto)
-                            .com_operacao(operacao));
-                    }
-                };
+                let (resultado, contexto) = concluir(resultado, contexto, operacao)?;
                 let mut valor = valor_com_contexto(resultado_nfse(&resultado), contexto.as_ref());
                 if let Some(objeto) = valor.as_object_mut() {
                     objeto.insert("id_venda".to_owned(), json!(id_venda));
@@ -1066,7 +1050,7 @@ impl ServidorCarimbar {
                 contexto_do_resultado(emissor, preparada.id(), resultado.as_ref().err());
             Ok((resultado, contexto, operacao))
         })?;
-        finalizar_nfse(resultado, contexto, operacao)
+        concluir_json(resultado, contexto, operacao, resultado_nfse)
     }
 
     /// Reconcilia uma emissão ou um cancelamento de NFS-e.
@@ -1388,7 +1372,7 @@ impl ServidorCarimbar {
                 contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
             Ok((resultado, contexto, operacao))
         })?;
-        finalizar_nfe(resultado, contexto, operacao)
+        concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
     /// Gera o DANFE de uma NF-e autorizada.
@@ -1516,7 +1500,7 @@ impl ServidorCarimbar {
                 contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
             Ok((resultado, contexto, operacao))
         })?;
-        finalizar_nfe(resultado, contexto, operacao)
+        concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
     /// Prepara a carta de correção da NF-e sem enviar.
@@ -1596,7 +1580,7 @@ impl ServidorCarimbar {
                 contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
             Ok((resultado, contexto, operacao))
         })?;
-        finalizar_nfe(resultado, contexto, operacao)
+        concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
     /// Prepara a inutilização de NF-e sem enviar.
@@ -1666,12 +1650,12 @@ impl ServidorCarimbar {
                 contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
             Ok((resultado, contexto, operacao))
         })?;
-        finalizar_nfe(resultado, contexto, operacao)
+        concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
     /// Reconcilia uma operação de NF-e enviada ou desconhecida.
     #[tool(
-        description = "Reconcilia uma operação de NF-e pelo identificador local. Cancelamento, carta de correção e inutilização podem ser retransmitidos; em produção, informe confirmar_producao=true. A emissão só consulta."
+        description = "Reconcilia uma operação de NF-e pelo identificador local. Cancelamento, carta de correção e inutilização podem ser retransmitidos; em produção, informe confirmar_producao=true enquanto o evento não está autorizado nem rejeitado, porque esses dois estados só devolvem o journal. A emissão só consulta."
     )]
     fn reconciliar_nfe(
         &self,
@@ -1699,7 +1683,7 @@ impl ServidorCarimbar {
 impl ServerHandler for ServidorCarimbar {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Ferramentas fiscais do carimbar. Operações com efeito fiscal usam preparar_*/confirmar_*; confirmações são de uso único, expiram e não sobrevivem ao reinício. Produção exige confirmar_producao=true. O perfil fiscal da empresa é somente leitura no MCP.",
+            "Ferramentas fiscais do carimbar. Operações com efeito fiscal usam preparar_*/confirmar_*; confirmações são de uso único, expiram e não sobrevivem ao reinício. Produção exige confirmar_producao=true. O campo acao diz o que fazer: confirmar é preparar de novo os mesmos dados e confirmar com o token novo, com o mesmo id; reconciliar é a ferramenta reconciliar_*; corrigir é um novo documento corrigido; recuperar é gerar de novo a saída, sem reemitir; nenhuma é operação encerrada. O perfil fiscal da empresa é somente leitura no MCP.",
         )
     }
 }
@@ -1963,6 +1947,24 @@ pub fn cobertura_erros(servidor: &ServidorCarimbar) -> Vec<&'static str> {
     })) {
         codigos.push(erro.codigo.as_str());
     }
+    if let Err(erro) = servidor.reconciliar_nfse(Parameters(ReconciliarNfseReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.estado_operacao(Parameters(EstadoOperacaoReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.gerar_danfse(Parameters(GerarDanfseReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
     codigos
 }
 
@@ -2027,6 +2029,25 @@ pub fn cobertura_erros_nfe(servidor: &ServidorCarimbar) -> Vec<&'static str> {
     if let Err(erro) = servidor.confirmar_inutilizacao_nfe(Parameters(ConfirmarEmissaoNfeReq {
         token: "desconhecido".to_owned(),
         confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.preparar_emissao_nfe(Parameters(PrepararEmissaoNfeReq {
+        empresa: "invalido".to_owned(),
+        nfe_xml: "<NFe/>".to_owned(),
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.reconciliar_nfe(Parameters(ReconciliarNfeReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
+        confirmar_producao: None,
+    })) {
+        codigos.push(erro.codigo.as_str());
+    }
+    if let Err(erro) = servidor.gerar_danfe_nfe(Parameters(GerarDanfeNfeReq {
+        empresa: "00000001000136".to_owned(),
+        operacao: 1,
     })) {
         codigos.push(erro.codigo.as_str());
     }
@@ -2883,6 +2904,12 @@ mod testes_evento_nfe {
         operacao
     }
 
+    fn evento_em_producao_no_estado(estado: EstadoOperacao, tipo: TipoOperacao) -> Operacao {
+        let mut operacao = operacao_de(estado, tipo);
+        operacao.ambiente = TpAmb::Producao;
+        operacao
+    }
+
     #[test]
     fn evento_de_nfe_em_producao_exige_confirmacao_explicita() {
         let producao = [
@@ -2899,6 +2926,33 @@ mod testes_evento_nfe {
                 if let Err(erro) = resultado {
                     assert_eq!(erro.codigo, CodigoErro::ProducaoBloqueada);
                     assert!(erro.mensagem.contains("confirmar_producao"));
+                }
+            }
+            for estado in [EstadoOperacao::Autorizada, EstadoOperacao::Rejeitada] {
+                let operacao = evento_em_producao_no_estado(estado, tipo);
+                for confirmar in [None, Some(false)] {
+                    assert!(
+                        evento_exige_confirmacao(&operacao, confirmar).is_ok(),
+                        "{tipo:?} {estado:?} {confirmar:?}"
+                    );
+                }
+            }
+            for estado in [
+                EstadoOperacao::Preparada,
+                EstadoOperacao::Enviada,
+                EstadoOperacao::Desconhecida,
+                EstadoOperacao::FalhaAntesDoEnvio,
+                EstadoOperacao::NaoEncontrada,
+            ] {
+                let operacao = evento_em_producao_no_estado(estado, tipo);
+                for confirmar in [None, Some(false)] {
+                    assert_eq!(
+                        evento_exige_confirmacao(&operacao, confirmar)
+                            .expect_err("estado não terminal em produção exige confirmação")
+                            .codigo,
+                        CodigoErro::ProducaoBloqueada,
+                        "{tipo:?} {estado:?} {confirmar:?}"
+                    );
                 }
             }
         }
