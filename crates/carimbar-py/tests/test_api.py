@@ -2586,7 +2586,7 @@ def test_diagnostico_com_ambiente_ilegivel_nao_faz_requisicao(tmp_path, monkeypa
     emissor_preparo.preparar_emissao(dps_xml())
     conexao = sqlite3.connect(tmp_path / "journal.db")
     try:
-        conexao.execute("UPDATE empresas SET ambiente = 'indeterminado'")
+        conexao.execute("ALTER TABLE empresas RENAME COLUMN ambiente TO ambiente_ilegivel")
         conexao.commit()
     finally:
         conexao.close()

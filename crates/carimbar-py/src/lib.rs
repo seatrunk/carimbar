@@ -152,7 +152,7 @@ fn marcar_contexto(erro: PyErr, contexto: &ContextoOperacao) -> PyErr {
 
 /// Erro da chamada ao núcleo, com o id da operação quando já conhecido.
 struct FalhaNucleo {
-    erro: ErroEmissor,
+    erro: Box<ErroEmissor>,
     operacao: Option<i64>,
     acao: Option<&'static str>,
 }
@@ -160,7 +160,7 @@ struct FalhaNucleo {
 impl FalhaNucleo {
     fn com_operacao(erro: ErroEmissor, operacao: i64) -> Self {
         Self {
-            erro,
+            erro: Box::new(erro),
             operacao: Some(operacao),
             acao: None,
         }
@@ -168,7 +168,7 @@ impl FalhaNucleo {
 
     fn recuperavel(erro: ErroEmissor, operacao: i64) -> Self {
         Self {
-            erro,
+            erro: Box::new(erro),
             operacao: Some(operacao),
             acao: Some("recuperar"),
         }
@@ -176,7 +176,7 @@ impl FalhaNucleo {
 
     fn sem_contexto(erro: ErroEmissor) -> Self {
         Self {
-            erro,
+            erro: Box::new(erro),
             operacao: None,
             acao: None,
         }
@@ -184,7 +184,7 @@ impl FalhaNucleo {
 
     fn producao(operacao: Option<i64>) -> Self {
         Self {
-            erro: ErroEmissor::ProducaoBloqueada,
+            erro: Box::new(ErroEmissor::ProducaoBloqueada),
             operacao,
             acao: None,
         }
@@ -194,7 +194,7 @@ impl FalhaNucleo {
 impl From<ErroEmissor> for FalhaNucleo {
     fn from(erro: ErroEmissor) -> Self {
         Self {
-            erro,
+            erro: Box::new(erro),
             operacao: None,
             acao: None,
         }
@@ -203,21 +203,21 @@ impl From<ErroEmissor> for FalhaNucleo {
 
 /// Falha pronta para Python, já com o contexto montado a partir do journal.
 struct Falha {
-    erro: ErroPy,
+    erro: Box<ErroPy>,
     contexto: ContextoOperacao,
 }
 
 impl Falha {
     fn sem_operacao(erro: ErroPy) -> Self {
         Self {
-            erro,
+            erro: Box::new(erro),
             contexto: ContextoOperacao::default(),
         }
     }
 }
 
 fn erro_falha(falha: Falha) -> PyErr {
-    let pyerr = erro_py(falha.erro);
+    let pyerr = erro_py(*falha.erro);
     marcar_contexto(pyerr, &falha.contexto)
 }
 
@@ -779,7 +779,7 @@ fn executar<T>(
                 contexto.acao = falha.acao.or(contexto.acao);
             }
             Err(Falha {
-                erro: ErroPy::from(falha.erro),
+                erro: Box::new(ErroPy::from(*falha.erro)),
                 contexto,
             })
         }
@@ -1125,12 +1125,13 @@ impl EmissorPy {
                     let conferida = emissor
                         .operacao_conferida(operacao)
                         .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
-                    let numero_dps = numero_dps_do_xml(&conferida.xml_preparado).ok_or_else(|| {
-                        FalhaNucleo::com_operacao(
-                            ErroEmissor::Journal("operação sem número de DPS".to_owned()),
-                            operacao,
-                        )
-                    })?;
+                    let numero_dps =
+                        numero_dps_do_xml(&conferida.xml_preparado).ok_or_else(|| {
+                            FalhaNucleo::com_operacao(
+                                ErroEmissor::Journal("operação sem número de DPS".to_owned()),
+                                operacao,
+                            )
+                        })?;
                     Ok((
                         resultado,
                         contexto_operacao(emissor, Some(operacao)),
@@ -1662,9 +1663,7 @@ impl EmissorPy {
         })?;
         let consulta = py
             .detach(move || {
-                executar_com_config_consulta(&config, |emissor| {
-                    Ok(emissor.consultar_nfe(&chave)?)
-                })
+                executar_com_config_consulta(&config, |emissor| Ok(emissor.consultar_nfe(&chave)?))
             })
             .map_err(erro_falha)?;
         let protocolo = consulta
@@ -1736,14 +1735,12 @@ fn resultado_nfse(
             detalhe,
             contexto,
         )),
-        ResultadoNfse::Desconhecido { detalhe, .. } => Err(erro_transporte_com_contexto(
-            detalhe,
-            contexto,
-        )),
-        ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(erro_transporte_com_contexto(
-            detalhe,
-            contexto,
-        )),
+        ResultadoNfse::Desconhecido { detalhe, .. } => {
+            Err(erro_transporte_com_contexto(detalhe, contexto))
+        }
+        ResultadoNfse::NaoEncontrada { detalhe, .. } => {
+            Err(erro_transporte_com_contexto(detalhe, contexto))
+        }
         ResultadoNfse::Cancelada {
             operacao,
             xml_evento,
