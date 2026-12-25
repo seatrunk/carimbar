@@ -2847,20 +2847,19 @@ fn evento_registrado(chave: &str) -> String {
     format!(
         concat!(
             r#"<evento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">"#,
-            r#"<infEvento Id="EVT{chave}101101001"><tpAmb>2</tpAmb>"#,
+            r#"<infEvento Id="EVT{}101101001"><tpAmb>2</tpAmb>"#,
             r#"<verAplic>carimbar-teste</verAplic>"#,
             r#"<dhProc>2026-11-09T10:00:00-03:00</dhProc><nDFSe>1</nDFSe>"#,
             r#"<nSeqEvento>1</nSeqEvento><pedRegEvento versao="1.01">"#,
-            r#"<infPedReg Id="PRE{chave}101101"><tpAmb>2</tpAmb>"#,
+            r#"<infPedReg Id="PRE{}101101"><tpAmb>2</tpAmb>"#,
             r#"<verAplic>carimbar-teste</verAplic>"#,
             r#"<dhEvento>2026-11-09T10:00:00-03:00</dhEvento>"#,
-            r#"<CNPJAutor>{}</CNPJAutor><chNFSe>{chave}</chNFSe>"#,
+            r#"<CNPJAutor>{}</CNPJAutor><chNFSe>{}</chNFSe>"#,
             r#"<e101101><xDesc>Cancelamento de NFS-e</xDesc><cMotivo>1</cMotivo>"#,
             r#"<xMotivo>Cancelamento sintetico de teste</xMotivo></e101101>"#,
             r#"</infPedReg></pedRegEvento></infEvento></evento>"#
         ),
-        chave,
-        CNPJ
+        chave, chave, CNPJ, chave
     )
 }
 
@@ -3132,7 +3131,10 @@ fn mcp_reconciliar_nfse_preparada_recusa_sem_transmitir() {
     );
     conferir_contexto(&erro["erro"], operacao, "preparada", "confirmar");
     assert!(
-        !erro["erro"].as_object().expect("erro").contains_key("chave"),
+        !erro["erro"]
+            .as_object()
+            .expect("erro")
+            .contains_key("chave"),
         "{erro}"
     );
     let estado = conteudo_json(&chamar_ferramenta(
@@ -3403,10 +3405,8 @@ fn mcp_diagnostico_com_ambiente_ilegivel_nao_transmite() {
     cofre_com_perfil(&dir);
     std::fs::write(dir.join("journal.db"), b"").expect("journal ilegível");
     let replay = replay_vazio(&dir);
-    let (mut filho, recebido, mut entrada) = iniciar_com_ambiente(
-        &dir,
-        &[("CARIMBAR_REPLAY", replay.display().to_string())],
-    );
+    let (filho, recebido, mut entrada) =
+        iniciar_com_ambiente(&dir, &[("CARIMBAR_REPLAY", replay.display().to_string())]);
     abrir_sessao(&mut entrada, &recebido);
     let relatorio = chamar_diagnostico(&mut entrada, &recebido, 2);
     assert!(relatorio_tem_sete(&relatorio), "{relatorio}");
@@ -3534,12 +3534,12 @@ fn retorno_evento_nfe(codigo: &str, motivo: &str) -> String {
             r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00">"#,
             r#"<idLote>1</idLote><cStat>128</cStat>"#,
             r#"<xMotivo>Lote de evento processado</xMotivo>"#,
-            r#"<retEvento versao="1.00"><infEvento><cStat>{codigo}</cStat>"#,
-            r#"<xMotivo>{motivo}</xMotivo><chNFe>{chave}</chNFe>"#,
+            r#"<retEvento versao="1.00"><infEvento><cStat>{}</cStat>"#,
+            r#"<xMotivo>{}</xMotivo><chNFe>{}</chNFe>"#,
             r#"<tpEvento>110111</tpEvento><nProt>135260000000001</nProt>"#,
             r#"</infEvento></retEvento></retEnvEvento>"#
         ),
-        chave = chave
+        codigo, motivo, chave
     )
 }
 
@@ -3548,11 +3548,10 @@ fn retorno_inutilizacao_nfe(codigo: &str, motivo: &str) -> String {
     format!(
         concat!(
             r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">"#,
-            r#"<infInut><cStat>{codigo}</cStat><xMotivo>{motivo}</xMotivo>"#,
+            r#"<infInut><cStat>{}</cStat><xMotivo>{}</xMotivo>"#,
             r#"<nProt>135260000000002</nProt></infInut></retInutNFe>"#
         ),
-        codigo = codigo,
-        motivo = motivo
+        codigo, motivo
     )
 }
 

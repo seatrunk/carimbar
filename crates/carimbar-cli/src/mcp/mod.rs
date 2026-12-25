@@ -164,7 +164,7 @@ impl Config {
 pub struct ErroFerramenta {
     codigo: CodigoErro,
     mensagem: String,
-    contexto: Option<ContextoOperacao>,
+    contexto: Option<Box<ContextoOperacao>>,
 }
 
 impl ErroFerramenta {
@@ -187,14 +187,14 @@ impl ErroFerramenta {
 
     /// Anexa o contexto da operação conferida, quando ele é conhecido.
     fn com_contexto(mut self, contexto: Option<ContextoOperacao>) -> Self {
-        self.contexto = contexto;
+        self.contexto = contexto.map(Box::new);
         self
     }
 
     /// Falha local de PDF de operação autorizada: a saída é recuperável.
     fn com_recuperacao(mut self) -> Self {
         if let Some(contexto) = self.contexto.take() {
-            self.contexto = Some(contexto.recuperavel());
+            self.contexto = Some(Box::new(contexto.recuperavel()));
         }
         self
     }
@@ -320,8 +320,7 @@ fn acao_do_estado(
     match estado {
         EstadoOperacao::Preparada => "confirmar",
         EstadoOperacao::FalhaAntesDoEnvio => {
-            if situacao == Some(SituacaoEnvio::PodeTerChegado)
-                && tipo == TipoOperacao::CancelarNfse
+            if situacao == Some(SituacaoEnvio::PodeTerChegado) && tipo == TipoOperacao::CancelarNfse
             {
                 "reconciliar"
             } else {
@@ -344,17 +343,11 @@ fn acao_do_estado(
 }
 
 fn acao_da_operacao(emissor: &Emissor<'_>, operacao: &Operacao) -> &'static str {
-    let situacao = emissor
-        .journal()
-        .situacao_envio_atual(operacao.id)
-        .ok();
+    let situacao = emissor.journal().situacao_envio_atual(operacao.id).ok();
     acao_do_estado(operacao.estado, operacao.tipo, situacao)
 }
 
-fn contexto_da_operacao(
-    emissor: &Emissor<'_>,
-    id: i64,
-) -> Result<ContextoOperacao, ErroEmissor> {
+fn contexto_da_operacao(emissor: &Emissor<'_>, id: i64) -> Result<ContextoOperacao, ErroEmissor> {
     Ok(ContextoOperacao::novo(
         emissor,
         emissor.operacao_conferida(id)?,
@@ -2563,10 +2556,7 @@ mod tests {
             Some("chave-operacao".to_owned())
         );
         assert_eq!(
-            chave_da_operacao(&operacao_de(
-                EstadoOperacao::Enviada,
-                TipoOperacao::CceNfe
-            )),
+            chave_da_operacao(&operacao_de(EstadoOperacao::Enviada, TipoOperacao::CceNfe)),
             None
         );
         let mut autorizada = operacao_de(EstadoOperacao::Autorizada, TipoOperacao::EmitirNfse);
@@ -2632,7 +2622,12 @@ mod tests {
         assert_eq!(erro["erro"]["operacao"], json!(7));
         assert_eq!(erro["erro"]["estado"], json!("preparada"));
         assert_eq!(erro["erro"]["acao"], json!("confirmar"));
-        assert!(!erro["erro"].as_object().expect("erro").contains_key("chave"));
+        assert!(
+            !erro["erro"]
+                .as_object()
+                .expect("erro")
+                .contains_key("chave")
+        );
 
         let autorizada = ContextoOperacao {
             operacao: operacao_de(EstadoOperacao::Autorizada, TipoOperacao::EmitirNfse),
@@ -3031,17 +3026,10 @@ mod testes_evento_nfe {
         ];
         for tipo in producao {
             let operacao = operacao_evento(TpAmb::Producao, tipo);
-            for (confirmar, permitido) in [
-                (None, false),
-                (Some(false), false),
-                (Some(true), true),
-            ] {
+            for (confirmar, permitido) in [(None, false), (Some(false), false), (Some(true), true)]
+            {
                 let resultado = evento_exige_confirmacao(&operacao, confirmar);
-                assert_eq!(
-                    resultado.is_ok(),
-                    permitido,
-                    "{tipo:?} {confirmar:?}"
-                );
+                assert_eq!(resultado.is_ok(), permitido, "{tipo:?} {confirmar:?}");
                 if let Err(erro) = resultado {
                     assert_eq!(erro.codigo, CodigoErro::ProducaoBloqueada);
                     assert!(erro.mensagem.contains("confirmar_producao"));
@@ -3049,8 +3037,11 @@ mod testes_evento_nfe {
             }
         }
         assert!(
-            evento_exige_confirmacao(&operacao_evento(TpAmb::Producao, TipoOperacao::EmitirNfe), None)
-                .is_ok()
+            evento_exige_confirmacao(
+                &operacao_evento(TpAmb::Producao, TipoOperacao::EmitirNfe),
+                None
+            )
+            .is_ok()
         );
         assert!(
             evento_exige_confirmacao(
