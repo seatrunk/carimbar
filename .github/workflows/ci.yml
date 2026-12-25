@@ -166,15 +166,17 @@ jobs:
         with:
           name: wheel-dist-replay
           path: crates/carimbar-py/dist-replay
-      - name: Instala o wheel de release e roda os testes compatíveis
+      - name: Instala o wheel de release e o pytest
+        run: python -m pip --disable-pip-version-check install pytest crates/carimbar-py/dist/*.whl
+      - name: Testa o wheel sem replay
         run: |
-          python -m pip install pytest crates/carimbar-py/dist/*.whl
           python -m pytest crates/carimbar-py/tests -q -m "not replay"
           python -m pytest crates/carimbar-py/tests -q -m sem_replay
           python -c "import carimbar as c; assert c.validar_cnpj('00.000.001/0001-36'); assert not c.validar_cnpj('00000001000137'); print('ok', c.__version__)"
-      - name: Instala o build com replay e roda a suíte completa
+      - name: Reinstala o wheel local com replay
+        run: python -m pip install --no-index --force-reinstall --no-deps crates/carimbar-py/dist-replay/*.whl
+      - name: Roda a suíte com replay
         run: |
-          python -m pip install --force-reinstall --no-deps crates/carimbar-py/dist-replay/*.whl
           python -m pytest crates/carimbar-py/tests -q -m "not sem_replay"
 
   instalacao-binario:
