@@ -3,8 +3,8 @@
 
 #![cfg(feature = "fachada")]
 
-use carimbar::contexto_operacao::{AcaoOperacao, operacao_do_erro};
-use carimbar::nfse::{ErroNfse, Executor};
+use carimbar::contexto_operacao::AcaoOperacao;
+use carimbar::nfse::Executor;
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, TpAmb};
 use carimbar::vault::{ChaveMestra, Cofre};
@@ -511,6 +511,8 @@ fn contexto_do_erro_recusa_id_de_outro_tipo() {
 
 #[test]
 fn contexto_do_erro_devolve_none_quando_a_leitura_falha() {
+    use carimbar::contexto_operacao::operacao_do_erro;
+
     let dir = diretorio("leitura");
     let caminho = dir.join("journal.db");
     let empresa = cnpj(CNPJ_PRINCIPAL);
@@ -589,6 +591,9 @@ fn evento_com_xml_ilegivel_mantem_estado_e_acao_sem_chave() {
 
 #[test]
 fn operacao_do_erro_segue_o_que_o_nucleo_aceitou() {
+    use carimbar::contexto_operacao::operacao_do_erro;
+    use carimbar::nfse::ErroNfse;
+
     assert!(operacao_do_erro(7, &ErroEmissor::OperacaoDeOutraEmpresa(7)).is_none());
     assert!(operacao_do_erro(7, &ErroEmissor::OperacaoNaoEncontrada(7)).is_none());
 
