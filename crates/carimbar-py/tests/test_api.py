@@ -2153,6 +2153,19 @@ def replay_registro_cancelamento(diretorio: Path) -> Path:
     )
 
 
+def replay_inutilizacao_duplicada(diretorio: Path, cstat: int = 563) -> Path:
+    corpo = (
+        '<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut>'
+        f"<cStat>{cstat}</cStat><xMotivo>Duplicidade de Inutilizacao</xMotivo>"
+        "</infInut></retInutNFe>"
+    )
+    return replay(
+        diretorio,
+        "replay-inutilizacao-duplicada.json",
+        [{"url_contem": "nfeinutilizacao4", "status": 200, "corpo": corpo}],
+    )
+
+
 def replay_consulta_cancelamento(diretorio: Path) -> Path:
     corpo = json.dumps({"eventoXmlGZipB64": evento_cancelamento_xml()})
     return replay(
@@ -2405,9 +2418,9 @@ def test_timeout_nfse_devolve_contexto_e_reconcilia_mesmo_id(tmp_path, monkeypat
     assert erro_confirmacao.value.acao == "reconciliar"
 
     with pytest.raises(carimbar.ErroTransporteCarimbar) as retomada:
-        emissor_nfse(tmp_path, replay_vazio(tmp_path)).confirmar_emissao(
-            erro_confirmacao.value.operacao
-        )
+        emissor_nfse(
+            tmp_path, replay_vazio(tmp_path), INSTANTE_RECONCILIACAO
+        ).confirmar_emissao(erro_confirmacao.value.operacao)
     assert retomada.value.operacao == erro_confirmacao.value.operacao
     assert retomada.value.acao == "reconciliar"
 
@@ -2505,10 +2518,10 @@ def test_reconciliar_nfe_producao_exige_trava_e_confirmacao(tmp_path, monkeypatc
 
 @pytest.mark.replay
 def test_reconciliar_nfe_duplicidade_nao_tem_comprovante(tmp_path, monkeypatch):
-    for rotulo, cstat, trecho, chamada in (
+    for rotulo, resposta, trecho, chamada in (
         (
             "573",
-            573,
+            replay_evento_nfe,
             "recepcaoevento",
             lambda emissor: emissor.cancelar_nfe(
                 CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste", 1, True
@@ -2516,7 +2529,7 @@ def test_reconciliar_nfe_duplicidade_nao_tem_comprovante(tmp_path, monkeypatch):
         ),
         (
             "563",
-            563,
+            replay_inutilizacao_duplicada,
             "nfeinutilizacao4",
             lambda emissor: emissor.inutilizar_nfe(
                 "SP", 26, 1, 10, 12, "Inutilizacao sintetica de teste", True
@@ -2543,7 +2556,7 @@ def test_reconciliar_nfe_duplicidade_nao_tem_comprovante(tmp_path, monkeypatch):
             str(diretorio / "journal.db"),
             CNPJ,
             KEK,
-            str(replay_evento_nfe(diretorio, cstat=cstat)),
+            str(resposta(diretorio)),
         )
         resultado = duplicado.reconciliar_nfe(linhas[0]["id"], confirmar_producao=True)
         assert resultado["operacao"] == linhas[0]["id"], (rotulo, resultado)
