@@ -3845,7 +3845,10 @@ fn mcp_reconciliar_nfe_duplicidade_nao_apresenta_comprovante() {
     ));
     assert_eq!(resultado["operacao"], operacao, "{resultado}");
     assert_eq!(resultado["codigo"], 563, "{resultado}");
-    assert_eq!(resultado["motivo"], "Duplicidade de inutilizacao", "{resultado}");
+    assert_eq!(
+        resultado["motivo"], "Duplicidade de inutilizacao",
+        "{resultado}"
+    );
     assert!(resultado["protocolo"].is_null(), "{resultado}");
     assert_eq!(resultado["comprovante_disponivel"], false, "{resultado}");
     assert!(resultado.get("xml").is_none(), "{resultado}");
