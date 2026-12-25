@@ -62,6 +62,9 @@ fn erro_com_codigo(codigo: CodigoErro, erro: PyErr) -> PyErr {
 
 fn aplicar_contexto(dict: &Bound<'_, PyDict>, contexto: Option<&ContextoOperacao>) -> PyResult<()> {
     let Some(contexto) = contexto else {
+        if !dict.contains("chave")? {
+            dict.set_item("chave", dict.py().None())?;
+        }
         dict.set_item("acao", dict.py().None())?;
         return Ok(());
     };

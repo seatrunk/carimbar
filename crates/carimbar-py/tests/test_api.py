@@ -3097,6 +3097,30 @@ def test_falha_de_leitura_depois_da_confirmacao_preserva_resultado_e_id(
     conferir_atributos(pendente, 1, None, None, None)
     assert operacoes_no_journal(pendente_dir)[0]["estado"] == "desconhecida"
 
+    emissao_dir = tmp_path / "emissao"
+    emissao_dir.mkdir()
+    criar_cofre(emissao_dir, monkeypatch)
+    gatilho_quebra_empresas(emissao_dir)
+    autorizada = emissor_nfse(emissao_dir, replay_nfse(emissao_dir)).emitir(dps_xml())
+    assert autorizada["operacao"] == 1
+    assert autorizada["estado"] == "autorizada"
+    assert autorizada["chave"] == CHAVE_NFSE
+    assert autorizada["acao"] is None
+    assert operacoes_no_journal(emissao_dir)[0]["estado"] == "autorizada"
+
+    nfe_autorizada_dir = tmp_path / "nfe-autorizada"
+    nfe_autorizada_dir.mkdir()
+    criar_cofre(nfe_autorizada_dir, monkeypatch)
+    gatilho_quebra_empresas(nfe_autorizada_dir)
+    autorizada_nfe = emissor_nfe_replay(
+        nfe_autorizada_dir, replay_nfe(nfe_autorizada_dir)
+    ).emitir_nfe(nfe_xml())
+    assert autorizada_nfe["operacao"] == 1
+    assert autorizada_nfe["estado"] == "autorizada"
+    assert autorizada_nfe["chave"] == CHAVE_NFE
+    assert autorizada_nfe["acao"] is None
+    assert operacoes_no_journal(nfe_autorizada_dir)[0]["estado"] == "autorizada"
+
     cancelamento_dir = tmp_path / "cancelamento"
     cancelamento_dir.mkdir()
     criar_cofre(cancelamento_dir, monkeypatch)
@@ -3111,7 +3135,7 @@ def test_falha_de_leitura_depois_da_confirmacao_preserva_resultado_e_id(
     assert cancelado["estado"] == "cancelada"
     assert cancelado["operacao"] == emitida["operacao"] + 1
     assert cancelado["acao"] is None
-    assert cancelado.get("chave") is None
+    assert cancelado["chave"] is None
     assert cancelado["xml_evento"]
 
     nfe_dir = tmp_path / "nfe"
@@ -3124,7 +3148,7 @@ def test_falha_de_leitura_depois_da_confirmacao_preserva_resultado_e_id(
     assert cancelada_nfe["estado"] == "cancelada"
     assert cancelada_nfe["operacao"] == 1
     assert cancelada_nfe["acao"] is None
-    assert cancelada_nfe.get("chave") is None
+    assert cancelada_nfe["chave"] is None
     assert cancelada_nfe["comprovante_disponivel"] is True
 
     nfe_pendente_dir = tmp_path / "nfe-pendente"
