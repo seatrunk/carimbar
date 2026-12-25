@@ -3066,7 +3066,7 @@ def gatilho_quebra_empresas(diretorio: Path) -> None:
         conexao.execute(
             "CREATE TRIGGER quebra_empresas AFTER UPDATE OF estado ON operacoes "
             "WHEN NEW.estado IN ('autorizada', 'rejeitada', 'desconhecida', 'cancelada') "
-            "BEGIN UPDATE empresas SET ambiente = 'ilegivel'; END"
+            "BEGIN UPDATE empresas SET cnpj = cnpj || '-ilegivel'; END"
         )
         conexao.commit()
     finally:
