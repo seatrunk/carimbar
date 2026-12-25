@@ -60,10 +60,7 @@ fn erro_com_codigo(codigo: CodigoErro, erro: PyErr) -> PyErr {
     marcar_codigo(erro, codigo)
 }
 
-fn aplicar_contexto(
-    dict: &Bound<'_, PyDict>,
-    contexto: Option<&ContextoOperacao>,
-) -> PyResult<()> {
+fn aplicar_contexto(dict: &Bound<'_, PyDict>, contexto: Option<&ContextoOperacao>) -> PyResult<()> {
     let Some(contexto) = contexto else {
         dict.set_item("acao", dict.py().None())?;
         return Ok(());
@@ -1005,7 +1002,7 @@ impl EmissorPy {
         let dict = PyDict::new(py);
         dict.set_item("operacao", operacao)?;
         dict.set_item("estado", estado)?;
-        aplicar_contexto(&dict, &contexto)?;
+        aplicar_contexto(&dict, Some(&contexto))?;
         Ok(dict.unbind())
     }
 
@@ -1040,7 +1037,7 @@ impl EmissorPy {
         dict.set_item("chave", chave)?;
         dict.set_item("numero_dps", numero_dps)?;
         dict.set_item("id_venda", id_venda)?;
-        aplicar_contexto(&dict, &contexto)?;
+        aplicar_contexto(&dict, Some(&contexto))?;
         Ok(dict.unbind())
     }
 
@@ -1070,8 +1067,8 @@ impl EmissorPy {
                             )
                         })?;
                     let id_venda = preparada.operacao.id_venda.clone();
-                    let pendente = estado == EstadoOperacao::Enviada
-                        || estado == EstadoOperacao::Desconhecida;
+                    let pendente =
+                        estado == EstadoOperacao::Enviada || estado == EstadoOperacao::Desconhecida;
                     let resultado = if pendente {
                         ResultadoNfse::Desconhecido {
                             operacao,
@@ -1688,15 +1685,20 @@ fn resultado_nfse(
             aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
-        ResultadoNfse::Rejeitada { operacao, detalhe, .. } => {
-            Err(erro_fiscal_com_contexto(CodigoErro::Fiscal, detalhe, operacao, contexto))
-        }
-        ResultadoNfse::Desconhecido { operacao, detalhe, .. } => {
-            Err(erro_transporte_com_contexto(detalhe, operacao, contexto))
-        }
-        ResultadoNfse::NaoEncontrada { operacao, detalhe, .. } => {
-            Err(erro_transporte_com_contexto(detalhe, operacao, contexto))
-        }
+        ResultadoNfse::Rejeitada {
+            operacao, detalhe, ..
+        } => Err(erro_fiscal_com_contexto(
+            CodigoErro::Fiscal,
+            detalhe,
+            operacao,
+            contexto,
+        )),
+        ResultadoNfse::Desconhecido {
+            operacao, detalhe, ..
+        } => Err(erro_transporte_com_contexto(detalhe, operacao, contexto)),
+        ResultadoNfse::NaoEncontrada {
+            operacao, detalhe, ..
+        } => Err(erro_transporte_com_contexto(detalhe, operacao, contexto)),
         ResultadoNfse::Cancelada {
             operacao,
             xml_evento,
@@ -1759,20 +1761,22 @@ fn resultado_nfe(
             aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
-        ResultadoNfe::Rejeitada { operacao, codigo, motivo } => {
-            Err(erro_fiscal_com_contexto(
-                CodigoErro::Fiscal,
-                format!("{codigo}: {motivo}"),
-                operacao,
-                contexto,
-            ))
-        }
-        ResultadoNfe::Desconhecida { operacao, detalhe, .. } => {
-            Err(erro_transporte_com_contexto(detalhe, operacao, contexto))
-        }
-        ResultadoNfe::NaoEncontrada { operacao, detalhe, .. } => {
-            Err(erro_transporte_com_contexto(detalhe, operacao, contexto))
-        }
+        ResultadoNfe::Rejeitada {
+            operacao,
+            codigo,
+            motivo,
+        } => Err(erro_fiscal_com_contexto(
+            CodigoErro::Fiscal,
+            format!("{codigo}: {motivo}"),
+            operacao,
+            contexto,
+        )),
+        ResultadoNfe::Desconhecida {
+            operacao, detalhe, ..
+        } => Err(erro_transporte_com_contexto(detalhe, operacao, contexto)),
+        ResultadoNfe::NaoEncontrada {
+            operacao, detalhe, ..
+        } => Err(erro_transporte_com_contexto(detalhe, operacao, contexto)),
         ResultadoNfe::Denegada {
             operacao,
             chave,
