@@ -4883,9 +4883,9 @@ fn retorno_autorizacao_cli(chave: &str) -> String {
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn retorno_evento_cli(chave: &str, codigo: &str, motivo: &str) -> String {
+fn retorno_evento_cli(chave: &str, tipo: &str, codigo: &str, motivo: &str) -> String {
     format!(
-        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>{codigo}</cStat><xMotivo>{motivo}</xMotivo><chNFe>{chave}</chNFe><tpEvento>110111</tpEvento><nProt>{PROTOCOLO_NFE_CLI}</nProt></infEvento></retEvento></retEnvEvento>"#
+        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>{codigo}</cStat><xMotivo>{motivo}</xMotivo><chNFe>{chave}</chNFe><tpEvento>{tipo}</tpEvento><nSeqEvento>1</nSeqEvento><nProt>{PROTOCOLO_NFE_CLI}</nProt></infEvento></retEvento></retEnvEvento>"#
     )
 }
 
@@ -5035,7 +5035,7 @@ fn nfe_cancelada_sai_com_zero_nos_tres_comandos() {
 
     escrever_replay_cli(
         &dir,
-        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "135", "Evento registrado")}]}),
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110111", "135", "Evento registrado")}]}),
     );
     let cancelamento = [
         "--empresa",
@@ -5151,7 +5151,7 @@ fn nfe_reconciliacao_de_573_e_563_sem_comprovante_nao_cria_arquivo() {
     );
     escrever_replay_cli(
         &dir,
-        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "573", "Duplicidade de evento")}]}),
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110111", "573", "Duplicidade de evento")}]}),
     );
     let saida = rodar(&mut comando(
         &dir,
@@ -5353,7 +5353,7 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
 
     escrever_replay_cli(
         &dir,
-        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "135", "Evento registrado")}]}),
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110111", "135", "Evento registrado")}]}),
     );
     let mut liberado = comando(
         &dir,
@@ -5378,7 +5378,7 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
 
     escrever_replay_cli(
         &dir,
-        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "135", "Evento registrado")}]}),
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110110", "135", "Evento registrado")}]}),
     );
     let mut liberado = comando(
         &dir,
