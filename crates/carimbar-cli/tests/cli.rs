@@ -4852,7 +4852,6 @@ fn consulta_com_429_faz_uma_requisicao_so() {
     );
 }
 
-#[test]
 fn journal_com_ambiente_ilegivel(dir: &Path) {
     let journal = dir.join("journal.db");
     std::fs::remove_file(&journal).expect("remove journal");
@@ -5367,6 +5366,9 @@ fn nfe_consulta_com_656_faz_uma_requisicao() {
     ));
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
     assert_eq!(saida.status.code(), Some(4), "656: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
     assert!(
         !stderr.contains("replay sem resposta"),
         "656 não pode repetir a chamada: {stderr}"
