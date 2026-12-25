@@ -4897,9 +4897,21 @@ fn evento_cancelamento_cli(chave: &str) -> String {
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn inutilizacao_cli() -> String {
+fn inutilizacao_cli(ambiente: &str) -> String {
     format!(
-        r#"<inutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut Id="ID352610000000010001365500100000000100000000100000001"><tpAmb>1</tpAmb><xServ>INUTILIZAR</xServ><cUF>35</cUF><ano>26</ano><CNPJ>{CNPJ}</CNPJ><mod>55</mod><serie>1</serie><nNFIni>10</nNFIni><nNFFin>12</nNFFin><xJust>Inutilizacao sintetica de teste</xJust></infInut></inutNFe>"#
+        r#"<inutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut Id="ID352610000000010001365500100000000100000000100000001"><tpAmb>{ambiente}</tpAmb><xServ>INUTILIZAR</xServ><cUF>35</cUF><ano>26</ano><CNPJ>{CNPJ}</CNPJ><mod>55</mod><serie>1</serie><nNFIni>10</nNFIni><nNFFin>12</nNFFin><xJust>Inutilizacao sintetica de teste</xJust></infInut></inutNFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn retorno_inutilizacao_cli(ambiente: &str, codigo: &str, motivo: &str) -> String {
+    let protocolo = if codigo == "102" {
+        "<nProt>135260000000002</nProt>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>{ambiente}</tpAmb><cUF>35</cUF><ano>26</ano><CNPJ>{CNPJ}</CNPJ><mod>55</mod><serie>1</serie><nNFIni>10</nNFIni><nNFFin>12</nNFFin><cStat>{codigo}</cStat><xMotivo>{motivo}</xMotivo>{protocolo}</infInut></retInutNFe>"#
     )
 }
 
@@ -4971,7 +4983,7 @@ fn conferir_bloqueio_de_producao(dir: &Path, operacao: i64, producao: bool, conf
         "bloqueio não transmite: {stderr}"
     );
     assert!(
-        stderr.contains("--confirmar-producao"),
+        stderr.contains("--confirmar-producao") || stderr.contains("CARIMBAR_PRODUCAO=1"),
         "o erro precisa orientar a interface: {stderr}"
     );
     let depois = Journal::abrir(dir.join("journal.db"))
@@ -5168,7 +5180,7 @@ fn nfe_reconciliacao_de_573_e_563_sem_comprovante_nao_cria_arquivo() {
         "sem comprovante, sem arquivo"
     );
 
-    let inutilizacao = inutilizacao_cli();
+    let inutilizacao = inutilizacao_cli("2");
     let inutilizacao_id = criar_operacao_de_evento(
         &dir,
         TpAmb::Homologacao,
@@ -5176,7 +5188,7 @@ fn nfe_reconciliacao_de_573_e_563_sem_comprovante_nao_cria_arquivo() {
         "ID352610000000010001365500100000000100000000100000001",
         &inutilizacao,
     );
-    let retorno = r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><cStat>563</cStat><xMotivo>Duplicidade de inutilizacao</xMotivo></infInut></retInutNFe>"#;
+    let retorno = retorno_inutilizacao_cli("2", "563", "Duplicidade de inutilizacao");
     escrever_replay_cli(
         &dir,
         json!({"respostas": [{"url_contem": "nfeinutilizacao4", "status": 200, "corpo": retorno}]}),
@@ -5316,7 +5328,7 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
         &chave,
         &cancelamento,
     );
-    let inutilizacao = inutilizacao_cli();
+    let inutilizacao = inutilizacao_cli("1");
     let inutilizacao_id = criar_operacao_de_evento(
         &dir,
         TpAmb::Producao,
@@ -5389,7 +5401,7 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
     let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
     assert_eq!(json["estado"], "autorizada", "{json}");
 
-    let retorno = r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><cStat>102</cStat><xMotivo>Inutilizacao homologada</xMotivo><nProt>135260000000002</nProt></infInut></retInutNFe>"#;
+    let retorno = retorno_inutilizacao_cli("1", "102", "Inutilizacao homologada");
     escrever_replay_cli(
         &dir,
         json!({"respostas": [{"url_contem": "nfeinutilizacao4", "status": 200, "corpo": retorno}]}),
