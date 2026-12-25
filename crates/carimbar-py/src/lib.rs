@@ -6,6 +6,7 @@
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap, Opcoes};
+use carimbar::contexto_operacao::{ContextoOperacao, operacao_do_erro};
 use carimbar::diagnostico::{
     Diagnostico, RelatorioDiagnostico, UrlsSonda, resolver_certificado_diagnostico,
 };
@@ -26,7 +27,8 @@ use carimbar::vault::{
 };
 use carimbar::xml::Documento;
 use carimbar::{
-    CodigoErro, Emissor, ErroEmissor, Journal, KillSwitchAmbiente, ResultadoNfse, codigo_de_erro,
+    CodigoErro, Emissor, ErroEmissor, EstadoOperacao, Journal, KillSwitchAmbiente, ResultadoNfse,
+    TipoOperacao, codigo_de_erro,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
@@ -56,6 +58,111 @@ fn marcar_codigo(erro: PyErr, codigo: CodigoErro) -> PyErr {
 
 fn erro_com_codigo(codigo: CodigoErro, erro: PyErr) -> PyErr {
     marcar_codigo(erro, codigo)
+}
+
+fn aplicar_contexto(dict: &Bound<'_, PyDict>, contexto: Option<&ContextoOperacao>) -> PyResult<()> {
+    let Some(contexto) = contexto else {
+        if !dict.contains("chave")? {
+            dict.set_item("chave", dict.py().None())?;
+        }
+        dict.set_item("acao", dict.py().None())?;
+        return Ok(());
+    };
+    if !dict.contains("operacao")? {
+        dict.set_item("operacao", contexto.operacao)?;
+    }
+    if !dict.contains("estado")? {
+        dict.set_item("estado", contexto.estado.as_str())?;
+    }
+    if !dict.contains("chave")? {
+        dict.set_item("chave", contexto.chave.as_deref())?;
+    }
+    dict.set_item("acao", contexto.acao.as_str())?;
+    Ok(())
+}
+
+fn marcar_contexto(
+    erro: PyErr,
+    operacao: Option<i64>,
+    contexto: Option<&ContextoOperacao>,
+) -> PyErr {
+    let operacao = contexto.map_or(operacao, |contexto| Some(contexto.operacao));
+    Python::attach(|py| {
+        let valor = erro.value(py);
+        let _ = valor.setattr("operacao", operacao);
+        let _ = valor.setattr("estado", contexto.map(|contexto| contexto.estado.as_str()));
+        let _ = valor.setattr(
+            "chave",
+            contexto.and_then(|contexto| contexto.chave.as_deref()),
+        );
+        let _ = valor.setattr("acao", contexto.map(|contexto| contexto.acao.as_str()));
+    });
+    erro
+}
+
+/// Erro da chamada ao núcleo, com o id da operação quando já conhecido.
+struct FalhaNucleo {
+    erro: Box<ErroEmissor>,
+    operacao: Option<i64>,
+    falha_local: bool,
+}
+
+impl FalhaNucleo {
+    fn com_operacao(erro: ErroEmissor, operacao: i64) -> Self {
+        Self {
+            erro: Box::new(erro),
+            operacao: Some(operacao),
+            falha_local: false,
+        }
+    }
+
+    fn recuperavel(erro: ErroEmissor, operacao: i64) -> Self {
+        Self {
+            erro: Box::new(erro),
+            operacao: Some(operacao),
+            falha_local: true,
+        }
+    }
+
+    fn producao(operacao: Option<i64>) -> Self {
+        Self {
+            erro: Box::new(ErroEmissor::ProducaoBloqueada),
+            operacao,
+            falha_local: false,
+        }
+    }
+}
+
+impl From<ErroEmissor> for FalhaNucleo {
+    fn from(erro: ErroEmissor) -> Self {
+        Self {
+            erro: Box::new(erro),
+            operacao: None,
+            falha_local: false,
+        }
+    }
+}
+
+/// Falha pronta para Python, já com o contexto montado a partir do journal.
+struct Falha {
+    erro: Box<ErroPy>,
+    operacao: Option<i64>,
+    contexto: Option<ContextoOperacao>,
+}
+
+impl Falha {
+    fn sem_operacao(erro: ErroPy) -> Self {
+        Self {
+            erro: Box::new(erro),
+            operacao: None,
+            contexto: None,
+        }
+    }
+}
+
+fn erro_falha(falha: Falha) -> PyErr {
+    let pyerr = erro_py(*falha.erro);
+    marcar_contexto(pyerr, falha.operacao, falha.contexto.as_ref())
 }
 
 fn erro_cofre_de(erro: carimbar::vault::ErroCofre) -> PyErr {
@@ -571,59 +678,83 @@ fn abrir_cofre_config(config: &ConfigPy) -> Result<Cofre, ErroPy> {
     bootstrap.abrir_cofre().map_err(ErroPy::from)
 }
 
-fn executar_com_config<T>(
+fn executar<T>(
     config: &ConfigPy,
-    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
-) -> Result<T, ErroPy> {
+    consulta: bool,
+    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, FalhaNucleo>,
+) -> Result<T, Falha> {
     let bootstrap = Bootstrap::novo(
         config.opcoes(),
         AmbienteVars::do_processo(),
         &SystemChaveiro,
     );
-    let cofre = bootstrap.abrir_cofre()?;
-    let journal = bootstrap.abrir_journal()?;
+    let cofre = bootstrap
+        .abrir_cofre()
+        .map_err(|erro| Falha::sem_operacao(ErroPy::from(erro)))?;
+    let journal = bootstrap
+        .abrir_journal()
+        .map_err(|erro| Falha::sem_operacao(ErroPy::from(erro)))?;
     let certificado = Emissor::resolver_certificado(
         &cofre,
         &journal,
         &config.empresa,
         config.certificado.as_deref(),
-    )?;
-    let executor = bootstrap.criar_executor(&cofre, &config.empresa, &certificado)?;
-    let mut emissor = Emissor::novo(cofre, journal, config.empresa, executor.as_ref())?;
+    )
+    .map_err(|erro| Falha::sem_operacao(ErroPy::from(erro)))?;
+    let executor = bootstrap
+        .criar_executor(&cofre, &config.empresa, &certificado)
+        .map_err(|erro| Falha::sem_operacao(ErroPy::from(erro)))?;
+    let mut emissor = if consulta {
+        Emissor::para_consulta(cofre, journal, config.empresa, executor.as_ref())
+    } else {
+        Emissor::novo(cofre, journal, config.empresa, executor.as_ref())
+            .map_err(|erro| Falha::sem_operacao(ErroPy::from(erro)))?
+    };
     emissor.selecionar_certificado(certificado);
     #[cfg(feature = "replay")]
     if let Some(relogio) = config.relogio {
         emissor = emissor.com_relogio(relogio);
     }
-    f(&mut emissor).map_err(ErroPy::from)
+    match f(&mut emissor) {
+        Ok(valor) => Ok(valor),
+        Err(falha) => {
+            let erro = *falha.erro;
+            let operacao = falha.operacao.and_then(|id| operacao_do_erro(id, &erro));
+            let contexto = operacao.and_then(|id| emissor.contexto_do_erro(id, &erro));
+            let contexto = if falha.falha_local {
+                contexto.map(ContextoOperacao::com_falha_local)
+            } else {
+                contexto
+            };
+            Err(Falha {
+                erro: Box::new(ErroPy::from(erro)),
+                operacao,
+                contexto,
+            })
+        }
+    }
 }
 
-#[cfg(feature = "nfe-sha1")]
+/// Contexto de melhor esforço de uma operação já concluída.
+///
+/// Depois de uma confirmação ou reconciliação o efeito fiscal já aconteceu: a
+/// leitura do contexto não pode transformar um resultado conhecido em erro.
+fn contexto_melhor_esforco(emissor: &Emissor<'_>, operacao: i64) -> Option<ContextoOperacao> {
+    emissor.contexto_operacao(operacao).ok()
+}
+
+fn executar_com_config<T>(
+    config: &ConfigPy,
+    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, FalhaNucleo>,
+) -> Result<T, Falha> {
+    executar(config, false, f)
+}
+
 fn executar_com_config_consulta<T>(
     config: &ConfigPy,
-    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
-) -> Result<T, ErroPy> {
-    let bootstrap = Bootstrap::novo(
-        config.opcoes(),
-        AmbienteVars::do_processo(),
-        &SystemChaveiro,
-    );
-    let cofre = bootstrap.abrir_cofre()?;
-    let journal = bootstrap.abrir_journal()?;
-    let certificado = Emissor::resolver_certificado(
-        &cofre,
-        &journal,
-        &config.empresa,
-        config.certificado.as_deref(),
-    )?;
-    let executor = bootstrap.criar_executor(&cofre, &config.empresa, &certificado)?;
-    let mut emissor = Emissor::para_consulta(cofre, journal, config.empresa, executor.as_ref());
-    emissor.selecionar_certificado(certificado);
-    #[cfg(feature = "replay")]
-    if let Some(relogio) = config.relogio {
-        emissor = emissor.com_relogio(relogio);
-    }
-    f(&mut emissor).map_err(ErroPy::from)
+    f: impl FnOnce(&mut Emissor<'_>) -> Result<T, FalhaNucleo>,
+) -> Result<T, Falha> {
+    executar(config, true, f)
 }
 
 fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String> {
@@ -648,10 +779,14 @@ fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String
         Ok(journal) => (Some(journal), None),
         Err(erro) => (None, Some(erro.to_string())),
     };
-    let ambiente = journal
-        .as_ref()
-        .and_then(|journal| journal.ambiente_empresa(&config.empresa).ok())
-        .unwrap_or(TpAmb::Homologacao);
+    let (ambiente, falha_ambiente) = match journal.as_ref() {
+        None => (TpAmb::Homologacao, None),
+        Some(journal) => match journal.ambiente_empresa(&config.empresa) {
+            Ok(ambiente) => (ambiente, None),
+            Err(ErroEmissor::EmpresaNaoEncontrada(_)) => (TpAmb::Homologacao, None),
+            Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
+        },
+    };
     let resolucao = resolver_certificado_diagnostico(
         cofre.as_ref(),
         journal.as_ref(),
@@ -666,28 +801,36 @@ fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String
         Err(erro) => Some(erro.clone()),
         Ok(_) => None,
     };
-    let (executor, falha_executor) = match bootstrap.criar_executor_diagnostico(
-        cofre.as_ref(),
-        &config.empresa,
-        certificado.as_deref(),
-    ) {
-        Ok(executor) => (Some(executor), None),
-        Err(erro) => (None, Some(erro.to_string())),
-    };
-    let sonda = match bootstrap.criar_sonda_diagnostico(
-        cofre.as_ref(),
-        &config.empresa,
-        certificado.as_deref(),
-    ) {
-        Ok(sonda) => Some(sonda),
-        Err(erro) => {
-            if certificado.is_some() || falha_sonda.is_none() {
-                falha_sonda = Some(erro.to_string());
-            }
-            None
+    let (executor, falha_executor) = if falha_ambiente.is_some() {
+        (None, None)
+    } else {
+        match bootstrap.criar_executor_diagnostico(
+            cofre.as_ref(),
+            &config.empresa,
+            certificado.as_deref(),
+        ) {
+            Ok(executor) => (Some(executor), None),
+            Err(erro) => (None, Some(erro.to_string())),
         }
     };
-    if sonda.is_none() && falha_sonda.is_none() {
+    let sonda = if falha_ambiente.is_some() {
+        None
+    } else {
+        match bootstrap.criar_sonda_diagnostico(
+            cofre.as_ref(),
+            &config.empresa,
+            certificado.as_deref(),
+        ) {
+            Ok(sonda) => Some(sonda),
+            Err(erro) => {
+                if certificado.is_some() || falha_sonda.is_none() {
+                    falha_sonda = Some(erro.to_string());
+                }
+                None
+            }
+        }
+    };
+    if falha_ambiente.is_none() && sonda.is_none() && falha_sonda.is_none() {
         falha_sonda = Some("sonda mTLS exige certificado resolvido no cofre".to_owned());
     }
     let kill_switch = KillSwitchAmbiente;
@@ -696,6 +839,7 @@ fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String
     #[cfg(not(feature = "replay"))]
     let relogio = SystemTime::now();
     let mut diagnostico = Diagnostico::novo(config.empresa, ambiente, &kill_switch, relogio);
+    diagnostico.falha_ambiente = falha_ambiente;
     diagnostico.certificado = certificado.as_deref();
     diagnostico.cofre = cofre.as_ref();
     diagnostico.falha_cofre = falha_cofre;
@@ -803,7 +947,7 @@ impl EmissorPy {
         let config = self.config.clone();
         let ambiente = py
             .detach(move || executar_com_config(&config, |emissor| Ok(emissor.ambiente().tp_amb())))
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         Ok(match ambiente {
             TpAmb::Producao => "producao".to_owned(),
             TpAmb::Homologacao => "homologacao".to_owned(),
@@ -849,24 +993,26 @@ impl EmissorPy {
     fn preparar_emissao(&self, py: Python<'_>, dps_xml: &str) -> PyResult<Py<PyDict>> {
         let config = self.config.clone();
         let dps_xml = dps_xml.to_owned();
-        let (operacao, estado) = py
+        let (operacao, estado, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
-                    Ok((preparada.id(), preparada.estado().as_str()))
+                    let contexto = emissor.contexto_operacao(preparada.id())?;
+                    Ok((preparada.id(), preparada.estado().as_str(), contexto))
                 })
             })
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         let dict = PyDict::new(py);
         dict.set_item("operacao", operacao)?;
         dict.set_item("estado", estado)?;
+        aplicar_contexto(&dict, Some(&contexto))?;
         Ok(dict.unbind())
     }
 
     fn preparar_pedido(&self, py: Python<'_>, pedido: &Bound<'_, PyAny>) -> PyResult<Py<PyDict>> {
         let pedido_json = pedido_json_de_py(pedido)?;
         let config = self.config.clone();
-        let (operacao, estado, nova, chave, numero_dps, id_venda) = py
+        let (operacao, estado, nova, chave, numero_dps, id_venda, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     let preparada = emissor.preparar_pedido(&pedido_json)?;
@@ -874,6 +1020,7 @@ impl EmissorPy {
                         .ok_or_else(|| {
                             ErroEmissor::Journal("operação sem número de DPS".to_owned())
                         })?;
+                    let contexto = emissor.contexto_operacao(preparada.id())?;
                     Ok((
                         preparada.id(),
                         preparada.estado().as_str(),
@@ -881,10 +1028,11 @@ impl EmissorPy {
                         preparada.operacao.chave_operacao.clone(),
                         numero_dps,
                         preparada.operacao.id_venda.clone(),
+                        contexto,
                     ))
                 })
             })
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         let dict = PyDict::new(py);
         dict.set_item("operacao", operacao)?;
         dict.set_item("estado", estado)?;
@@ -892,6 +1040,7 @@ impl EmissorPy {
         dict.set_item("chave", chave)?;
         dict.set_item("numero_dps", numero_dps)?;
         dict.set_item("id_venda", id_venda)?;
+        aplicar_contexto(&dict, Some(&contexto))?;
         Ok(dict.unbind())
     }
 
@@ -904,24 +1053,52 @@ impl EmissorPy {
     ) -> PyResult<Py<PyDict>> {
         let pedido_json = pedido_json_de_py(pedido)?;
         let config = self.config.clone();
-        let (resultado, id_venda, numero_dps) = py
+        let (resultado, contexto, id_venda, numero_dps) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(FalhaNucleo::producao(None));
                     }
-                    let resultado = emissor.emitir_pedido(&pedido_json)?;
-                    let operacao_id = operacao_do_resultado(&resultado);
-                    let operacao = emissor.journal().operacao(operacao_id)?;
-                    let numero_dps =
-                        numero_dps_do_xml(&operacao.xml_preparado).ok_or_else(|| {
-                            ErroEmissor::Journal("operação sem número de DPS".to_owned())
+                    let preparada = emissor.preparar_pedido(&pedido_json)?;
+                    let operacao = preparada.id();
+                    let estado = preparada.estado();
+                    let numero_dps = numero_dps_do_xml(&preparada.operacao.xml_preparado)
+                        .ok_or_else(|| {
+                            FalhaNucleo::com_operacao(
+                                ErroEmissor::Journal("operação sem número de DPS".to_owned()),
+                                operacao,
+                            )
                         })?;
-                    Ok((resultado, operacao.id_venda, numero_dps))
+                    let id_venda = preparada.operacao.id_venda.clone();
+                    let pendente =
+                        estado == EstadoOperacao::Enviada || estado == EstadoOperacao::Desconhecida;
+                    let resultado = if pendente {
+                        ResultadoNfse::Desconhecido {
+                            operacao,
+                            detalhe: preparada
+                                .operacao
+                                .erro
+                                .clone()
+                                .unwrap_or_else(|| "operação já enviada".to_owned()),
+                        }
+                    } else {
+                        emissor
+                            .confirmar_nfse(operacao)
+                            .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?
+                    };
+                    Ok((
+                        resultado,
+                        contexto_melhor_esforco(emissor, operacao),
+                        id_venda,
+                        numero_dps,
+                    ))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfse_pedido(py, resultado, id_venda, numero_dps)
+            .map_err(erro_falha)?;
+        let dict = resultado_nfse(py, resultado, contexto.as_ref())?;
+        dict.bind(py).set_item("numero_dps", numero_dps)?;
+        dict.bind(py).set_item("id_venda", id_venda)?;
+        Ok(dict)
     }
 
     #[pyo3(signature = (dps_xml, confirmar_producao=false))]
@@ -933,18 +1110,22 @@ impl EmissorPy {
     ) -> PyResult<Py<PyDict>> {
         let config = self.config.clone();
         let dps_xml = dps_xml.to_owned();
-        let resultado = py
+        let (resultado, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(FalhaNucleo::producao(None));
                     }
                     let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
-                    emissor.confirmar_nfse(preparada.id())
+                    let operacao = preparada.id();
+                    let resultado = emissor
+                        .confirmar_nfse(operacao)
+                        .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfse(py, resultado)
+            .map_err(erro_falha)?;
+        resultado_nfse(py, resultado, contexto.as_ref())
     }
 
     #[pyo3(signature = (operacao, confirmar_producao=false))]
@@ -955,17 +1136,24 @@ impl EmissorPy {
         confirmar_producao: bool,
     ) -> PyResult<Py<PyDict>> {
         let config = self.config.clone();
-        let resultado = py
+        let (resultado, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
-                    if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                    let conferida = emissor.operacao_conferida(operacao)?;
+                    if conferida.tipo == TipoOperacao::EmitirNfse
+                        && emissor.ambiente().eh_producao()
+                        && !confirmar_producao
+                    {
+                        return Err(FalhaNucleo::producao(Some(operacao)));
                     }
-                    emissor.confirmar_nfse(operacao)
+                    let resultado = emissor
+                        .confirmar_nfse(operacao)
+                        .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfse(py, resultado)
+            .map_err(erro_falha)?;
+        resultado_nfse(py, resultado, contexto.as_ref())
     }
 
     fn consultar(&self, py: Python<'_>, chave: &str) -> PyResult<String> {
@@ -975,10 +1163,10 @@ impl EmissorPy {
             executar_com_config(&config, |emissor| {
                 let chave = ChaveNfse::parse(&chave, emissor.ambiente().tp_amb())
                     .map_err(ErroEmissor::Nfse)?;
-                emissor.consultar_nfse(&chave)
+                Ok(emissor.consultar_nfse(&chave)?)
             })
         })
-        .map_err(erro_py)
+        .map_err(erro_falha)
     }
 
     #[pyo3(signature = (chave, descricao, motivo=1, confirmar_producao=false))]
@@ -995,11 +1183,11 @@ impl EmissorPy {
         let config = self.config.clone();
         let chave = chave.to_owned();
         let descricao = descricao.to_owned();
-        let resultado = py
+        let (resultado, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(FalhaNucleo::producao(None));
                     }
                     let ambiente = emissor.ambiente().tp_amb();
                     let evento = EventoCancelamento {
@@ -1012,18 +1200,29 @@ impl EmissorPy {
                         motivo,
                         descricao,
                     };
-                    emissor.executar_cancelamento(&evento)
+                    let preparada = emissor.preparar_cancelamento(&evento)?;
+                    let operacao = preparada.id();
+                    let resultado = emissor
+                        .confirmar_cancelamento(operacao)
+                        .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfse(py, resultado)
+            .map_err(erro_falha)?;
+        resultado_nfse(py, resultado, contexto.as_ref())
     }
 
     fn gerar_danfse(&self, py: Python<'_>, operacao: i64) -> PyResult<Py<PyBytes>> {
         let config = self.config.clone();
         let pdf = py
-            .detach(move || executar_com_config(&config, |emissor| emissor.gerar_danfse(operacao)))
-            .map_err(erro_py)?;
+            .detach(move || {
+                executar_com_config_consulta(&config, |emissor| {
+                    emissor
+                        .gerar_danfse(operacao)
+                        .map_err(|erro| FalhaNucleo::recuperavel(erro, operacao))
+                })
+            })
+            .map_err(erro_falha)?;
         Ok(PyBytes::new(py, &pdf).unbind())
     }
 
@@ -1032,9 +1231,11 @@ impl EmissorPy {
         let config = self.config.clone();
         let resultado = py
             .detach(move || {
-                executar_com_config(&config, |emissor| emissor.sincronizar_adn(limite_paginas))
+                executar_com_config(&config, |emissor| {
+                    Ok(emissor.sincronizar_adn(limite_paginas)?)
+                })
             })
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         let dict = PyDict::new(py);
         dict.set_item("inicio_nsu", resultado.inicio_nsu)?;
         dict.set_item("ultimo_nsu", resultado.ultimo_nsu)?;
@@ -1055,10 +1256,10 @@ impl EmissorPy {
         let convenio = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
-                    emissor.consultar_convenio(&municipio, forcar)
+                    Ok(emissor.consultar_convenio(&municipio, forcar)?)
                 })
             })
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         let dict = PyDict::new(py);
         dict.set_item("tipo_convenio", convenio.tipo_convenio)?;
         dict.set_item(
@@ -1094,10 +1295,10 @@ impl EmissorPy {
         let consulta = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
-                    emissor.consultar_aliquota(&municipio, &servico, &competencia, forcar)
+                    Ok(emissor.consultar_aliquota(&municipio, &servico, &competencia, forcar)?)
                 })
             })
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         let dict = PyDict::new(py);
         dict.set_item("mensagem", consulta.mensagem)?;
         let aliquotas = PyDict::new(py);
@@ -1130,17 +1331,46 @@ impl EmissorPy {
 
     fn estado_operacao(&self, py: Python<'_>, operacao: i64) -> PyResult<Py<PyDict>> {
         let config = self.config.clone();
-        let operacao_dados = py
+        let (erro, contexto) = py
             .detach(move || {
-                executar_com_config(&config, |emissor| emissor.journal().operacao(operacao))
+                executar_com_config_consulta(&config, |emissor| {
+                    let contexto = emissor.contexto_operacao(operacao)?;
+                    let conferida = emissor.operacao_conferida(operacao)?;
+                    Ok((conferida.erro, contexto))
+                })
             })
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         let dict = PyDict::new(py);
-        dict.set_item("operacao", operacao_dados.id)?;
-        dict.set_item("estado", operacao_dados.estado.as_str())?;
-        dict.set_item("chave", operacao_dados.chave_nfse)?;
-        dict.set_item("erro", operacao_dados.erro)?;
+        dict.set_item("operacao", contexto.operacao)?;
+        dict.set_item("estado", contexto.estado.as_str())?;
+        dict.set_item("chave", contexto.chave.as_deref())?;
+        dict.set_item("erro", erro)?;
+        dict.set_item("tipo", contexto.tipo.as_str())?;
+        dict.set_item("acao", contexto.acao.as_str())?;
         Ok(dict.unbind())
+    }
+
+    /// Reconcilia uma operação de NFS-e consultando apenas o serviço.
+    ///
+    /// Não exige `CARIMBAR_PRODUCAO` nem confirmação: a reconciliação nunca
+    /// transmite, só lê o estado da operação e atualiza o journal.
+    fn reconciliar_nfse(&self, py: Python<'_>, operacao: i64) -> PyResult<Py<PyDict>> {
+        let config = self.config.clone();
+        let (resultado, contexto) = py
+            .detach(move || {
+                executar_com_config_consulta(&config, |emissor| {
+                    let conferida = emissor.operacao_conferida(operacao)?;
+                    let resultado = if conferida.tipo == TipoOperacao::CancelarNfse {
+                        emissor.reconciliar_cancelamento(operacao)
+                    } else {
+                        emissor.reconciliar_nfse(operacao)
+                    }
+                    .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
+                })
+            })
+            .map_err(erro_falha)?;
+        resultado_nfse(py, resultado, contexto.as_ref())
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -1153,18 +1383,22 @@ impl EmissorPy {
     ) -> PyResult<Py<PyDict>> {
         let config = self.config.clone();
         let nfe_xml = nfe_xml.to_owned();
-        let resultado = py
+        let (resultado, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(FalhaNucleo::producao(None));
                     }
                     let preparada = emissor.preparar_nfe_xml(&nfe_xml)?;
-                    emissor.confirmar_nfe(preparada.id())
+                    let operacao = preparada.id();
+                    let resultado = emissor
+                        .confirmar_nfe(operacao)
+                        .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfe(py, resultado)
+            .map_err(erro_falha)?;
+        resultado_nfe(py, resultado, contexto.as_ref())
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -1192,11 +1426,11 @@ impl EmissorPy {
         let chave = chave.to_owned();
         let protocolo = protocolo.to_owned();
         let justificativa = justificativa.to_owned();
-        let resultado = py
+        let (resultado, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(FalhaNucleo::producao(None));
                     }
                     let chave = ChaveAcesso::parse(&chave)
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::from(erro)))?;
@@ -1214,11 +1448,15 @@ impl EmissorPy {
                         n_seq_evento: seq,
                     };
                     let preparada = emissor.preparar_cancelamento_nfe(&evento)?;
-                    emissor.confirmar_cancelamento_nfe(preparada.id())
+                    let operacao = preparada.id();
+                    let resultado = emissor
+                        .confirmar_cancelamento_nfe(operacao)
+                        .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfe(py, resultado)
+            .map_err(erro_falha)?;
+        resultado_nfe(py, resultado, contexto.as_ref())
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -1244,11 +1482,11 @@ impl EmissorPy {
         let config = self.config.clone();
         let chave = chave.to_owned();
         let correcao = correcao.to_owned();
-        let resultado = py
+        let (resultado, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(FalhaNucleo::producao(None));
                     }
                     let chave = ChaveAcesso::parse(&chave)
                         .map_err(|erro| ErroEmissor::Nfe(ErroNfeModelo::from(erro)))?;
@@ -1265,11 +1503,15 @@ impl EmissorPy {
                         n_seq_evento: seq,
                     };
                     let preparada = emissor.preparar_cce_nfe(&evento)?;
-                    emissor.confirmar_cce_nfe(preparada.id())
+                    let operacao = preparada.id();
+                    let resultado = emissor
+                        .confirmar_cce_nfe(operacao)
+                        .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfe(py, resultado)
+            .map_err(erro_falha)?;
+        resultado_nfe(py, resultado, contexto.as_ref())
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -1313,11 +1555,11 @@ impl EmissorPy {
         let config = self.config.clone();
         let uf = uf.to_owned();
         let justificativa = justificativa.to_owned();
-        let resultado = py
+        let (resultado, contexto) = py
             .detach(move || {
                 executar_com_config(&config, |emissor| {
                     if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                        return Err(FalhaNucleo::producao(None));
                     }
                     let uf = Uf::from_sigla(&uf)
                         .or_else(|_| Uf::from_codigo(uf.trim()))
@@ -1334,11 +1576,15 @@ impl EmissorPy {
                         justificativa,
                     };
                     let preparada = emissor.preparar_inutilizacao_nfe(&inutilizacao)?;
-                    emissor.confirmar_inutilizacao_nfe(preparada.id())
+                    let operacao = preparada.id();
+                    let resultado = emissor
+                        .confirmar_inutilizacao_nfe(operacao)
+                        .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfe(py, resultado)
+            .map_err(erro_falha)?;
+        resultado_nfe(py, resultado, contexto.as_ref())
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -1350,17 +1596,28 @@ impl EmissorPy {
         confirmar_producao: bool,
     ) -> PyResult<Py<PyDict>> {
         let config = self.config.clone();
-        let resultado = py
+        let (resultado, contexto) = py
             .detach(move || {
-                executar_com_config(&config, |emissor| {
-                    if emissor.ambiente().eh_producao() && !confirmar_producao {
-                        return Err(ErroEmissor::ProducaoBloqueada);
+                executar_com_config_consulta(&config, |emissor| {
+                    let conferida = emissor.operacao_conferida(operacao)?;
+                    let nfe = matches!(
+                        conferida.tipo,
+                        TipoOperacao::EmitirNfe
+                            | TipoOperacao::CancelarNfe
+                            | TipoOperacao::CceNfe
+                            | TipoOperacao::InutilizarNfe
+                    );
+                    if nfe && conferida.ambiente == TpAmb::Producao && !confirmar_producao {
+                        return Err(FalhaNucleo::producao(Some(operacao)));
                     }
-                    emissor.reconciliar_nfe(operacao)
+                    let resultado = emissor
+                        .reconciliar_nfe(operacao)
+                        .map_err(|erro| FalhaNucleo::com_operacao(erro, operacao))?;
+                    Ok((resultado, contexto_melhor_esforco(emissor, operacao)))
                 })
             })
-            .map_err(erro_py)?;
-        resultado_nfe(py, resultado)
+            .map_err(erro_falha)?;
+        resultado_nfe(py, resultado, contexto.as_ref())
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -1372,9 +1629,9 @@ impl EmissorPy {
         })?;
         let consulta = py
             .detach(move || {
-                executar_com_config_consulta(&config, |emissor| emissor.consultar_nfe(&chave))
+                executar_com_config_consulta(&config, |emissor| Ok(emissor.consultar_nfe(&chave)?))
             })
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         let protocolo = consulta
             .protocolo
             .as_ref()
@@ -1395,9 +1652,13 @@ impl EmissorPy {
         let config = self.config.clone();
         let pdf = py
             .detach(move || {
-                executar_com_config(&config, |emissor| emissor.gerar_danfe_nfe(operacao))
+                executar_com_config_consulta(&config, |emissor| {
+                    emissor
+                        .gerar_danfe_nfe(operacao)
+                        .map_err(|erro| FalhaNucleo::recuperavel(erro, operacao))
+                })
             })
-            .map_err(erro_py)?;
+            .map_err(erro_falha)?;
         Ok(PyBytes::new(py, &pdf).unbind())
     }
 }
@@ -1408,21 +1669,10 @@ fn numero_dps_do_xml(xml: &str) -> Option<u64> {
     inf.primeiro_filho("nDPS")?.texto().parse().ok()
 }
 
-fn operacao_do_resultado(resultado: &ResultadoNfse) -> i64 {
-    match resultado {
-        ResultadoNfse::Autorizada { operacao, .. }
-        | ResultadoNfse::Rejeitada { operacao, .. }
-        | ResultadoNfse::Desconhecido { operacao, .. }
-        | ResultadoNfse::NaoEncontrada { operacao, .. }
-        | ResultadoNfse::Cancelada { operacao, .. } => *operacao,
-    }
-}
-
-fn resultado_nfse_pedido(
+fn resultado_nfse(
     py: Python<'_>,
     resultado: ResultadoNfse,
-    id_venda: Option<String>,
-    numero_dps: u64,
+    contexto: Option<&ContextoOperacao>,
 ) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     match resultado {
@@ -1435,22 +1685,23 @@ fn resultado_nfse_pedido(
             dict.set_item("operacao", operacao)?;
             dict.set_item("chave", chave.as_str())?;
             dict.set_item("xml_nfse", xml_nfse)?;
-            dict.set_item("numero_dps", numero_dps)?;
-            dict.set_item("id_venda", id_venda)?;
+            aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
-        ResultadoNfse::Rejeitada { detalhe, .. } => Err(erro_com_codigo(
+        ResultadoNfse::Rejeitada {
+            operacao, detalhe, ..
+        } => Err(erro_fiscal_com_contexto(
             CodigoErro::Fiscal,
-            ErroFiscal::new_err(detalhe),
+            detalhe,
+            operacao,
+            contexto,
         )),
-        ResultadoNfse::Desconhecido { detalhe, .. } => Err(erro_com_codigo(
-            CodigoErro::Transporte,
-            ErroTransporteCarimbar::new_err(detalhe),
-        )),
-        ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(erro_com_codigo(
-            CodigoErro::Transporte,
-            ErroTransporteCarimbar::new_err(detalhe),
-        )),
+        ResultadoNfse::Desconhecido {
+            operacao, detalhe, ..
+        } => Err(erro_transporte_com_contexto(detalhe, operacao, contexto)),
+        ResultadoNfse::NaoEncontrada {
+            operacao, detalhe, ..
+        } => Err(erro_transporte_com_contexto(detalhe, operacao, contexto)),
         ResultadoNfse::Cancelada {
             operacao,
             xml_evento,
@@ -1458,53 +1709,40 @@ fn resultado_nfse_pedido(
             dict.set_item("estado", "cancelada")?;
             dict.set_item("operacao", operacao)?;
             dict.set_item("xml_evento", xml_evento)?;
-            dict.set_item("numero_dps", numero_dps)?;
-            dict.set_item("id_venda", id_venda)?;
+            aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
     }
 }
 
-fn resultado_nfse(py: Python<'_>, resultado: ResultadoNfse) -> PyResult<Py<PyDict>> {
-    let dict = PyDict::new(py);
-    match resultado {
-        ResultadoNfse::Autorizada {
-            operacao,
-            chave,
-            xml_nfse,
-        } => {
-            dict.set_item("estado", "autorizada")?;
-            dict.set_item("operacao", operacao)?;
-            dict.set_item("chave", chave.as_str())?;
-            dict.set_item("xml_nfse", xml_nfse)?;
-            Ok(dict.unbind())
-        }
-        ResultadoNfse::Rejeitada { detalhe, .. } => Err(erro_com_codigo(
-            CodigoErro::Fiscal,
-            ErroFiscal::new_err(detalhe),
-        )),
-        ResultadoNfse::Desconhecido { detalhe, .. } => Err(erro_com_codigo(
-            CodigoErro::Transporte,
-            ErroTransporteCarimbar::new_err(detalhe),
-        )),
-        ResultadoNfse::NaoEncontrada { detalhe, .. } => Err(erro_com_codigo(
-            CodigoErro::Transporte,
-            ErroTransporteCarimbar::new_err(detalhe),
-        )),
-        ResultadoNfse::Cancelada {
-            operacao,
-            xml_evento,
-        } => {
-            dict.set_item("estado", "cancelada")?;
-            dict.set_item("operacao", operacao)?;
-            dict.set_item("xml_evento", xml_evento)?;
-            Ok(dict.unbind())
-        }
-    }
+fn erro_fiscal_com_contexto(
+    codigo: CodigoErro,
+    detalhe: String,
+    operacao: i64,
+    contexto: Option<&ContextoOperacao>,
+) -> PyErr {
+    let erro = erro_com_codigo(codigo, ErroFiscal::new_err(detalhe));
+    marcar_contexto(erro, Some(operacao), contexto)
+}
+
+fn erro_transporte_com_contexto(
+    detalhe: String,
+    operacao: i64,
+    contexto: Option<&ContextoOperacao>,
+) -> PyErr {
+    let erro = erro_com_codigo(
+        CodigoErro::Transporte,
+        ErroTransporteCarimbar::new_err(detalhe),
+    );
+    marcar_contexto(erro, Some(operacao), contexto)
 }
 
 #[cfg(feature = "nfe-sha1")]
-fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>> {
+fn resultado_nfe(
+    py: Python<'_>,
+    resultado: ResultadoNfe,
+    contexto: Option<&ContextoOperacao>,
+) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     match resultado {
         ResultadoNfe::Autorizada {
@@ -1516,26 +1754,32 @@ fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>
             dict.set_item("operacao", operacao)?;
             dict.set_item("chave", chave.as_str())?;
             dict.set_item("xml", xml)?;
+            aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
         ResultadoNfe::Recibo { operacao, recibo } => {
             dict.set_item("estado", "recibo")?;
             dict.set_item("operacao", operacao)?;
             dict.set_item("recibo", recibo)?;
+            aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
-        ResultadoNfe::Rejeitada { codigo, motivo, .. } => Err(erro_com_codigo(
+        ResultadoNfe::Rejeitada {
+            operacao,
+            codigo,
+            motivo,
+        } => Err(erro_fiscal_com_contexto(
             CodigoErro::Fiscal,
-            ErroFiscal::new_err(format!("{codigo}: {motivo}")),
+            format!("{codigo}: {motivo}"),
+            operacao,
+            contexto,
         )),
-        ResultadoNfe::Desconhecida { detalhe, .. } => Err(erro_com_codigo(
-            CodigoErro::Transporte,
-            ErroTransporteCarimbar::new_err(detalhe),
-        )),
-        ResultadoNfe::NaoEncontrada { detalhe, .. } => Err(erro_com_codigo(
-            CodigoErro::Transporte,
-            ErroTransporteCarimbar::new_err(detalhe),
-        )),
+        ResultadoNfe::Desconhecida {
+            operacao, detalhe, ..
+        } => Err(erro_transporte_com_contexto(detalhe, operacao, contexto)),
+        ResultadoNfe::NaoEncontrada {
+            operacao, detalhe, ..
+        } => Err(erro_transporte_com_contexto(detalhe, operacao, contexto)),
         ResultadoNfe::Denegada {
             operacao,
             chave,
@@ -1549,6 +1793,7 @@ fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>
             dict.set_item("protocolo", protocolo)?;
             dict.set_item("codigo", codigo)?;
             dict.set_item("motivo", motivo)?;
+            aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
         ResultadoNfe::Cancelada {
@@ -1557,7 +1802,9 @@ fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>
         } => {
             dict.set_item("estado", "cancelada")?;
             dict.set_item("operacao", operacao)?;
+            dict.set_item("comprovante_disponivel", protocolo.is_some())?;
             dict.set_item("protocolo", protocolo)?;
+            aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
         ResultadoNfe::EventoRegistrado {
@@ -1572,7 +1819,9 @@ fn resultado_nfe(py: Python<'_>, resultado: ResultadoNfe) -> PyResult<Py<PyDict>
             dict.set_item("codigo", codigo)?;
             dict.set_item("motivo", motivo)?;
             dict.set_item("protocolo", protocolo)?;
+            dict.set_item("comprovante_disponivel", !xml.is_empty())?;
             dict.set_item("xml", xml)?;
+            aplicar_contexto(&dict, contexto)?;
             Ok(dict.unbind())
         }
     }
@@ -1671,7 +1920,11 @@ fn _carimbar(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CofrePy>()?;
     m.add_class::<EmissorPy>()?;
     m.add_class::<DinheiroPy>()?;
-    m.add("ErroCarimbar", m.py().get_type::<ErroCarimbar>())?;
+    let base = m.py().get_type::<ErroCarimbar>();
+    for nome in ["operacao", "estado", "chave", "acao"] {
+        base.setattr(nome, m.py().None())?;
+    }
+    m.add("ErroCarimbar", base)?;
     m.add("ErroValidacao", m.py().get_type::<ErroValidacao>())?;
     m.add("ErroFiscal", m.py().get_type::<ErroFiscal>())?;
     m.add(
