@@ -2558,12 +2558,18 @@ def test_reconciliar_nfe_duplicidade_nao_tem_comprovante(tmp_path, monkeypatch):
             KEK,
             str(resposta(diretorio)),
         )
-        resultado = duplicado.reconciliar_nfe(linhas[0]["id"], confirmar_producao=True)
-        assert resultado["operacao"] == linhas[0]["id"], (rotulo, resultado)
-        assert CHAVE_NFE in resultado["chave"], (rotulo, resultado)
         if rotulo == "563":
-            assert resultado["comprovante_disponivel"] is False, (rotulo, resultado)
+            with pytest.raises(carimbar.ErroTransporteCarimbar) as duplicidade:
+                duplicado.reconciliar_nfe(linhas[0]["id"], confirmar_producao=True)
+            assert "563" in str(duplicidade.value)
+            assert duplicidade.value.operacao == linhas[0]["id"]
+            assert duplicidade.value.estado == "desconhecida"
+            assert duplicidade.value.acao == "reconciliar"
+            assert operacoes_no_journal(diretorio)[0]["estado"] == "desconhecida"
         else:
+            resultado = duplicado.reconciliar_nfe(linhas[0]["id"], confirmar_producao=True)
+            assert resultado["operacao"] == linhas[0]["id"], (rotulo, resultado)
+            assert CHAVE_NFE in resultado["chave"], (rotulo, resultado)
             assert resultado["comprovante_disponivel"] is (
                 resultado["protocolo"] is not None
             ), (rotulo, resultado)
