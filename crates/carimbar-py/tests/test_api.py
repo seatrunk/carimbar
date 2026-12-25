@@ -7,6 +7,7 @@ import socket
 import sqlite3
 import ssl
 import subprocess
+import sys
 import threading
 from importlib.metadata import version
 from pathlib import Path
@@ -139,14 +140,14 @@ def criar_cofre(diretorio: Path, monkeypatch) -> carimbar.Cofre:
     return cofre
 
 
-def dps_xml() -> str:
+def dps_xml(cnpj: str = CNPJ, id_dps: str = ID_DPS) -> str:
     return (
         f'<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'
-        f'<infDPS Id="{ID_DPS}"><tpAmb>2</tpAmb>'
+        f'<infDPS Id="{id_dps}"><tpAmb>2</tpAmb>'
         f'<dhEmi>2026-11-08T10:00:00-03:00</dhEmi><verAplic>carimbar-0.0.2</verAplic>'
         f'<serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet><tpEmit>1</tpEmit>'
         f'<finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi>'
-        f'<prest><CNPJ>{CNPJ}</CNPJ><xNome>Empresa Sintetica</xNome>'
+        f'<prest><CNPJ>{cnpj}</CNPJ><xNome>Empresa Sintetica</xNome>'
         f'<regTrib><opSimpNac>2</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest>'
         f'<serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest>'
         f'<cServ><cTribNac>010101</cTribNac>'
@@ -694,6 +695,7 @@ def test_pedido_preparar_emitir_campos_e_xml_equivalente(tmp_path, monkeypatch):
         "chave": ID_DPS,
         "numero_dps": 1,
         "id_venda": "venda-equivalencia",
+        "acao": "confirmar",
     }
     operacoes = operacoes_no_journal(tmp_path)
     assert len(operacoes) == 1
@@ -1145,6 +1147,61 @@ def test_diagnostico_certificado_vencido_real_ponta_a_ponta(tmp_path, monkeypatc
     assert not (tmp_path / "journal.db").exists()
 
 
+SHIM_REDE = r"""
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+
+static void registrar(const char *tipo, const char *alvo) {
+    const char *caminho = getenv("CARIMBAR_REGISTRO_REDE");
+    if (caminho == NULL) {
+        return;
+    }
+    FILE *arquivo = fopen(caminho, "a");
+    if (arquivo == NULL) {
+        return;
+    }
+    fprintf(arquivo, "%s %s\n", tipo, alvo);
+    fclose(arquivo);
+}
+
+int getaddrinfo(const char *node, const char *servico, const struct addrinfo *dicas,
+                struct addrinfo **resultado) {
+    registrar("recusa-getaddrinfo", node == NULL ? "" : node);
+    return EAI_AGAIN;
+}
+
+int connect(int descritor, const struct sockaddr *endereco, socklen_t tamanho) {
+    char destino[64] = "sem-endereco";
+    if (endereco != NULL && endereco->sa_family == AF_INET) {
+        const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)endereco;
+        if (inet_ntop(AF_INET, &ipv4->sin_addr, destino, sizeof(destino)) == NULL) {
+            snprintf(destino, sizeof(destino), "ilegivel");
+        }
+    }
+    registrar("recusa-connect", destino);
+    return -1;
+}
+"""
+
+ROTEIRO_DIAGNOSTICO = """
+import json
+import sys
+
+import carimbar
+
+emissor = carimbar.Emissor(
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], None, sys.argv[5]
+)
+print(json.dumps(emissor.diagnosticar()))
+"""
+
+
 def test_emissor_sem_replay_ignora_sondas_do_ambiente_no_release(tmp_path, monkeypatch):
     cofre = criar_cofre(tmp_path, monkeypatch)
     configurar_perfil_mei(cofre)
@@ -1168,6 +1225,17 @@ def test_emissor_sem_replay_ignora_sondas_do_ambiente_no_release(tmp_path, monke
         ],
         check=True,
     )
+    fonte = tmp_path / "shim-rede.c"
+    fonte.write_text(SHIM_REDE)
+    biblioteca = tmp_path / "shim-rede.so"
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-O1", "-o", str(biblioteca), str(fonte)],
+        check=True,
+    )
+    registro = tmp_path / "registro-rede.txt"
+    roteiro = tmp_path / "roteiro-diagnostico.py"
+    roteiro.write_text(ROTEIRO_DIAGNOSTICO)
+
     ouvinte = socket.socket()
     ouvinte.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     ouvinte.bind(("127.0.0.1", 0))
@@ -1194,21 +1262,33 @@ def test_emissor_sem_replay_ignora_sondas_do_ambiente_no_release(tmp_path, monke
         monkeypatch.setenv(
             "CARIMBAR_SONDA_ADN", f"https://127.0.0.1:{porta}/contribuintes/DFe/0"
         )
-        emissor = carimbar.Emissor(
-            str(tmp_path / "cofre.db"),
-            str(tmp_path / "journal.db"),
-            CNPJ,
-            KEK,
-            None,
-            str(raizes),
+        monkeypatch.setenv("LD_PRELOAD", str(biblioteca))
+        monkeypatch.setenv("CARIMBAR_REGISTRO_REDE", str(registro))
+        saida = subprocess.run(
+            [
+                sys.executable, str(roteiro),
+                str(tmp_path / "cofre.db"),
+                str(tmp_path / "journal.db"),
+                CNPJ, KEK, str(raizes),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
         )
-        relatorio = emissor.diagnosticar()
     finally:
         parar.set()
         ouvinte.close()
 
-    assert len(verificacoes(relatorio)) == 7
+    relatorio = json.loads(saida.stdout)
+    itens = verificacoes(relatorio)
+    assert len(itens) == 7
     assert aceitos == []
+    assert registro.is_file()
+    linhas = [linha for linha in registro.read_text().splitlines() if linha.strip()]
+    assert linhas
+    assert not [linha for linha in linhas if "127.0.0.1" in linha or "localhost" in linha]
+    assert itens["sefin"]["classificacao"] == "falha_de_rede"
+    assert itens["adn"]["classificacao"] == "falha_de_rede"
 
 
 @pytest.mark.sem_replay
@@ -1335,7 +1415,9 @@ def conferir_denegada_py(resultado, operacao, chave, protocolo, codigo, motivo):
         "protocolo",
         "codigo",
         "motivo",
+        "acao",
     }
+    assert resultado["acao"] == "nenhuma"
     assert resultado["estado"] == "denegada"
     assert isinstance(resultado["estado"], str)
     assert resultado["operacao"] == operacao
@@ -1990,3 +2072,575 @@ def test_erro_bootstrap_replay_preserva_codigo_original(tmp_path, monkeypatch):
         lambda: emissor.emitir(dps_xml()),
         "arquivo",
     )
+
+
+# --- contexto da operação e reconciliação de NFS-e ------------------------
+
+MUNICIPIO = "3550308"
+CNPJ_FILIAL = "00000001000217"
+CNPJ_RAIZ_DIFERENTE = "00000003000125"
+CHAVE_NFSE_RECUPERAVEL = MUNICIPIO + "2" + "1" + CNPJ + "0" * 27
+ID_DPS_FILIAL = ID_DPS.replace(CNPJ, CNPJ_FILIAL)
+INSTANTE_RECONCILIACAO = INSTANTE_FIXO + 600
+
+
+def replay(diretorio: Path, nome: str, respostas: list) -> Path:
+    caminho = diretorio / nome
+    caminho.write_text(json.dumps({"respostas": respostas}))
+    return caminho
+
+
+def replay_vazio(diretorio: Path, nome: str = "replay-vazio.json") -> Path:
+    return replay(diretorio, nome, [])
+
+
+def replay_http_500(diretorio: Path, trecho: str = "/nfse") -> Path:
+    return replay(
+        diretorio, "replay-500.json", [{"url_contem": trecho, "status": 500, "corpo": "erro"}]
+    )
+
+
+def nfse_recuperavel_xml(dps: str, chave: str = CHAVE_NFSE_RECUPERAVEL) -> str:
+    return (
+        f'<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'
+        f'<infNFSe Id="NFS{chave}"><xLocEmi>Sao Paulo</xLocEmi><nNFSe>123</nNFSe>'
+        f'<dhProc>2026-11-09T10:00:00-03:00</dhProc><nDFSe>1</nDFSe>'
+        f'<emit><CNPJ>{CNPJ}</CNPJ><IM>12345</IM><xNome>Empresa Sintetica</xNome></emit>'
+        f"{dps}</infNFSe></NFSe>"
+    )
+
+
+def replay_reconciliacao_nfse(
+    diretorio: Path,
+    dps_preparada: str,
+    id_dps: str = ID_DPS,
+    chave: str = CHAVE_NFSE_RECUPERAVEL,
+) -> Path:
+    consulta_dps = json.dumps({"idDps": id_dps, "chaveAcesso": chave})
+    consulta_nfse = json.dumps(
+        {"chaveAcesso": chave, "nfseXmlGZipB64": gzip_b64(nfse_recuperavel_xml(dps_preparada, chave))}
+    )
+    return replay(
+        diretorio,
+        "replay-reconciliacao-nfse.json",
+        [
+            {"url_contem": "/dps/", "status": 200, "corpo": consulta_dps},
+            {"url_contem": "/nfse/", "status": 200, "corpo": consulta_nfse},
+        ],
+    )
+
+
+def evento_cancelamento_xml(chave: str = CHAVE_NFSE) -> str:
+    return (
+        f'<evento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'
+        f'<infEvento Id="EVT{chave}101101001"><verAplic>teste</verAplic>'
+        f"<ambGer>2</ambGer><nSeqEvento>1</nSeqEvento>"
+        f"<dhProc>2026-11-08T11:00:01-03:00</dhProc><nDFSe>1</nDFSe>"
+        f'<pedRegEvento versao="1.01"><infPedReg Id="PRE{chave}101101">'
+        f"<tpAmb>2</tpAmb><verAplic>carimbar-0.1.0</verAplic>"
+        f"<dhEvento>2026-11-08T11:00:00-03:00</dhEvento>"
+        f"<CNPJAutor>{CNPJ}</CNPJAutor><chNFSe>{chave}</chNFSe>"
+        f"<e101101><xDesc>Cancelamento de NFS-e</xDesc><cMotivo>1</cMotivo>"
+        f"<xMotivo>Cancelamento sintetico de teste</xMotivo></e101101>"
+        f"</infPedReg></pedRegEvento></infEvento></evento>"
+    )
+
+
+def replay_registro_cancelamento(diretorio: Path) -> Path:
+    corpo = json.dumps({"eventoXmlGZipB64": evento_cancelamento_xml()})
+    return replay(
+        diretorio, "replay-cancelamento.json", [{"url_contem": "/nfse/", "status": 200, "corpo": corpo}]
+    )
+
+
+def replay_consulta_cancelamento(diretorio: Path) -> Path:
+    corpo = json.dumps({"eventoXmlGZipB64": evento_cancelamento_xml()})
+    return replay(
+        diretorio,
+        "replay-consulta-cancelamento.json",
+        [{"url_contem": "/eventos/", "status": 200, "corpo": corpo}],
+    )
+
+
+def emissor_nfse(diretorio: Path, replay_path: Path, relogio=INSTANTE_FIXO) -> carimbar.Emissor:
+    return carimbar.Emissor.com_replay(
+        str(diretorio / "cofre.db"),
+        str(diretorio / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_path),
+        relogio,
+    )
+
+
+def conferir_atributos(erro, operacao=None, estado=None, chave=None, acao=None):
+    assert erro.value.operacao == operacao, str(erro.value)
+    assert erro.value.estado == estado, str(erro.value)
+    assert erro.value.chave == chave, str(erro.value)
+    assert erro.value.acao == acao, str(erro.value)
+
+
+@pytest.mark.replay
+def test_reconciliar_nfse_emissao_pendente_recuperada(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
+    pendente = emissor_nfse(tmp_path, replay_http_500(tmp_path))
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as erro:
+        pendente.emitir(dps_xml())
+    conferir_atributos(erro, 1, "desconhecida", None, "reconciliar")
+
+    antes = operacoes_no_journal(tmp_path)[0]
+    assert antes["estado"] == "desconhecida"
+
+    reconciliador = emissor_nfse(
+        tmp_path,
+        replay_reconciliacao_nfse(tmp_path, antes["xml_preparado"]),
+        INSTANTE_RECONCILIACAO,
+    )
+    resultado = reconciliador.reconciliar_nfse(1)
+
+    assert resultado["operacao"] == 1
+    assert resultado["estado"] == "autorizada"
+    assert resultado["chave"] == CHAVE_NFSE_RECUPERAVEL
+    assert resultado["acao"] == "nenhuma"
+    assert resultado["xml_nfse"]
+    depois = operacoes_no_journal(tmp_path)[0]
+    assert depois["estado"] == "autorizada"
+    assert depois["chave_nfse"] == CHAVE_NFSE_RECUPERAVEL
+    assert depois["xml_enviado"] == antes["xml_enviado"]
+
+
+@pytest.mark.replay
+def test_reconciliar_nfse_emissao_pendente_continua_pendente(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
+    pendente = emissor_nfse(tmp_path, replay_http_500(tmp_path))
+    with pytest.raises(carimbar.ErroTransporteCarimbar):
+        pendente.emitir(dps_xml())
+    antes = operacoes_no_journal(tmp_path)[0]
+
+    outra_dps = ID_DPS[:-1] + "2"
+    reconciliador = emissor_nfse(
+        tmp_path,
+        replay_reconciliacao_nfse(tmp_path, antes["xml_preparado"], id_dps=outra_dps),
+        INSTANTE_RECONCILIACAO,
+    )
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as erro:
+        reconciliador.reconciliar_nfse(1)
+    conferir_atributos(erro, 1, "desconhecida", None, "reconciliar")
+
+    depois = operacoes_no_journal(tmp_path)[0]
+    assert depois["estado"] == "desconhecida"
+    assert depois["chave_nfse"] is None
+    assert depois["xml_enviado"] == antes["xml_enviado"]
+
+
+@pytest.mark.replay
+def test_reconciliar_nfse_estado_terminal_nao_consulta(tmp_path, monkeypatch):
+    autorizada_dir = tmp_path / "autorizada"
+    autorizada_dir.mkdir()
+    criar_cofre(autorizada_dir, monkeypatch)
+    emissor_nfse(autorizada_dir, replay_nfse(autorizada_dir)).emitir(dps_xml())
+    resultado = emissor_nfse(autorizada_dir, replay_vazio(autorizada_dir)).reconciliar_nfse(1)
+    assert resultado["estado"] == "autorizada"
+    assert resultado["chave"] == CHAVE_NFSE
+    assert resultado["acao"] == "nenhuma"
+
+    rejeitada_dir = tmp_path / "rejeitada"
+    rejeitada_dir.mkdir()
+    criar_cofre(rejeitada_dir, monkeypatch)
+    with pytest.raises(carimbar.ErroFiscal):
+        emissor_nfse(
+            rejeitada_dir, replay_rejeicao_e_autorizacao(rejeitada_dir)
+        ).emitir(dps_xml())
+    with pytest.raises(carimbar.ErroFiscal) as rejeitada:
+        emissor_nfse(
+            rejeitada_dir, replay_vazio(rejeitada_dir)
+        ).reconciliar_nfse(1)
+    conferir_atributos(rejeitada, 1, "rejeitada", None, "corrigir")
+    assert rejeitada.value.codigo == "fiscal"
+
+    cancelada_dir = tmp_path / "cancelada"
+    cancelada_dir.mkdir()
+    criar_cofre(cancelada_dir, monkeypatch)
+    emissor_nfse(cancelada_dir, replay_nfse(cancelada_dir)).emitir(dps_xml())
+    cancelado = emissor_nfse(
+        cancelada_dir, replay_registro_cancelamento(cancelada_dir)
+    ).cancelar(CHAVE_NFSE, "Cancelamento sintetico de teste", 1)
+    assert cancelado["estado"] == "cancelada"
+    resultado_cancelada = emissor_nfse(
+        cancelada_dir, replay_vazio(cancelada_dir)
+    ).reconciliar_nfse(1)
+    assert resultado_cancelada["estado"] == "cancelada"
+    assert resultado_cancelada["chave"] == CHAVE_NFSE
+    assert resultado_cancelada["acao"] == "nenhuma"
+    assert resultado_cancelada["xml_evento"]
+
+
+@pytest.mark.replay
+def test_reconciliar_nfse_cancelamento_pendente_e_registrado(tmp_path, monkeypatch):
+    pendente_dir = tmp_path / "pendente"
+    pendente_dir.mkdir()
+    criar_cofre(pendente_dir, monkeypatch)
+    emissor_nfse(pendente_dir, replay_nfse(pendente_dir)).emitir(dps_xml())
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as erro:
+        emissor_nfse(
+            pendente_dir, replay_http_500(pendente_dir)
+        ).cancelar(CHAVE_NFSE, "Cancelamento sintetico de teste", 1)
+    conferir_atributos(erro, 2, "desconhecida", None, "reconciliar")
+    assert emissor_nfse(pendente_dir, replay_vazio(pendente_dir)).estado_operacao(2)[
+        "tipo"
+    ] == "nfse:cancelar"
+
+    reconciliado = emissor_nfse(
+        pendente_dir, replay_consulta_cancelamento(pendente_dir), INSTANTE_RECONCILIACAO
+    ).reconciliar_nfse(2)
+    assert reconciliado["estado"] == "cancelada"
+    assert reconciliado["chave"] == CHAVE_NFSE
+    assert reconciliado["acao"] == "nenhuma"
+    assert reconciliado["xml_evento"] == evento_cancelamento_xml()
+
+    registrado_dir = tmp_path / "registrado"
+    registrado_dir.mkdir()
+    criar_cofre(registrado_dir, monkeypatch)
+    emissor_nfse(registrado_dir, replay_nfse(registrado_dir)).emitir(dps_xml())
+    registrado = emissor_nfse(
+        registrado_dir, replay_registro_cancelamento(registrado_dir)
+    ).cancelar(CHAVE_NFSE, "Cancelamento sintetico de teste", 1)
+    assert registrado["estado"] == "cancelada"
+    repetido = emissor_nfse(
+        registrado_dir, replay_vazio(registrado_dir)
+    ).reconciliar_nfse(registrado["operacao"])
+    assert repetido["estado"] == "cancelada"
+    assert repetido["acao"] == "nenhuma"
+
+
+@pytest.mark.replay
+def test_reconciliar_nfse_recusa_operacao_sem_contexto(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    emissor = emissor_nfse(tmp_path, replay_vazio(tmp_path))
+    preparada = emissor.preparar_emissao(dps_xml())
+    journal = tmp_path / "journal.db"
+    bytes_antes = journal.read_bytes()
+
+    for rotulo, chamada in (
+        ("nao_encontrada", lambda: emissor.reconciliar_nfse(999)),
+        ("preparada", lambda: emissor.reconciliar_nfse(preparada["operacao"])),
+    ):
+        with pytest.raises(carimbar.ErroCarimbar) as erro:
+            chamada()
+        assert erro.value.operacao is None, rotulo
+        assert erro.value.estado is None, rotulo
+        assert erro.value.chave is None, rotulo
+        assert erro.value.acao is None, rotulo
+    with pytest.raises(carimbar.ErroCarimbar) as estado:
+        emissor.estado_operacao(999)
+    assert estado.value.operacao is None
+    assert estado.value.estado is None
+    assert estado.value.chave is None
+    assert estado.value.acao is None
+    assert journal.read_bytes() == bytes_antes
+
+    estado_preparada = emissor.estado_operacao(preparada["operacao"])
+    assert estado_preparada["estado"] == "preparada"
+    assert estado_preparada["tipo"] == "nfse:emitir"
+    assert estado_preparada["acao"] == "confirmar"
+    assert estado_preparada["erro"] is None
+
+    cofre.importar(CNPJ_OUTRO, "outro", pfx(tmp_path, "outro", CNPJ_OUTRO).read_bytes(), SENHA)
+    emissor_outro = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ_OUTRO,
+        KEK,
+        str(replay_vazio(tmp_path, "replay-vazio-outro.json")),
+    )
+    alheia = emissor_outro.preparar_emissao(
+        dps_xml(cnpj=CNPJ_OUTRO, id_dps=ID_DPS.replace(CNPJ, CNPJ_OUTRO))
+    )
+    assert emissor_outro.estado_operacao(alheia["operacao"])["estado"] == "preparada"
+
+    for chamada in (
+        lambda: emissor.reconciliar_nfse(alheia["operacao"]),
+        lambda: emissor.estado_operacao(alheia["operacao"]),
+    ):
+        with pytest.raises(carimbar.ErroValidacao) as cruzada:
+            chamada()
+        assert cruzada.value.operacao is None
+        assert cruzada.value.estado is None
+        assert cruzada.value.chave is None
+        assert cruzada.value.acao is None
+        assert cruzada.value.codigo == "validacao"
+
+    monkeypatch.setenv("CARIMBAR_PRODUCAO", "1")
+    emissor.promover_producao("a1", CNPJ)
+    for chamada in (
+        lambda: emissor.reconciliar_nfse(preparada["operacao"]),
+        lambda: emissor.estado_operacao(preparada["operacao"]),
+    ):
+        with pytest.raises(carimbar.ErroValidacao) as ambiente:
+            chamada()
+        assert ambiente.value.operacao is None
+        assert ambiente.value.estado is None
+        assert ambiente.value.acao is None
+        assert ambiente.value.codigo == "validacao"
+
+
+@pytest.mark.replay
+def test_timeout_nfse_devolve_contexto_e_reconcilia_mesmo_id(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+
+    pedido = emissor_nfse(tmp_path, replay_http_500(tmp_path))
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as erro_pedido:
+        pedido.emitir_pedido(PEDIDO_EQUIVALENCIA)
+    conferir_atributos(erro_pedido, 1, "desconhecida", None, "reconciliar")
+
+    confirmacao = emissor_nfse(tmp_path, replay_http_500(tmp_path, "/nfse"))
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as erro_confirmacao:
+        confirmacao.emitir(dps_xml())
+    assert erro_confirmacao.value.operacao == 2
+    assert erro_confirmacao.value.acao == "reconciliar"
+
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as retomada:
+        emissor_nfse(tmp_path, replay_vazio(tmp_path)).confirmar_emissao(
+            erro_confirmacao.value.operacao
+        )
+    assert retomada.value.operacao == erro_confirmacao.value.operacao
+    assert retomada.value.acao == "reconciliar"
+
+
+@pytest.mark.replay
+def test_nfe_429_e_656_nao_repetem_a_transmissao(tmp_path, monkeypatch):
+    for rotulo, resposta, esperado in (
+        ("429", {"url_contem": "nfeautorizacao4", "status": 429, "corpo": "{}"}, "429"),
+        (
+            "656",
+            {
+                "url_contem": "nfeautorizacao4",
+                "status": 200,
+                "corpo": '<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">'
+                "<cStat>656</cStat><xMotivo>Consumo Indevido</xMotivo></retEnviNFe>",
+            },
+            "656",
+        ),
+    ):
+        diretorio = tmp_path / rotulo
+        diretorio.mkdir()
+        criar_cofre(diretorio, monkeypatch)
+        caminho = replay(
+            diretorio,
+            "replay-unico.json",
+            [
+                resposta,
+                {"url_contem": "nfeautorizacao4", "status": 200, "corpo": "corpo-nao-usado"},
+            ],
+        )
+        emissor = carimbar.Emissor.com_replay(
+            str(diretorio / "cofre.db"),
+            str(diretorio / "journal.db"),
+            CNPJ,
+            KEK,
+            str(caminho),
+        )
+        with pytest.raises(carimbar.ErroTransporteCarimbar) as erro:
+            emissor.emitir_nfe(nfe_xml())
+        assert esperado in str(erro.value), (rotulo, str(erro.value))
+        assert emissor.estado_operacao(1)["estado"] in ("desconhecida", "enviada"), rotulo
+
+
+@pytest.mark.replay
+def test_reconciliar_nfe_producao_exige_trava_e_confirmacao(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    monkeypatch.setenv("CARIMBAR_PRODUCAO", "1")
+    produtor = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_http_500(tmp_path, "recepcaoevento")),
+    )
+    produtor.promover_producao("a1", CNPJ)
+    with pytest.raises(carimbar.ErroTransporteCarimbar):
+        produtor.cancelar_nfe(
+            CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste", 1, True
+        )
+    op = operacoes_no_journal(tmp_path)[0]
+    assert op["estado"] in ("desconhecida", "enviada", "falha_antes_envio")
+
+    for trava, confirmar, transmite in (
+        ("0", False, False),
+        ("0", True, False),
+        ("1", False, False),
+        ("1", True, True),
+    ):
+        monkeypatch.setenv("CARIMBAR_PRODUCAO", trava)
+        linhas_antes = operacoes_no_journal(tmp_path)
+        emissor = carimbar.Emissor.com_replay(
+            str(tmp_path / "cofre.db"),
+            str(tmp_path / "journal.db"),
+            CNPJ,
+            KEK,
+            str(
+                replay_evento_nfe(tmp_path, cstat=135)
+                if transmite
+                else replay_vazio(tmp_path, "replay-vazio-producao.json")
+            ),
+        )
+        if transmite:
+            resultado = emissor.reconciliar_nfe(1, confirmar_producao=True)
+            assert resultado["operacao"] == 1
+            assert resultado["estado"] == "autorizada"
+            assert operacoes_no_journal(tmp_path)[0]["estado"] in ("autorizada",)
+        else:
+            with pytest.raises(carimbar.ErroProducao) as erro:
+                emissor.reconciliar_nfe(1, confirmar_producao=confirmar)
+            assert erro.value.codigo == "producao_bloqueada"
+            assert erro.value.operacao == 1
+            assert operacoes_no_journal(tmp_path) == linhas_antes
+
+
+@pytest.mark.replay
+def test_reconciliar_nfe_duplicidade_nao_tem_comprovante(tmp_path, monkeypatch):
+    for rotulo, cstat, trecho, chamada in (
+        (
+            "573",
+            573,
+            "recepcaoevento",
+            lambda emissor: emissor.cancelar_nfe(
+                CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste", 1, True
+            ),
+        ),
+        (
+            "563",
+            563,
+            "nfeinutilizacao4",
+            lambda emissor: emissor.inutilizar_nfe(
+                "SP", 26, 1, 10, 12, "Inutilizacao sintetica de teste", True
+            ),
+        ),
+    ):
+        diretorio = tmp_path / rotulo
+        diretorio.mkdir()
+        criar_cofre(diretorio, monkeypatch)
+        pendente = carimbar.Emissor.com_replay(
+            str(diretorio / "cofre.db"),
+            str(diretorio / "journal.db"),
+            CNPJ,
+            KEK,
+            str(replay_http_500(diretorio, trecho)),
+        )
+        with pytest.raises(carimbar.ErroTransporteCarimbar):
+            chamada(pendente)
+        linhas = operacoes_no_journal(diretorio)
+        assert len(linhas) == 1, rotulo
+
+        duplicado = carimbar.Emissor.com_replay(
+            str(diretorio / "cofre.db"),
+            str(diretorio / "journal.db"),
+            CNPJ,
+            KEK,
+            str(replay_evento_nfe(diretorio, cstat=cstat)),
+        )
+        resultado = duplicado.reconciliar_nfe(linhas[0]["id"], confirmar_producao=True)
+        assert resultado["operacao"] == linhas[0]["id"], (rotulo, resultado)
+        assert resultado["comprovante_disponivel"] is False, (rotulo, resultado)
+        assert resultado["chave"] == CHAVE_NFE, (rotulo, resultado)
+
+
+@pytest.mark.replay
+def test_certificado_da_matriz_emite_pela_filial(tmp_path, monkeypatch):
+    cofre = inicializar_cofre(tmp_path, monkeypatch)
+    cofre.importar(CNPJ, "matriz", pfx(tmp_path, "matriz").read_bytes(), SENHA)
+    perfil = {**PERFIL_MEI, "razao_social": "Empresa Sintetica Filial"}
+    cofre.configurar_empresa(CNPJ_FILIAL, perfil)
+    filial = carimbar.Emissor.com_replay(
+        str(tmp_path / "cofre.db"),
+        str(tmp_path / "journal.db"),
+        CNPJ_FILIAL,
+        KEK,
+        str(replay_nfse(tmp_path)),
+        INSTANTE_FIXO,
+    )
+    preparada = filial.preparar_emissao(dps_xml(cnpj=CNPJ_FILIAL, id_dps=ID_DPS_FILIAL))
+    assert preparada["estado"] == "preparada"
+    linhas = operacoes_no_journal(tmp_path)
+    assert linhas[0]["empresa"] == CNPJ_FILIAL
+    assert CNPJ not in linhas[0]["xml_preparado"]
+
+    raiz_dir = tmp_path / "raiz"
+    raiz_dir.mkdir()
+    cofre_raiz = inicializar_cofre(raiz_dir, monkeypatch)
+    cofre_raiz.configurar_empresa(CNPJ_RAIZ_DIFERENTE, {**PERFIL_MEI, "serie_padrao": 1})
+    with pytest.raises(carimbar.ErroCofre) as recusado:
+        cofre_raiz.importar(CNPJ_RAIZ_DIFERENTE, "matriz", pfx(raiz_dir, "matriz").read_bytes(), SENHA)
+    assert "titular" in str(recusado.value) or "CNPJ" in str(recusado.value)
+
+
+def test_diagnostico_com_ambiente_ilegivel_nao_faz_requisicao(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    emissor_preparo = carimbar.Emissor(
+        str(tmp_path / "cofre.db"), str(tmp_path / "journal.db"), CNPJ, KEK
+    )
+    emissor_preparo.preparar_emissao(dps_xml())
+    conexao = sqlite3.connect(tmp_path / "journal.db")
+    try:
+        conexao.execute("UPDATE empresas SET ambiente = 'indeterminado'")
+        conexao.commit()
+    finally:
+        conexao.close()
+
+    ouvinte = socket.socket()
+    ouvinte.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ouvinte.bind(("127.0.0.1", 0))
+    ouvinte.listen(8)
+    ouvinte.settimeout(0.2)
+    porta = ouvinte.getsockname()[1]
+    aceitos = []
+    parar = threading.Event()
+
+    def contar():
+        while not parar.is_set():
+            try:
+                conexao_aceita, _ = ouvinte.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            aceitos.append(1)
+            conexao_aceita.close()
+
+    threading.Thread(target=contar, daemon=True).start()
+    try:
+        monkeypatch.setenv("CARIMBAR_SONDA_SEFIN", f"https://127.0.0.1:{porta}/nfse")
+        monkeypatch.setenv("CARIMBAR_SONDA_ADN", f"https://127.0.0.1:{porta}/contribuintes/DFe/0")
+        relatorio = carimbar.Emissor(
+            str(tmp_path / "cofre.db"), str(tmp_path / "journal.db"), CNPJ, KEK
+        ).diagnosticar()
+    finally:
+        parar.set()
+        ouvinte.close()
+
+    itens = verificacoes(relatorio)
+    assert len(itens) == 7
+    assert relatorio["ambiente"] == "producao"
+    assert aceitos == []
+    assert itens["ambiente"]["status"] == "falha"
+    assert "indeterminado" in itens["ambiente"]["detalhe"]
+    for chave in ("convenio", "sefin", "adn"):
+        assert itens[chave]["status"] == "nao_verificado", (chave, itens[chave])
+        assert "indeterminado" in itens[chave]["detalhe"], (chave, itens[chave])
+
+
+def test_selecoes_do_ci_tem_casos(tmp_path):
+    raiz = Path(__file__).resolve().parent
+    for selecao in ("not replay", "sem_replay", "not sem_replay"):
+        saida = subprocess.run(
+            [sys.executable, "-m", "pytest", str(raiz), "--collect-only", "-q", "-m", selecao],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        casos = [linha for linha in saida.stdout.splitlines() if "::" in linha]
+        assert casos, (selecao, saida.stdout, saida.stderr)
