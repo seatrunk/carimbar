@@ -749,13 +749,18 @@ pub fn erro_json(codigo: &str, mensagem: &str) -> Value {
     })
 }
 
-/// Envelope JSON do erro, com o contexto da operação quando ele existe.
+/// Envelope JSON do erro, com o contexto da operação dentro de `erro`.
 fn erro_json_com_contexto(erro: &ErroCli) -> Value {
-    let valor = erro_json(erro.codigo_erro(), &erro.mensagem);
-    match &erro.contexto {
-        Some(contexto) => contextualizar(valor, Some(contexto)),
-        None => valor,
+    let mut valor = erro_json(erro.codigo_erro(), &erro.mensagem);
+    if let Some(contexto) = &erro.contexto
+        && let Some(objeto) = valor.get_mut("erro").and_then(Value::as_object_mut)
+        && let Value::Object(campos) = contexto.campos()
+    {
+        for (chave, campo) in campos {
+            objeto.insert(chave, campo);
+        }
     }
+    valor
 }
 
 /// Executa a CLI.
@@ -1512,25 +1517,12 @@ fn executar_fiscal(
                 motivo: motivo_cancelamento(motivo)?,
                 descricao,
             };
-            match emissor.executar_cancelamento(&evento)? {
-                ResultadoNfse::Cancelada { operacao, .. } => {
-                    imprimir(
-                        cli.json,
-                        &json!({"operacao": operacao, "estado": "cancelada", "chave": chave}),
-                        &format!("cancelamento registrado para {chave} (operação {operacao})"),
-                    );
-                    Ok(())
-                }
-                ResultadoNfse::Rejeitada { detalhe, .. } => Err(ErroCli::fiscal(format!(
-                    "cancelamento rejeitado: {detalhe}"
-                ))),
-                ResultadoNfse::Desconhecido { detalhe, .. } => Err(ErroCli::transporte(format!(
-                    "resultado desconhecido no cancelamento: {detalhe}"
-                ))),
-                outro => Err(ErroCli::operacional(format!(
-                    "resultado inesperado do cancelamento: {outro:?}"
-                ))),
-            }
+            let preparada = emissor.preparar_cancelamento(&evento)?;
+            let operacao = preparada.id();
+            let resultado = emissor.confirmar_cancelamento(operacao).map_err(|erro| {
+                ErroCli::from(erro).contextualizado(conferir(&emissor, operacao))
+            })?;
+            imprimir_cancelamento_nfse(cli.json, &emissor, operacao, chave, resultado)
         }
         Comando::Danfse { operacao, saida } => {
             let contexto = conferir(&emissor, operacao);
@@ -2165,6 +2157,42 @@ fn imprimir_resultado_nfe_evento(
             );
             Err(ErroCli::fiscal(mensagem).contextualizado(contexto))
         }
+    }
+}
+
+/// Imprime o resultado do cancelamento de NFS-e da operação.
+fn imprimir_cancelamento_nfse(
+    json_modo: bool,
+    emissor: &Emissor<'_>,
+    operacao: i64,
+    chave: String,
+    resultado: ResultadoNfse,
+) -> Result<(), ErroCli> {
+    let contexto = conferir(emissor, operacao);
+    match resultado {
+        ResultadoNfse::Cancelada { .. } => {
+            imprimir(
+                json_modo,
+                &contextualizar(
+                    json!({"operacao": operacao, "estado": "cancelada", "chave": chave.as_str()}),
+                    contexto.as_ref(),
+                ),
+                &format!("cancelamento registrado para {chave} (operação {operacao})"),
+            );
+            Ok(())
+        }
+        ResultadoNfse::Rejeitada { detalhe, .. } => Err(ErroCli::fiscal(format!(
+            "cancelamento rejeitado: {detalhe}"
+        ))
+        .contextualizado(contexto)),
+        ResultadoNfse::Desconhecido { detalhe, .. } => Err(ErroCli::transporte(format!(
+            "resultado desconhecido no cancelamento: {detalhe}"
+        ))
+        .contextualizado(contexto)),
+        outro => Err(ErroCli::operacional(format!(
+            "resultado inesperado do cancelamento: {outro:?}"
+        ))
+        .contextualizado(contexto)),
     }
 }
 

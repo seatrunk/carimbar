@@ -3425,11 +3425,17 @@ fn conferir_erro_cli(saida: &Output, codigo_esperado: Option<u8>, codigo_erro: &
         "{valor}"
     );
     assert_eq!(valor.as_object().expect("objeto").len(), 1, "{valor}");
-    assert_eq!(
-        valor["erro"].as_object().expect("erro objeto").len(),
-        2,
-        "{valor}"
-    );
+    let campos = valor["erro"].as_object().expect("erro objeto");
+    assert!(campos.len() >= 2, "{valor}");
+    for chave in campos.keys() {
+        assert!(
+            matches!(
+                chave.as_str(),
+                "codigo" | "mensagem" | "operacao" | "estado" | "chave" | "acao"
+            ),
+            "{valor}"
+        );
+    }
 }
 
 #[test]
@@ -4801,7 +4807,11 @@ fn consulta_com_429_faz_uma_requisicao_so() {
         ],
     ));
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
-    assert_eq!(saida.status.code(), Some(4), "429: {stderr}");
+    assert_eq!(saida.status.code(), Some(1), "429: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["codigo"], "transporte", "{stderr}");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
     assert!(
         !stderr.contains("replay sem resposta"),
         "429 não pode repetir a chamada: {stderr}"
