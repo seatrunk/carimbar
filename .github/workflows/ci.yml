@@ -128,7 +128,6 @@ jobs:
       - name: Compila o wheel (${{ matrix.directory }})
         uses: PyO3/maturin-action@v1
         with:
-          sccache: true
           working-directory: crates/carimbar-py
           command: build
           args: ${{ matrix.args }}
@@ -199,7 +198,6 @@ jobs:
       - name: Constrói o wheel de debug com replay
         uses: PyO3/maturin-action@v1
         with:
-          sccache: true
           working-directory: crates/carimbar-py
           command: build
           args: --out dist --features replay
@@ -261,7 +259,6 @@ jobs:
       - uses: actions/checkout@v5
       - uses: PyO3/maturin-action@v1
         with:
-          sccache: true
           working-directory: crates/carimbar-py
           command: build
           target: ${{ matrix.target }}
