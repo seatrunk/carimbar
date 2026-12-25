@@ -6913,7 +6913,7 @@ fn reconciliar_nfe_de_emissao_ja_cancelada_devolve_o_cancelamento_persistido() {
         EstadoOperacao::Cancelada
     );
 
-    let executor = ExecutorFalso::default();
+    let executor = ExecutorFalso::com(Vec::new());
     let mut emissor = Emissor::novo(
         cofre_para(&pfx_bytes, &empresa),
         journal,
