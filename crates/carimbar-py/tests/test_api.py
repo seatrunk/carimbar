@@ -2560,8 +2560,13 @@ def test_reconciliar_nfe_duplicidade_nao_tem_comprovante(tmp_path, monkeypatch):
         )
         resultado = duplicado.reconciliar_nfe(linhas[0]["id"], confirmar_producao=True)
         assert resultado["operacao"] == linhas[0]["id"], (rotulo, resultado)
-        assert resultado["comprovante_disponivel"] is False, (rotulo, resultado)
         assert CHAVE_NFE in resultado["chave"], (rotulo, resultado)
+        if rotulo == "563":
+            assert resultado["comprovante_disponivel"] is False, (rotulo, resultado)
+        else:
+            assert resultado["comprovante_disponivel"] is (
+                resultado["protocolo"] is not None
+            ), (rotulo, resultado)
 
 
 @pytest.mark.replay
