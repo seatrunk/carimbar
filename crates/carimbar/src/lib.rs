@@ -76,6 +76,8 @@ pub mod bootstrap;
 #[cfg(feature = "fachada")]
 pub mod codigo_erro;
 #[cfg(feature = "fachada")]
+pub mod contexto_operacao;
+#[cfg(feature = "fachada")]
 pub mod diagnostico;
 #[cfg(feature = "fachada")]
 mod emissor;
