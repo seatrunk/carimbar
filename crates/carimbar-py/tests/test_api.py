@@ -1165,6 +1165,8 @@ SHIM_REDE = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 static void registrar(const char *tipo, const char *alvo) {
     const char *caminho = getenv("CARIMBAR_REGISTRO_REDE");
@@ -1185,15 +1187,24 @@ int getaddrinfo(const char *node, const char *servico, const struct addrinfo *di
     return EAI_AGAIN;
 }
 
-int connect(int descritor, const struct sockaddr *endereco, socklen_t tamanho) {
-    char destino[64] = "sem-endereco";
-    char linha[96];
-    if (endereco != NULL && endereco->sa_family == AF_INET) {
-        const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)endereco;
-        if (inet_ntop(AF_INET, &ipv4->sin_addr, destino, sizeof(destino)) == NULL) {
-            snprintf(destino, sizeof(destino), "ilegivel");
-        }
+static const char *destino_de(const struct sockaddr *endereco, char *destino, size_t tamanho) {
+    if (endereco == NULL || endereco->sa_family != AF_INET) {
+        snprintf(destino, tamanho, "sem-endereco");
+        return destino;
     }
+    const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)endereco;
+    if (inet_ntop(AF_INET, &ipv4->sin_addr, destino, tamanho) == NULL) {
+        snprintf(destino, tamanho, "ilegivel");
+    }
+    return destino;
+}
+
+int connect(int descritor, const struct sockaddr *endereco, socklen_t tamanho) {
+    char destino[64];
+    if (strcmp(destino_de(endereco, destino, sizeof(destino)), "127.0.0.1") == 0) {
+        return (int)syscall(SYS_connect, descritor, endereco, tamanho);
+    }
+    char linha[96];
     errno = ECONNREFUSED;
     snprintf(linha, sizeof(linha), "%s errno=%d", destino, errno);
     registrar("recusa-connect", linha);
@@ -1310,7 +1321,6 @@ def test_emissor_sem_replay_ignora_sondas_do_ambiente_no_release(tmp_path, monke
     assert [nome for nome in nomes if "adn" in nome], nomes
     conexoes = [linha for linha in linhas if linha.startswith("recusa-connect ")]
     assert all(not linha.endswith(" errno=0") for linha in conexoes), conexoes
-    assert "errno = ECONNREFUSED;" in SHIM_REDE
     assert itens["sefin"]["classificacao"] == "falha_de_rede"
     assert itens["adn"]["classificacao"] == "falha_de_rede"
 
@@ -3047,6 +3057,152 @@ def test_diagnostico_com_ambiente_ilegivel_nao_faz_requisicao(tmp_path, monkeypa
     for chave in ("convenio", "sefin", "adn"):
         assert itens[chave]["status"] == "nao_verificado", (chave, itens[chave])
         assert "indeterminado" in itens[chave]["detalhe"], (chave, itens[chave])
+
+
+
+def gatilho_quebra_empresas(diretorio: Path) -> None:
+    conexao = sqlite3.connect(diretorio / "journal.db")
+    try:
+        conexao.execute(
+            "CREATE TRIGGER quebra_empresas AFTER UPDATE OF estado ON operacoes "
+            "WHEN NEW.estado IN ('autorizada', 'rejeitada', 'desconhecida', 'cancelada') "
+            "BEGIN UPDATE empresas SET ambiente = 'ilegivel'; END"
+        )
+        conexao.commit()
+    finally:
+        conexao.close()
+
+
+@pytest.mark.replay
+def test_falha_de_leitura_depois_da_confirmacao_preserva_resultado_e_id(
+    tmp_path, monkeypatch
+):
+    rejeicao_dir = tmp_path / "rejeicao"
+    rejeicao_dir.mkdir()
+    criar_cofre(rejeicao_dir, monkeypatch)
+    gatilho_quebra_empresas(rejeicao_dir)
+    with pytest.raises(carimbar.ErroFiscal) as rejeitada:
+        emissor_nfse(
+            rejeicao_dir, replay_rejeicao_e_autorizacao(rejeicao_dir)
+        ).emitir(dps_xml())
+    conferir_atributos(rejeitada, 1, None, None, None)
+    assert operacoes_no_journal(rejeicao_dir)[0]["estado"] == "rejeitada"
+
+    pendente_dir = tmp_path / "pendente"
+    pendente_dir.mkdir()
+    criar_cofre(pendente_dir, monkeypatch)
+    gatilho_quebra_empresas(pendente_dir)
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as pendente:
+        emissor_nfse(pendente_dir, replay_http_500(pendente_dir)).emitir(dps_xml())
+    conferir_atributos(pendente, 1, None, None, None)
+    assert operacoes_no_journal(pendente_dir)[0]["estado"] == "desconhecida"
+
+    cancelamento_dir = tmp_path / "cancelamento"
+    cancelamento_dir.mkdir()
+    criar_cofre(cancelamento_dir, monkeypatch)
+    emitida = emissor_nfse(cancelamento_dir, replay_nfse(cancelamento_dir)).emitir(
+        dps_xml()
+    )
+    assert emitida["estado"] == "autorizada"
+    gatilho_quebra_empresas(cancelamento_dir)
+    cancelado = emissor_nfse(
+        cancelamento_dir, replay_registro_cancelamento(cancelamento_dir)
+    ).cancelar(CHAVE_NFSE, "Cancelamento sintetico de teste", 1)
+    assert cancelado["estado"] == "cancelada"
+    assert cancelado["operacao"] == emitida["operacao"] + 1
+    assert cancelado["acao"] is None
+    assert cancelado.get("chave") is None
+    assert cancelado["xml_evento"]
+
+    nfe_dir = tmp_path / "nfe"
+    nfe_dir.mkdir()
+    criar_cofre(nfe_dir, monkeypatch)
+    gatilho_quebra_empresas(nfe_dir)
+    cancelada_nfe = emissor_nfe_replay(
+        nfe_dir, replay_evento_nfe(nfe_dir, cstat=135)
+    ).cancelar_nfe(CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste")
+    assert cancelada_nfe["estado"] == "cancelada"
+    assert cancelada_nfe["operacao"] == 1
+    assert cancelada_nfe["acao"] is None
+    assert cancelada_nfe.get("chave") is None
+    assert cancelada_nfe["comprovante_disponivel"] is True
+
+    nfe_pendente_dir = tmp_path / "nfe-pendente"
+    nfe_pendente_dir.mkdir()
+    criar_cofre(nfe_pendente_dir, monkeypatch)
+    gatilho_quebra_empresas(nfe_pendente_dir)
+    with pytest.raises(carimbar.ErroTransporteCarimbar) as nfe_pendente:
+        emissor_nfe_replay(
+            nfe_pendente_dir, replay_http_500(nfe_pendente_dir, "recepcaoevento")
+        ).cancelar_nfe(CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste")
+    conferir_atributos(nfe_pendente, 1, None, None, None)
+
+
+@pytest.mark.replay
+def test_estado_operacao_de_evento_com_xml_ilegivel_mantem_estado_e_acao(
+    tmp_path, monkeypatch
+):
+    criar_cofre(tmp_path, monkeypatch)
+    resultado = emissor_nfe_replay(
+        tmp_path, replay_evento_nfe(tmp_path, cstat=135)
+    ).cancelar_nfe(CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste")
+    assert resultado["estado"] == "cancelada"
+    conexao = sqlite3.connect(tmp_path / "journal.db")
+    try:
+        conexao.execute(
+            "UPDATE operacoes SET xml_preparado = ?1 WHERE id = ?2",
+            ("<evento>ilegivel", resultado["operacao"]),
+        )
+        conexao.commit()
+    finally:
+        conexao.close()
+
+    estado = emissor_nfe_replay(
+        tmp_path, replay_vazio(tmp_path, "replay-vazio-estado.json")
+    ).estado_operacao(resultado["operacao"])
+    assert estado["operacao"] == resultado["operacao"]
+    assert estado["tipo"] == "nfe:cancelar"
+    assert estado["estado"] == "autorizada"
+    assert estado["acao"] == "nenhuma"
+    assert estado["chave"] is None
+
+
+@pytest.mark.replay
+def test_confirmar_emissao_recusa_id_de_nfe_em_producao_sem_confirmacao(
+    tmp_path, monkeypatch
+):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    monkeypatch.setenv("CARIMBAR_PRODUCAO", "1")
+    emissor = emissor_nfe_replay(tmp_path, replay_http_500(tmp_path, "recepcaoevento"))
+    emissor.promover_producao("a1", CNPJ)
+    with pytest.raises(carimbar.ErroTransporteCarimbar):
+        emissor.cancelar_nfe(
+            CHAVE_NFE, "135260000000001", "Cancelamento sintetico de teste", 1, True
+        )
+    operacao = operacoes_no_journal(tmp_path)[0]["id"]
+
+    with pytest.raises(carimbar.ErroValidacao) as recusada:
+        emissor.confirmar_emissao(operacao)
+    conferir_sem_contexto(recusada, "validacao")
+
+
+def test_consulta_por_id_nao_cadastra_empresa_desconhecida(tmp_path, monkeypatch):
+    criar_cofre(tmp_path, monkeypatch)
+    journal = tmp_path / "journal.db"
+    emissor = carimbar.Emissor(
+        str(tmp_path / "cofre.db"), str(journal), CNPJ, KEK
+    )
+    antes = journal.read_bytes()
+    for chamada in (
+        lambda: emissor.gerar_danfse(1),
+        lambda: emissor.gerar_danfe_nfe(1),
+        lambda: emissor.reconciliar_nfe(1),
+    ):
+        with pytest.raises(carimbar.ErroValidacao) as recusada:
+            chamada()
+        conferir_sem_contexto(recusada, "validacao")
+        assert journal.read_bytes() == antes
 
 
 def test_selecoes_do_ci_tem_casos(tmp_path):

@@ -72,15 +72,17 @@ impl ContextoOperacao {
 impl Emissor<'_> {
     /// Contexto da operação, conferindo empresa e ambiente.
     ///
-    /// Propaga os erros de [`Emissor::operacao_conferida`] e o erro de leitura
-    /// do XML preparado, quando o tipo precisa dele para achar a chave.
+    /// Propaga os erros de [`Emissor::operacao_conferida`] e da leitura da
+    /// evidência de envio. A `chave` é o único campo de melhor esforço: quando
+    /// o XML preparado está ilegível ela sai `None` e o estado e a ação
+    /// continuam descrevendo a operação.
     pub fn contexto_operacao(&self, id: i64) -> Result<ContextoOperacao, ErroEmissor> {
         let operacao = self.operacao_conferida(id)?;
         Ok(ContextoOperacao {
             operacao: operacao.id,
             tipo: operacao.tipo,
             estado: operacao.estado,
-            chave: chave_da_operacao(&operacao)?,
+            chave: chave_da_operacao(&operacao),
             acao: acao_da_operacao(self, &operacao)?,
         })
     }
@@ -88,49 +90,53 @@ impl Emissor<'_> {
     /// Contexto para o erro devolvido pelo núcleo, quando o id ainda descreve
     /// uma operação da empresa e do ambiente.
     ///
-    /// Devolve `None` quando o núcleo recusou o id — outra empresa, outro
-    /// ambiente ou outro tipo devolvem [`ErroEmissor::OperacaoDeOutraEmpresa`],
-    /// e id inexistente devolve [`ErroEmissor::OperacaoNaoEncontrada`] — e
-    /// também quando a leitura do contexto falha.
+    /// Devolve `None` quando o núcleo recusou o id, como em
+    /// [`operacao_do_erro`], e também quando a leitura do contexto falha.
     #[must_use]
     pub fn contexto_do_erro(&self, id: i64, erro: &ErroEmissor) -> Option<ContextoOperacao> {
-        match erro {
-            ErroEmissor::OperacaoDeOutraEmpresa(_) | ErroEmissor::OperacaoNaoEncontrada(_) => None,
-            _ => self.contexto_operacao(id).ok(),
-        }
+        operacao_do_erro(id, erro)?;
+        self.contexto_operacao(id).ok()
     }
 }
 
-fn chave_da_operacao(operacao: &Operacao) -> Result<Option<String>, ErroEmissor> {
+/// Identificador da operação que o erro do núcleo ainda descreve.
+///
+/// Devolve `None` só quando o próprio núcleo recusou o id: outra empresa,
+/// outro ambiente ou outro tipo devolvem [`ErroEmissor::OperacaoDeOutraEmpresa`],
+/// e id inexistente devolve [`ErroEmissor::OperacaoNaoEncontrada`]. Em
+/// qualquer outro erro o id foi aceito e continua valendo, mesmo que a leitura
+/// do contexto falhe depois.
+#[must_use]
+pub fn operacao_do_erro(id: i64, erro: &ErroEmissor) -> Option<i64> {
+    match erro {
+        ErroEmissor::OperacaoDeOutraEmpresa(_) | ErroEmissor::OperacaoNaoEncontrada(_) => None,
+        _ => Some(id),
+    }
+}
+
+fn chave_da_operacao(operacao: &Operacao) -> Option<String> {
     match operacao.tipo {
-        TipoOperacao::EmitirNfse => Ok(operacao.chave_nfse.clone()),
-        TipoOperacao::EmitirNfe => Ok(Some(operacao.chave_operacao.clone())),
-        TipoOperacao::CancelarNfse => Ok(Some(chave_nfse_do_evento(operacao)?)),
-        TipoOperacao::CancelarNfe | TipoOperacao::CceNfe => {
-            Ok(Some(chave_nfe_do_evento(operacao)?))
-        }
-        TipoOperacao::InutilizarNfe => Ok(None),
+        TipoOperacao::EmitirNfse => operacao.chave_nfse.clone(),
+        TipoOperacao::EmitirNfe => Some(operacao.chave_operacao.clone()),
+        TipoOperacao::CancelarNfse => chave_nfse_do_evento(operacao),
+        TipoOperacao::CancelarNfe | TipoOperacao::CceNfe => chave_nfe_do_evento(operacao),
+        TipoOperacao::InutilizarNfe => None,
     }
 }
 
-fn chave_nfse_do_evento(operacao: &Operacao) -> Result<String, ErroEmissor> {
-    let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
-    let (chave, _) = dados_inf_ped_reg(&documento)?;
-    Ok(chave)
+fn chave_nfse_do_evento(operacao: &Operacao) -> Option<String> {
+    let documento = Documento::parse(operacao.xml_preparado.as_bytes()).ok()?;
+    let (chave, _) = dados_inf_ped_reg(&documento).ok()?;
+    Some(chave)
 }
 
-fn chave_nfe_do_evento(operacao: &Operacao) -> Result<String, ErroEmissor> {
-    let documento = Documento::parse(operacao.xml_preparado.as_bytes())?;
-    let evento = inf_evento_nfe(&documento).ok_or(ErroEmissor::Divergencia {
-        campo: "evento.infEvento",
-    })?;
+fn chave_nfe_do_evento(operacao: &Operacao) -> Option<String> {
+    let documento = Documento::parse(operacao.xml_preparado.as_bytes()).ok()?;
+    let evento = inf_evento_nfe(&documento)?;
     evento
         .primeiro_filho("chNFe")
         .map(|chave| chave.texto().trim().to_owned())
         .filter(|chave| !chave.is_empty())
-        .ok_or(ErroEmissor::Divergencia {
-            campo: "evento.chNFe",
-        })
 }
 
 fn acao_da_operacao(

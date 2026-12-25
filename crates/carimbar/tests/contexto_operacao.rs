@@ -3,8 +3,8 @@
 
 #![cfg(feature = "fachada")]
 
-use carimbar::contexto_operacao::AcaoOperacao;
-use carimbar::nfse::Executor;
+use carimbar::contexto_operacao::{AcaoOperacao, operacao_do_erro};
+use carimbar::nfse::{ErroNfse, Executor};
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta};
 use carimbar::types::{Cnpj, TpAmb};
 use carimbar::vault::{ChaveMestra, Cofre};
@@ -173,6 +173,13 @@ fn levar_a(journal: &mut Journal, id: i64, estado: EstadoOperacao) {
             .marcar_denegada(id, CHAVE_GRAVADA, None, "110: motivo")
             .expect("denegada"),
     }
+}
+
+fn quebrar_leitura_do_journal(caminho: &Path) {
+    let conexao = rusqlite::Connection::open(caminho).expect("conexão do journal");
+    conexao
+        .execute_batch("ALTER TABLE operacoes RENAME COLUMN id_venda TO id_venda_ilegivel")
+        .expect("quebra a leitura das operações");
 }
 
 fn acao_esperada(tipo: TipoOperacao, estado: EstadoOperacao) -> AcaoOperacao {
@@ -510,26 +517,84 @@ fn contexto_do_erro_devolve_none_quando_a_leitura_falha() {
     let id = {
         let mut journal = Journal::abrir(&caminho).expect("journal");
         journal.garantir_empresa(&empresa).expect("empresa");
-        criar_com_xml(
+        let id = criar_com_xml(
             &mut journal,
             &empresa,
             TipoOperacao::CancelarNfse,
             "sem-ped-reg",
             "<pedRegEvento><outro/></pedRegEvento>",
-        )
+        );
+        levar_a(&mut journal, id, EstadoOperacao::Autorizada);
+        id
     };
 
     let executor = ExecutorNunca;
     let emissor = emissor_para(&caminho, empresa, &executor);
-    let erro = emissor.contexto_operacao(id).expect_err("XML sem pedido");
-    assert!(
-        matches!(erro, ErroEmissor::Divergencia { campo } if campo == "evento.infPedReg"),
-        "{erro:?}"
-    );
+    let contexto = emissor.contexto_operacao(id).expect("contexto sem chave");
+    assert_eq!(contexto.estado, EstadoOperacao::Autorizada);
+    assert_eq!(contexto.acao, AcaoOperacao::Nenhuma);
+    assert!(contexto.chave.is_none());
+
+    quebrar_leitura_do_journal(&caminho);
+    let erro = emissor.contexto_operacao(id).expect_err("leitura quebrada");
+    assert!(matches!(erro, ErroEmissor::Journal(_)), "{erro:?}");
     assert!(emissor.contexto_do_erro(id, &erro).is_none());
+    assert_eq!(operacao_do_erro(id, &erro), Some(id));
     assert!(
         emissor
             .contexto_do_erro(id, &ErroEmissor::ProducaoBloqueada)
             .is_none()
     );
+}
+
+#[test]
+fn evento_com_xml_ilegivel_mantem_estado_e_acao_sem_chave() {
+    let dir = diretorio("xml-ilegivel");
+    let caminho = dir.join("journal.db");
+    let empresa = cnpj(CNPJ_PRINCIPAL);
+    let mut casos = Vec::new();
+    {
+        let mut journal = Journal::abrir(&caminho).expect("journal");
+        journal.garantir_empresa(&empresa).expect("empresa");
+        for (tipo, xml) in [
+            (
+                TipoOperacao::CancelarNfse,
+                "<pedRegEvento><outro/></pedRegEvento>",
+            ),
+            (
+                TipoOperacao::CancelarNfe,
+                "<evento xmlns=\"http://www.portalfiscal.inf.br/nfe\">\
+                 <infEvento><chNFe>  </chNFe></infEvento></evento>",
+            ),
+            (TipoOperacao::CceNfe, "isto-nao-e-xml"),
+        ] {
+            let sufixo = format!("ilegivel-{}", tipo.as_str());
+            let id = criar_com_xml(&mut journal, &empresa, tipo, &sufixo, xml);
+            levar_a(&mut journal, id, EstadoOperacao::Enviada);
+            casos.push((tipo, id));
+        }
+    }
+
+    let executor = ExecutorNunca;
+    let emissor = emissor_para(&caminho, empresa, &executor);
+    assert_eq!(casos.len(), 3);
+    for (tipo, id) in casos {
+        let contexto = emissor.contexto_operacao(id).expect("contexto");
+        assert_eq!(contexto.operacao, id, "{tipo:?}");
+        assert_eq!(contexto.estado, EstadoOperacao::Enviada, "{tipo:?}");
+        assert_eq!(contexto.acao, AcaoOperacao::Reconciliar, "{tipo:?}");
+        assert!(contexto.chave.is_none(), "{tipo:?}");
+    }
+}
+
+#[test]
+fn operacao_do_erro_segue_o_que_o_nucleo_aceitou() {
+    assert!(operacao_do_erro(7, &ErroEmissor::OperacaoDeOutraEmpresa(7)).is_none());
+    assert!(operacao_do_erro(7, &ErroEmissor::OperacaoNaoEncontrada(7)).is_none());
+
+    let transporte = ErroEmissor::Nfse(ErroNfse::Transporte("conexão encerrada".to_owned()));
+    assert_eq!(operacao_do_erro(7, &transporte), Some(7));
+
+    let leitura = ErroEmissor::Journal("leitura interrompida".to_owned());
+    assert_eq!(operacao_do_erro(7, &leitura), Some(7));
 }
