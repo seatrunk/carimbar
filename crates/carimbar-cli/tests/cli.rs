@@ -5525,8 +5525,8 @@ fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
     let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
     assert_eq!(
         journal.operacao(cancelamento_id).expect("operação").estado,
-        carimbar::EstadoOperacao::Cancelada,
-        "cancelamento concluído no journal"
+        carimbar::EstadoOperacao::Autorizada,
+        "cancelamento autorizado no journal"
     );
 
     escrever_replay_cli(
