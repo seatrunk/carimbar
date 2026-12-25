@@ -3438,6 +3438,62 @@ fn mcp_confirmar_emissao_timeout_devolve_contexto_e_reconcilia() {
 }
 
 #[test]
+fn mcp_confirmar_emissao_de_pendencia_de_pedido_nao_transmite() {
+    let dir = diretorio();
+    let (cofre, journal, replay) = preparar_cofre_pedido(&dir);
+    let envio = json!({
+        "respostas": [
+            {"status": 500, "corpo": "{}"},
+            {"url_contem": "/dps/", "status": 500, "corpo": "{}"}
+        ]
+    });
+    std::fs::write(&replay, envio.to_string()).expect("replay de envio");
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let preparada = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "pedido": pedido_equivalencia()}),
+    ));
+    let operacao = preparada["operacao"].as_i64().expect("operação");
+    let token = preparada["token"].as_str().expect("token").to_owned();
+    let pendente = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "confirmar_emissao",
+        json!({"token": token}),
+    ));
+    assert_eq!(pendente["estado"], "desconhecida", "{pendente}");
+    encerrar(filho, entrada, recebido);
+
+    std::fs::write(&replay, json!({"respostas": []}).to_string()).expect("replay vazio");
+    let (filho, recebido, mut entrada) = iniciar_com(&cofre, &journal, None, Some(&replay));
+    abrir_sessao(&mut entrada, &recebido);
+    let repetida = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        2,
+        "preparar_emissao",
+        json!({"empresa": CNPJ, "pedido": pedido_equivalencia()}),
+    ));
+    conferir_contexto(&repetida, operacao, "desconhecida", "reconciliar");
+    let token = repetida["token"].as_str().expect("token").to_owned();
+    let resultado = conteudo_json(&chamar_ferramenta(
+        &mut entrada,
+        &recebido,
+        3,
+        "confirmar_emissao",
+        json!({"token": token}),
+    ));
+    conferir_contexto(&resultado, operacao, "desconhecida", "reconciliar");
+    assert_eq!(resultado["id_venda"], "venda-equivalencia", "{resultado}");
+    encerrar(filho, entrada, recebido);
+}
+
+#[test]
 fn mcp_gerar_danfse_apos_autorizada_devolve_chave_recuperavel() {
     let dir = diretorio();
     let chave = chave_reconciliacao();
