@@ -1889,8 +1889,9 @@ fn conferir_denegada_mcp(
     let objeto = valor
         .as_object()
         .unwrap_or_else(|| panic!("{rotulo}: {valor}"));
-    assert_eq!(objeto.len(), 6, "{rotulo}: {valor}");
+    assert_eq!(objeto.len(), 7, "{rotulo}: {valor}");
     assert_eq!(valor["estado"], "denegada", "{rotulo}: {valor}");
+    assert_eq!(valor["acao"], "nenhuma", "{rotulo}: {valor}");
     assert_eq!(valor["operacao"], operacao, "{rotulo}: {valor}");
     assert_eq!(valor["chave"], chave, "{rotulo}: {valor}");
     match protocolo {
@@ -2819,6 +2820,7 @@ fn corpo_dps_reconciliacao(id_dps: &str, chave: &str) -> String {
 fn corpo_nfse_reconciliacao(chave: &str, xml: &str) -> String {
     json!({
         "tipoAmbiente": 2,
+        "idDps": ID_DPS,
         "chaveAcesso": chave,
         "nfseXmlGZipB64": comprimir_b64(xml).expect("comprime")
     })
@@ -3514,7 +3516,7 @@ fn operacao_emissao_nfe(
 ) -> (PathBuf, PathBuf, i64) {
     let (cofre_path, journal_path) = cofre_e_journal(dir);
     empresa_promovida(&journal_path, "a1");
-    let nfe = nfe_xml_mcp(&chave_nfe_mcp());
+    let nfe = nfe_xml_mcp(&chave_nfe_mcp()).replace("<tpAmb>2</tpAmb>", "<tpAmb>1</tpAmb>");
     let executor = ExecutorFalso::com(respostas);
     let id = {
         let mut emissor = emissor_de(&cofre_path, &journal_path, &executor);
@@ -3635,13 +3637,7 @@ fn mcp_reconciliar_nfe_exige_o_par_completo_em_producao() {
             argumentos["confirmar_producao"] = json!(confirmar);
         }
         let erro = conferir_erro_mcp(
-            &chamar_ferramenta(
-                &mut entrada,
-                &recebido,
-                2,
-                "reconciliar_nfe",
-                argumentos,
-            ),
+            &chamar_ferramenta(&mut entrada, &recebido, 2, "reconciliar_nfe", argumentos),
             "producao_bloqueada",
         );
         assert_eq!(erro["erro"]["operacao"], operacao, "{erro}");
@@ -3661,7 +3657,7 @@ fn mcp_reconciliar_nfe_exige_o_par_completo_em_producao() {
     let replay = replay_com(
         &dir,
         "replay-evento.json",
-        "recepcaevento",
+        "recepcaoevento",
         200,
         &retorno_evento_nfe("135", "Evento registrado"),
     );
@@ -3729,7 +3725,7 @@ fn mcp_reconciliar_nfe_duplicidade_nao_apresenta_comprovante() {
     let replay = replay_com(
         &dir,
         "replay-573.json",
-        "recepcaevento",
+        "recepcaoevento",
         200,
         &retorno_evento_nfe("573", "Duplicidade de evento"),
     );
@@ -3808,15 +3804,15 @@ fn mcp_confirmar_emissao_nfe_timeout_devolve_contexto() {
     let operacao = preparada["operacao"].as_i64().expect("operação");
     assert_eq!(preparada["acao"], "confirmar", "{preparada}");
     let token = preparada["token"].as_str().expect("token").to_owned();
-    let resultado = conteudo_json(&chamar_ferramenta(
+    let erro = erro_ferramenta_json(&chamar_ferramenta(
         &mut entrada,
         &recebido,
         3,
         "confirmar_emissao_nfe",
         json!({"token": token}),
     ));
-    assert_eq!(resultado["estado"], "desconhecida", "{resultado}");
-    conferir_contexto(&resultado, operacao, "desconhecida", "reconciliar");
-    assert_eq!(resultado["chave"], chave, "{resultado}");
+    assert_eq!(erro["erro"]["codigo"], "transporte", "{erro}");
+    conferir_contexto(&erro["erro"], operacao, "desconhecida", "reconciliar");
+    assert_eq!(erro["erro"]["chave"], chave, "{erro}");
     encerrar(filho, entrada, recebido);
 }
