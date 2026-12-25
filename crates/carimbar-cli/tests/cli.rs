@@ -6203,6 +6203,7 @@ fn sqlite(dir: &Path, sql: &str) {
     );
 }
 
+#[cfg(feature = "nfe-sha1")]
 fn gatilho_quebra_empresas(dir: &Path) {
     sqlite(
         dir,
@@ -6212,6 +6213,7 @@ fn gatilho_quebra_empresas(dir: &Path) {
     );
 }
 
+#[cfg(feature = "nfe-sha1")]
 fn reabrir_empresas(dir: &Path) {
     sqlite(
         dir,
