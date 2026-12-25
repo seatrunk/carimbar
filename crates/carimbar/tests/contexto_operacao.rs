@@ -110,6 +110,21 @@ fn xml_preparado(tipo: TipoOperacao) -> String {
     }
 }
 
+fn criar_operacao(
+    journal: &mut Journal,
+    empresa: &Cnpj,
+    tipo: TipoOperacao,
+    chave: &str,
+    xml: &str,
+) -> i64 {
+    let hash = carimbar::hash_conteudo(xml);
+    let (operacao, nova) = journal
+        .criar(empresa, TpAmb::Homologacao, tipo, chave, &hash, xml)
+        .expect("cria operação");
+    assert!(nova);
+    operacao.id
+}
+
 fn criar(journal: &mut Journal, empresa: &Cnpj, tipo: TipoOperacao, sufixo: &str) -> i64 {
     criar_com_xml(journal, empresa, tipo, sufixo, &xml_preparado(tipo))
 }
@@ -122,12 +137,7 @@ fn criar_com_xml(
     xml: &str,
 ) -> i64 {
     let chave = format!("CHAVE-{}-{sufixo}", tipo.as_str());
-    let hash = carimbar::hash_conteudo(xml);
-    let (operacao, nova) = journal
-        .criar(empresa, TpAmb::Homologacao, tipo, &chave, &hash, xml)
-        .expect("cria operação");
-    assert!(nova);
-    operacao.id
+    criar_operacao(journal, empresa, tipo, &chave, xml)
 }
 
 fn levar_a(journal: &mut Journal, id: i64, estado: EstadoOperacao) {
@@ -281,10 +291,33 @@ fn chave_do_contexto_e_a_chave_do_documento() {
     {
         let mut journal = Journal::abrir(&caminho).expect("journal");
         journal.garantir_empresa(&empresa).expect("empresa");
-        for tipo in TIPOS {
-            let id = criar(&mut journal, &empresa, tipo, "chave");
+        for (tipo, chave, esperada) in [
+            (
+                TipoOperacao::EmitirNfse,
+                "PRE-NFSE-SENTINELA",
+                Some(CHAVE_GRAVADA),
+            ),
+            (
+                TipoOperacao::CancelarNfse,
+                "PRE-EVENTO-NFSE-SENTINELA",
+                Some(CHAVE_NFSE),
+            ),
+            (TipoOperacao::EmitirNfe, CHAVE_NFE, Some(CHAVE_NFE)),
+            (
+                TipoOperacao::CancelarNfe,
+                "ID110111-EVENTO-SENTINELA",
+                Some(CHAVE_NFE),
+            ),
+            (
+                TipoOperacao::CceNfe,
+                "ID110110-EVENTO-SENTINELA",
+                Some(CHAVE_NFE),
+            ),
+            (TipoOperacao::InutilizarNfe, "ID-INUTILIZACAO", None),
+        ] {
+            let id = criar_operacao(&mut journal, &empresa, tipo, chave, &xml_preparado(tipo));
             levar_a(&mut journal, id, EstadoOperacao::Autorizada);
-            casos.push((tipo, id));
+            casos.push((tipo, esperada, id));
         }
         sem_chave = criar(
             &mut journal,
@@ -296,25 +329,10 @@ fn chave_do_contexto_e_a_chave_do_documento() {
 
     let executor = ExecutorNunca;
     let emissor = emissor_para(&caminho, empresa, &executor);
-    for (tipo, id) in casos {
+    assert_eq!(casos.len(), 6);
+    for (tipo, esperada, id) in casos {
         let chave = emissor.contexto_operacao(id).expect("contexto").chave;
-        match tipo {
-            TipoOperacao::EmitirNfse => {
-                assert_eq!(chave.as_deref(), Some(CHAVE_GRAVADA), "{tipo:?}");
-            }
-            TipoOperacao::EmitirNfe => {
-                assert_eq!(chave.as_deref(), Some(CHAVE_NFE), "{tipo:?}");
-            }
-            TipoOperacao::CancelarNfse => {
-                assert_eq!(chave.as_deref(), Some(CHAVE_NFSE), "{tipo:?}");
-            }
-            TipoOperacao::CancelarNfe | TipoOperacao::CceNfe => {
-                assert_eq!(chave.as_deref(), Some(CHAVE_NFE), "{tipo:?}");
-            }
-            TipoOperacao::InutilizarNfe => {
-                assert!(chave.is_none(), "{tipo:?}");
-            }
-        }
+        assert_eq!(chave.as_deref(), esperada, "{tipo:?}");
     }
     let preparada = emissor.contexto_operacao(sem_chave).expect("contexto");
     assert_eq!(preparada.estado, EstadoOperacao::Preparada);
