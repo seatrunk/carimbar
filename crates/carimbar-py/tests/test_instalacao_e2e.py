@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -18,7 +19,9 @@ KEK = "07" * 32
 CNPJ = "00000001000136"
 CHAVE_NFSE = "355030" + CNPJ + "0" * 30
 ID_DPS = "DPS355030810000000100013600001000000000000001"
+CHAVE_RECUPERACAO = "3550308" + "2" + "1" + CNPJ + "0" * 27
 RAIZ = Path(__file__).resolve().parents[3]
+REJEICOES = RAIZ / "docs" / "rejeicoes.md"
 PADRAO_BLOCO = re.compile(
     r"<!-- bloco:([a-z0-9:-]+) -->\s*```[A-Za-z0-9_-]*\n(.*?)\n```",
     re.S,
@@ -279,13 +282,17 @@ def criar_replay(diretorio):
     return caminho
 
 
-def extrair_blocos():
-    texto = (RAIZ / "INSTALL.md").read_text(encoding="utf-8")
+def extrair_blocos_de(caminho):
+    texto = caminho.read_text(encoding="utf-8")
     blocos = {}
     for nome, corpo in PADRAO_BLOCO.findall(texto):
-        assert nome not in blocos, f"bloco duplicado em INSTALL.md: {nome}"
+        assert nome not in blocos, f"bloco duplicado em {caminho.name}: {nome}"
         blocos[nome] = corpo
     return blocos
+
+
+def extrair_blocos():
+    return extrair_blocos_de(RAIZ / "INSTALL.md")
 
 
 def selecionar_blocos(blocos, interface, cenario):
@@ -298,6 +305,68 @@ def selecionar_blocos(blocos, interface, cenario):
     for nome in nomes:
         assert nome in blocos, f"bloco {nome} ausente em INSTALL.md"
     return [blocos[nome] for nome in nomes]
+
+
+RUNNER_PYTHON = (
+    "import contextlib\n"
+    "import io\n"
+    "import json\n"
+    "import os\n"
+    "import sys\n"
+    "import carimbar\n"
+    "_real = carimbar.Emissor\n"
+    "def _emissor(*args, **kwargs):\n"
+    "    cofre = kwargs.pop('cofre', args[0] if len(args) > 0 else None)\n"
+    "    journal = kwargs.pop('journal', args[1] if len(args) > 1 else None)\n"
+    "    empresa = kwargs.pop('empresa', args[2] if len(args) > 2 else None)\n"
+    "    kek = kwargs.pop('kek_hex', args[3] if len(args) > 3 else None)\n"
+    "    raizes = kwargs.pop('raizes', None) or os.environ.get('CARIMBAR_E2E_RAIZES')\n"
+    "    relogio = os.environ.get('CARIMBAR_E2E_RELOGIO')\n"
+    "    return _real.com_replay(\n"
+    "        cofre,\n"
+    "        journal,\n"
+    "        empresa,\n"
+    "        kek,\n"
+    "        os.environ['CARIMBAR_E2E_REPLAY'],\n"
+    "        int(relogio) if relogio else None,\n"
+    "        raizes,\n"
+    "    )\n"
+    "carimbar.Emissor = _emissor\n"
+    "with open(sys.argv[1], encoding='utf-8') as arquivo:\n"
+    "    codigos = json.load(arquivo)\n"
+    "espaco = {'__name__': '__main__'}\n"
+    "for indice, codigo in enumerate(codigos):\n"
+    "    saida = io.StringIO()\n"
+    "    with contextlib.redirect_stdout(saida):\n"
+    "        exec(compile(codigo, f'bloco {indice}', 'exec'), espaco)\n"
+    "    sys.stdout.write(json.dumps({'indice': indice, 'saida': saida.getvalue()}) + '\\n')\n"
+    "    sys.stdout.flush()\n"
+)
+
+
+def executar_blocos_python(diretorio, env, codigos):
+    runner = diretorio / "runner.py"
+    runner.write_text(RUNNER_PYTHON, encoding="utf-8")
+    blocos_json = diretorio / "blocos.json"
+    blocos_json.write_text(json.dumps(codigos), encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, str(runner), str(blocos_json)],
+        cwd=diretorio,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=300,
+        check=False,
+    )
+
+
+def saidas_dos_blocos(resultado):
+    saidas = []
+    for linha in resultado.stdout.splitlines():
+        if not linha.strip():
+            continue
+        saidas.append(json.loads(linha)["saida"])
+    return saidas
 
 
 def ambiente_base(diretorio, porta, raizes, replay):
@@ -422,62 +491,11 @@ def executar_python(cenario, blocos, diretorio, material, porta, raizes, replay)
     else:
         assert '"op_simp_nac": 3' in codigos[1]
         assert '"p_tot_trib_sn": "5.00"' in codigos[1]
-    runner = diretorio / "runner.py"
-    runner.write_text(
-        "import contextlib\n"
-        "import io\n"
-        "import json\n"
-        "import os\n"
-        "import sys\n"
-        "import carimbar\n"
-        "_real = carimbar.Emissor\n"
-        "def _emissor(*args, **kwargs):\n"
-        "    cofre = kwargs.pop('cofre', args[0] if len(args) > 0 else None)\n"
-        "    journal = kwargs.pop('journal', args[1] if len(args) > 1 else None)\n"
-        "    empresa = kwargs.pop('empresa', args[2] if len(args) > 2 else None)\n"
-        "    kek = kwargs.pop('kek_hex', args[3] if len(args) > 3 else None)\n"
-        "    raizes = kwargs.pop('raizes', None) or os.environ.get('CARIMBAR_E2E_RAIZES')\n"
-        "    return _real.com_replay(\n"
-        "        cofre,\n"
-        "        journal,\n"
-        "        empresa,\n"
-        "        kek,\n"
-        "        os.environ['CARIMBAR_E2E_REPLAY'],\n"
-        "        None,\n"
-        "        raizes,\n"
-        "    )\n"
-        "carimbar.Emissor = _emissor\n"
-        "with open(sys.argv[1], encoding='utf-8') as arquivo:\n"
-        "    codigos = json.load(arquivo)\n"
-        "espaco = {'__name__': '__main__'}\n"
-        "for indice, codigo in enumerate(codigos):\n"
-        "    saida = io.StringIO()\n"
-        "    with contextlib.redirect_stdout(saida):\n"
-        "        exec(compile(codigo, f'INSTALL.md bloco {indice}', 'exec'), espaco)\n"
-        "    sys.stdout.write(json.dumps({'indice': indice, 'saida': saida.getvalue()}) + '\\n')\n"
-        "    sys.stdout.flush()\n",
-        encoding="utf-8",
-    )
-    blocos_json = diretorio / "blocos.json"
-    blocos_json.write_text(json.dumps(codigos), encoding="utf-8")
-    resultado = subprocess.run(
-        [sys.executable, str(runner), str(blocos_json)],
-        cwd=diretorio,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=300,
-        check=False,
-    )
+    resultado = executar_blocos_python(diretorio, env, codigos)
     assert resultado.returncode == 0, (
         f"blocos python falharam: stdout={resultado.stdout} stderr={resultado.stderr}"
     )
-    saidas_blocos = []
-    for linha in resultado.stdout.splitlines():
-        if not linha.strip():
-            continue
-        registro = json.loads(linha)
-        saidas_blocos.append(registro["saida"])
+    saidas_blocos = saidas_dos_blocos(resultado)
     assert len(saidas_blocos) == len(codigos), resultado.stdout
     relatorio = json.loads(saidas_blocos[2])
     verificar_diagnostico_python(relatorio)
@@ -501,3 +519,246 @@ def test_fluxo_guiado_do_install_md_com_binario_e_wheel(tmp_path, cenario):
         executar_python(cenario, blocos, tmp_path / "py", material, porta, raizes, replay)
     finally:
         ouvinte.close()
+
+
+def criar_replay_perda(diretorio):
+    caminho = diretorio / "replay-perda.json"
+    caminho.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {"url_contem": "/nfse", "status": 500, "corpo": "falha simulada"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return caminho
+
+
+def criar_replay_recuperacao(diretorio, id_dps, chave, nfse):
+    dps = json.dumps({"idDps": id_dps, "chaveAcesso": chave})
+    corpo = json.dumps(
+        {
+            "chaveAcesso": chave,
+            "nfseXmlGZipB64": base64.b64encode(
+                gzip.compress(nfse.encode("utf-8"))
+            ).decode("ascii"),
+        }
+    )
+    caminho = diretorio / "replay-recuperacao.json"
+    caminho.write_text(
+        json.dumps(
+            {
+                "respostas": [
+                    {"url_contem": "/dps/", "status": 200, "corpo": dps},
+                    {"url_contem": f"/nfse/{chave}", "status": 200, "corpo": corpo},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return caminho
+
+
+def nfse_da_recuperacao(dps_xml, chave):
+    return (
+        f'<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'
+        f'<infNFSe Id="NFS{chave}"><cStat>100</cStat>'
+        f"<emit><CNPJ>{CNPJ}</CNPJ></emit>{dps_xml}</infNFSe></NFSe>"
+    )
+
+
+def id_dps_do_xml(xml):
+    achado = re.search(r'<infDPS Id="([^"]+)"', xml)
+    assert achado is not None, xml[:200]
+    return achado.group(1)
+
+
+def journal_do_diretorio(diretorio, consulta, parametros=()):
+    with sqlite3.connect(diretorio / "journal.db") as conexao:
+        return conexao.execute(consulta, parametros).fetchall()
+
+
+def xml_preparado_da_operacao(diretorio, operacao):
+    linhas = journal_do_diretorio(
+        diretorio, "SELECT xml_preparado FROM operacoes WHERE id = ?", (operacao,)
+    )
+    assert len(linhas) == 1, linhas
+    return linhas[0][0]
+
+
+def reserva_mais_prazo(diretorio, operacao):
+    linhas = journal_do_diretorio(
+        diretorio,
+        "SELECT MIN(reservada_em) FROM tentativas_envio WHERE operacao = ?",
+        (operacao,),
+    )
+    assert linhas and linhas[0][0] is not None, linhas
+    return int(linhas[0][0]) + 400
+
+
+def conferir_recuperacao(diretorio, operacao):
+    operacoes = journal_do_diretorio(
+        diretorio, "SELECT id, estado, chave_nfse FROM operacoes ORDER BY id"
+    )
+    assert len(operacoes) == 1, operacoes
+    identificador, estado, chave = operacoes[0]
+    assert identificador == operacao, operacoes
+    assert estado == "autorizada", operacoes
+    assert chave == CHAVE_RECUPERACAO, operacoes
+    tentativas = journal_do_diretorio(
+        diretorio,
+        "SELECT COUNT(*) FROM tentativas_envio WHERE operacao = ?",
+        (operacao,),
+    )
+    assert tentativas[0][0] == 1, tentativas
+    return {"operacao": identificador, "chave": chave}
+
+
+def preparar_arquivos(diretorio, material):
+    diretorio.mkdir(parents=True)
+    shutil.copyfile(material[0], diretorio / "a1.p12")
+
+
+def executar_recuperacao_cli(diretorio, blocos, material, porta, raizes):
+    preparar_arquivos(diretorio, material)
+    shim = diretorio / "shim"
+    shim.mkdir()
+    executavel = shim / "carimbar"
+    executavel.write_text(
+        "#!/usr/bin/env bash\n"
+        'relogio=${CARIMBAR_E2E_RELOGIO:+--relogio "$CARIMBAR_E2E_RELOGIO"}\n'
+        'exec "$CARIMBAR_E2E_BIN_REAL" --replay "$CARIMBAR_E2E_REPLAY" $relogio "$@"\n',
+        encoding="utf-8",
+    )
+    executavel.chmod(0o755)
+    perda = criar_replay_perda(diretorio)
+    env = ambiente_base(diretorio, porta, raizes, perda)
+    env["PATH"] = f"{shim}{os.pathsep}{env.get('PATH', '')}"
+    env.pop("CARIMBAR_E2E_RELOGIO", None)
+
+    def rodar(codigo, replay, esperado=0, relogio=None):
+        ambiente = dict(env)
+        ambiente["CARIMBAR_E2E_REPLAY"] = str(replay)
+        if relogio is None:
+            ambiente.pop("CARIMBAR_E2E_RELOGIO", None)
+        else:
+            ambiente["CARIMBAR_E2E_RELOGIO"] = str(relogio)
+        resultado = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", codigo],
+            cwd=diretorio,
+            env=ambiente,
+            text=True,
+            capture_output=True,
+            timeout=180,
+            check=False,
+        )
+        assert resultado.returncode == esperado, (
+            f"saída {resultado.returncode}, esperada {esperado}: "
+            f"stdout={resultado.stdout} stderr={resultado.stderr}"
+        )
+        return resultado
+
+    for nome in ("cli:init-importar", "cli:configurar-me-epp"):
+        assert nome in blocos, f"bloco {nome} ausente"
+        rodar(blocos[nome], perda)
+    perdeu = rodar(blocos["cli:emissao-sem-resposta"], perda, esperado=4)
+    erro = json.loads(perdeu.stderr)["erro"]
+    assert erro["codigo"] == "transporte", erro
+    assert erro["estado"] == "desconhecida", erro
+    assert erro["acao"] == "reconciliar", erro
+    operacao = erro["operacao"]
+    assert not (diretorio / "nfse.xml").exists(), "resultado perdido não grava arquivo"
+    xml_preparado = xml_preparado_da_operacao(diretorio, operacao)
+    nfse = nfse_da_recuperacao(xml_preparado, CHAVE_RECUPERACAO)
+    recuperacao = criar_replay_recuperacao(
+        diretorio, id_dps_do_xml(xml_preparado), CHAVE_RECUPERACAO, nfse
+    )
+    recuperado = rodar(
+        blocos["cli:recuperar-arquivo"].replace(
+            "--operacao 7", f"--operacao {operacao}"
+        ),
+        recuperacao,
+        relogio=reserva_mais_prazo(diretorio, operacao),
+    )
+    assert (diretorio / "nfse.xml").read_text(encoding="utf-8") == nfse
+    assert (diretorio / "danfse.pdf").read_bytes().startswith(b"%PDF")
+    verificar_sem_segredo(
+        [perdeu.stdout, perdeu.stderr, recuperado.stdout, recuperado.stderr], material
+    )
+    return conferir_recuperacao(diretorio, operacao)
+
+
+def executar_recuperacao_python(diretorio, blocos, material, porta, raizes):
+    preparar_arquivos(diretorio, material)
+    perda = criar_replay_perda(diretorio)
+    env = ambiente_base(diretorio, porta, raizes, perda)
+    env.pop("CARIMBAR_E2E_RELOGIO", None)
+    for nome in ("python:init-importar", "python:configurar-me-epp"):
+        assert nome in blocos, f"bloco {nome} ausente"
+    preparacao = executar_blocos_python(
+        diretorio,
+        env,
+        [blocos["python:init-importar"], blocos["python:configurar-me-epp"]],
+    )
+    assert preparacao.returncode == 0, preparacao.stderr
+    perdeu = executar_blocos_python(
+        diretorio, env, [blocos["python:emissao-sem-resposta"]]
+    )
+    assert perdeu.returncode == 0, perdeu.stderr
+    saidas = saidas_dos_blocos(perdeu)
+    assert len(saidas) == 1, perdeu.stdout
+    codigo_erro, operacao, estado, acao = saidas[0].split()
+    assert codigo_erro == "transporte", saidas
+    assert estado == "desconhecida", saidas
+    assert acao == "reconciliar", saidas
+    operacao = int(operacao)
+    assert not (diretorio / "nfse.xml").exists(), "resultado perdido não grava arquivo"
+    xml_preparado = xml_preparado_da_operacao(diretorio, operacao)
+    nfse = nfse_da_recuperacao(xml_preparado, CHAVE_RECUPERACAO)
+    recuperacao = criar_replay_recuperacao(
+        diretorio, id_dps_do_xml(xml_preparado), CHAVE_RECUPERACAO, nfse
+    )
+    ambiente = dict(env)
+    ambiente["CARIMBAR_E2E_REPLAY"] = str(recuperacao)
+    ambiente["CARIMBAR_E2E_RELOGIO"] = str(reserva_mais_prazo(diretorio, operacao))
+    recuperado = executar_blocos_python(
+        diretorio,
+        ambiente,
+        [
+            blocos["python:recuperar-arquivo"].replace(
+                "reconciliar_nfse(7)", f"reconciliar_nfse({operacao})"
+            )
+        ],
+    )
+    assert recuperado.returncode == 0, recuperado.stderr
+    saidas = saidas_dos_blocos(recuperado)
+    assert len(saidas) == 1, recuperado.stdout
+    estado, chave = saidas[0].split()
+    assert estado == "autorizada", saidas
+    assert chave == CHAVE_RECUPERACAO, saidas
+    assert (diretorio / "nfse.xml").read_text(encoding="utf-8") == nfse
+    assert (diretorio / "danfse.pdf").read_bytes().startswith(b"%PDF")
+    verificar_sem_segredo(
+        [perdeu.stdout, perdeu.stderr, recuperado.stdout, recuperado.stderr], material
+    )
+    return conferir_recuperacao(diretorio, operacao)
+
+
+def test_emissao_sem_resposta_recupera_pela_consulta(tmp_path):
+    blocos = extrair_blocos()
+    blocos.update(extrair_blocos_de(REJEICOES))
+    material = gerar_pfx(tmp_path / "certificado", "a1")
+    porta, raizes, ouvinte = servidor_tls(tmp_path / "tls")
+    try:
+        cli = executar_recuperacao_cli(
+            tmp_path / "recuperacao-cli", blocos, material, porta, raizes
+        )
+        python = executar_recuperacao_python(
+            tmp_path / "recuperacao-py", blocos, material, porta, raizes
+        )
+    finally:
+        ouvinte.close()
+    assert cli["operacao"] == python["operacao"], (cli, python)
+    assert cli["chave"] == python["chave"], (cli, python)
