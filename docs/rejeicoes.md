@@ -44,8 +44,10 @@ com o mesmo id:
   token é de uso único e o mesmo conteúdo aponta para a mesma operação.
 - Python: `Emissor.confirmar_emissao(operacao)`.
 
-Com a operação `enviada` ou `desconhecida`, repetir `emitir` não envia: o
-comando sai com 4 e devolve `acao` `reconciliar`.
+Com a operação `enviada` ou `desconhecida` nada reenvia. `emitir --pedido` e
+`emitir_pedido` devolvem a pendência sem rede, com 4 e `acao` `reconciliar`.
+`emitir --dps`, `confirmar_emissao` e `Emissor.confirmar_emissao(operacao)`
+consultam a DPS depois dos 300 s e podem devolver a nota já autorizada.
 
 ### Reenviar às cegas
 
@@ -61,8 +63,8 @@ CLI, no MCP e no Python.
 | `preparada` | `confirmar` | Nada foi enviado. Repita o comando com os mesmos dados, prepare de novo ou chame `confirmar_emissao`. |
 | `falha_antes_envio` | `confirmar`; `reconciliar` no cancelamento de NFS-e com envio possível | A falha foi antes da transmissão. Repita o envio. No cancelamento que pode ter chegado, consulte primeiro. |
 | `enviada` | `reconciliar` | O envio começou e a resposta não veio. Consulte e não reenvie. |
-| `desconhecida` | `reconciliar` | O serviço respondeu de forma inconclusiva. Consulte de novo. |
-| `nao_encontrada` | `reconciliar` na NFS-e; `confirmar` na NF-e | Na NFS-e a consulta da DPS ainda pode achar a nota. Na NF-e o `217` já provou que ela não existe, e confirmar envia de novo. |
+| `desconhecida` | `reconciliar` | A resposta se perdeu (queda, tempo esgotado ou erro HTTP) ou veio inconclusiva. Consulte de novo. |
+| `nao_encontrada` | `reconciliar` na NFS-e; `confirmar` na NF-e | Na NF-e o `217` provou que a nota não existe, e confirmar envia de novo. Na NFS-e o estado só vem de journal antigo: a consulta da DPS ainda pode achar a nota. |
 | `rejeitada` | `corrigir` | Corrija os dados e prepare uma operação nova. |
 | `autorizada` | `nenhuma`; `recuperar` se a gravação do XML ou do PDF falhar | Nota emitida. Nada a enviar. Se o arquivo não foi gravado, gere o arquivo de novo. |
 | `cancelada` | `nenhuma` | Cancelamento registrado. |
@@ -81,8 +83,10 @@ Id, estado, chave e ação saem também nos erros:
 - Python: nos atributos `codigo`, `operacao`, `estado`, `chave` e `acao` da
   exceção, em `ErroCarimbar` e nas classes derivadas.
 
-`chave` falta quando o XML preparado está ilegível. `operacao` falta no erro que
-recusa o próprio id, como operação de outra empresa.
+`chave` na emissão de NFS-e só existe depois da autorização; no cancelamento ela
+vem do evento. A inutilização de NF-e nunca tem chave, e o XML preparado
+ilegível também deixa o campo vazio. `operacao` falta no erro que recusa o
+próprio id, como operação de outra empresa.
 
 ### NF-e: a emissão só consulta
 
@@ -90,8 +94,8 @@ A reconciliação da emissão de NF-e (`carimbar reconciliar-nfe --operacao N`,
 `reconciliar_nfe` e `Emissor.reconciliar_nfe(operacao)`) só consulta a situação
 pela chave. Com `--saida`, grava o XML da nota autorizada.
 
-Cancelamento, carta de correção e inutilização reenviam o XML assinado salvo.
-Em produção, a CLI exige `--confirmar-producao`, o MCP exige
+Cancelamento, carta de correção e inutilização podem reenviar o XML assinado
+salvo. Em produção, a CLI exige `--confirmar-producao`, o MCP exige
 `confirmar_producao=true` e o Python exige `confirmar_producao=True`. O evento
 que já está `autorizada` ou `rejeitada` no journal devolve o resultado sem
 confirmação na CLI e no MCP. No Python a confirmação vale para qualquer operação
@@ -109,9 +113,11 @@ quando nada daquele número pôde chegar à Sefin:
 - até cinco saltos por operação. No sexto `E0014` a operação fica `rejeitada`.
 
 Com envio anterior possível, a operação fica pendente e só se consulta a DPS.
-XML cru (`--dps`, `Emissor.emitir`) nunca muda de número: a rejeição volta para
-o chamador e você corrige a DPS. Um 404 isolado não prova ausência de nota nem
-libera reenvio; resposta inconclusiva mantém a operação pendente.
+XML cru (`--dps`, `Emissor.emitir`) nunca muda de número: em HTTP 400 ou 409 com
+`E0014` sem direito ao salto, o carimbar consulta a DPS daquele número e, sem
+prova, deixa a operação pendente. Só o HTTP 422 vira `rejeitada` na hora. Um 404
+isolado não prova ausência de nota nem libera reenvio; resposta inconclusiva
+mantém a operação pendente.
 
 ### Cancelamento
 
@@ -124,8 +130,8 @@ a `cancelada` e o DANFSe sai marcado como cancelado.
 O A1 pode ser do próprio estabelecimento ou de outro estabelecimento da mesma
 raiz de CNPJ, com vínculo explícito à empresa: `carimbar empresa importar` e
 `Cofre.importar(empresa, id, pfx, senha)` guardam o certificado sob o CNPJ da
-empresa. O CNPJ da empresa continua no documento; o certificado de filial só
-assina.
+empresa. O CNPJ da empresa continua no documento; o A1 de filial assina a nota
+e autentica a conexão mTLS, sem virar o CNPJ do documento.
 
 A conferência local compara a raiz do CNPJ do titular. Ela não garante o vínculo
 cadastral do estabelecimento na autoridade.
@@ -140,6 +146,7 @@ e devolve `operacao`, `chave` e `acao` `recuperar`. Nada foi reemitido.
 - PDF: `carimbar danfse --operacao N --saida danfse.pdf`, ou `danfe-nfe` na
   NF-e.
 
+Cancelamento, carta de correção e inutilização de NF-e só têm XML, sem PDF.
 Comprovante indisponível não cria arquivo: a mensagem avisa que o arquivo não
 foi gravado.
 
@@ -151,7 +158,9 @@ respostas prontas de um arquivo. Não prova conformidade fiscal nem homologaçã
 ### Journal da 0.1.0
 
 Operação `falha_antes_envio` com XML enviado gravado, vinda de um journal da
-0.1.0, conta como envio possível. Ela só admite consulta.
+0.1.0, conta como envio possível. No cancelamento a `acao` é `reconciliar`. Na
+emissão a `acao` é `confirmar`, e `reconciliar-nfse` recusa o estado; repetir a
+confirmação consulta a DPS depois dos 300 s, sem reenviar.
 
 ### Exemplos
 
@@ -196,7 +205,7 @@ ferramenta de consulta.
 ```json
 {
   "name": "confirmar_emissao",
-  "arguments": {"empresa": "00000001000136", "token": "token-de-exemplo"}
+  "arguments": {"token": "token-de-exemplo"}
 }
 ```
 
@@ -303,12 +312,10 @@ ou `"Not Found"` contam como código válido, mesmo fora do padrão fiscal `E...
 vale só para respostas 4xx: respostas 2xx sem XML mantêm o contrato anterior,
 inclusive quando o código está ausente ou inválido.
 
-Na autorização, um 2xx sem corpo decodificável, como o `204`, não é rejeição: a
-operação fica `desconhecida` e só se consulta.
 
 | Código | Causa | Como o carimbar reage | O que fazer |
 |--------|-------|-----------------------|-------------|
-| `E0014` | Número da DPS já utilizado / duplicidade de numeração na Sefin. | **Somente na emissão por pedido** (`id_venda` presente, via `emitir --pedido` ou `Emissor.emitir_pedido`). Em rejeição HTTP 400 ou duplicidade HTTP 409 cujos erros contenham `E0014`, o carimbar gera uma nova DPS com o próximo número (novo `nDPS` e nova assinatura) e reenvia, até **5 saltos por operação**. Se a 6ª tentativa também retornar `E0014`, a operação é marcada como `rejeitada` e devolvida como rejeição fiscal. O salto só vale no primeiro envio comprovado daquele número: se alguma tentativa anterior da operação pode ter chegado à Sefin, nada é renumerado e a operação fica pendente, para consulta da DPS. Na emissão de XML cru (`--dps` / `Emissor.emitir`), nunca há retry nem troca de número: a rejeição é devolvida ao chamador. Um 409 sem `E0014` (ou sem operação de pedido) é marcado como desconhecido e reconciliado pela consulta da DPS, sem reenvio cego. Em HTTP 422, `E0014` não renumera: a operação é marcada como `rejeitada` final com um único envio. | Deixe o retry automático esgotar. Se a operação continuar rejeitada após os 5 saltos, consulte o journal/numeração da série e a situação das DPS na Sefin antes de tentar de novo; não crie laços manuais de reenvio. |
+| `E0014` | Número da DPS já utilizado / duplicidade de numeração na Sefin. | **Somente na emissão por pedido** (`id_venda` presente, via `emitir --pedido` ou `Emissor.emitir_pedido`). Em rejeição HTTP 400 ou duplicidade HTTP 409 cujos erros contenham `E0014`, o carimbar gera uma nova DPS com o próximo número (novo `nDPS` e nova assinatura) e reenvia, até **5 saltos por operação**. Se a 6ª tentativa também retornar `E0014`, a operação é marcada como `rejeitada` e devolvida como rejeição fiscal. O salto só vale no primeiro envio comprovado daquele número: se alguma tentativa anterior da operação pode ter chegado à Sefin, nada é renumerado e a operação fica pendente, para consulta da DPS. Na emissão de XML cru (`--dps` / `Emissor.emitir`) nunca há troca de número: em 400 ou 409 com `E0014`, a DPS daquele número é consultada e, sem prova, a operação fica pendente; só o 422 vira `rejeitada`. Um 409 sem `E0014` fica `desconhecida` e se consulta a DPS, sem reenvio cego. Em HTTP 422, `E0014` não renumera: a operação é marcada como `rejeitada` final com um único envio. | Deixe o retry automático esgotar. Se a operação continuar rejeitada após os 5 saltos, consulte o journal/numeração da série e a situação das DPS na Sefin antes de tentar de novo; não crie laços manuais de reenvio. |
 
 Os demais erros fiscais devolvidos pela Sefin (sem `E0014`) marcam a operação
 como `rejeitada` e preservam os erros na resposta; corrija o documento antes de
@@ -331,8 +338,9 @@ do **envio/reconciliação de eventos**. O código da SEFAZ (`cStat`) e o motivo
 | `105` / `106` | `retConsReciNFe/cStat` | Processamento pendente; a operação fica como `desconhecida` e o resultado é `recibo` (na CLI, saída 4 com o recibo). | Consulte o recibo depois; não emita uma segunda NF-e. |
 | `100` / `150` | `protNFe/infProt/cStat` | Autorizada; monta o `nfeProc` e grava a autorização no journal (exige o XML assinado enviado). | Use o XML autorizado/DANFE e não reenvie. |
 | `110` / `301` / `302` | `protNFe/infProt/cStat` | Denegada; marca a operação como `denegada` com chave, protocolo, código e motivo. | Não reenvie a mesma NF-e; trate o motivo da denegação (cadastro/emissão bloqueada) e gere outro documento apenas quando regularizado. |
-| `101` e demais códigos de protocolo | `protNFe/infProt/cStat` | Na autorização inicial, apenas `100`, `150`, `110`, `301` e `302` têm tratamento próprio; os demais, inclusive `101`, viram `rejeitada` com código e motivo. | Corrija o XML/dados conforme o motivo e prepare uma nova operação. |
-| Qualquer outro `cStat` de lote/recibo | `retEnviNFe/cStat` ou `retConsReciNFe/cStat` | Rejeitada (no envio) ou desconhecida (na consulta de recibo), com código e motivo preservados. | Leia o motivo antes de reenviar; em desconhecido, reconcilie primeiro. |
+| `101` e demais códigos de protocolo | `protNFe/infProt/cStat` | Na autorização inicial, apenas `100`, `150`, `110`, `301` e `302` têm tratamento próprio; os demais, inclusive `101`, viram `rejeitada` com código e motivo, exceto o `204`. | Corrija o XML/dados conforme o motivo e prepare uma nova operação. |
+| `204` | `retEnviNFe/cStat`, `retConsReciNFe/cStat` ou `protNFe/infProt/cStat` | Duplicidade de numeração: não vira `rejeitada`; a operação fica `desconhecida` com código e motivo preservados. | Consulte com `reconciliar-nfe` antes de qualquer novo envio. |
+| Qualquer outro `cStat` de lote/recibo | `retEnviNFe/cStat` ou `retConsReciNFe/cStat` | Rejeitada (no envio) ou desconhecida (na consulta de recibo), com código e motivo preservados; o `204` fica sempre `desconhecida`. | Leia o motivo antes de reenviar; em desconhecido, reconcilie primeiro. |
 
 ### Reconciliação da NF-e (`consultar-nfe` / `reconciliar-nfe`)
 

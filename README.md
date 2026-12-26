@@ -294,7 +294,7 @@ Sem a feature, os comandos de NFS-e são `init`, `empresa`, `emitir`,
 | Código | Significado |
 |:------:|-------------|
 | `0` | Sucesso |
-| `1` | Erro operacional: arquivo, validação, journal, cofre ou argumento lido do ambiente |
+| `1` | Erro operacional: arquivo, validação, journal ou cofre |
 | `2` | Erro de uso |
 | `3` | Rejeição fiscal |
 | `4` | Falha de transporte, resultado desconhecido ou operação pendente; também cobre todo erro HTTP de comando com operação, e sem operação o erro HTTP sai com `1` |

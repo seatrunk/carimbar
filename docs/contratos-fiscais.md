@@ -376,9 +376,10 @@ JSON da Sefin Nacional.
 - **API:** requisições `POST /nfse` e `POST /nfse/{chave}/eventos` levam o XML
   em GZip/base64. A resposta é lida com limite de 8 MiB descompactados. O cliente
   interpreta autorização, rejeição fiscal, duplicidade (HTTP 409) e resultado
-  desconhecido. A emissão nunca repete o mesmo número; só a emissão por pedido
-  troca o número da DPS e envia de novo depois de `E0014`, até cinco saltos e
-  apenas no primeiro envio comprovado daquele número, como descrito em
+  desconhecido. A emissão nunca repete o mesmo número sozinha: depois de
+  `falha_antes_envio`, confirmar de novo usa o mesmo número. Só a emissão por
+  pedido troca o número da DPS e envia de novo depois de `E0014`, até cinco
+  saltos e apenas no primeiro envio comprovado daquele número, como descrito em
   [rejeições](rejeicoes.md). Para reconciliar há `GET /dps/{idDps}` e
   `GET /nfse/{chave}`.
 - **Eventos:** o MVP implementa o cancelamento (`e101101`). O `Id` do pedido é
@@ -408,11 +409,13 @@ sem duplicar regras entre CLI, MCP e Python.
   XML autorizado, chave e protocolo.
 - **Resultado desconhecido:** uma falha depois do início da escrita persiste o
   estado `desconhecida`; `reconciliar_nfse` consulta `GET /dps/{id}` e, se
-  houver NFS-e, busca `GET /nfse/{chave}`. Em `enviada` ou `desconhecida`,
-  `confirmar_nfse` consulta em vez de enviar. O reenvio acontece em
-  `nao_encontrada`, depois de 300 s da reserva, e em `falha_antes_envio` cuja
-  repetição prova que nada chegou. A consulta também espera 300 s desde o envio
-  ou desde a consulta anterior.
+  houver NFS-e, busca `GET /nfse/{chave}`. `confirmar_nfse` envia em
+  `preparada`, em `falha_antes_envio` sem envio anterior possível e, com a mesma
+  DPS, em `nao_encontrada` de journal antigo depois de 300 s da reserva,
+  inclusive quando esse reenvio falhou antes de transmitir. Fora desses casos,
+  com envio anterior possível, consulta em vez de enviar. A consulta também
+  espera 300 s desde o envio ou desde a consulta anterior, e um 404 isolado não
+  libera reenvio.
 - **Reinício:** o journal e o cofre são arquivos locais; reabrir a fachada
   retoma operações `autorizada`, `rejeitada`, `enviada` e `desconhecida` sem
   perder o estado.
@@ -569,22 +572,24 @@ O binário `carimbar` reutiliza a fachada e o cofre; não duplica regras fiscais
 
 `carimbar::danfe` gera o DANFE de uma NF-e autorizada (`nfeProc`).
 
-- **Entrada:** exige `nfeProc` com `NFe` e `protNFe/infProt/cStat` `100` ou
-  `101`. XML sem protocolo ou com outro status é recusado.
+- **Entrada:** exige `nfeProc` com `NFe` e `protNFe/infProt/cStat` `100`, `150`
+  ou `101`. XML sem protocolo ou com outro status é recusado.
 - **Transcrição:** chave, protocolo, número, série, emissão, natureza da
   operação, emitente, destinatário, itens, totais, transporte, pagamento e
   informações complementares vêm do XML, sem recálculo.
-- **Layout:** A4, cabeçalho, código de barras Code128C da chave, blocos de
-  emitente/destinatário, tabela de itens, totais e rodapé numerado. Itens longos
-  quebram em várias páginas com cabeçalho repetido.
+- **Layout:** A4, cabeçalho, código de barras Code 128 da chave, com os
+  conjuntos C e A, blocos de emitente/destinatário, tabela de itens, totais e
+  rodapé numerado. Itens longos quebram em várias páginas com cabeçalho
+  repetido.
 - **Marcações:** homologação, contingência (`tpEmis != 1`) e cancelamento
   (`cStat` de protocolo `101`, evento de cancelamento `110111` com `cStat` `135`,
   `136` ou `155` para a mesma chave, ou opção explícita).
 - **Backend:** o mesmo `printpdf` do DANFSe; o código de barras usa
-  `barcoders` Code128C. A cobertura de glifos continua sendo a das fontes
-  padrão Helvetica.
-- **Integração:** `Emissor::gerar_danfe_nfe` só gera para operação NF-e
-  `autorizada` no journal. CLI e MCP expõem a geração sob `nfe-sha1`.
+  `barcoders` com Code 128 nos conjuntos C e A. A cobertura de glifos continua
+  sendo a das fontes padrão Helvetica.
+- **Integração:** `Emissor::gerar_danfe_nfe` gera para operação NF-e
+  `autorizada` e para `cancelada`, marcando o PDF neste caso. CLI e MCP expõem a
+  geração sob `nfe-sha1`.
 
 
 ## 6.12 Binding Python (#20)

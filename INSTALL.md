@@ -270,8 +270,9 @@ A CLI usa códigos estáveis em `snake_case` no envelope JSON de erro.
 <!-- codigos-erro:fim -->
 
 Quando a resposta da emissão se perde, o comando sai com `4` e o erro traz
-`operacao`, `estado`, `chave` e `acao`. O que fazer em cada estado, como
-consultar pelo id e como recuperar o XML ou o PDF sem reemitir está em
+`operacao`, `estado` e `acao`; `chave` só quando ela já existe. O que fazer em
+cada estado, como consultar pelo id e como recuperar o XML ou o PDF sem
+reemitir está em
 [consultar, confirmar e reenviar](docs/rejeicoes.md#consultar-confirmar-e-reenviar).
 
 ## 7. Nunca
