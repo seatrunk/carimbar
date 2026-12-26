@@ -284,17 +284,26 @@ acima.
 
 Com a feature `nfe-sha1`, a CLI também aceita `emitir-nfe`, `consultar-nfe`,
 `danfe-nfe`, `cancelar-nfe`, `cce-nfe`, `inutilizar-nfe` e `reconciliar-nfe`.
-A saída humana é o padrão; use `--json` para JSON.
+Sem a feature, os comandos de NFS-e são `init`, `empresa`, `emitir`,
+`consultar`, `cancelar`, `danfse`, `reconciliar-nfse`, `adn`, `parametros` e
+`diagnostico`. A saída humana é o padrão; use `--json` para JSON.
 
 **Códigos de saída**
 
+<!-- codigos-saida:inicio -->
 | Código | Significado |
 |:------:|-------------|
+| `0` | Sucesso |
+| `1` | Erro operacional: arquivo, validação, journal, cofre ou argumento lido do ambiente |
 | `2` | Erro de uso |
 | `3` | Rejeição fiscal |
-| `4` | Falha de transporte ou resultado desconhecido |
+| `4` | Falha de transporte, resultado desconhecido ou operação pendente; também cobre todo erro HTTP de comando com operação, e sem operação o erro HTTP sai com `1` |
 | `5` | Produção bloqueada |
 | `6` | Conflito de idempotência |
+<!-- codigos-saida:fim -->
+
+O que fazer quando o resultado não volta, e como recuperar o XML ou o PDF sem
+reemitir, está em [consultar, confirmar e reenviar](docs/rejeicoes.md#consultar-confirmar-e-reenviar).
 
 ### MCP
 
@@ -358,7 +367,7 @@ O acompanhamento central está na [issue #4](https://github.com/seatrunk/carimba
 - [Plano de implementação do MVP](docs/plano-mvp.md)
 - [Contratos fiscais, arquitetura e limites](docs/contratos-fiscais.md)
 - [Quem pode usar hoje](docs/quem-pode-usar.md)
-- [Rejeições e códigos de status](docs/rejeicoes.md)
+- [Rejeições, códigos de status e nota pendente](docs/rejeicoes.md)
 - [Release e publicação](docs/release.md)
 - [Homologação manual protegida](docs/homologacao.md)
 

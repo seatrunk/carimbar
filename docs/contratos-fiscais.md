@@ -376,8 +376,11 @@ JSON da Sefin Nacional.
 - **API:** requisições `POST /nfse` e `POST /nfse/{chave}/eventos` levam o XML
   em GZip/base64. A resposta é lida com limite de 8 MiB descompactados. O cliente
   interpreta autorização, rejeição fiscal, duplicidade (HTTP 409) e resultado
-  desconhecido. Emissão nunca é repetida automaticamente; para reconciliar há
-  `GET /dps/{idDps}` e `GET /nfse/{chave}`.
+  desconhecido. A emissão nunca repete o mesmo número; só a emissão por pedido
+  troca o número da DPS e envia de novo depois de `E0014`, até cinco saltos e
+  apenas no primeiro envio comprovado daquele número, como descrito em
+  [rejeições](rejeicoes.md). Para reconciliar há `GET /dps/{idDps}` e
+  `GET /nfse/{chave}`.
 - **Eventos:** o MVP implementa o cancelamento (`e101101`). O `Id` do pedido é
   `PRE` + chave + tipo, sem o número sequencial; o `EVT...` gerado pelo ambiente
   não é produzido localmente.
@@ -405,8 +408,11 @@ sem duplicar regras entre CLI, MCP e Python.
   XML autorizado, chave e protocolo.
 - **Resultado desconhecido:** uma falha depois do início da escrita persiste o
   estado `desconhecida`; `reconciliar_nfse` consulta `GET /dps/{id}` e, se
-  houver NFS-e, busca `GET /nfse/{chave}`. Só depois de uma reconciliação que
-  confirme ausência (`nao_encontrada`) um novo `confirmar_nfse` pode reenviar.
+  houver NFS-e, busca `GET /nfse/{chave}`. Em `enviada` ou `desconhecida`,
+  `confirmar_nfse` consulta em vez de enviar. O reenvio acontece em
+  `nao_encontrada`, depois de 300 s da reserva, e em `falha_antes_envio` cuja
+  repetição prova que nada chegou. A consulta também espera 300 s desde o envio
+  ou desde a consulta anterior.
 - **Reinício:** o journal e o cofre são arquivos locais; reabrir a fachada
   retoma operações `autorizada`, `rejeitada`, `enviada` e `desconhecida` sem
   perder o estado.
@@ -416,9 +422,9 @@ sem duplicar regras entre CLI, MCP e Python.
   `trim()`) libera. Ausência, vazio e qualquer outro valor bloqueiam. A promoção
   é administrativa e não é exposta pelo MCP.
 - **Limites:** o journal não processa segredos; o cofre continua sendo a única
-  fonte de certificado. A reconciliação de cancelamento depende de uma consulta
-  de eventos que ainda não foi implementada; cancelamentos com resultado
-  desconhecido ficam nesse estado até a próxima entrega.
+  fonte de certificado. A consulta do evento de cancelamento só conclui com
+  resposta que case com a chave, o autor e a sequência pedidos; sem essa prova,
+  o cancelamento continua pendente.
 
 
 ## 6.6 Distribuição ADN e parâmetros municipais (#14)
@@ -449,45 +455,53 @@ parametrização municipal; a fachada persiste o cursor e os documentos.
 
 `carimbar::danfe` gera o DANFSe offline a partir do XML da NFS-e autorizada.
 
-- **Entrada:** exige raiz `NFSe` com `infNFSe` e `cStat` autorizado (`100` ou
-  `101`). DPS isolada e XML com outro status são recusados.
+- **Entrada:** exige raiz `NFSe` com `infNFSe`, `DPS` embutida e `cStat`
+  autorizado (`100`, `102`, `103` ou `107`). DPS isolada e XML com outro status
+  são recusados.
 - **Transcrição:** chave, número, processamento, municípios, emitente, tomador,
   serviço, valores, base, alíquota, ISSQN e líquido vêm do XML, sem recálculo.
 - **Layout:** A4, cabeçalho, seções, rodapé numerado, quebra de texto longo e
-  múltiplas páginas. Homologação é marcada; cancelamento pode vir do `cStat`,
-  do evento (`e101101`/`e105102`) ou de opção explícita.
+  múltiplas páginas. Homologação é marcada; cancelamento pode vir do evento
+  (`e101101`, `e105102`, `e105104` ou `e305101`), desde que a chave do evento
+  case com a nota, ou de opção explícita.
 - **QR:** aponta para `https://www.nfse.gov.br/consultapublica?chave=...`. A URL
   deve ser reconferida antes de produção.
 - **Decisão de backend:** o esqueleto previa Typst. O MVP usa `printpdf` com
   fontes padrão Helvetica para evitar o runtime e a fonte empacotada do Typst.
   O PDF é offline e determinístico, mas a cobertura de glifos é a das fontes
   padrão. Uma troca para Typst pode ser feita sem mudar a API pública.
-- **Integração:** `Emissor::gerar_danfse` só gera para operação `autorizada`,
-  usando o XML persistido no journal; não há nova chamada à Sefin.
+- **Integração:** `Emissor::gerar_danfse` gera para operação `autorizada` e
+  para operação `cancelada`, marcando o PDF neste caso; usa o XML persistido no
+  journal e não faz nova chamada à Sefin.
 
 
 ## 6.8 CLI local (#16)
 
 O binário `carimbar` reutiliza a fachada e o cofre; não duplica regras fiscais.
 
-- **Comandos:** `empresa importar/listar/promover/rebaixar`, `emitir`,
-  `consultar`, `cancelar`, `danfse`, `adn sincronizar/documentos` e
-  `parametros convenio/aliquota/retencoes`.
+- **Comandos:** `init`, `empresa` (`importar`, `listar`, `promover`, `rebaixar`,
+  `configurar`, `perfil`), `emitir`, `consultar`, `cancelar`, `danfse`,
+  `reconciliar-nfse`, `adn sincronizar/documentos`, `parametros
+  convenio/aliquota/retencoes` e `diagnostico`. Com a feature `nfe-sha1`,
+  também `emitir-nfe`, `consultar-nfe`, `cancelar-nfe`, `cce-nfe`,
+  `inutilizar-nfe`, `reconciliar-nfe` e `danfe-nfe`.
 - **Segredos:** senha do PFX em `CARIMBAR_SENHA_PFX`; KEK em `CARIMBAR_KEK`
   (64 hex). Nenhum dos dois é aceito em argumento.
-- **Saída:** humana por padrão ou JSON com `--json`. Códigos estáveis: `2` uso,
-  `3` rejeição fiscal, `4` transporte/resultado desconhecido, `5` produção
-  bloqueada, `6` conflito de idempotência, `1` erro operacional.
+- **Saída:** humana por padrão ou JSON com `--json`. Códigos estáveis: `0`
+  sucesso, `1` erro operacional, `2` uso, `3` rejeição fiscal, `4`
+  transporte, resultado desconhecido ou pendência, `5` produção bloqueada e `6`
+  conflito de idempotência. Todo erro HTTP de comando com operação sai com `4`;
+  sem operação, o erro HTTP sai com `1`.
 - **Produção:** `empresa promover` exige `--confirmar` com o CNPJ e respeita o
   kill switch (produção exige `CARIMBAR_PRODUCAO=1`).
 - **Emissão:** aceita DPS em XML, prepara pelo journal, assina e confirma;
   pode gravar XML autorizado e DANFSe.
 - **Teste simulado:** em build de depuração, `--replay <arquivo>` lê respostas
-  JSON prontas. Em release, o recurso é recusado. Testes de processo cobrem
-  `--help`, `--version`, falta de empresa, emissão completa, rejeição e kill
-  switch.
-- **Limites:** a CLI só emite NFS-e neste momento; NF-e entra na #18. O
-  transporte real exige `CARIMBAR_RAIZES` com raízes DER.
+  JSON prontas e `--relogio` fixa o instante; os dois ficam fora da ajuda. Em
+  release os argumentos não existem. Testes de processo cobrem `--help`,
+  `--version`, falta de empresa, emissão completa, rejeição e kill switch.
+- **Limites:** os comandos de NF-e dependem da feature `nfe-sha1`. O transporte
+  real exige `CARIMBAR_RAIZES` com raízes DER.
 
 
 ## 6.9 Servidor MCP local (#17)
@@ -495,9 +509,14 @@ O binário `carimbar` reutiliza a fachada e o cofre; não duplica regras fiscais
 `carimbar-mcp` expõe a fachada por stdio usando `rmcp`.
 
 - **Ferramentas:** `preparar_emissao`, `confirmar_emissao`, `consultar_nfse`,
-  `preparar_cancelamento`, `confirmar_cancelamento`, `gerar_danfse`,
-  `sincronizar_adn`, `consultar_convenio`, `consultar_aliquota` e
-  `estado_operacao`.
+  `preparar_cancelamento`, `confirmar_cancelamento`, `reconciliar_nfse`,
+  `gerar_danfse`, `sincronizar_adn`, `consultar_convenio`,
+  `consultar_aliquota`, `estado_operacao`, `diagnosticar` e `perfil_empresa`.
+  Com a feature `nfe-sha1`, também `preparar_emissao_nfe`,
+  `confirmar_emissao_nfe`, `preparar_cancelamento_nfe`,
+  `confirmar_cancelamento_nfe`, `preparar_cce_nfe`, `confirmar_cce_nfe`,
+  `preparar_inutilizacao_nfe`, `confirmar_inutilizacao_nfe`, `reconciliar_nfe`,
+  `consultar_nfe` e `gerar_danfe_nfe`.
 - **Duas fases:** `preparar_*` valida e persiste a operação na fachada, sem
   enviar, e devolve um token. O token carrega empresa, ambiente e o conteúdo
   exato; `confirmar_*` só aceita aquele conteúdo.
@@ -532,17 +551,18 @@ O binário `carimbar` reutiliza a fachada e o cofre; não duplica regras fiscais
 - **Eventos:** cancelamento (`110111`) e carta de correção (`110110`) com
   assinatura sobre `infEvento`; inutilização com assinatura sobre `infInut`.
 - **Fachada:** `preparar_nfe_xml`, `confirmar_nfe`, `reconciliar_nfe`,
-  `consultar_nfe` e `reservar_numero_nfe`. O journal guarda XML/protocolo,
-  reivindica o envio e reconcilia por consulta. A reserva de número é atômica
-  entre conexões.
-- **Interfaces:** CLI ganhou `emitir-nfe`/`consultar-nfe` e o MCP ganhou
-  `preparar_emissao_nfe`/`confirmar_emissao_nfe`/`consultar_nfe`, todos
-  dependentes da feature `nfe-sha1`.
+  `consultar_nfe`, `gerar_danfe_nfe` e `reservar_numero_nfe`. O journal guarda
+  XML/protocolo, reivindica o envio e reconcilia por consulta; a emissão só
+  consulta e os eventos podem retransmitir o XML assinado salvo. A reserva de
+  número é atômica entre conexões.
+- **Interfaces:** a CLI expõe `emitir-nfe`, `consultar-nfe`, `cancelar-nfe`,
+  `cce-nfe`, `inutilizar-nfe`, `reconciliar-nfe` e `danfe-nfe`; o MCP expõe as
+  versões em duas fases de emissão, cancelamento, CC-e e inutilização, além de
+  `reconciliar_nfe`, `consultar_nfe` e `gerar_danfe_nfe`. Tudo depende da
+  feature `nfe-sha1`.
 - **Limites:** o modelo cobre uma operação de venda simples; comércio exterior,
   combustíveis, importação/exportação, transporte detalhado, agricultura e
-  grupos opcionais não estão modelados. Eventos e inutilização estão no cliente
-  e na fachada, mas a CLI/MCP expõem apenas emissão/consulta nesta entrega.
-  NFC-e continua fora do MVP.
+  grupos opcionais não estão modelados. NFC-e continua fora do MVP.
 
 
 ## 6.11 DANFE em PDF (#19)
@@ -558,7 +578,8 @@ O binário `carimbar` reutiliza a fachada e o cofre; não duplica regras fiscais
   emitente/destinatário, tabela de itens, totais e rodapé numerado. Itens longos
   quebram em várias páginas com cabeçalho repetido.
 - **Marcações:** homologação, contingência (`tpEmis != 1`) e cancelamento
-  (`cStat=101`, evento `e101101`/`e105102` ou opção explícita).
+  (`cStat` de protocolo `101`, evento de cancelamento `110111` com `cStat` `135`,
+  `136` ou `155` para a mesma chave, ou opção explícita).
 - **Backend:** o mesmo `printpdf` do DANFSe; o código de barras usa
   `barcoders` Code128C. A cobertura de glifos continua sendo a das fontes
   padrão Helvetica.
@@ -571,12 +592,16 @@ O binário `carimbar` reutiliza a fachada e o cofre; não duplica regras fiscais
 O pacote `carimbar` no PyPI é construído pelo maturin sobre `carimbar-py`.
 
 - **API:** `Cofre` (importar/listar/remover/rotação/auditoria), `Emissor`
-  (promover/rebaixar, preparar/emitir/confirmar, consultar, cancelar, DANFSe,
-  ADN, parâmetros e estado) e `Dinheiro`.
+  (promover/rebaixar, preparar/emitir/confirmar, consultar, cancelar,
+  reconciliação da emissão e do cancelamento de NFS-e, reconciliação de NF-e,
+  DANFSe, DANFE, ADN, parâmetros e estado) e `Dinheiro`.
 - **Dinheiro:** entra e sai como texto; `Dinheiro(float)` é recusado pelo
   binding. Somas usam `Decimal`/`Dinheiro`, sem conversão por `float`.
-- **Erros:** `ErroValidacao`, `ErroFiscal`, `ErroTransporte`, `ErroProducao`,
-  `ErroConflito` e `ErroCofre`, todos derivados de `ErroCarimbar`.
+- **Erros:** `ErroValidacao`, `ErroFiscal`, `ErroTransporte` (alias de
+  `ErroTransporteCarimbar`), `ErroProducao`, `ErroConflito` e `ErroCofre`, todos
+  derivados de `ErroCarimbar`. Cada exceção carrega `codigo` e, quando o estado
+  é conhecido, `operacao`, `estado`, `chave` e `acao`; o valor é `None` quando
+  não se aplica. A classe base já declara os quatro atributos.
 - **GIL:** operações de rede/cofre no `Emissor` usam `Python::detach`; o cofre
   usa `Mutex<Cofre>` para satisfazer o contrato `Send + Sync` do PyO3.
 - **NF-e:** o wheel habilita `nfe-sha1` com OpenSSL vendored, então
