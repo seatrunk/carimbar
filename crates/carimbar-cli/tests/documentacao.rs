@@ -1,6 +1,6 @@
 //! Testes de documentação contra as tabelas do INSTALL.md.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -621,16 +621,165 @@ fn metodos_citados(texto: &str) -> Vec<String> {
     nomes
 }
 
-fn nomes_citados_mcp(texto: &str) -> Vec<String> {
-    texto
-        .lines()
-        .filter_map(|linha| {
-            let linha = linha.trim();
-            let resto = linha.strip_prefix("\"name\": \"")?;
-            let fim = resto.find('"')?;
-            Some(resto[..fim].to_owned())
-        })
-        .collect()
+/// Blocos de código da seção, com a linguagem informada na cerca.
+fn blocos_de_codigo(texto: &str) -> Vec<(String, String)> {
+    let mut blocos = Vec::new();
+    let mut dentro = false;
+    let mut linguagem = String::new();
+    let mut corpo = String::new();
+    for linha in texto.lines() {
+        let limpa = linha.trim();
+        if let Some(cerca) = limpa.strip_prefix("```") {
+            if dentro {
+                blocos.push((linguagem.clone(), corpo.clone()));
+                corpo.clear();
+                dentro = false;
+            } else {
+                linguagem = cerca.trim().to_owned();
+                dentro = true;
+            }
+            continue;
+        }
+        if dentro {
+            corpo.push_str(linha);
+            corpo.push('\n');
+        }
+    }
+    blocos
+}
+
+/// Chamadas MCP dos exemplos: ferramenta e nomes dos argumentos.
+fn chamadas_mcp(texto: &str) -> Vec<(String, Vec<String>)> {
+    let mut chamadas = Vec::new();
+    for (linguagem, corpo) in blocos_de_codigo(texto) {
+        if linguagem != "json" {
+            continue;
+        }
+        let Ok(valor) = serde_json::from_str::<serde_json::Value>(&corpo) else {
+            continue;
+        };
+        let Some(nome) = valor.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let mut argumentos = Vec::new();
+        if let Some(objeto) = valor
+            .get("arguments")
+            .and_then(serde_json::Value::as_object)
+        {
+            argumentos.extend(objeto.keys().cloned());
+        }
+        chamadas.push((nome.to_owned(), argumentos));
+    }
+    chamadas
+}
+
+/// Campos da struct de requisição de cada ferramenta MCP.
+fn campos_das_ferramentas(fonte: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut assinaturas = Vec::new();
+    let mut pendente = false;
+    let mut atual: Option<(String, Option<String>)> = None;
+    for linha in fonte.lines() {
+        let limpa = linha.trim();
+        if limpa.starts_with("#[tool(") {
+            pendente = true;
+            continue;
+        }
+        if pendente && let Some(resto) = limpa.strip_prefix("fn ") {
+            if let Some((nome, _)) = resto.split_once('(') {
+                atual = Some((nome.trim().to_owned(), None));
+            }
+            pendente = false;
+            continue;
+        }
+        let Some((_, requisicao)) = atual.as_mut() else {
+            continue;
+        };
+        if let Some(inicio) = limpa.find("Parameters<") {
+            let resto = &limpa[inicio + "Parameters<".len()..];
+            if let Some(fim) = resto.find('>') {
+                *requisicao = Some(resto[..fim].trim().to_owned());
+            }
+        }
+        if limpa.starts_with(')')
+            && let Some(par) = atual.take()
+        {
+            assinaturas.push(par);
+        }
+    }
+    if let Some(par) = atual.take() {
+        assinaturas.push(par);
+    }
+
+    let mut campos = BTreeMap::new();
+    let mut estrutura: Option<String> = None;
+    for linha in fonte.lines() {
+        let limpa = linha.trim();
+        if let Some(resto) = limpa.strip_prefix("struct ")
+            && let Some((nome, _)) = resto.split_once(' ')
+        {
+            estrutura = Some(nome.trim().to_owned());
+            continue;
+        }
+        let Some(nome) = estrutura.as_ref() else {
+            continue;
+        };
+        if linha.starts_with('}') {
+            estrutura = None;
+            continue;
+        }
+        if limpa.starts_with("#[") || limpa.is_empty() {
+            continue;
+        }
+        if let Some((campo, _)) = limpa.split_once(':') {
+            campos
+                .entry(nome.clone())
+                .or_insert_with(BTreeSet::new)
+                .insert(campo.trim().to_owned());
+        }
+    }
+
+    let mut resultado = BTreeMap::new();
+    for (ferramenta, requisicao) in assinaturas {
+        let campos_da_requisicao = requisicao
+            .as_ref()
+            .and_then(|nome| campos.get(nome).cloned())
+            .unwrap_or_default();
+        resultado.insert(ferramenta, campos_da_requisicao);
+    }
+    resultado
+}
+
+fn verificar_chamadas_mcp(secao: &str, fonte_mcp: &str) -> Result<(), String> {
+    let ferramentas = ferramentas_mcp(fonte_mcp);
+    if ferramentas.is_empty() {
+        return Err("nenhuma ferramenta MCP encontrada no código".to_owned());
+    }
+    let chamadas = chamadas_mcp(secao);
+    if chamadas.is_empty() {
+        return Err("a seção da recuperação precisa de exemplos de MCP".to_owned());
+    }
+    let campos = campos_das_ferramentas(fonte_mcp);
+    for (nome, argumentos) in chamadas {
+        if !ferramentas.iter().any(|ferramenta| ferramenta == &nome) {
+            return Err(format!(
+                "ferramenta MCP citada não existe no código: {nome}"
+            ));
+        }
+        let aceitos = campos.get(&nome).cloned().unwrap_or_default();
+        if aceitos.is_empty() {
+            return Err(format!(
+                "a ferramenta {nome} precisa de campos de requisição no código"
+            ));
+        }
+        for argumento in argumentos {
+            if !aceitos.contains(&argumento) {
+                return Err(format!(
+                    "argumento {argumento} não existe na requisição de {nome}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 const CNPJ_SINTETICO: &str = "00000001000136";
@@ -743,22 +892,8 @@ fn ferramentas_e_metodos_dos_exemplos_existem_no_codigo() {
     let secao = trecho_entre(&texto, "docs/rejeicoes.md", "recuperacao")
         .expect("docs/rejeicoes.md precisa delimitar a seção da recuperação");
     let fonte_mcp = ler(&raiz.join("crates/carimbar-cli/src/mcp/mod.rs")).expect("lê o MCP");
-    let ferramentas = ferramentas_mcp(&fonte_mcp);
-    assert!(
-        !ferramentas.is_empty(),
-        "nenhuma ferramenta MCP encontrada no código"
-    );
-    let citadas = nomes_citados_mcp(&secao);
-    assert!(
-        !citadas.is_empty(),
-        "a seção da recuperação precisa de exemplos de MCP"
-    );
-    for nome in citadas {
-        assert!(
-            ferramentas.iter().any(|ferramenta| ferramenta == &nome),
-            "ferramenta MCP citada não existe no código: {nome}"
-        );
-    }
+    verificar_chamadas_mcp(&secao, &fonte_mcp)
+        .expect("as chamadas de MCP precisam existir com os argumentos da requisição");
     let fonte_python = ler(&raiz.join("crates/carimbar-py/src/lib.rs")).expect("lê o binding");
     let metodos = nomes_python(&fonte_python);
     assert!(
@@ -776,6 +911,24 @@ fn ferramentas_e_metodos_dos_exemplos_existem_no_codigo() {
             "método Python citado não existe no binding: {nome}"
         );
     }
+}
+
+#[test]
+fn argumento_de_mcp_fora_da_requisicao_falha_com_o_nome() {
+    let raiz = raiz();
+    let texto = ler(&raiz.join("docs/rejeicoes.md")).expect("lê docs/rejeicoes.md");
+    let secao = trecho_entre(&texto, "docs/rejeicoes.md", "recuperacao")
+        .expect("docs/rejeicoes.md precisa delimitar a seção da recuperação");
+    let fonte_mcp = ler(&raiz.join("crates/carimbar-cli/src/mcp/mod.rs")).expect("lê o MCP");
+    let inventado = secao.replacen(
+        "\"arguments\": {\"token\": \"token-de-exemplo\"}",
+        "\"arguments\": {\"token\": \"token-de-exemplo\", \"empresa\": \"00000001000136\"}",
+        1,
+    );
+    let erro = verificar_chamadas_mcp(&inventado, &fonte_mcp)
+        .expect_err("argumento inexistente precisa falhar");
+    assert!(erro.contains("empresa"), "{erro}");
+    assert!(erro.contains("confirmar_emissao"), "{erro}");
 }
 
 #[test]
