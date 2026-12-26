@@ -1036,6 +1036,20 @@ fn chaves_do_braco_desconhecido(fonte: &str) -> Result<BTreeSet<String>, String>
     Ok(chaves)
 }
 
+fn conferir_estado_e_acao(
+    objeto: &serde_json::Map<String, serde_json::Value>,
+    bloco: &str,
+) -> Result<(), String> {
+    let estado = objeto.get("estado").and_then(serde_json::Value::as_str);
+    let acao = objeto.get("acao").and_then(serde_json::Value::as_str);
+    if estado == Some("desconhecida") && acao == Some("reconciliar") {
+        return Ok(());
+    }
+    Err(format!(
+        "bloco {bloco} precisa de estado desconhecida e de ação reconciliar"
+    ))
+}
+
 fn verificar_resposta_perdida_mcp(secao: &str, fonte_mcp: &str) -> Result<(), String> {
     let valor = ler_json_bloco(secao, "mcp:resposta-perdida-resultado")?;
     let Some(objeto) = valor.as_object() else {
@@ -1052,6 +1066,7 @@ fn verificar_resposta_perdida_mcp(secao: &str, fonte_mcp: &str) -> Result<(), St
             "bloco mcp:resposta-perdida-resultado usa {chaves:?}, esperado {esperadas:?}"
         ));
     }
+    conferir_estado_e_acao(objeto, "mcp:resposta-perdida-resultado")?;
 
     let valor = ler_json_bloco(secao, "mcp:resposta-perdida-erro")?;
     let Some(objeto) = valor.as_object() else {
@@ -1074,7 +1089,7 @@ fn verificar_resposta_perdida_mcp(secao: &str, fonte_mcp: &str) -> Result<(), St
             "bloco mcp:resposta-perdida-erro usa {chaves:?}, esperado {esperadas:?}"
         ));
     }
-    Ok(())
+    conferir_estado_e_acao(interno, "mcp:resposta-perdida-erro")
 }
 
 fn verificar_linha_transporte(install: &str) -> Result<(), String> {
@@ -1404,6 +1419,7 @@ fn copias_divergentes_revelam_resposta_perdida_divergente() {
         .expect("docs/rejeicoes.md precisa delimitar a seção da recuperação");
     let fonte_mcp = ler(&raiz.join("crates/carimbar-cli/src/mcp/mod.rs")).expect("lê o MCP");
     verificar_resposta_perdida_mcp(&secao, &fonte_mcp).expect("a seção original precisa passar");
+    let envelope = bloco_marcado(&secao, "mcp:resposta-perdida-erro").expect("bloco do envelope");
     let com_erro = secao.replacen(
         "{\"estado\": \"desconhecida\", \"operacao\": 7,",
         "{\"erro\": {}, \"estado\": \"desconhecida\", \"operacao\": 7,",
@@ -1413,11 +1429,26 @@ fn copias_divergentes_revelam_resposta_perdida_divergente() {
         .expect_err("o resultado com erro precisa falhar");
     assert!(erro.contains("mcp:resposta-perdida-resultado"), "{erro}");
     assert!(erro.contains("erro"), "{erro}");
-    let sem_acao = secao.replacen(
-        "\"estado\": \"falha_antes_envio\", \"acao\": \"confirmar\"",
-        "\"estado\": \"falha_antes_envio\"",
+    let estado_errado = secao.replacen(
+        "{\"estado\": \"desconhecida\", \"operacao\": 7,",
+        "{\"estado\": \"enviada\", \"operacao\": 7,",
         1,
     );
+    let erro = verificar_resposta_perdida_mcp(&estado_errado, &fonte_mcp)
+        .expect_err("o resultado com outro estado precisa falhar");
+    assert!(erro.contains("mcp:resposta-perdida-resultado"), "{erro}");
+    assert!(erro.contains("desconhecida"), "{erro}");
+    let acao_errada = secao.replacen(
+        &envelope,
+        &envelope.replace("\"acao\": \"reconciliar\"", "\"acao\": \"confirmar\""),
+        1,
+    );
+    let erro = verificar_resposta_perdida_mcp(&acao_errada, &fonte_mcp)
+        .expect_err("o envelope com outra acao precisa falhar");
+    assert!(erro.contains("mcp:resposta-perdida-erro"), "{erro}");
+    assert!(erro.contains("reconciliar"), "{erro}");
+    let campo = ", \"acao\": \"reconciliar\"";
+    let sem_acao = secao.replacen(&envelope, &envelope.replace(campo, ""), 1);
     let erro = verificar_resposta_perdida_mcp(&sem_acao, &fonte_mcp)
         .expect_err("o envelope sem acao precisa falhar");
     assert!(erro.contains("mcp:resposta-perdida-erro"), "{erro}");
