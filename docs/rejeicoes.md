@@ -44,10 +44,16 @@ com o mesmo id:
   token é de uso único e o mesmo conteúdo aponta para a mesma operação.
 - Python: `Emissor.confirmar_emissao(operacao)`.
 
-Com a operação `enviada` ou `desconhecida` nada reenvia. `emitir --pedido` e
-`emitir_pedido` devolvem a pendência sem rede, com 4 e `acao` `reconciliar`.
-`emitir --dps`, `confirmar_emissao` e `Emissor.confirmar_emissao(operacao)`
-consultam a DPS depois dos 300 s e podem devolver a nota já autorizada.
+Com a operação `enviada` ou `desconhecida` nada reenvia. `emitir --pedido`,
+`emitir_pedido` e a `confirmar_emissao` do MCP com token de `pedido` devolvem a
+pendência sem rede, e a CLI sai com 4 e `acao` `reconciliar`. Só o token de
+`dps_xml` consulta a DPS depois dos 300 s. `emitir --dps` e
+`Emissor.confirmar_emissao(operacao)` também consultam depois dos 300 s e podem
+devolver a nota já autorizada. Para recuperar, use `reconciliar_nfse`.
+
+Em produção, além de `CARIMBAR_PRODUCAO=1`, a `confirmar_emissao` do MCP exige
+`confirmar_producao=true`, e no Python `emitir`, `emitir_pedido` e
+`confirmar_emissao` exigem `confirmar_producao=True`.
 
 ### Reenviar às cegas
 
@@ -62,8 +68,8 @@ CLI, no MCP e no Python.
 |---|---|---|
 | `preparada` | `confirmar` | Nada foi enviado. Repita o comando com os mesmos dados, prepare de novo ou chame `confirmar_emissao`. |
 | `falha_antes_envio` | `confirmar`; `reconciliar` no cancelamento de NFS-e com envio possível | A falha foi antes da transmissão. Repita o envio. No cancelamento que pode ter chegado, consulte primeiro. |
-| `enviada` | `reconciliar` | O envio começou e a resposta não veio. Consulte e não reenvie. |
-| `desconhecida` | `reconciliar` | A resposta se perdeu (queda, tempo esgotado ou erro HTTP) ou veio inconclusiva. Consulte de novo. |
+| `enviada` | `reconciliar` | O envio começou e a resposta não veio. Consulte e não reenvie. Em evento de NF-e, a reconciliação pode retransmitir o XML assinado salvo, como na seção NF-e modelo 55. |
+| `desconhecida` | `reconciliar` | A resposta se perdeu (queda, tempo esgotado ou erro HTTP) ou veio inconclusiva. Consulte de novo. Em evento de NF-e, a reconciliação pode retransmitir o XML assinado salvo, como na seção NF-e modelo 55. |
 | `nao_encontrada` | `reconciliar` na NFS-e; `confirmar` na NF-e | Na NF-e o `217` provou que a nota não existe, e confirmar envia de novo. Na NFS-e o estado só vem de journal antigo: a consulta da DPS ainda pode achar a nota. |
 | `rejeitada` | `corrigir` | Corrija os dados e prepare uma operação nova. |
 | `autorizada` | `nenhuma`; `recuperar` se a gravação do XML ou do PDF falhar | Nota emitida. Nada a enviar. Se o arquivo não foi gravado, gere o arquivo de novo. |
@@ -73,13 +79,15 @@ CLI, no MCP e no Python.
 
 ### Onde o id, o estado, a chave e a ação aparecem
 
-Id, estado, chave e ação saem também nos erros:
+Id, estado, chave e ação saem também nas respostas:
 
 - CLI: na mensagem de stderr, como `(operação 7, chave 355030..., use carimbar
   reconciliar-nfse --operacao 7)`. Com `--json`, o erro vai para stderr no
   envelope `{"erro": {"codigo", "mensagem", "operacao", "estado", "chave",
   "acao"}}`.
-- MCP: no erro estruturado, com os mesmos campos dentro de `erro`.
+- MCP: no resultado, sem `erro`, com os campos no nível de cima para HTTP 5xx e
+  rejeição; dentro de `erro` para queda de conexão, conflito, falha antes do
+  envio e recusa. Quem integra decide por `estado` e `acao` nos dois formatos.
 - Python: nos atributos `codigo`, `operacao`, `estado`, `chave` e `acao` da
   exceção, em `ErroCarimbar` e nas classes derivadas.
 
@@ -95,11 +103,13 @@ A reconciliação da emissão de NF-e (`carimbar reconciliar-nfe --operacao N`,
 pela chave. Com `--saida`, grava o XML da nota autorizada.
 
 Cancelamento, carta de correção e inutilização podem reenviar o XML assinado
-salvo. Em produção, a CLI exige `--confirmar-producao`, o MCP exige
-`confirmar_producao=true` e o Python exige `confirmar_producao=True`. O evento
-que já está `autorizada` ou `rejeitada` no journal devolve o resultado sem
-confirmação na CLI e no MCP. No Python a confirmação vale para qualquer operação
-de NF-e em produção.
+salvo. A exigência de confirmação é ao reconciliar esses eventos em produção com
+`carimbar reconciliar-nfe --confirmar-producao`: a opção só existe nesse
+comando, e `cancelar-nfe`, `cce-nfe` e `inutilizar-nfe` recusam a opção com saída
+2. O MCP exige `confirmar_producao=true` e o Python exige
+`confirmar_producao=True`. O evento que já está `autorizada` ou `rejeitada` no
+journal devolve o resultado sem confirmação na CLI e no MCP. No Python a
+confirmação vale para qualquer operação de NF-e em produção.
 
 ### Proteção depois de `E0014`
 
@@ -188,7 +198,7 @@ carimbar --empresa 00000001000136 --json emitir --pedido pedido.json \
 ```
 
 ```json
-{"erro": {"codigo": "transporte", "mensagem": "resultado desconhecido na operação 7", "operacao": 7, "estado": "desconhecida", "acao": "reconciliar"}}
+{"erro": {"codigo": "transporte", "mensagem": "resultado desconhecido na operação 7: HTTP 500: corpo da resposta", "operacao": 7, "estado": "desconhecida", "acao": "reconciliar"}}
 ```
 
 Depois do prazo da consulta, o mesmo id traz a nota e os arquivos.
@@ -209,8 +219,21 @@ ferramenta de consulta.
 }
 ```
 
+A resposta perdida volta em dois formatos. No HTTP 5xx e na rejeição fiscal, a
+ferramenta responde um resultado, sem `erro`:
+
+<!-- bloco:mcp:resposta-perdida-resultado -->
 ```json
-{"erro": {"codigo": "transporte", "mensagem": "resultado desconhecido", "operacao": 7, "estado": "desconhecida", "acao": "reconciliar"}}
+{"estado": "desconhecida", "operacao": 7, "detalhe": "HTTP 500: corpo da resposta", "acao": "reconciliar"}
+```
+
+Com pedido, o resultado traz também `id_venda` e `numero_dps`. Na queda de
+conexão ou no tempo esgotado antes do envio, a ferramenta responde o envelope
+`erro`:
+
+<!-- bloco:mcp:resposta-perdida-erro -->
+```json
+{"erro": {"codigo": "transporte", "mensagem": "resultado desconhecido", "operacao": 7, "estado": "falha_antes_envio", "acao": "confirmar"}}
 ```
 
 ```json
@@ -247,7 +270,10 @@ except ErroTransporteCarimbar as erro:
 ```
 
 A exceção também traz a chave quando ela já existe. A consulta usa o id
-impresso, sem reenviar.
+impresso, sem reenviar. Antes dos 300 s, `reconciliar_nfse` levanta
+`ErroCarimbar` com `codigo` `conflito`, não `ErroConflito`. O id vale para o
+journal em que a operação foi criada: a CLI usa o journal do ambiente ou o
+padrão, e o exemplo Python usa o arquivo passado ao `Emissor`.
 
 <!-- bloco:python:recuperar-arquivo -->
 ```python
