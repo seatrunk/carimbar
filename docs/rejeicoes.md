@@ -85,9 +85,10 @@ Id, estado, chave e ação saem também nas respostas:
   reconciliar-nfse --operacao 7)`. Com `--json`, o erro vai para stderr no
   envelope `{"erro": {"codigo", "mensagem", "operacao", "estado", "chave",
   "acao"}}`.
-- MCP: no resultado, sem `erro`, com os campos no nível de cima para HTTP 5xx e
-  rejeição; dentro de `erro` para queda de conexão, conflito, falha antes do
-  envio e recusa. Quem integra decide por `estado` e `acao` nos dois formatos.
+- MCP: no resultado, sem `erro`, com os campos no nível de cima, para a queda
+  depois do envio, o HTTP 5xx e a rejeição; dentro de `erro` para os demais
+  erros HTTP, a falha antes do envio, o conflito e a recusa. Quem integra decide
+  por `estado` e `acao` nos dois formatos.
 - Python: nos atributos `codigo`, `operacao`, `estado`, `chave` e `acao` da
   exceção, em `ErroCarimbar` e nas classes derivadas.
 
@@ -105,8 +106,8 @@ pela chave. Com `--saida`, grava o XML da nota autorizada.
 Cancelamento, carta de correção e inutilização podem reenviar o XML assinado
 salvo. A exigência de confirmação é ao reconciliar esses eventos em produção com
 `carimbar reconciliar-nfe --confirmar-producao`: a opção só existe nesse
-comando, e `cancelar-nfe`, `cce-nfe` e `inutilizar-nfe` recusam a opção com saída
-2. O MCP exige `confirmar_producao=true` e o Python exige
+comando, e `cancelar-nfe`, `cce-nfe` e `inutilizar-nfe` recusam a opção com
+saída 2. O MCP exige `confirmar_producao=true` e o Python exige
 `confirmar_producao=True`. O evento que já está `autorizada` ou `rejeitada` no
 journal devolve o resultado sem confirmação na CLI e no MCP. No Python a
 confirmação vale para qualquer operação de NF-e em produção.
@@ -219,22 +220,25 @@ ferramenta de consulta.
 }
 ```
 
-A resposta perdida volta em dois formatos. No HTTP 5xx e na rejeição fiscal, a
-ferramenta responde um resultado, sem `erro`:
+Resposta perdida é a queda de conexão ou o tempo esgotado depois de começar a
+enviar, e o HTTP 5xx. Nos dois casos a ferramenta responde um resultado, sem
+`erro`, com `estado` `desconhecida` e `acao` `reconciliar`:
 
 <!-- bloco:mcp:resposta-perdida-resultado -->
 ```json
 {"estado": "desconhecida", "operacao": 7, "detalhe": "HTTP 500: corpo da resposta", "acao": "reconciliar"}
 ```
 
-Com pedido, o resultado traz também `id_venda` e `numero_dps`. Na queda de
-conexão ou no tempo esgotado antes do envio, a ferramenta responde o envelope
-`erro`:
+Com pedido, o resultado traz também `id_venda` e `numero_dps`. Nos demais erros
+HTTP, como o 429, a ferramenta responde o envelope `erro`:
 
 <!-- bloco:mcp:resposta-perdida-erro -->
 ```json
-{"erro": {"codigo": "transporte", "mensagem": "resultado desconhecido", "operacao": 7, "estado": "falha_antes_envio", "acao": "confirmar"}}
+{"erro": {"codigo": "transporte", "mensagem": "NFS-e: HTTP 429: corpo da resposta", "operacao": 7, "estado": "desconhecida", "acao": "reconciliar"}}
 ```
+
+Se a falha foi antes do envio, o `erro` traz `falha_antes_envio` e `confirmar`,
+e nada chegou à Sefin.
 
 ```json
 {
