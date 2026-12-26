@@ -786,7 +786,7 @@ fn comandos_de_eventos_nfe_pela_cli() {
     );
     let cancelamento: serde_json::Value =
         serde_json::from_slice(&saida.stdout).expect("JSON cancelamento");
-    assert_eq!(cancelamento["estado"], "autorizada");
+    assert_eq!(cancelamento["estado"], "cancelada");
     let operacao_cancelamento = cancelamento["operacao"].as_i64().expect("op cancelamento");
 
     let replay = json!({
@@ -1565,6 +1565,36 @@ fn emitir_pedido_le_json_da_entrada_padrao() {
     assert_eq!(json["id_venda"], "venda-equivalencia");
     assert_eq!(json["numero_dps"], 1);
     assert_eq!(json["operacao"], 1);
+    assert_eq!(json["acao"], "nenhuma", "{json}");
+
+    replay_vazio(&dir);
+    let saida = rodar_com_stdin(
+        &mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "emitir",
+                "--pedido",
+                "-",
+                "--replay",
+                "replay.json",
+                "--relogio",
+                INSTANTE_FIXO,
+            ],
+        ),
+        &pedido,
+    );
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "texto humano: {stderr}");
+    let texto = String::from_utf8_lossy(&saida.stdout).into_owned();
+    assert!(
+        texto.contains(&format!(
+            "NFS-e autorizada: {} (operação 1, DPS 1, venda venda-equivalencia)",
+            chave()
+        )),
+        "{texto}"
+    );
 }
 
 #[test]
@@ -3044,8 +3074,9 @@ fn conferir_denegada_cli(
     let objeto = valor
         .as_object()
         .unwrap_or_else(|| panic!("{rotulo}: {valor}"));
-    assert_eq!(objeto.len(), 6, "{rotulo}: {valor}");
+    assert_eq!(objeto.len(), 7, "{rotulo}: {valor}");
     assert_eq!(valor["estado"], "denegada", "{rotulo}: {valor}");
+    assert_eq!(valor["acao"], "nenhuma", "{rotulo}: {valor}");
     assert_eq!(valor["operacao"], operacao, "{rotulo}: {valor}");
     assert_eq!(valor["chave"], chave, "{rotulo}: {valor}");
     match protocolo {
@@ -3424,11 +3455,17 @@ fn conferir_erro_cli(saida: &Output, codigo_esperado: Option<u8>, codigo_erro: &
         "{valor}"
     );
     assert_eq!(valor.as_object().expect("objeto").len(), 1, "{valor}");
-    assert_eq!(
-        valor["erro"].as_object().expect("erro objeto").len(),
-        2,
-        "{valor}"
-    );
+    let campos = valor["erro"].as_object().expect("erro objeto");
+    assert!(campos.len() >= 2, "{valor}");
+    for chave in campos.keys() {
+        assert!(
+            matches!(
+                chave.as_str(),
+                "codigo" | "mensagem" | "operacao" | "estado" | "chave" | "acao"
+            ),
+            "{valor}"
+        );
+    }
 }
 
 #[test]
@@ -4060,4 +4097,3718 @@ fn erro_json_matriz_administrativa_por_operacao() {
         &["--json", "--cofre", "bloqueio/cofre.db", "init"],
     ));
     conferir_erro_cli(&init, Some(1), "arquivo");
+}
+
+const INSTANTE_RECONCILIACAO: &str = "1794143100";
+
+fn escrever_replay_cli_nfse(dir: &Path, respostas: serde_json::Value) {
+    std::fs::write(dir.join("replay.json"), respostas.to_string()).expect("replay");
+}
+
+fn replay_desconhecido(dir: &Path) {
+    escrever_replay_cli_nfse(
+        dir,
+        json!({"respostas": [{"url_contem": "/nfse", "status": 500, "corpo": "indisponivel"}]}),
+    );
+}
+
+fn chave_da_reconciliacao() -> String {
+    format!("{}{}{}{}{}", "3550308", "2", "1", CNPJ, "0".repeat(27))
+}
+
+fn nfse_reconciliada(dps: &str) -> String {
+    format!(
+        r#"<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infNFSe Id="NFS{}"><xLocEmi>Sao Paulo</xLocEmi><xLocPrestacao>Sao Paulo</xLocPrestacao><nNFSe>123</nNFSe><cStat>100</cStat><dhProc>2026-11-09T10:00:00-03:00</dhProc><nDFSe>1</nDFSe><emit><CNPJ>{CNPJ}</CNPJ><IM>12345</IM><xNome>Empresa Sintetica</xNome><enderNac><xLgr>Rua A</xLgr><nro>1</nro><xBairro>Centro</xBairro><cMun>3550308</cMun><UF>SP</UF><CEP>01001000</CEP></enderNac></emit><valores><vBC>10.00</vBC><pAliqAplic>2.00</pAliqAplic><vISSQN>0.20</vISSQN><vLiq>9.80</vLiq></valores>{dps}</infNFSe></NFSe>"#,
+        chave_da_reconciliacao(),
+    )
+}
+
+fn replay_reconciliacao_da_emissao(dir: &Path, dps: &str) {
+    let dps_localizada = json!({"idDps": ID_DPS, "chaveAcesso": chave_da_reconciliacao()});
+    let nfse = json!({
+        "chaveAcesso": chave_da_reconciliacao(),
+        "nfseXmlGZipB64": comprimir_b64(&nfse_reconciliada(dps)).expect("gzip"),
+    });
+    escrever_replay_cli_nfse(
+        dir,
+        json!({"respostas": [
+            {"url_contem": "/dps/", "status": 200, "corpo": dps_localizada.to_string()},
+            {"url_contem": "/nfse/", "status": 200, "corpo": nfse.to_string()},
+        ]}),
+    );
+}
+
+fn emitir_desconhecida(dir: &Path) -> i64 {
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_desconhecido(dir);
+    let saida = rodar(&mut comando(
+        dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "emissão pendente: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["estado"], "desconhecida", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    erro["erro"]["operacao"].as_i64().expect("operação")
+}
+
+#[test]
+fn help_lista_reconciliacao_de_nfse_com_operacao_e_saida() {
+    let dir = diretorio("help-reconciliar-nfse");
+    let ajuda = rodar(&mut comando(&dir, &["--help"]));
+    assert!(ajuda.status.success());
+    let texto = String::from_utf8_lossy(&ajuda.stdout).into_owned();
+    assert!(texto.contains("reconciliar-nfse"), "{texto}");
+    let ajuda = rodar(&mut comando(&dir, &["reconciliar-nfse", "--help"]));
+    assert!(ajuda.status.success());
+    let texto = String::from_utf8_lossy(&ajuda.stdout).into_owned();
+    assert!(texto.contains("--operacao"), "{texto}");
+    assert!(texto.contains("--saida"), "{texto}");
+}
+
+#[test]
+fn reconciliar_nfse_recupera_emissao_pendente_com_o_xml_da_operacao() {
+    let dir = diretorio("reconciliar-nfse-recupera");
+    preparar_empresa(&dir);
+    let operacao = emitir_desconhecida(&dir);
+    let numero = operacao.to_string();
+    replay_reconciliacao_da_emissao(&dir, &dps_xml());
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--saida",
+            "recuperada.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_RECONCILIACAO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "reconciliação: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["operacao"], operacao);
+    assert_eq!(json["estado"], "autorizada");
+    assert_eq!(json["chave"], chave_da_reconciliacao());
+    assert_eq!(json["acao"], "nenhuma");
+    assert_eq!(json["saida"], "recuperada.xml");
+    let xml = std::fs::read_to_string(dir.join("recuperada.xml")).expect("XML recuperado");
+    assert!(xml.contains("<NFSe"), "{xml}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal
+            .tentativas_envio(operacao)
+            .expect("tentativas")
+            .len(),
+        1,
+        "a consulta não abre tentativa nova"
+    );
+    assert_eq!(
+        journal.operacao(operacao).expect("operação").estado,
+        carimbar::EstadoOperacao::Autorizada
+    );
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--relogio",
+            INSTANTE_RECONCILIACAO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "reconciliação humana: {stderr}");
+    let texto = String::from_utf8_lossy(&saida.stdout).into_owned();
+    assert!(texto.contains("NFS-e autorizada"), "{texto}");
+    assert!(texto.contains(&chave_da_reconciliacao()), "{texto}");
+    assert!(!texto.contains("comprovante indisponível"), "{texto}");
+}
+
+#[test]
+fn reconciliar_nfse_mantem_pendencia_sem_prova_e_nao_grava_arquivo() {
+    let dir = diretorio("reconciliar-nfse-pendente");
+    preparar_empresa(&dir);
+    let operacao = emitir_desconhecida(&dir);
+    escrever_replay_cli_nfse(
+        &dir,
+        json!({"respostas": [{"url_contem": "/dps/", "status": 404, "corpo": "{}"}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &operacao.to_string(),
+            "--saida",
+            "pendente.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_RECONCILIACAO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "{stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["operacao"], operacao);
+    assert_eq!(erro["erro"]["estado"], "desconhecida");
+    assert_eq!(erro["erro"]["acao"], "reconciliar");
+    assert!(!dir.join("pendente.xml").exists());
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfse",
+            "--operacao",
+            &operacao.to_string(),
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_RECONCILIACAO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "texto humano: {stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "use carimbar reconciliar-nfse --operacao {operacao}"
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn reconciliar_nfse_de_operacao_terminal_nao_consulta_a_rede() {
+    let dir = diretorio("reconciliar-nfse-terminal");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_autorizado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "emissão: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--saida",
+            "copia.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "autorizada sem rede: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada");
+    assert_eq!(json["acao"], "nenhuma");
+    assert_eq!(json["saida"], "copia.xml");
+    assert!(dir.join("copia.xml").is_file());
+
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_cancelada(1, &nfse_xml())
+            .expect("cancela a emissão");
+    }
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "cancelada sem rede: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "cancelada");
+    assert_eq!(json["chave"], chave());
+
+    let dir = diretorio("reconciliar-nfse-rejeitada");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_rejeitado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert_eq!(
+        saida.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(3), "{stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["estado"], "rejeitada");
+    assert_eq!(erro["erro"]["acao"], "corrigir");
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(3), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("corrija os dados e repita o comando"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("operação 1"), "{stderr}");
+}
+
+#[test]
+fn reconciliar_nfse_nomeia_a_rejeicao_pelo_tipo_da_operacao() {
+    let dir = diretorio("reconciliar-nfse-rejeicao-emissao");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_rejeitado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(3), "emitir: {stderr}");
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(3), "emissão rejeitada: {stderr}");
+    assert!(stderr.contains("NFS-e rejeitada"), "{stderr}");
+    assert!(!stderr.contains("cancelamento rejeitado"), "{stderr}");
+
+    let dir = diretorio("reconciliar-nfse-rejeicao-cancelamento");
+    preparar_empresa(&dir);
+    let chave_nfse = chave();
+    replay_rejeitado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "cancelar",
+            "--chave",
+            &chave_nfse,
+            "--descricao",
+            "Cancelamento sintetico de teste",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(3), "cancelar: {stderr}");
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(3),
+        "cancelamento rejeitado: {stderr}"
+    );
+    assert!(stderr.contains("cancelamento rejeitado"), "{stderr}");
+    assert!(!stderr.contains("NFS-e rejeitada"), "{stderr}");
+}
+
+#[test]
+fn reconciliar_nfse_de_cancelamento_pendente_e_registrado() {
+    let dir = diretorio("reconciliar-nfse-cancelamento");
+    preparar_empresa(&dir);
+    replay_desconhecido(&dir);
+    let chave_nfse = chave();
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "cancelar",
+            "--chave",
+            &chave_nfse,
+            "--descricao",
+            "Cancelamento sintetico de teste",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "cancelamento: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["estado"], "desconhecida", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    let cancelamento = erro["erro"]["operacao"].as_i64().expect("operação");
+    let numero = cancelamento.to_string();
+
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(4),
+        "cancelamento pendente: {stderr}"
+    );
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["operacao"], cancelamento);
+    assert_eq!(erro["erro"]["estado"], "desconhecida");
+    assert_eq!(erro["erro"]["acao"], "reconciliar");
+
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_cancelada(cancelamento, &nfse_xml())
+            .expect("registra o cancelamento");
+    }
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "cancelamento registrado: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["operacao"], cancelamento);
+    assert_eq!(json["estado"], "cancelada");
+    assert_eq!(json["acao"], "nenhuma");
+}
+
+#[test]
+fn reconciliar_nfse_recusa_id_inexistente_alheio_e_de_outro_ambiente() {
+    let dir = diretorio("reconciliar-nfse-isolamento");
+    preparar_empresa(&dir);
+    let operacao = emitir_desconhecida(&dir);
+    let numero = operacao.to_string();
+    let antes = Journal::abrir(dir.join("journal.db"))
+        .expect("journal")
+        .operacao(operacao)
+        .expect("operação");
+    replay_vazio(&dir);
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "999",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "id inexistente: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    let campos = erro["erro"].as_object().expect("objeto de erro");
+    assert!(!campos.contains_key("estado"), "{stderr}");
+    assert!(!campos.contains_key("chave"), "{stderr}");
+    assert!(!campos.contains_key("acao"), "{stderr}");
+    assert!(!stderr.contains("replay sem resposta"), "{stderr}");
+
+    let pfx_outro = pfx_de(&dir, "outro", CNPJ_OUTRO);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ_OUTRO,
+            "empresa",
+            "importar",
+            "--id",
+            "a1",
+            "--pfx",
+            pfx_outro.to_str().expect("utf-8"),
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "importar do outro CNPJ: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ_OUTRO,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "id alheio: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    let campos = erro["erro"].as_object().expect("objeto de erro");
+    assert!(!campos.contains_key("estado"), "{stderr}");
+    assert!(!stderr.contains("replay sem resposta"), "{stderr}");
+    let outro = Cnpj::parse(CNPJ_OUTRO).expect("CNPJ");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert!(
+        journal.ambiente_empresa(&outro).is_err(),
+        "consulta não pode cadastrar a empresa"
+    );
+    assert_eq!(
+        journal.operacao(operacao).expect("operação"),
+        antes,
+        "linha do journal idêntica"
+    );
+
+    let mut promocao = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "promover",
+            "--id",
+            "a1",
+            "--confirmar",
+            CNPJ,
+        ],
+    );
+    promocao.env("CARIMBAR_PRODUCAO", "1");
+    let saida = rodar(&mut promocao);
+    assert!(
+        saida.status.success(),
+        "promover: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "outro ambiente: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    let campos = erro["erro"].as_object().expect("objeto de erro");
+    assert!(!campos.contains_key("estado"), "{stderr}");
+    assert!(!stderr.contains("replay sem resposta"), "{stderr}");
+}
+
+#[test]
+fn falha_de_escrita_apos_autorizar_informa_chave_e_permite_recuperar() {
+    let dir = diretorio("falha-de-escrita");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_autorizado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--xml-saida",
+            "sem-diretorio/autorizada.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "escrita: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["codigo"], "arquivo", "{stderr}");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "autorizada", "{stderr}");
+    assert_eq!(erro["erro"]["chave"], chave(), "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "recuperar", "{stderr}");
+    assert!(!dir.join("sem-diretorio/autorizada.xml").exists());
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--xml-saida",
+            "sem-diretorio/autorizada.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "escrita humana: {stderr}");
+    assert!(stderr.contains("reconciliar-nfse"), "{stderr}");
+    assert!(stderr.contains("danfse"), "{stderr}");
+
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--saida",
+            "recuperada.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "recuperação: {stderr}");
+    assert!(dir.join("recuperada.xml").is_file());
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.tentativas_envio(1).expect("tentativas").len(),
+        1,
+        "a recuperação não emite de novo"
+    );
+}
+
+#[test]
+fn codigos_de_saida_da_cli_com_reconciliacao_de_nfse() {
+    let dir = diretorio("codigos-uso");
+    preparar_empresa(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &["--empresa", CNPJ, "--json", "reconciliar-nfse"],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(2), "uso inválido: {stderr}");
+    assert!(saida.stdout.is_empty(), "{stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["codigo"], "uso");
+
+    let dir = diretorio("codigos-inexistente");
+    preparar_empresa(&dir);
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "7",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "id inexistente: {stderr}");
+    assert!(saida.stdout.is_empty(), "{stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["codigo"], "validacao");
+
+    let dir = diretorio("codigos-fiscal");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_rejeitado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert_eq!(saida.status.code(), Some(3), "rejeição");
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(3), "rejeitada: {stderr}");
+    assert!(saida.stdout.is_empty(), "{stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["codigo"], "fiscal");
+
+    let dir = diretorio("codigos-transporte");
+    preparar_empresa(&dir);
+    let operacao = emitir_desconhecida(&dir);
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &operacao.to_string(),
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_RECONCILIACAO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "pendência: {stderr}");
+    assert!(saida.stdout.is_empty(), "{stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["codigo"], "transporte");
+    assert_eq!(erro["erro"]["acao"], "reconciliar");
+
+    let dir = diretorio("codigos-sucesso");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_autorizado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    assert_eq!(
+        saida.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada");
+    assert_eq!(json["acao"], "nenhuma");
+}
+
+#[test]
+fn consulta_com_429_faz_uma_requisicao_so() {
+    let dir = diretorio("consulta-429");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    escrever_replay_cli_nfse(
+        &dir,
+        json!({"respostas": [{"url_contem": "/nfse", "status": 429, "corpo": "{}"}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "429: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["codigo"], "transporte", "{stderr}");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "desconhecida", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "429 não pode repetir a chamada: {stderr}"
+    );
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.tentativas_envio(1).expect("tentativas").len(),
+        1,
+        "uma tentativa só"
+    );
+}
+
+fn journal_com_ambiente_ilegivel(dir: &Path) {
+    let journal = dir.join("journal.db");
+    std::fs::remove_file(&journal).expect("remove journal");
+    let sql = format!(
+        "PRAGMA user_version = 1; CREATE TABLE empresas (cnpj TEXT PRIMARY KEY, ambiente TEXT NOT NULL, criado_em INTEGER NOT NULL, atualizado_em INTEGER NOT NULL); INSERT INTO empresas (cnpj, ambiente, criado_em, atualizado_em) VALUES ('{CNPJ}', 'ilegivel', 0, 0);"
+    );
+    let saida = Command::new("sqlite3")
+        .arg(&journal)
+        .arg(&sql)
+        .output()
+        .expect("sqlite3 disponível");
+    assert!(
+        saida.status.success(),
+        "sqlite3: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+#[test]
+fn diagnostico_com_ambiente_ilegivel_nao_faz_requisicao_e_mostra_o_motivo() {
+    let dir = diretorio("diagnostico-ambiente-ilegivel");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    escrever_replay_cli_nfse(&dir, json!({"respostas": []}));
+    journal_com_ambiente_ilegivel(&dir);
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "diagnostico",
+                "--replay",
+                "replay.json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", "https://127.0.0.1:1/nfse")
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            "https://127.0.0.1:1/contribuintes/DFe/0",
+        ),
+    );
+    let relatorio = relatorio_de(&saida);
+    assert_eq!(relatorio["ok"], false, "{relatorio}");
+    let ambiente = verificacao(&relatorio, "ambiente");
+    assert_ne!(ambiente["status"], "ok", "{ambiente}");
+    for chave in ["sefin", "adn", "convenio"] {
+        let verificacao = verificacao(&relatorio, chave);
+        assert_ne!(verificacao["status"], "ok", "{chave}: {verificacao}");
+        assert!(
+            verificacao["detalhe"]
+                .as_str()
+                .expect("detalhe")
+                .contains("ambiente desconhecido: ilegivel"),
+            "{chave}: {verificacao}"
+        );
+    }
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "ambiente ilegível não pode sondar: {stderr}"
+    );
+
+    let saida = rodar(
+        comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "diagnostico",
+                "--ambiente",
+                "homologacao",
+                "--replay",
+                "replay.json",
+            ],
+        )
+        .env("CARIMBAR_SONDA_SEFIN", "https://127.0.0.1:1/nfse")
+        .env(
+            "CARIMBAR_SONDA_ADN",
+            "https://127.0.0.1:1/contribuintes/DFe/0",
+        ),
+    );
+    let relatorio = relatorio_de(&saida);
+    for chave in ["sefin", "adn"] {
+        let verificacao = verificacao(&relatorio, chave);
+        assert_ne!(verificacao["status"], "ok", "{chave}: {verificacao}");
+        assert!(
+            !verificacao["detalhe"]
+                .as_str()
+                .expect("detalhe")
+                .contains("ambiente desconhecido"),
+            "ambiente forçado precisa sondar: {chave}: {verificacao}"
+        );
+    }
+}
+
+#[cfg(feature = "nfe-sha1")]
+const PROTOCOLO_NFE_CLI: &str = "135260000000001";
+
+#[cfg(feature = "nfe-sha1")]
+fn retorno_autorizacao_cli(chave: &str) -> String {
+    format!(
+        r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>104</cStat><xMotivo>Lote processado</xMotivo><protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>{PROTOCOLO_NFE_CLI}</nProt><cStat>100</cStat><xMotivo>Autorizado</xMotivo></infProt></protNFe></retEnviNFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn retorno_evento_cli(chave: &str, tipo: &str, codigo: &str, motivo: &str) -> String {
+    format!(
+        r#"<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><cStat>128</cStat><xMotivo>Lote de evento processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>{codigo}</cStat><xMotivo>{motivo}</xMotivo><chNFe>{chave}</chNFe><tpEvento>{tipo}</tpEvento><nSeqEvento>1</nSeqEvento><nProt>{PROTOCOLO_NFE_CLI}</nProt></infEvento></retEvento></retEnvEvento>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn evento_cancelamento_cli(chave: &str) -> String {
+    format!(
+        r#"<evento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><infEvento Id="ID110111{chave}01"><cOrgao>35</cOrgao><tpAmb>1</tpAmb><CNPJ>{CNPJ}</CNPJ><chNFe>{chave}</chNFe><dhEvento>2026-11-09T10:00:00-03:00</dhEvento><tpEvento>110111</tpEvento><nSeqEvento>1</nSeqEvento><detEvento versao="1.00"><descEvento>Cancelamento</descEvento><nProt>{PROTOCOLO_NFE_CLI}</nProt><xJust>Cancelamento sintetico de teste</xJust></detEvento></infEvento></evento>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn inutilizacao_cli(ambiente: &str) -> String {
+    format!(
+        r#"<inutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut Id="ID352610000000010001365500100000000100000000100000001"><tpAmb>{ambiente}</tpAmb><xServ>INUTILIZAR</xServ><cUF>35</cUF><ano>26</ano><CNPJ>{CNPJ}</CNPJ><mod>55</mod><serie>1</serie><nNFIni>10</nNFIni><nNFFin>12</nNFFin><xJust>Inutilizacao sintetica de teste</xJust></infInut></inutNFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn retorno_inutilizacao_cli(ambiente: &str, codigo: &str, motivo: &str) -> String {
+    let protocolo = if codigo == "102" {
+        "<nProt>135260000000002</nProt>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>{ambiente}</tpAmb><cUF>35</cUF><ano>26</ano><CNPJ>{CNPJ}</CNPJ><mod>55</mod><serie>1</serie><nNFIni>10</nNFIni><nNFFin>12</nNFFin><cStat>{codigo}</cStat><xMotivo>{motivo}</xMotivo>{protocolo}</infInut></retInutNFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn criar_operacao_de_evento(
+    dir: &Path,
+    ambiente: TpAmb,
+    tipo: carimbar::TipoOperacao,
+    chave_operacao: &str,
+    xml: &str,
+) -> i64 {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            ambiente,
+            tipo,
+            chave_operacao,
+            &carimbar::hash_conteudo(xml),
+            xml,
+        )
+        .expect("operação");
+    assert!(
+        journal
+            .reivindicar_envio(operacao.id, xml)
+            .expect("reivindica"),
+        "operação precisa ficar enviada"
+    );
+    operacao.id
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn conferir_bloqueio_de_producao(
+    dir: &Path,
+    operacao: i64,
+    chave: Option<&str>,
+    producao: bool,
+    confirmar: bool,
+) {
+    escrever_replay_cli(dir, json!({"respostas": []}));
+    let antes = Journal::abrir(dir.join("journal.db"))
+        .expect("journal")
+        .operacao(operacao)
+        .expect("operação");
+    let numero = operacao.to_string();
+    let mut args = vec![
+        "--empresa",
+        CNPJ,
+        "--json",
+        "reconciliar-nfe",
+        "--operacao",
+        numero.as_str(),
+    ];
+    if confirmar {
+        args.push("--confirmar-producao");
+    }
+    args.extend(["--replay", "replay.json"]);
+    let mut cmd = comando(dir, &args);
+    if producao {
+        cmd.env("CARIMBAR_PRODUCAO", "1");
+    }
+    let saida = rodar(&mut cmd);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(5),
+        "producao={producao} confirmar={confirmar}: {stderr}"
+    );
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["codigo"], "producao_bloqueada", "{stderr}");
+    assert_eq!(erro["erro"]["operacao"], operacao, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "enviada", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    assert_eq!(erro["erro"]["chave"].as_str(), chave, "{stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "bloqueio não transmite: {stderr}"
+    );
+    assert!(
+        stderr.contains("--confirmar-producao") || stderr.contains("CARIMBAR_PRODUCAO=1"),
+        "o erro precisa orientar a interface: {stderr}"
+    );
+    let depois = Journal::abrir(dir.join("journal.db"))
+        .expect("journal")
+        .operacao(operacao)
+        .expect("operação");
+    assert_eq!(depois, antes, "linha do journal idêntica");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn help_da_reconciliacao_de_nfe_lista_confirmar_producao() {
+    let dir = diretorio("help-confirmar-producao");
+    let ajuda = rodar(&mut comando(&dir, &["reconciliar-nfe", "--help"]));
+    assert!(ajuda.status.success());
+    let texto = String::from_utf8_lossy(&ajuda.stdout).into_owned();
+    assert!(texto.contains("--confirmar-producao"), "{texto}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_cancelada_sai_com_zero_nos_tres_comandos() {
+    let dir = diretorio("nfe-cancelada-zero");
+    preparar_empresa(&dir);
+    let chave = chave_nfe_cli();
+    std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave)).expect("nfe");
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": retorno_autorizacao_cli(&chave)}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "autorização: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110111", "135", "Evento registrado")}]}),
+    );
+    let cancelamento = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "cancelar-nfe",
+        "--chave",
+        &chave,
+        "--protocolo",
+        PROTOCOLO_NFE_CLI,
+        "--justificativa",
+        "Cancelamento sintetico de teste",
+        "--seq-evento",
+        "1",
+        "--replay",
+        "replay.json",
+    ];
+    let saida = rodar(&mut comando(&dir, &cancelamento));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "cancelamento: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "cancelada", "{json}");
+    assert_eq!(json["chave"], chave, "{json}");
+    assert_eq!(json["comprovante_disponivel"], true, "{json}");
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(0),
+        "emitir-nfe cancelada: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "cancelada", "{json}");
+    assert_eq!(json["chave"], chave, "{json}");
+    assert_eq!(json["acao"], "nenhuma", "{json}");
+
+    for repeticao in ["primeira", "segunda"] {
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                "1",
+                "--saida",
+                "cancelada.xml",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert_eq!(saida.status.code(), Some(0), "{repeticao}: {stderr}");
+        let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+        assert_eq!(json["estado"], "cancelada", "{repeticao}: {json}");
+        assert_eq!(json["chave"], chave, "{repeticao}: {json}");
+        assert_eq!(json["saida"], "cancelada.xml", "{repeticao}: {json}");
+        let xml = std::fs::read_to_string(dir.join("cancelada.xml")).expect("XML da operação");
+        assert!(xml.contains("<NFe"), "{repeticao}: {xml}");
+    }
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfe",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(saida.status.success());
+    let texto = String::from_utf8_lossy(&saida.stdout).into_owned();
+    assert!(texto.contains("NF-e cancelada"), "{texto}");
+    assert!(texto.contains(&chave), "{texto}");
+
+    let saida = rodar(&mut comando(&dir, &cancelamento));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "repetição: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "cancelada", "{json}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_reconciliacao_de_573_e_563_sem_comprovante_nao_cria_arquivo() {
+    let dir = diretorio("nfe-573-563");
+    preparar_empresa(&dir);
+    let chave = chave_nfe_cli();
+    let cancelamento = evento_cancelamento_cli(&chave);
+    let cancelamento_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CancelarNfe,
+        &chave,
+        &cancelamento,
+    );
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110111", "573", "Duplicidade de evento")}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &cancelamento_id.to_string(),
+            "--saida",
+            "evento.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "573: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "cancelada", "{json}");
+    assert_eq!(json["comprovante_disponivel"], false, "{json}");
+    assert!(json["protocolo"].is_null(), "{json}");
+    assert!(json["saida"].is_null(), "{json}");
+    assert!(
+        !dir.join("evento.xml").exists(),
+        "sem comprovante, sem arquivo"
+    );
+
+    let inutilizacao = inutilizacao_cli("2");
+    let inutilizacao_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::InutilizarNfe,
+        "ID352610000000010001365500100000000100000000100000001",
+        &inutilizacao,
+    );
+    let retorno = retorno_inutilizacao_cli("2", "563", "Duplicidade de inutilizacao");
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeinutilizacao4", "status": 200, "corpo": retorno}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &inutilizacao_id.to_string(),
+            "--saida",
+            "inutilizacao.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "563: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    assert_eq!(json["codigo"], 563, "{json}");
+    assert_eq!(json["comprovante_disponivel"], false, "{json}");
+    assert_eq!(json["xml"], "", "{json}");
+    assert!(json["saida"].is_null(), "{json}");
+    assert!(
+        !dir.join("inutilizacao.xml").exists(),
+        "sem comprovante, sem arquivo"
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_lote_204_sai_com_quatro_e_uma_requisicao() {
+    let dir = diretorio("nfe-lote-204");
+    preparar_empresa(&dir);
+    let chave = chave_nfe_cli();
+    std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave)).expect("nfe");
+    let corpo = r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>204</cStat><xMotivo>Lote 204</xMotivo></retEnviNFe>"#;
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": corpo}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "204: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "desconhecida", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    assert_eq!(erro["erro"]["chave"], chave, "{stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "204 não pode consultar sozinho: {stderr}"
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_consulta_com_656_faz_uma_requisicao() {
+    let dir = diretorio("nfe-656");
+    preparar_empresa(&dir);
+    let chave = chave_nfe_cli();
+    std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave)).expect("nfe");
+    let corpo = r#"<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>656</cStat><xMotivo>Consumo indevido</xMotivo></retEnviNFe>"#;
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": corpo}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "656: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "656 não pode repetir a chamada: {stderr}"
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_evento_em_producao_exige_trava_e_confirmacao() {
+    let dir = diretorio("nfe-producao-matriz");
+    preparar_empresa(&dir);
+    let mut promocao = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "promover",
+            "--id",
+            "a1",
+            "--confirmar",
+            CNPJ,
+        ],
+    );
+    promocao.env("CARIMBAR_PRODUCAO", "1");
+    let saida = rodar(&mut promocao);
+    assert!(
+        saida.status.success(),
+        "promover: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+
+    let chave = chave_nfe_cli();
+    let cancelamento = evento_cancelamento_cli(&chave);
+    let cancelamento_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::CancelarNfe,
+        &chave,
+        &cancelamento,
+    );
+    let inutilizacao = inutilizacao_cli("1");
+    let inutilizacao_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::InutilizarNfe,
+        "ID352610000000010001365500100000000100000000100000001",
+        &inutilizacao,
+    );
+    let cce = cancelamento.replace("110111", "110110");
+    let cce_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave,
+        &cce,
+    );
+
+    for (operacao, chave_do_evento) in [
+        (cancelamento_id, Some(chave.as_str())),
+        (cce_id, Some(chave.as_str())),
+        (inutilizacao_id, None),
+    ] {
+        conferir_bloqueio_de_producao(&dir, operacao, chave_do_evento, false, false);
+        conferir_bloqueio_de_producao(&dir, operacao, chave_do_evento, false, true);
+        conferir_bloqueio_de_producao(&dir, operacao, chave_do_evento, true, false);
+    }
+
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110111", "135", "Evento registrado")}]}),
+    );
+    let mut liberado = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &cancelamento_id.to_string(),
+            "--confirmar-producao",
+            "--replay",
+            "replay.json",
+        ],
+    );
+    liberado.env("CARIMBAR_PRODUCAO", "1");
+    let saida = rodar(&mut liberado);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "cancelamento: {stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "cancelamento transmite uma vez: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "cancelada", "{json}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(cancelamento_id).expect("operação").estado,
+        carimbar::EstadoOperacao::Autorizada,
+        "cancelamento autorizado no journal"
+    );
+
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave, "110110", "135", "Evento registrado")}]}),
+    );
+    let mut liberado = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &cce_id.to_string(),
+            "--confirmar-producao",
+            "--replay",
+            "replay.json",
+        ],
+    );
+    liberado.env("CARIMBAR_PRODUCAO", "1");
+    let saida = rodar(&mut liberado);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "cce: {stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "CC-e transmite uma vez: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(cce_id).expect("operação").estado,
+        carimbar::EstadoOperacao::Autorizada,
+        "CC-e concluída no journal"
+    );
+
+    let retorno = retorno_inutilizacao_cli("1", "102", "Inutilizacao homologada");
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeinutilizacao4", "status": 200, "corpo": retorno}]}),
+    );
+    let mut liberado = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &inutilizacao_id.to_string(),
+            "--confirmar-producao",
+            "--replay",
+            "replay.json",
+        ],
+    );
+    liberado.env("CARIMBAR_PRODUCAO", "1");
+    let saida = rodar(&mut liberado);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "inutilizacao: {stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "inutilização transmite uma vez: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["codigo"], 102, "{json}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(inutilizacao_id).expect("operação").estado,
+        carimbar::EstadoOperacao::Autorizada,
+        "inutilização concluída no journal"
+    );
+}
+
+fn criar_operacao_persistida(
+    dir: &Path,
+    tipo: carimbar::TipoOperacao,
+    chave_operacao: &str,
+    xml: &str,
+) -> i64 {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let (operacao, _) = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            tipo,
+            chave_operacao,
+            &carimbar::hash_conteudo(xml),
+            xml,
+        )
+        .expect("operação");
+    assert!(
+        journal
+            .reivindicar_envio(operacao.id, xml)
+            .expect("reivindica"),
+        "operação precisa ficar enviada"
+    );
+    operacao.id
+}
+
+fn texto_do_erro(erro: &cli::ErroCli) -> String {
+    struct Envolto<'a>(&'a cli::ErroCli);
+    impl std::fmt::Display for Envolto<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(self.0, f)
+        }
+    }
+    format!("{}", Envolto(erro))
+}
+
+#[test]
+fn biblioteca_da_cli_recusa_reconciliacao_de_nfse_sem_operacao() {
+    let dir = diretorio("biblioteca-reconciliar-nfse");
+    let ambiente = AmbienteVars {
+        xdg_data_home: Some(dir.join("xdg")),
+        home: Some(dir.join("home")),
+        appdata: Some(dir.join("appdata")),
+        ..AmbienteVars::default()
+    };
+    let chaveiro = ChaveiroMemoria::novo();
+    let erro = cli::executar_com_ambiente(
+        ["carimbar", "--empresa", CNPJ, "reconciliar-nfse"],
+        ambiente,
+        &chaveiro,
+    )
+    .expect_err("sem --operacao é uso inválido");
+    assert_eq!(erro.codigo(), 2, "{erro}");
+    assert_eq!(erro.codigo_erro(), "uso");
+    let texto = texto_do_erro(&erro);
+    assert!(texto.contains("--operacao"), "{texto}");
+}
+
+#[test]
+fn contexto_de_operacao_por_estado_persistido() {
+    let dir = diretorio("contexto-estado-persistido");
+    preparar_empresa(&dir);
+    replay_vazio(&dir);
+
+    let falha =
+        criar_operacao_persistida(&dir, carimbar::TipoOperacao::EmitirNfse, ID_DPS, &dps_xml());
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_falha_antes_envio(falha, "falha sintetica antes do envio")
+            .expect("falha antes do envio");
+    }
+    let numero = falha.to_string();
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(1),
+        "falha antes do envio: {stderr}"
+    );
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["estado"], "falha_antes_envio", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "confirmar", "{stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "operação não transmitida não consulta: {stderr}"
+    );
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("use carimbar emitir com os mesmos dados"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("operação {numero}")), "{stderr}");
+
+    let sumida =
+        criar_operacao_persistida(&dir, carimbar::TipoOperacao::EmitirNfse, ID_DPS, &dps_xml());
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_nao_encontrada(sumida, "detalhe sintetico")
+            .expect("não encontrada");
+    }
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &sumida.to_string(),
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "não encontrada: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["estado"], "nao_encontrada", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal
+            .situacao_envio_atual(sumida)
+            .expect("situação da identidade"),
+        carimbar::SituacaoEnvio::PodeTerChegado,
+        "a consulta não abriu tentativa nova"
+    );
+
+    let cancelamento = criar_operacao_persistida(
+        &dir,
+        carimbar::TipoOperacao::CancelarNfse,
+        &chave(),
+        &dps_xml(),
+    );
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_nao_encontrada(cancelamento, "detalhe sintetico")
+            .expect("não encontrada");
+    }
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &cancelamento.to_string(),
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(
+        !saida.status.success(),
+        "cancelamento não encontrado: {stderr}"
+    );
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["operacao"], cancelamento, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "nao_encontrada", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(cancelamento).expect("operação").estado,
+        carimbar::EstadoOperacao::NaoEncontrada,
+        "a consulta recusada não muda o journal"
+    );
+}
+
+#[test]
+fn cancelamento_de_nfse_que_falhou_antes_do_envio_pede_confirmacao() {
+    let dir = diretorio("contexto-cancelamento-antes-do-envio");
+    preparar_empresa(&dir);
+    replay_vazio(&dir);
+    let chave_nfse = chave();
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "cancelar",
+            "--chave",
+            &chave_nfse,
+            "--descricao",
+            "Cancelamento sintetico de teste",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "cancelamento: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["estado"], "falha_antes_envio", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "confirmar", "{stderr}");
+    assert_eq!(erro["erro"]["chave"], chave_nfse, "{stderr}");
+    let cancelamento = erro["erro"]["operacao"].as_i64().expect("operação");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal
+            .situacao_envio_atual(cancelamento)
+            .expect("situação da identidade"),
+        carimbar::SituacaoEnvio::FalhaAntesDaTransmissao
+    );
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "cancelar",
+            "--chave",
+            &chave_nfse,
+            "--descricao",
+            "Cancelamento sintetico de teste",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("use carimbar cancelar com os mesmos dados"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("operação {cancelamento}")),
+        "{stderr}"
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_contexto_do_evento_informa_a_chave_da_nota() {
+    let dir = diretorio("nfe-contexto-evento");
+    preparar_empresa(&dir);
+    let chave = chave_nfe_cli();
+    let cancelamento = evento_cancelamento_cli(&chave);
+    let cancelamento_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CancelarNfe,
+        &chave,
+        &cancelamento,
+    );
+    let cce = cancelamento.replace("110111", "110110");
+    let cce_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave,
+        &cce,
+    );
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert!(
+        journal
+            .operacao(cancelamento_id)
+            .expect("cancelamento")
+            .chave_nfse
+            .is_none(),
+        "a chave do contexto precisa vir do evento"
+    );
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 503, "corpo": "indisponivel"}]}),
+    );
+
+    for (operacao, tipo) in [
+        (cancelamento_id, "cancelamento"),
+        (cce_id, "carta de correcao"),
+    ] {
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                &operacao.to_string(),
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert!(!saida.status.success(), "{tipo}: {stderr}");
+        let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+        assert_eq!(erro["erro"]["operacao"], operacao, "{tipo}: {stderr}");
+        assert_eq!(erro["erro"]["chave"], chave, "{tipo}: {stderr}");
+        assert_eq!(erro["erro"]["acao"], "reconciliar", "{tipo}: {stderr}");
+    }
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfe",
+            "--operacao",
+            &cancelamento_id.to_string(),
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(!saida.status.success(), "texto humano: {stderr}");
+    assert!(stderr.contains(&chave), "{stderr}");
+    assert!(
+        stderr.contains(&format!("reconciliar-nfe --operacao {cancelamento_id}")),
+        "{stderr}"
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_reconciliacao_da_emissao_grava_a_nota_e_avisa_a_saida() {
+    let dir = diretorio("nfe-reconciliar-emissao-saida");
+    preparar_empresa(&dir);
+    let chave = chave_nfe_cli();
+    std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave)).expect("nfe");
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": retorno_autorizacao_cli(&chave)}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "autorização: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    escrever_replay_cli(&dir, json!({"respostas": []}));
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            "1",
+            "--saida",
+            "nota.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "reconciliação: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    assert_eq!(json["chave"], chave, "{json}");
+    assert_eq!(json["saida"], "nota.xml", "{json}");
+    let xml = std::fs::read_to_string(dir.join("nota.xml")).expect("nota gravada");
+    assert!(xml.starts_with('<'), "{xml}");
+    assert!(xml.contains("nProt"), "{xml}");
+
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "reconciliar-nfe",
+            "--operacao",
+            "1",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    assert!(saida.status.success());
+    let texto = String::from_utf8_lossy(&saida.stdout).into_owned();
+    assert!(texto.contains("NF-e autorizada"), "{texto}");
+    assert!(!texto.contains("comprovante indisponível"), "{texto}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_reconciliacao_de_emissao_em_producao_nao_exige_confirmacao() {
+    let dir = diretorio("nfe-emissao-producao");
+    preparar_empresa(&dir);
+    let mut promocao = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "promover",
+            "--id",
+            "a1",
+            "--confirmar",
+            CNPJ,
+        ],
+    );
+    promocao.env("CARIMBAR_PRODUCAO", "1");
+    let saida = rodar(&mut promocao);
+    assert!(
+        saida.status.success(),
+        "promover: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    let chave = chave_nfe_cli();
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let xml = nfe_xml_cli(&chave);
+    let operacao = {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        let (operacao, _) = journal
+            .criar(
+                &empresa,
+                TpAmb::Producao,
+                carimbar::TipoOperacao::EmitirNfe,
+                &chave,
+                &carimbar::hash_conteudo(&xml),
+                &xml,
+            )
+            .expect("operação");
+        assert!(
+            journal
+                .reivindicar_envio(operacao.id, &xml)
+                .expect("reivindica")
+        );
+        operacao.id
+    };
+    escrever_replay_cli(&dir, json!({"respostas": []}));
+    let mut consulta = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &operacao.to_string(),
+            "--replay",
+            "replay.json",
+        ],
+    );
+    consulta.env("CARIMBAR_PRODUCAO", "1");
+    let saida = rodar(&mut consulta);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(4),
+        "consulta de emissão não pode exigir confirmação: {stderr}"
+    );
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_ne!(erro["erro"]["codigo"], "producao_bloqueada", "{stderr}");
+    assert_eq!(erro["erro"]["operacao"], operacao, "{stderr}");
+}
+
+#[test]
+fn emitir_pedido_com_operacao_enviada_devolve_a_pendencia_com_o_id() {
+    let dir = diretorio("emitir-pedido-pendente");
+    preparar_empresa(&dir);
+    configurar_perfil_mei(&dir);
+    std::fs::write(dir.join("pedido.json"), pedido_equivalencia().to_string()).expect("pedido");
+    replay_desconhecido(&dir);
+    let args = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "emitir",
+        "--pedido",
+        "pedido.json",
+        "--replay",
+        "replay.json",
+        "--relogio",
+        INSTANTE_FIXO,
+    ];
+    let saida = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "primeira: {stderr}");
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["estado"], "desconhecida", "{stderr}");
+    let operacao = erro["erro"]["operacao"].as_i64().expect("operação");
+
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "repetição: {stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "a pendência não toca a rede: {stderr}"
+    );
+    let erro: serde_json::Value = serde_json::from_str(&stderr).expect("JSON de erro");
+    assert_eq!(erro["erro"]["operacao"], operacao, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "desconhecida", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    assert!(
+        erro["erro"]["mensagem"]
+            .as_str()
+            .expect("mensagem")
+            .contains("resultado desconhecido"),
+        "{stderr}"
+    );
+}
+
+/// Chave de acesso sintética de NF-e usada só como identificador no journal.
+#[cfg(feature = "nfe-sha1")]
+const CHAVE_NFE_SINTETICA: &str = "35261000000001000136550010000000010000000010";
+
+fn erro_do_stderr(saida: &Output) -> serde_json::Value {
+    serde_json::from_str(&String::from_utf8_lossy(&saida.stderr)).expect("JSON de erro")
+}
+
+/// Confere um erro do núcleo sem nenhum dado de contexto, e sem requisição.
+fn conferir_sem_contexto(saida: &Output) -> String {
+    conferir_sem_contexto_com_codigo(saida, None)
+}
+
+/// Confere o erro sem contexto e, quando pedido, a saída exata de validação.
+fn conferir_sem_contexto_com_codigo(saida: &Output, codigo_esperado: Option<i32>) -> String {
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(!saida.status.success(), "{stderr}");
+    if let Some(codigo) = codigo_esperado {
+        assert_eq!(saida.status.code(), Some(codigo), "{stderr}");
+    }
+    let erro = erro_do_stderr(saida);
+    let campos = erro["erro"].as_object().expect("objeto de erro");
+    for campo in ["operacao", "estado", "chave", "acao"] {
+        assert!(!campos.contains_key(campo), "{campo} em {stderr}");
+    }
+    if codigo_esperado.is_some() {
+        assert_eq!(erro["erro"]["codigo"], "validacao", "{stderr}");
+    }
+    assert!(
+        !stderr.contains(" (operação"),
+        "contexto no texto: {stderr}"
+    );
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "id recusado não consulta: {stderr}"
+    );
+    stderr
+}
+
+fn rodar_sem_escrever_no_journal(dir: &Path, args: &[&str]) -> Output {
+    let antes = std::fs::read(dir.join("journal.db")).expect("journal");
+    let saida = rodar(&mut comando(dir, args));
+    let depois = std::fs::read(dir.join("journal.db")).expect("journal");
+    assert_eq!(antes, depois, "journal idêntico em {args:?}");
+    saida
+}
+
+fn promover_producao(dir: &Path) {
+    let mut promocao = comando(
+        dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "empresa",
+            "promover",
+            "--id",
+            "a1",
+            "--confirmar",
+            CNPJ,
+        ],
+    );
+    promocao.env("CARIMBAR_PRODUCAO", "1");
+    let saida = rodar(&mut promocao);
+    assert!(
+        saida.status.success(),
+        "promover: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+fn criar_operacao_preparada(
+    dir: &Path,
+    ambiente: TpAmb,
+    tipo: carimbar::TipoOperacao,
+    chave_operacao: &str,
+    xml: &str,
+) -> i64 {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    journal
+        .criar(
+            &empresa,
+            ambiente,
+            tipo,
+            chave_operacao,
+            &carimbar::hash_conteudo(xml),
+            xml,
+        )
+        .expect("operação")
+        .0
+        .id
+}
+
+fn sqlite(dir: &Path, sql: &str) {
+    let saida = Command::new("sqlite3")
+        .arg(dir.join("journal.db"))
+        .arg(sql)
+        .output()
+        .expect("sqlite3 disponível");
+    assert!(
+        saida.status.success(),
+        "sqlite3: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn gatilho_quebra_empresas(dir: &Path) {
+    sqlite(
+        dir,
+        "CREATE TRIGGER quebra_empresas AFTER UPDATE OF estado ON operacoes \
+         WHEN NEW.estado IN ('autorizada', 'rejeitada', 'desconhecida', 'cancelada') \
+         BEGIN UPDATE empresas SET cnpj = cnpj || '-ilegivel'; END",
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn reabrir_empresas(dir: &Path) {
+    sqlite(
+        dir,
+        &format!("DROP TRIGGER quebra_empresas; UPDATE empresas SET cnpj = '{CNPJ}';"),
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn comandos_por_id_recusam_id_de_outro_tipo_sem_contexto() {
+    let dir = diretorio("id-de-outro-tipo-por-id");
+    preparar_empresa(&dir);
+    replay_vazio(&dir);
+    let nfe = criar_operacao_persistida(
+        &dir,
+        carimbar::TipoOperacao::EmitirNfe,
+        CHAVE_NFE_SINTETICA,
+        "<NFe/>",
+    )
+    .to_string();
+    conferir_sem_contexto_com_codigo(
+        &rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfse",
+                "--operacao",
+                &nfe,
+                "--replay",
+                "replay.json",
+            ],
+        )),
+        Some(1),
+    );
+    conferir_sem_contexto_com_codigo(
+        &rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "danfse",
+                "--operacao",
+                &nfe,
+                "--saida",
+                "nota.pdf",
+                "--replay",
+                "replay.json",
+            ],
+        )),
+        Some(1),
+    );
+    assert!(!dir.join("nota.pdf").exists());
+
+    let nfse =
+        criar_operacao_persistida(&dir, carimbar::TipoOperacao::EmitirNfse, ID_DPS, &dps_xml())
+            .to_string();
+    conferir_sem_contexto_com_codigo(
+        &rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                &nfse,
+                "--replay",
+                "replay.json",
+            ],
+        )),
+        Some(1),
+    );
+    conferir_sem_contexto_com_codigo(
+        &rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "danfe-nfe",
+                "--operacao",
+                &nfse,
+                "--saida",
+                "nota.pdf",
+                "--replay",
+                "replay.json",
+            ],
+        )),
+        Some(1),
+    );
+    assert!(!dir.join("nota.pdf").exists());
+
+    promover_producao(&dir);
+    let em_producao = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::EmitirNfse,
+        ID_DPS,
+        &dps_xml(),
+    )
+    .to_string();
+    conferir_sem_contexto_com_codigo(
+        &rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                &em_producao,
+                "--replay",
+                "replay.json",
+            ],
+        )),
+        Some(1),
+    );
+}
+
+#[test]
+fn comandos_por_id_de_nfse_recusam_empresa_e_ambiente_alheios_sem_escrever() {
+    let dir = diretorio("isolamento-nfse-por-id");
+    preparar_empresa(&dir);
+    let operacao = emitir_desconhecida(&dir);
+    let numero = operacao.to_string();
+    let pfx_outro = pfx_de(&dir, "outro", CNPJ_OUTRO);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ_OUTRO,
+            "empresa",
+            "importar",
+            "--id",
+            "a1",
+            "--pfx",
+            pfx_outro.to_str().expect("utf-8"),
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "importar do outro CNPJ: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    replay_vazio(&dir);
+
+    let alheios = [
+        vec![
+            "--empresa",
+            CNPJ_OUTRO,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            numero.as_str(),
+            "--replay",
+            "replay.json",
+        ],
+        vec![
+            "--empresa",
+            CNPJ_OUTRO,
+            "--json",
+            "danfse",
+            "--operacao",
+            numero.as_str(),
+            "--saida",
+            "alheia.pdf",
+            "--replay",
+            "replay.json",
+        ],
+    ];
+    for args in alheios {
+        conferir_sem_contexto(&rodar_sem_escrever_no_journal(&dir, &args));
+    }
+    let outro = Cnpj::parse(CNPJ_OUTRO).expect("CNPJ");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert!(
+        journal.ambiente_empresa(&outro).is_err(),
+        "consulta não cadastra a empresa"
+    );
+
+    promover_producao(&dir);
+    let ambientes = [
+        vec![
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            numero.as_str(),
+            "--replay",
+            "replay.json",
+        ],
+        vec![
+            "--empresa",
+            CNPJ,
+            "--json",
+            "danfse",
+            "--operacao",
+            numero.as_str(),
+            "--saida",
+            "ambiente.pdf",
+            "--replay",
+            "replay.json",
+        ],
+    ];
+    for args in ambientes {
+        conferir_sem_contexto(&rodar_sem_escrever_no_journal(&dir, &args));
+    }
+    assert!(!dir.join("alheia.pdf").exists());
+    assert!(!dir.join("ambiente.pdf").exists());
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn comandos_por_id_de_nfe_recusam_empresa_e_ambiente_alheios_sem_escrever() {
+    let dir = diretorio("isolamento-nfe-por-id");
+    preparar_empresa(&dir);
+    let chave_nfe = chave_nfe_cli();
+    let cancelamento = evento_cancelamento_cli(&chave_nfe);
+    let operacao = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CancelarNfe,
+        &chave_nfe,
+        &cancelamento,
+    );
+    let numero = operacao.to_string();
+    let pfx_outro = pfx_de(&dir, "outro", CNPJ_OUTRO);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ_OUTRO,
+            "empresa",
+            "importar",
+            "--id",
+            "a1",
+            "--pfx",
+            pfx_outro.to_str().expect("utf-8"),
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "importar do outro CNPJ: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    replay_vazio(&dir);
+
+    let alheios = [
+        vec![
+            "--empresa",
+            CNPJ_OUTRO,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            numero.as_str(),
+            "--confirmar-producao",
+            "--replay",
+            "replay.json",
+        ],
+        vec![
+            "--empresa",
+            CNPJ_OUTRO,
+            "--json",
+            "danfe-nfe",
+            "--operacao",
+            numero.as_str(),
+            "--saida",
+            "alheio.pdf",
+            "--replay",
+            "replay.json",
+        ],
+    ];
+    for args in alheios {
+        conferir_sem_contexto(&rodar_sem_escrever_no_journal(&dir, &args));
+    }
+
+    promover_producao(&dir);
+    let ambientes = [
+        vec![
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            numero.as_str(),
+            "--confirmar-producao",
+            "--replay",
+            "replay.json",
+        ],
+        vec![
+            "--empresa",
+            CNPJ,
+            "--json",
+            "danfe-nfe",
+            "--operacao",
+            numero.as_str(),
+            "--saida",
+            "ambiente.pdf",
+            "--replay",
+            "replay.json",
+        ],
+    ];
+    for args in ambientes {
+        conferir_sem_contexto(&rodar_sem_escrever_no_journal(&dir, &args));
+    }
+    assert!(!dir.join("alheio.pdf").exists());
+    assert!(!dir.join("ambiente.pdf").exists());
+}
+
+#[test]
+fn reconciliacao_de_nfse_de_operacao_preparada_nao_consulta_a_rede() {
+    let dir = diretorio("reconciliar-nfse-preparada");
+    preparar_empresa(&dir);
+    replay_vazio(&dir);
+    let operacao = criar_operacao_preparada(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::EmitirNfse,
+        ID_DPS,
+        &dps_xml(),
+    );
+    let numero = operacao.to_string();
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "preparada: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["operacao"], operacao, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "preparada", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "confirmar", "{stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "operação preparada não consulta: {stderr}"
+    );
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(operacao).expect("operação").estado,
+        carimbar::EstadoOperacao::Preparada,
+        "a recusa não muda o journal"
+    );
+}
+
+#[test]
+fn danfse_de_operacao_pendente_pede_reconciliacao() {
+    let dir = diretorio("danfse-pendente");
+    preparar_empresa(&dir);
+    replay_vazio(&dir);
+    let operacao =
+        criar_operacao_persistida(&dir, carimbar::TipoOperacao::EmitirNfse, ID_DPS, &dps_xml());
+    let numero = operacao.to_string();
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "danfse",
+            "--operacao",
+            &numero,
+            "--saida",
+            "pendente.pdf",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "danfse pendente: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["operacao"], operacao, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "enviada", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "DANFSe não consulta sozinho: {stderr}"
+    );
+    assert!(!dir.join("pendente.pdf").exists());
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn reconciliacao_de_cce_devolve_a_chave_da_nota() {
+    let dir = diretorio("cce-reconciliada-chave");
+    preparar_empresa(&dir);
+    let chave_nfe = chave_nfe_cli();
+    let cce = evento_cancelamento_cli(&chave_nfe).replace("110111", "110110");
+    let operacao = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave_nfe,
+        &cce,
+    );
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave_nfe, "110110", "135", "Evento registrado")}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &operacao.to_string(),
+            "--saida",
+            "cce.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "cce: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    assert_eq!(json["chave"], chave_nfe, "{json}");
+    assert_eq!(json["comprovante_disponivel"], true, "{json}");
+    assert_eq!(json["saida"], "cce.xml", "{json}");
+    assert!(
+        std::fs::read_to_string(dir.join("cce.xml"))
+            .expect("comprovante")
+            .starts_with('<'),
+        "comprovante gravado"
+    );
+
+    let dir = diretorio("cce-duplicidade-chave");
+    preparar_empresa(&dir);
+    let duplicada = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave_nfe,
+        &cce,
+    );
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "recepcaoevento", "status": 200, "corpo": retorno_evento_cli(&chave_nfe, "110110", "573", "Duplicidade de evento")}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &duplicada.to_string(),
+            "--saida",
+            "duplicidade.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "573: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    assert_eq!(json["chave"], chave_nfe, "{json}");
+    assert_eq!(json["codigo"], 573, "{json}");
+    assert_eq!(json["xml"], "", "{json}");
+    assert_eq!(json["comprovante_disponivel"], false, "{json}");
+    assert!(json["saida"].is_null(), "{json}");
+    assert!(!dir.join("duplicidade.xml").exists());
+}
+
+#[test]
+fn reconciliacao_de_cancelamento_de_nfse_devolve_a_chave_da_nota() {
+    let dir = diretorio("cancelamento-nfse-chave");
+    preparar_empresa(&dir);
+    replay_desconhecido(&dir);
+    let chave_nfse = chave();
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "cancelar",
+            "--chave",
+            &chave_nfse,
+            "--descricao",
+            "Cancelamento sintetico de teste",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "cancelamento: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["chave"], chave_nfse, "{stderr}");
+    let cancelamento = erro["erro"]["operacao"].as_i64().expect("operação");
+
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &cancelamento.to_string(),
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "pendente: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["chave"], chave_nfse, "{stderr}");
+
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_cancelada(cancelamento, &nfse_xml())
+            .expect("registra o cancelamento");
+    }
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            &cancelamento.to_string(),
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "cancelamento registrado: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["estado"], "cancelada", "{json}");
+    assert_eq!(json["chave"], chave_nfse, "{json}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn emitir_nfe_sem_resposta_deixa_a_pendencia_e_a_reconciliacao_conclui() {
+    let dir = diretorio("emitir-nfe-sem-resposta");
+    preparar_empresa(&dir);
+    let chave_nfe = chave_nfe_cli();
+    std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave_nfe)).expect("nfe");
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 500, "corpo": "indisponivel"}]}),
+    );
+    let args = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "emitir-nfe",
+        "--nfe",
+        "nfe.xml",
+        "--replay",
+        "replay.json",
+    ];
+    let saida = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "sem resposta: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["estado"], "desconhecida", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+    assert_eq!(erro["erro"]["chave"], chave_nfe, "{stderr}");
+    let operacao = erro["erro"]["operacao"].as_i64().expect("operação");
+
+    replay_consulta_autorizada_cli(&dir, &chave_nfe);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &operacao.to_string(),
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "reconciliação: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["operacao"], operacao, "{json}");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    assert_eq!(json["chave"], chave_nfe, "{json}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+fn replay_consulta_autorizada_cli(dir: &Path, chave: &str) {
+    let protocolo = protocolo_nfe_xml(Some(chave), Some(PROTOCOLO_NFE_CLI), "100", "Autorizado");
+    let corpo = format!(
+        r#"<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><cStat>100</cStat><xMotivo>Autorizado</xMotivo>{protocolo}</retConsSitNFe>"#
+    );
+    escrever_replay_cli(
+        dir,
+        json!({"respostas": [{"url_contem": "nfeconsultaprotocolo4", "status": 200, "corpo": corpo}]}),
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn reconciliacao_de_nfe_enviada_com_erro_http_sai_com_quatro() {
+    let dir = diretorio("reconciliar-nfe-503");
+    preparar_empresa(&dir);
+    let chave_nfe = chave_nfe_cli();
+    let operacao = criar_operacao_persistida(
+        &dir,
+        carimbar::TipoOperacao::EmitirNfe,
+        &chave_nfe,
+        &nfe_xml_cli(&chave_nfe),
+    );
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeconsultaprotocolo4", "status": 503, "corpo": "indisponivel"}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &operacao.to_string(),
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "503: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["codigo"], "transporte", "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "enviada", "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "reconciliar", "{stderr}");
+}
+
+#[test]
+fn falha_de_escrita_na_saida_de_pdf_informa_recuperar() {
+    let dir = diretorio("falha-de-escrita-pdf");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_autorizado(&dir);
+    let args = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "emitir",
+        "--dps",
+        "dps.xml",
+        "--pdf-saida",
+        "sem-diretorio/nota.pdf",
+        "--replay",
+        "replay.json",
+        "--relogio",
+        INSTANTE_FIXO,
+    ];
+    let saida = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "escrita: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["codigo"], "arquivo", "{stderr}");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "autorizada", "{stderr}");
+    assert_eq!(erro["erro"]["chave"], chave(), "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "recuperar", "{stderr}");
+
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--saida",
+            "recuperada.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "recuperação: {stderr}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.tentativas_envio(1).expect("tentativas").len(),
+        1,
+        "a recuperação não emite de novo"
+    );
+}
+
+#[test]
+fn falha_de_escrita_no_danfse_informa_recuperar() {
+    let dir = diretorio("falha-de-escrita-danfse");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_autorizado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "emissão: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "danfse",
+            "--operacao",
+            "1",
+            "--saida",
+            "sem-diretorio/nota.pdf",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "escrita: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["codigo"], "arquivo", "{stderr}");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "autorizada", "{stderr}");
+    assert_eq!(erro["erro"]["chave"], chave(), "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "recuperar", "{stderr}");
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "danfse",
+            "--operacao",
+            "1",
+            "--saida",
+            "sem-diretorio/nota.pdf",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("reconciliar-nfse --operacao 1 --saida"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("danfse --operacao 1 --saida"), "{stderr}");
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.tentativas_envio(1).expect("tentativas").len(),
+        1,
+        "o DANFSe não emite de novo"
+    );
+}
+
+/// NF-e com os campos que o DANFE exige, para exercitar a gravação do PDF.
+#[cfg(feature = "nfe-sha1")]
+fn nfe_xml_para_danfe_cli(chave: &str) -> String {
+    format!(
+        r#"<NFe xmlns="http://www.portalfiscal.inf.br/nfe"><infNFe versao="4.00" Id="NFe{chave}"><ide><cUF>35</cUF><natOp>Venda</natOp><serie>1</serie><nNF>1</nNF><dhEmi>2026-11-09T10:00:00-03:00</dhEmi><tpNF>1</tpNF><tpAmb>2</tpAmb><tpEmis>1</tpEmis></ide><emit><CNPJ>{CNPJ}</CNPJ><xNome>Empresa Sintetica</xNome><enderEmit><xLgr>Rua A</xLgr><nro>1</nro><xBairro>Centro</xBairro><cMun>3550308</cMun><UF>SP</UF><CEP>01001000</CEP></enderEmit></emit><det nItem="1"><prod><cProd>1</cProd><xProd>Servico sintetico</xProd><NCM>00000000</NCM><CFOP>5102</CFOP><uCom>UN</uCom><qCom>1.0000</qCom><vUnCom>10.00</vUnCom><vProd>10.00</vProd></prod></det><total><ICMSTot><vBC>0.00</vBC><vICMS>0.00</vICMS><vProd>10.00</vProd><vFrete>0.00</vFrete><vSeg>0.00</vSeg><vDesc>0.00</vDesc><vIPI>0.00</vIPI><vPIS>0.00</vPIS><vCOFINS>0.00</vCOFINS><vNF>10.00</vNF></ICMSTot></total></infNFe></NFe>"#
+    )
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn falha_de_escrita_nas_saidas_de_nfe_informa_recuperar() {
+    let dir = diretorio("falha-de-escrita-nfe");
+    preparar_empresa(&dir);
+    let chave_nfe = chave_nfe_cli();
+    std::fs::write(dir.join("nfe.xml"), nfe_xml_para_danfe_cli(&chave_nfe)).expect("nfe");
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": retorno_autorizacao_cli(&chave_nfe)}]}),
+    );
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--saida",
+            "sem-diretorio/nota.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "emitir-nfe: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["codigo"], "arquivo", "{stderr}");
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["estado"], "autorizada", "{stderr}");
+    assert_eq!(erro["erro"]["chave"], chave_nfe, "{stderr}");
+    assert_eq!(erro["erro"]["acao"], "recuperar", "{stderr}");
+
+    escrever_replay_cli(&dir, json!({"respostas": []}));
+    for (comando_nome, saida_pdf) in [("reconciliar-nfe", "nota.xml"), ("danfe-nfe", "nota.pdf")] {
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                comando_nome,
+                "--operacao",
+                "1",
+                "--saida",
+                &format!("sem-diretorio/{saida_pdf}"),
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert_eq!(saida.status.code(), Some(1), "{comando_nome}: {stderr}");
+        let erro = erro_do_stderr(&saida);
+        assert_eq!(
+            erro["erro"]["codigo"], "arquivo",
+            "{comando_nome}: {stderr}"
+        );
+        assert_eq!(erro["erro"]["operacao"], 1, "{comando_nome}: {stderr}");
+        assert_eq!(
+            erro["erro"]["estado"], "autorizada",
+            "{comando_nome}: {stderr}"
+        );
+        assert_eq!(erro["erro"]["chave"], chave_nfe, "{comando_nome}: {stderr}");
+        assert_eq!(
+            erro["erro"]["acao"], "recuperar",
+            "{comando_nome}: {stderr}"
+        );
+        let texto = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                comando_nome,
+                "--operacao",
+                "1",
+                "--saida",
+                &format!("sem-diretorio/{saida_pdf}"),
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&texto.stderr).into_owned();
+        assert_eq!(
+            texto.status.code(),
+            Some(1),
+            "texto humano {comando_nome}: {stderr}"
+        );
+        assert!(
+            stderr.contains("reconciliar-nfe --operacao 1 --saida"),
+            "{comando_nome}: {stderr}"
+        );
+        assert!(
+            stderr.contains("danfe-nfe --operacao 1 --saida"),
+            "{comando_nome}: {stderr}"
+        );
+    }
+    let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+    assert_eq!(
+        journal.operacao(1).expect("operação").estado,
+        carimbar::EstadoOperacao::Autorizada,
+        "nenhuma saída emite de novo"
+    );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn falha_de_escrita_de_evento_nfe_cita_so_o_comando_do_xml() {
+    let dir = diretorio("falha-de-escrita-evento-nfe");
+    preparar_empresa(&dir);
+    let chave_nfe = chave_nfe_cli();
+    let cancelamento = evento_cancelamento_cli(&chave_nfe);
+    let cce = cancelamento.replace("110111", "110110");
+    let inutilizacao = inutilizacao_cli("2");
+    let chave_inutilizacao = "ID352610000000010001365500100000000100000000100000001";
+    let cce_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave_nfe,
+        &cce,
+    );
+    let cancelamento_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CancelarNfe,
+        &chave_nfe,
+        &cancelamento,
+    );
+    let inutilizacao_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::InutilizarNfe,
+        chave_inutilizacao,
+        &inutilizacao,
+    );
+    let retorno_cce = retorno_evento_cli(&chave_nfe, "110110", "135", "Evento registrado");
+    let retorno_cancelamento = retorno_evento_cli(&chave_nfe, "110111", "135", "Evento registrado");
+    let retorno_inutilizacao = retorno_inutilizacao_cli("2", "102", "Inutilizacao homologada");
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_autorizada(cce_id, &chave_nfe, &retorno_cce, Some(PROTOCOLO_NFE_CLI))
+            .expect("CC-e autorizada");
+        journal
+            .marcar_autorizada(
+                cancelamento_id,
+                &chave_nfe,
+                &retorno_cancelamento,
+                Some(PROTOCOLO_NFE_CLI),
+            )
+            .expect("cancelamento autorizado");
+        journal
+            .marcar_autorizada(
+                inutilizacao_id,
+                chave_inutilizacao,
+                &retorno_inutilizacao,
+                Some("135260000000002"),
+            )
+            .expect("inutilização autorizada");
+    }
+    replay_vazio(&dir);
+
+    for (operacao, chave_do_evento, xml_retorno) in [
+        (cce_id, Some(chave_nfe.as_str()), retorno_cce.as_str()),
+        (
+            cancelamento_id,
+            Some(chave_nfe.as_str()),
+            retorno_cancelamento.as_str(),
+        ),
+        (inutilizacao_id, None, retorno_inutilizacao.as_str()),
+    ] {
+        let numero = operacao.to_string();
+        let antes = std::fs::read(dir.join("journal.db")).expect("journal");
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                &numero,
+                "--saida",
+                "sem-diretorio/evento.xml",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert_eq!(saida.status.code(), Some(1), "escrita: {stderr}");
+        let erro = erro_do_stderr(&saida);
+        assert_eq!(erro["erro"]["codigo"], "arquivo", "{stderr}");
+        assert_eq!(erro["erro"]["operacao"], operacao, "{stderr}");
+        assert_eq!(erro["erro"]["estado"], "autorizada", "{stderr}");
+        assert_eq!(erro["erro"]["acao"], "recuperar", "{stderr}");
+        assert_eq!(erro["erro"]["chave"].as_str(), chave_do_evento, "{stderr}");
+
+        let humano = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "reconciliar-nfe",
+                "--operacao",
+                &numero,
+                "--saida",
+                "sem-diretorio/evento.xml",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&humano.stderr).into_owned();
+        assert_eq!(humano.status.code(), Some(1), "texto humano: {stderr}");
+        assert!(
+            stderr.contains(&format!("reconciliar-nfe --operacao {operacao} --saida")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("danfe-nfe"), "{stderr}");
+        assert!(!stderr.contains("danfse"), "{stderr}");
+
+        let arquivo = format!("evento-{operacao}.xml");
+        let recuperada = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                &numero,
+                "--saida",
+                &arquivo,
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&recuperada.stderr).into_owned();
+        assert_eq!(recuperada.status.code(), Some(0), "recuperação: {stderr}");
+        assert!(!stderr.contains("replay sem resposta"), "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&arquivo)).expect("XML de retorno"),
+            xml_retorno,
+            "grava o XML de retorno da operação {operacao}"
+        );
+
+        let depois = std::fs::read(dir.join("journal.db")).expect("journal");
+        assert_eq!(antes, depois, "journal idêntico na operação {operacao}");
+    }
+}
+
+#[test]
+fn repeticao_de_emitir_depois_de_falha_antes_do_envio_conclui() {
+    let dir = diretorio("repeticao-emitir");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_vazio(&dir);
+    let args = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "emitir",
+        "--dps",
+        "dps.xml",
+        "--replay",
+        "replay.json",
+        "--relogio",
+        INSTANTE_FIXO,
+    ];
+    let saida = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "primeira: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["estado"], "falha_antes_envio", "{stderr}");
+    let operacao = erro["erro"]["operacao"].as_i64().expect("operação");
+
+    let mut texto = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    );
+    let saida = rodar(&mut texto);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("use carimbar emitir com os mesmos dados"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("operação {operacao}")), "{stderr}");
+
+    replay_autorizado(&dir);
+    let saida = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "repetição: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["operacao"], operacao, "{json}");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    assert_eq!(json["chave"], chave(), "{json}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn repeticao_de_emitir_nfe_depois_de_falha_antes_do_envio_conclui() {
+    let dir = diretorio("repeticao-emitir-nfe");
+    preparar_empresa(&dir);
+    let chave_nfe = chave_nfe_cli();
+    std::fs::write(dir.join("nfe.xml"), nfe_xml_cli(&chave_nfe)).expect("nfe");
+    escrever_replay_cli(&dir, json!({"respostas": []}));
+    let args = [
+        "--empresa",
+        CNPJ,
+        "--json",
+        "emitir-nfe",
+        "--nfe",
+        "nfe.xml",
+        "--replay",
+        "replay.json",
+    ];
+    let saida = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "primeira: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["estado"], "falha_antes_envio", "{stderr}");
+    let operacao = erro["erro"]["operacao"].as_i64().expect("operação");
+
+    let mut texto = comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    );
+    let saida = rodar(&mut texto);
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("use carimbar emitir-nfe com os mesmos dados"),
+        "{stderr}"
+    );
+
+    escrever_replay_cli(
+        &dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": retorno_autorizacao_cli(&chave_nfe)}]}),
+    );
+    let saida = rodar(&mut comando(&dir, &args));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "repetição: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["operacao"], operacao, "{json}");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn leitura_do_journal_depois_do_efeito_fiscal_preserva_o_id() {
+    let nfe_dir = diretorio("journal-quebrado-nfe");
+    preparar_empresa(&nfe_dir);
+    let chave_nfe = chave_nfe_cli();
+    std::fs::write(nfe_dir.join("nfe.xml"), nfe_xml_cli(&chave_nfe)).expect("nfe");
+    escrever_replay_cli(
+        &nfe_dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 200, "corpo": retorno_autorizacao_cli(&chave_nfe)}]}),
+    );
+    gatilho_quebra_empresas(&nfe_dir);
+    let saida = rodar(&mut comando(
+        &nfe_dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(0), "autorizada: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["operacao"], 1, "{json}");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    assert_eq!(json["chave"], chave_nfe, "{json}");
+
+    let pendente_dir = diretorio("journal-quebrado-pendente");
+    preparar_empresa(&pendente_dir);
+    std::fs::write(pendente_dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_desconhecido(&pendente_dir);
+    gatilho_quebra_empresas(&pendente_dir);
+    let saida = rodar(&mut comando(
+        &pendente_dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "pendente: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+
+    let autorizada_dir = diretorio("journal-quebrado-autorizada");
+    preparar_empresa(&autorizada_dir);
+    std::fs::write(autorizada_dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_autorizado(&autorizada_dir);
+    gatilho_quebra_empresas(&autorizada_dir);
+    let saida = rodar(&mut comando(
+        &autorizada_dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "autorizada: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+
+    let http_dir = diretorio("journal-quebrado-http");
+    preparar_empresa(&http_dir);
+    let chave_http = chave_nfe_cli();
+    std::fs::write(http_dir.join("nfe.xml"), nfe_xml_cli(&chave_http)).expect("nfe");
+    escrever_replay_cli(
+        &http_dir,
+        json!({"respostas": [{"url_contem": "nfeautorizacao4", "status": 429, "corpo": "{}"}]}),
+    );
+    gatilho_quebra_empresas(&http_dir);
+    let saida = rodar(&mut comando(
+        &http_dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir-nfe",
+            "--nfe",
+            "nfe.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(4), "http sem journal: {stderr}");
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert_eq!(erro["erro"]["codigo"], "transporte", "{stderr}");
+
+    reabrir_empresas(&autorizada_dir);
+    replay_vazio(&autorizada_dir);
+    let saida = rodar(&mut comando(
+        &autorizada_dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--saida",
+            "recuperada.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert!(saida.status.success(), "recuperação sem rede: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("JSON de saída");
+    assert_eq!(json["operacao"], 1, "{json}");
+    assert_eq!(json["estado"], "autorizada", "{json}");
+    assert_eq!(json["chave"], chave(), "{json}");
+    assert!(autorizada_dir.join("recuperada.xml").is_file());
+}
+
+#[test]
+fn reconciliar_nfse_com_xml_de_retorno_ilegivel_falha_com_erro() {
+    let dir = diretorio("xml-de-retorno-ilegivel");
+    preparar_empresa(&dir);
+    std::fs::write(dir.join("dps.xml"), dps_xml()).expect("dps");
+    replay_autorizado(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "emitir",
+            "--dps",
+            "dps.xml",
+            "--replay",
+            "replay.json",
+            "--relogio",
+            INSTANTE_FIXO,
+        ],
+    ));
+    assert!(
+        saida.status.success(),
+        "emissão: {}",
+        String::from_utf8_lossy(&saida.stderr)
+    );
+    sqlite(
+        &dir,
+        "UPDATE operacoes SET xml_retorno = CAST(x'80ff' AS TEXT);",
+    );
+    replay_vazio(&dir);
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfse",
+            "--operacao",
+            "1",
+            "--saida",
+            "recuperada.xml",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "XML ilegível: {stderr}");
+    assert!(
+        !stderr.contains("comprovante indisponível"),
+        "falha de leitura é erro: {stderr}"
+    );
+    let erro = erro_do_stderr(&saida);
+    assert_eq!(erro["erro"]["operacao"], 1, "{stderr}");
+    assert!(!dir.join("recuperada.xml").exists());
+}
+
+/// Reconcilia um evento terminal em produção, sem `--confirmar-producao`.
+#[cfg(feature = "nfe-sha1")]
+fn conferir_evento_terminal_sem_confirmacao(
+    dir: &Path,
+    operacao: i64,
+    trava: bool,
+    codigo: u8,
+    estado: &str,
+    acao: &str,
+) {
+    let numero = operacao.to_string();
+    let mut cmd = comando(
+        dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "--json",
+            "reconciliar-nfe",
+            "--operacao",
+            &numero,
+            "--replay",
+            "replay.json",
+        ],
+    );
+    if trava {
+        cmd.env("CARIMBAR_PRODUCAO", "1");
+    }
+    let antes = std::fs::read(dir.join("journal.db")).expect("journal");
+    let saida = rodar(&mut cmd);
+    let depois = std::fs::read(dir.join("journal.db")).expect("journal");
+    assert_eq!(antes, depois, "journal idêntico (trava {trava})");
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(
+        saida.status.code(),
+        Some(i32::from(codigo)),
+        "{estado} com trava={trava}: {stderr}"
+    );
+    assert!(
+        !stderr.contains("replay sem resposta"),
+        "{estado} terminal não transmite: {stderr}"
+    );
+    let json: serde_json::Value = if codigo == 0 {
+        serde_json::from_slice(&saida.stdout).expect("JSON de saída")
+    } else {
+        erro_do_stderr(&saida)["erro"].clone()
+    };
+    assert_eq!(json["operacao"], operacao, "{estado}: {json}");
+    assert_eq!(json["estado"], estado, "{estado}: {json}");
+    assert_eq!(json["acao"], acao, "{estado}: {json}");
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn nfe_evento_terminal_em_producao_dispensa_confirmacao() {
+    let dir = diretorio("nfe-evento-terminal-producao");
+    preparar_empresa(&dir);
+    promover_producao(&dir);
+    let chave_nfe = chave_nfe_cli();
+    let cancelamento = evento_cancelamento_cli(&chave_nfe);
+    let cce = cancelamento.replace("110111", "110110");
+    let autorizada = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave_nfe,
+        &cce,
+    );
+    let rejeitada = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Producao,
+        carimbar::TipoOperacao::CancelarNfe,
+        &chave_nfe,
+        &cancelamento,
+    );
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_autorizada(
+                autorizada,
+                &chave_nfe,
+                &retorno_evento_cli(&chave_nfe, "110110", "135", "Evento registrado"),
+                Some(PROTOCOLO_NFE_CLI),
+            )
+            .expect("autorizada");
+        journal
+            .marcar_rejeitada(rejeitada, "598: evento rejeitado")
+            .expect("rejeitada");
+    }
+    replay_vazio(&dir);
+    for trava in [false, true] {
+        conferir_evento_terminal_sem_confirmacao(
+            &dir,
+            autorizada,
+            trava,
+            0,
+            "autorizada",
+            "nenhuma",
+        );
+        conferir_evento_terminal_sem_confirmacao(
+            &dir,
+            rejeitada,
+            trava,
+            3,
+            "rejeitada",
+            "corrigir",
+        );
+    }
 }

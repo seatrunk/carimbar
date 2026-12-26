@@ -6895,6 +6895,47 @@ fn cstat_204_reconciliacao_consulta_pela_chave_original() {
 }
 
 #[test]
+fn reconciliar_nfe_de_emissao_ja_cancelada_devolve_o_cancelamento_persistido() {
+    let dir = diretorio();
+    let pfx_bytes = pfx(&dir);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let nota = nota();
+    let chave = nota.chave().expect("chave");
+    let xml = nota.para_xml().expect("XML");
+    let mut journal = Journal::em_memoria().expect("journal");
+    let id = operacao_enviada(&mut journal, chave.as_str(), &xml);
+    journal
+        .marcar_autorizada(id, chave.as_str(), &xml, Some("135260000000001"))
+        .expect("autoriza");
+    journal.marcar_cancelada(id, &xml).expect("cancela");
+    assert_eq!(
+        journal.operacao(id).expect("op").estado,
+        EstadoOperacao::Cancelada
+    );
+
+    let executor = ExecutorFalso::com(Vec::new());
+    let mut emissor = Emissor::novo(
+        cofre_para(&pfx_bytes, &empresa),
+        journal,
+        empresa,
+        &executor,
+    )
+    .expect("emissor");
+    let resultado = emissor.reconciliar_nfe(id).expect("reconcilia cancelada");
+    assert_eq!(
+        resultado,
+        ResultadoNfe::Cancelada {
+            operacao: id,
+            protocolo: Some("135260000000001".to_owned()),
+        }
+    );
+    assert!(
+        executor.pedidos().is_empty(),
+        "cancelada devolve o estado persistido sem consulta"
+    );
+}
+
+#[test]
 fn consulta_151_cancela_com_e_sem_protocolo_e_nao_cancela_em_outras_etapas() {
     let dir = diretorio();
     let pfx_bytes = pfx(&dir);

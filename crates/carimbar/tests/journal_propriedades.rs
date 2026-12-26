@@ -3041,8 +3041,11 @@ proptest! {
             );
             let confirmada = emissor.confirmar_nfe(id).expect("confirma cancelada");
             assert!(matches!(confirmada, ResultadoNfe::Cancelada { .. }));
-            let erro_reconciliar = emissor.reconciliar_nfe(id).expect_err("reconcilia cancelada");
-            assert!(matches!(erro_reconciliar, ErroEmissor::EstadoInvalido { .. }));
+            let reconciliada = emissor.reconciliar_nfe(id).expect("reconcilia cancelada");
+            assert_eq!(
+                reconciliada, confirmada,
+                "P2: reconciliação de emissão cancelada devolve o cancelamento persistido"
+            );
             assert_eq!(
                 emissor.journal().operacao(id).expect("op").estado,
                 EstadoOperacao::Cancelada,
