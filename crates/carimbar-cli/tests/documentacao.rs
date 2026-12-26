@@ -301,3 +301,534 @@ fn arquivos_da_documentacao_existem_com_links_e_frases_exigidos() {
         "AGENTS.md precisa apontar CONTRIBUTING.md"
     );
 }
+
+/// Trecho entre os marcadores `<!-- nome:inicio -->` e `<!-- nome:fim -->`.
+fn trecho_entre(texto: &str, arquivo: &str, nome: &str) -> Result<String, String> {
+    let inicio = format!("<!-- {nome}:inicio -->");
+    let fim = format!("<!-- {nome}:fim -->");
+    let posicao = texto
+        .find(&inicio)
+        .ok_or_else(|| format!("{arquivo}: marcador {inicio} ausente"))?;
+    let depois = &texto[posicao + inicio.len()..];
+    let fim_relativo = depois
+        .find(&fim)
+        .ok_or_else(|| format!("{arquivo}: marcador {fim} ausente"))?;
+    Ok(depois[..fim_relativo].to_owned())
+}
+
+fn comparar_conjunto(
+    nome: &str,
+    tipo: &str,
+    arquivo: &str,
+    documentacao: &[String],
+    codigo: &[String],
+) -> Result<(), String> {
+    let da_documentacao = documentacao
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let do_codigo = codigo.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let mut erros = Vec::new();
+    for item in do_codigo.difference(&da_documentacao) {
+        erros.push(format!(
+            "tabela {nome}: {tipo} '{item}' está no código mas falta em {arquivo}"
+        ));
+    }
+    for item in da_documentacao.difference(&do_codigo) {
+        erros.push(format!(
+            "tabela {nome}: {tipo} '{item}' está em {arquivo} mas não existe no código"
+        ));
+    }
+    if erros.is_empty() {
+        Ok(())
+    } else {
+        Err(erros.join("; "))
+    }
+}
+
+fn codigos_de_saida_do_codigo(fonte: &str) -> Vec<String> {
+    fonte
+        .lines()
+        .filter_map(|linha| {
+            let linha = linha.trim();
+            if !linha.starts_with("const CODIGO_") {
+                return None;
+            }
+            let inicio = linha.find(": u8 = ")? + ": u8 = ".len();
+            let resto = &linha[inicio..];
+            let fim = resto.find(';')?;
+            let valor = resto[..fim].trim();
+            (!valor.is_empty()).then_some(valor.to_owned())
+        })
+        .collect()
+}
+
+/// Códigos entre crases de uma célula de tabela.
+fn codigos_da_celula(celula: &str) -> Vec<String> {
+    let mut valores = Vec::new();
+    let mut resto = celula;
+    while let Some(inicio) = resto.find('`') {
+        let depois = &resto[inicio + 1..];
+        let Some(fim) = depois.find('`') else {
+            break;
+        };
+        let valor = depois[..fim].trim();
+        if !valor.is_empty() {
+            valores.push(valor.to_owned());
+        }
+        resto = &depois[fim + 1..];
+    }
+    valores
+}
+
+/// Códigos das duas primeiras colunas de uma tabela, sem cabeçalho nem separador.
+fn codigos_das_duas_primeiras_colunas(bloco: &str) -> (Vec<String>, Vec<String>) {
+    let mut primeira = Vec::new();
+    let mut segunda = Vec::new();
+    for linha in bloco.lines() {
+        let linha = linha.trim();
+        if !linha.starts_with('|') {
+            continue;
+        }
+        let celulas = linha
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        if celulas.len() < 2 || celulas[0].contains("---") {
+            continue;
+        }
+        if celulas[0].trim_matches('`') == "estado" {
+            continue;
+        }
+        primeira.extend(codigos_da_celula(celulas[0]));
+        segunda.extend(codigos_da_celula(celulas[1]));
+    }
+    (primeira, segunda)
+}
+
+/// Valores estáveis de `EstadoOperacao::as_str`.
+fn estados_do_codigo(fonte: &str) -> Vec<String> {
+    let inicio = fonte
+        .find("impl EstadoOperacao {")
+        .expect("impl EstadoOperacao");
+    let fim = fonte[inicio..]
+        .find("fn from_str")
+        .expect("fn from_str de EstadoOperacao");
+    codigos_de_erro_do_codigo(&fonte[inicio..inicio + fim])
+}
+
+/// Valores estáveis de `AcaoOperacao::as_str`.
+fn acoes_do_codigo(fonte: &str) -> Vec<String> {
+    codigos_de_erro_do_codigo(fonte)
+}
+
+fn verificar_codigos_de_saida(readme: &str, fonte_cli: &str) -> Result<(), String> {
+    let bloco = trecho_entre(readme, "README.md", "codigos-saida")?;
+    let documentacao = bloco
+        .lines()
+        .filter_map(primeira_celula_com_codigo)
+        .collect::<Vec<_>>();
+    if documentacao.is_empty() {
+        return Err("README.md: tabela codigos-saida sem códigos".to_owned());
+    }
+    let mut codigo = codigos_de_saida_do_codigo(fonte_cli);
+    codigo.push("0".to_owned());
+    comparar_conjunto(
+        "codigos-saida",
+        "código",
+        "README.md",
+        &documentacao,
+        &codigo,
+    )
+}
+
+fn verificar_estado_e_acao(
+    rejeicoes: &str,
+    fonte_estado: &str,
+    fonte_acao: &str,
+) -> Result<(), String> {
+    let bloco = trecho_entre(rejeicoes, "docs/rejeicoes.md", "estado-acao")?;
+    let (estados, acoes) = codigos_das_duas_primeiras_colunas(&bloco);
+    if estados.is_empty() || acoes.is_empty() {
+        return Err("docs/rejeicoes.md: tabela estado-acao vazia".to_owned());
+    }
+    comparar_conjunto(
+        "estado-acao",
+        "estado",
+        "docs/rejeicoes.md",
+        &estados,
+        &estados_do_codigo(fonte_estado),
+    )?;
+    comparar_conjunto(
+        "estado-acao",
+        "ação",
+        "docs/rejeicoes.md",
+        &acoes,
+        &acoes_do_codigo(fonte_acao),
+    )
+}
+
+/// Comandos `carimbar ...` dos blocos de código, com as opções usadas.
+fn comandos_dos_blocos(texto: &str) -> Vec<(String, Vec<String>)> {
+    let mut comandos = Vec::new();
+    let mut dentro = false;
+    let mut atual = String::new();
+    for linha in texto.lines() {
+        let limpa = linha.trim();
+        if limpa.starts_with("```") {
+            dentro = !dentro;
+            atual.clear();
+            continue;
+        }
+        if !dentro {
+            continue;
+        }
+        if atual.is_empty() {
+            if limpa.starts_with("carimbar ") {
+                atual.push_str(limpa);
+            } else {
+                continue;
+            }
+        } else {
+            atual.push(' ');
+            atual.push_str(limpa);
+        }
+        if atual.trim_end().ends_with('\\') {
+            atual = atual.trim_end().trim_end_matches('\\').to_owned();
+            continue;
+        }
+        if let Some(comando) = comando_da_linha(&atual) {
+            comandos.push(comando);
+        }
+        atual.clear();
+    }
+    comandos
+}
+
+/// Opções globais que não consomem valor.
+const OPCOES_SEM_VALOR: [&str; 2] = ["--json", "--version"];
+
+fn comando_da_linha(linha: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = linha.split_whitespace();
+    if tokens.next()? != "carimbar" {
+        return None;
+    }
+    let mut nome = None;
+    let mut opcoes = Vec::new();
+    let mut pular_valor = false;
+    for token in tokens {
+        if pular_valor {
+            pular_valor = false;
+            continue;
+        }
+        if token.starts_with("--") {
+            let opcao = token.split('=').next().unwrap_or(token).to_owned();
+            pular_valor = token.contains('=') || !OPCOES_SEM_VALOR.contains(&opcao.as_str());
+            opcoes.push(opcao);
+            continue;
+        }
+        if token.starts_with('-') {
+            continue;
+        }
+        if nome.is_none() {
+            nome = Some(token.to_owned());
+        }
+    }
+    nome.map(|nome| (nome, opcoes))
+}
+
+fn ajuda(argumentos: &[&str]) -> String {
+    let saida = std::process::Command::new(env!("CARGO_BIN_EXE_carimbar"))
+        .args(argumentos)
+        .output()
+        .expect("executa o binário carimbar");
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&saida.stdout),
+        String::from_utf8_lossy(&saida.stderr)
+    )
+}
+
+fn ferramentas_mcp(fonte: &str) -> Vec<String> {
+    let mut nomes = Vec::new();
+    let mut pendente = false;
+    for linha in fonte.lines() {
+        let limpa = linha.trim();
+        if limpa.starts_with("#[tool(") {
+            pendente = true;
+            continue;
+        }
+        if pendente && let Some(resto) = limpa.strip_prefix("fn ") {
+            if let Some((nome, _)) = resto.split_once('(') {
+                nomes.push(nome.trim().to_owned());
+            }
+            pendente = false;
+        }
+    }
+    nomes
+}
+
+fn nomes_python(fonte: &str) -> Vec<String> {
+    let mut nomes = Vec::new();
+    let mut pymethods = false;
+    let mut pyfunction = false;
+    for linha in fonte.lines() {
+        let limpa = linha.trim();
+        if limpa == "#[pymethods]" {
+            pymethods = true;
+            continue;
+        }
+        if limpa == "#[pyfunction]" {
+            pyfunction = true;
+            continue;
+        }
+        if pymethods && linha.starts_with('}') {
+            pymethods = false;
+            continue;
+        }
+        let Some(resto) = limpa.strip_prefix("fn ") else {
+            continue;
+        };
+        if (pymethods || pyfunction)
+            && let Some((nome, _)) = resto.split_once('(')
+        {
+            nomes.push(nome.trim().to_owned());
+        }
+        pyfunction = false;
+    }
+    nomes
+}
+
+/// Nomes chamados nos blocos Python das interfaces documentadas.
+fn metodos_citados(texto: &str) -> Vec<String> {
+    let mut nomes = Vec::new();
+    for receptor in ["emissor.", "cofre.", "carimbar."] {
+        let mut resto = texto;
+        while let Some(posicao) = resto.find(receptor) {
+            let depois = &resto[posicao + receptor.len()..];
+            let nome = depois
+                .chars()
+                .take_while(|caractere| caractere.is_alphanumeric() || *caractere == '_')
+                .collect::<String>();
+            let seguinte = depois[nome.len()..].trim_start();
+            if !nome.is_empty() && seguinte.starts_with('(') {
+                nomes.push(nome);
+            }
+            resto = depois;
+        }
+    }
+    nomes
+}
+
+fn nomes_citados_mcp(texto: &str) -> Vec<String> {
+    texto
+        .lines()
+        .filter_map(|linha| {
+            let linha = linha.trim();
+            let resto = linha.strip_prefix("\"name\": \"")?;
+            let fim = resto.find('"')?;
+            Some(resto[..fim].to_owned())
+        })
+        .collect()
+}
+
+const CNPJ_SINTETICO: &str = "00000001000136";
+
+fn verificar_exemplos_sem_segredo(secao: &str) -> Result<(), String> {
+    for proibido in [
+        "CARIMBAR_SENHA_PFX",
+        "CARIMBAR_KEK",
+        ".p12",
+        ".pfx",
+        "-----BEGIN",
+        "PRIVATE KEY",
+    ] {
+        if secao.contains(proibido) {
+            return Err(format!(
+                "a seção da recuperação cita conteúdo proibido: {proibido}"
+            ));
+        }
+    }
+    let mut numeros = Vec::new();
+    let mut atual = String::new();
+    for caractere in secao.chars() {
+        if caractere.is_ascii_digit() {
+            atual.push(caractere);
+            continue;
+        }
+        if atual.len() == 14 {
+            numeros.push(atual.clone());
+        }
+        atual.clear();
+    }
+    if atual.len() == 14 {
+        numeros.push(atual);
+    }
+    for numero in numeros {
+        if numero != CNPJ_SINTETICO {
+            return Err(format!(
+                "a seção da recuperação usa um CNPJ que não é o sintético: {numero}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn readme_lista_os_codigos_de_saida_do_codigo() {
+    let raiz = raiz();
+    let readme = ler(&raiz.join("README.md")).expect("lê README.md");
+    let fonte = ler(&raiz.join("crates/carimbar-cli/src/cli.rs")).expect("lê cli.rs");
+    verificar_codigos_de_saida(&readme, &fonte)
+        .expect("README.md precisa listar os códigos de saída do código, mais o 0");
+}
+
+#[test]
+fn readme_e_install_apontam_para_a_secao_de_recuperacao() {
+    let raiz = raiz();
+    let readme = ler(&raiz.join("README.md")).expect("lê README.md");
+    let install = ler(&raiz.join("INSTALL.md")).expect("lê INSTALL.md");
+    let alvo = "docs/rejeicoes.md#consultar-confirmar-e-reenviar";
+    assert!(readme.contains(alvo), "README.md precisa apontar {alvo}");
+    assert!(install.contains(alvo), "INSTALL.md precisa apontar {alvo}");
+}
+
+#[test]
+fn rejeicoes_estados_e_acoes_batem_com_o_codigo() {
+    let raiz = raiz();
+    let rejeicoes = ler(&raiz.join("docs/rejeicoes.md")).expect("lê docs/rejeicoes.md");
+    let fonte_estado = ler(&raiz.join("crates/carimbar/src/journal.rs")).expect("lê journal.rs");
+    let fonte_acao =
+        ler(&raiz.join("crates/carimbar/src/contexto_operacao.rs")).expect("lê contexto");
+    verificar_estado_e_acao(&rejeicoes, &fonte_estado, &fonte_acao)
+        .expect("docs/rejeicoes.md precisa listar os estados e as ações do código");
+}
+
+#[test]
+fn comandos_dos_exemplos_existem_na_ajuda_do_binario() {
+    let raiz = raiz();
+    let texto = ler(&raiz.join("docs/rejeicoes.md")).expect("lê docs/rejeicoes.md");
+    let secao = trecho_entre(&texto, "docs/rejeicoes.md", "recuperacao")
+        .expect("docs/rejeicoes.md precisa delimitar a seção da recuperação");
+    let comandos = comandos_dos_blocos(&secao);
+    assert!(
+        !comandos.is_empty(),
+        "a seção da recuperação precisa de exemplos de CLI"
+    );
+    let geral = ajuda(&["--help"]);
+    for (comando, opcoes) in comandos {
+        assert!(
+            geral.contains(&comando),
+            "comando citado nos exemplos não está na ajuda: {comando}"
+        );
+        let especifica = ajuda(&[&comando, "--help"]);
+        assert!(
+            especifica.contains("Usage"),
+            "subcomando sem ajuda própria: {comando}"
+        );
+        for opcao in opcoes {
+            assert!(
+                especifica.contains(&opcao) || geral.contains(&opcao),
+                "opção {opcao} não existe em {comando}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ferramentas_e_metodos_dos_exemplos_existem_no_codigo() {
+    let raiz = raiz();
+    let texto = ler(&raiz.join("docs/rejeicoes.md")).expect("lê docs/rejeicoes.md");
+    let secao = trecho_entre(&texto, "docs/rejeicoes.md", "recuperacao")
+        .expect("docs/rejeicoes.md precisa delimitar a seção da recuperação");
+    let fonte_mcp = ler(&raiz.join("crates/carimbar-cli/src/mcp/mod.rs")).expect("lê o MCP");
+    let ferramentas = ferramentas_mcp(&fonte_mcp);
+    assert!(
+        !ferramentas.is_empty(),
+        "nenhuma ferramenta MCP encontrada no código"
+    );
+    let citadas = nomes_citados_mcp(&secao);
+    assert!(
+        !citadas.is_empty(),
+        "a seção da recuperação precisa de exemplos de MCP"
+    );
+    for nome in citadas {
+        assert!(
+            ferramentas.iter().any(|ferramenta| ferramenta == &nome),
+            "ferramenta MCP citada não existe no código: {nome}"
+        );
+    }
+    let fonte_python = ler(&raiz.join("crates/carimbar-py/src/lib.rs")).expect("lê o binding");
+    let metodos = nomes_python(&fonte_python);
+    assert!(
+        !metodos.is_empty(),
+        "nenhum método Python encontrado no binding"
+    );
+    let citados = metodos_citados(&secao);
+    assert!(
+        !citados.is_empty(),
+        "a seção da recuperação precisa de exemplos de Python"
+    );
+    for nome in citados {
+        assert!(
+            metodos.iter().any(|metodo| metodo == &nome),
+            "método Python citado não existe no binding: {nome}"
+        );
+    }
+}
+
+#[test]
+fn exemplos_da_recuperacao_nao_trazem_segredo_nem_outro_cnpj() {
+    let raiz = raiz();
+    let texto = ler(&raiz.join("docs/rejeicoes.md")).expect("lê docs/rejeicoes.md");
+    let secao = trecho_entre(&texto, "docs/rejeicoes.md", "recuperacao")
+        .expect("docs/rejeicoes.md precisa delimitar a seção da recuperação");
+    verificar_exemplos_sem_segredo(&secao).expect("exemplos sem segredo e sem CNPJ real");
+}
+
+#[test]
+fn copias_divergentes_revelam_erro_na_tabela_de_codigos_de_saida() {
+    let raiz = raiz();
+    let readme = ler(&raiz.join("README.md")).expect("lê README.md");
+    let fonte = ler(&raiz.join("crates/carimbar-cli/src/cli.rs")).expect("lê cli.rs");
+    let sem_zero = readme.replacen("| `0` | Sucesso |\n", "", 1);
+    let erro = verificar_codigos_de_saida(&sem_zero, &fonte)
+        .expect_err("a tabela sem o código 0 precisa falhar");
+    assert!(erro.contains("codigos-saida"), "{erro}");
+    assert!(erro.contains("'0'"), "{erro}");
+    assert!(erro.contains("falta em README.md"), "{erro}");
+    let inventado = readme.replacen(
+        "<!-- codigos-saida:fim -->",
+        "| `9` | Inventado |\n<!-- codigos-saida:fim -->",
+        1,
+    );
+    let erro = verificar_codigos_de_saida(&inventado, &fonte)
+        .expect_err("a tabela com código inventado precisa falhar");
+    assert!(erro.contains("'9'"), "{erro}");
+    assert!(erro.contains("não existe no código"), "{erro}");
+}
+
+#[test]
+fn copias_divergentes_revelam_erro_na_tabela_de_estado_e_acao() {
+    let raiz = raiz();
+    let rejeicoes = ler(&raiz.join("docs/rejeicoes.md")).expect("lê docs/rejeicoes.md");
+    let fonte_estado = ler(&raiz.join("crates/carimbar/src/journal.rs")).expect("lê journal.rs");
+    let fonte_acao =
+        ler(&raiz.join("crates/carimbar/src/contexto_operacao.rs")).expect("lê contexto");
+    let sem_estado = rejeicoes.replacen(
+        "| `denegada` | `nenhuma` |",
+        "| `denegada_ausente` | `nenhuma` |",
+        1,
+    );
+    let erro = verificar_estado_e_acao(&sem_estado, &fonte_estado, &fonte_acao)
+        .expect_err("a tabela sem um estado precisa falhar");
+    assert!(erro.contains("estado"), "{erro}");
+    assert!(erro.contains("'denegada'"), "{erro}");
+    let sem_acao = rejeicoes.replacen("| `cancelada` | `nenhuma` |", "| `cancelada` | `nada` |", 1);
+    let erro = verificar_estado_e_acao(&sem_acao, &fonte_estado, &fonte_acao)
+        .expect_err("a tabela com ação inventada precisa falhar");
+    assert!(erro.contains("ação"), "{erro}");
+    assert!(erro.contains("'nada'"), "{erro}");
+    assert!(erro.contains("não existe no código"), "{erro}");
+}
