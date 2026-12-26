@@ -83,17 +83,6 @@ impl ContextoAnotado {
         }
     }
 
-    /// `true` quando o estado ainda admite resultado desconhecido.
-    fn pendente(&self) -> bool {
-        match &self.contexto {
-            Some(contexto) => {
-                contexto.estado == EstadoOperacao::Enviada
-                    || contexto.estado == EstadoOperacao::Desconhecida
-            }
-            None => false,
-        }
-    }
-
     /// Chave de acesso conhecida da operação.
     fn chave(&self) -> Option<&str> {
         self.contexto.as_ref()?.chave.as_deref()
@@ -193,7 +182,7 @@ fn erro_do_nucleo(emissor: &Emissor<'_>, operacao: i64, erro: ErroEmissor) -> Er
             | ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Http { .. })
     );
     let mut erro = ErroCli::from(erro);
-    if http && contexto.pendente() {
+    if http {
         erro.codigo = CODIGO_TRANSPORTE;
     }
     erro.com_contexto(contexto)
