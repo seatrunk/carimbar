@@ -125,11 +125,18 @@ impl ContextoAnotado {
                 comando_de_reconciliacao(contexto.tipo)
             ),
             AcaoOperacao::Corrigir => "corrija os dados e repita o comando".to_owned(),
-            AcaoOperacao::Recuperar => format!(
-                "use carimbar {} --operacao {operacao} --saida para o XML e carimbar {} --operacao {operacao} --saida para o PDF",
-                comando_de_reconciliacao(contexto.tipo),
-                comando_de_pdf(contexto.tipo)
-            ),
+            AcaoOperacao::Recuperar => {
+                let xml = format!(
+                    "use carimbar {} --operacao {operacao} --saida",
+                    comando_de_reconciliacao(contexto.tipo)
+                );
+                match comando_de_pdf(contexto.tipo) {
+                    Some(pdf) => format!(
+                        "{xml} para o XML e carimbar {pdf} --operacao {operacao} --saida para o PDF"
+                    ),
+                    None => format!("{xml} para o XML"),
+                }
+            }
             AcaoOperacao::Nenhuma => "nenhuma ação necessária".to_owned(),
         };
         Some(format!("{texto}: {instrucao}"))
@@ -159,14 +166,15 @@ fn comando_de_reconciliacao(tipo: TipoOperacao) -> &'static str {
     }
 }
 
-/// Comando que gera o PDF da operação.
-fn comando_de_pdf(tipo: TipoOperacao) -> &'static str {
+/// Comando que gera o PDF da operação, quando o núcleo gera esse PDF.
+fn comando_de_pdf(tipo: TipoOperacao) -> Option<&'static str> {
     match tipo {
-        TipoOperacao::EmitirNfse | TipoOperacao::CancelarNfse => "danfse",
-        TipoOperacao::EmitirNfe
+        TipoOperacao::EmitirNfse => Some("danfse"),
+        TipoOperacao::EmitirNfe => Some("danfe-nfe"),
+        TipoOperacao::CancelarNfse
         | TipoOperacao::CancelarNfe
         | TipoOperacao::CceNfe
-        | TipoOperacao::InutilizarNfe => "danfe-nfe",
+        | TipoOperacao::InutilizarNfe => None,
     }
 }
 

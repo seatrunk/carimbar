@@ -7107,6 +7107,27 @@ fn falha_de_escrita_no_danfse_informa_recuperar() {
     assert_eq!(erro["erro"]["estado"], "autorizada", "{stderr}");
     assert_eq!(erro["erro"]["chave"], chave(), "{stderr}");
     assert_eq!(erro["erro"]["acao"], "recuperar", "{stderr}");
+    let saida = rodar(&mut comando(
+        &dir,
+        &[
+            "--empresa",
+            CNPJ,
+            "danfse",
+            "--operacao",
+            "1",
+            "--saida",
+            "sem-diretorio/nota.pdf",
+            "--replay",
+            "replay.json",
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+    assert_eq!(saida.status.code(), Some(1), "texto humano: {stderr}");
+    assert!(
+        stderr.contains("reconciliar-nfse --operacao 1 --saida"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("danfse --operacao 1 --saida"), "{stderr}");
     let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
     assert_eq!(
         journal.tentativas_envio(1).expect("tentativas").len(),
@@ -7192,6 +7213,34 @@ fn falha_de_escrita_nas_saidas_de_nfe_informa_recuperar() {
             erro["erro"]["acao"], "recuperar",
             "{comando_nome}: {stderr}"
         );
+        let texto = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                comando_nome,
+                "--operacao",
+                "1",
+                "--saida",
+                &format!("sem-diretorio/{saida_pdf}"),
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&texto.stderr).into_owned();
+        assert_eq!(
+            texto.status.code(),
+            Some(1),
+            "texto humano {comando_nome}: {stderr}"
+        );
+        assert!(
+            stderr.contains("reconciliar-nfe --operacao 1 --saida"),
+            "{comando_nome}: {stderr}"
+        );
+        assert!(
+            stderr.contains("danfe-nfe --operacao 1 --saida"),
+            "{comando_nome}: {stderr}"
+        );
     }
     let journal = Journal::abrir(dir.join("journal.db")).expect("journal");
     assert_eq!(
@@ -7199,6 +7248,152 @@ fn falha_de_escrita_nas_saidas_de_nfe_informa_recuperar() {
         carimbar::EstadoOperacao::Autorizada,
         "nenhuma saída emite de novo"
     );
+}
+
+#[cfg(feature = "nfe-sha1")]
+#[test]
+fn falha_de_escrita_de_evento_nfe_cita_so_o_comando_do_xml() {
+    let dir = diretorio("falha-de-escrita-evento-nfe");
+    preparar_empresa(&dir);
+    let chave_nfe = chave_nfe_cli();
+    let cancelamento = evento_cancelamento_cli(&chave_nfe);
+    let cce = cancelamento.replace("110111", "110110");
+    let inutilizacao = inutilizacao_cli("2");
+    let chave_inutilizacao = "ID352610000000010001365500100000000100000000100000001";
+    let cce_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CceNfe,
+        &chave_nfe,
+        &cce,
+    );
+    let cancelamento_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::CancelarNfe,
+        &chave_nfe,
+        &cancelamento,
+    );
+    let inutilizacao_id = criar_operacao_de_evento(
+        &dir,
+        TpAmb::Homologacao,
+        carimbar::TipoOperacao::InutilizarNfe,
+        chave_inutilizacao,
+        &inutilizacao,
+    );
+    let retorno_cce = retorno_evento_cli(&chave_nfe, "110110", "135", "Evento registrado");
+    let retorno_cancelamento = retorno_evento_cli(&chave_nfe, "110111", "135", "Evento registrado");
+    let retorno_inutilizacao = retorno_inutilizacao_cli("2", "102", "Inutilizacao homologada");
+    {
+        let mut journal = Journal::abrir(dir.join("journal.db")).expect("journal");
+        journal
+            .marcar_autorizada(cce_id, &chave_nfe, &retorno_cce, Some(PROTOCOLO_NFE_CLI))
+            .expect("CC-e autorizada");
+        journal
+            .marcar_autorizada(
+                cancelamento_id,
+                &chave_nfe,
+                &retorno_cancelamento,
+                Some(PROTOCOLO_NFE_CLI),
+            )
+            .expect("cancelamento autorizado");
+        journal
+            .marcar_autorizada(
+                inutilizacao_id,
+                chave_inutilizacao,
+                &retorno_inutilizacao,
+                Some("135260000000002"),
+            )
+            .expect("inutilização autorizada");
+    }
+    replay_vazio(&dir);
+
+    for (operacao, chave_do_evento, xml_retorno) in [
+        (cce_id, Some(chave_nfe.as_str()), retorno_cce.as_str()),
+        (
+            cancelamento_id,
+            Some(chave_nfe.as_str()),
+            retorno_cancelamento.as_str(),
+        ),
+        (inutilizacao_id, None, retorno_inutilizacao.as_str()),
+    ] {
+        let numero = operacao.to_string();
+        let antes = std::fs::read(dir.join("journal.db")).expect("journal");
+        let saida = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                &numero,
+                "--saida",
+                "sem-diretorio/evento.xml",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
+        assert_eq!(saida.status.code(), Some(1), "escrita: {stderr}");
+        let erro = erro_do_stderr(&saida);
+        assert_eq!(erro["erro"]["codigo"], "arquivo", "{stderr}");
+        assert_eq!(erro["erro"]["operacao"], operacao, "{stderr}");
+        assert_eq!(erro["erro"]["estado"], "autorizada", "{stderr}");
+        assert_eq!(erro["erro"]["acao"], "recuperar", "{stderr}");
+        assert_eq!(erro["erro"]["chave"].as_str(), chave_do_evento, "{stderr}");
+
+        let humano = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "reconciliar-nfe",
+                "--operacao",
+                &numero,
+                "--saida",
+                "sem-diretorio/evento.xml",
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&humano.stderr).into_owned();
+        assert_eq!(humano.status.code(), Some(1), "texto humano: {stderr}");
+        assert!(
+            stderr.contains(&format!("reconciliar-nfe --operacao {operacao} --saida")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("danfe-nfe"), "{stderr}");
+        assert!(!stderr.contains("danfse"), "{stderr}");
+
+        let arquivo = format!("evento-{operacao}.xml");
+        let recuperada = rodar(&mut comando(
+            &dir,
+            &[
+                "--empresa",
+                CNPJ,
+                "--json",
+                "reconciliar-nfe",
+                "--operacao",
+                &numero,
+                "--saida",
+                &arquivo,
+                "--replay",
+                "replay.json",
+            ],
+        ));
+        let stderr = String::from_utf8_lossy(&recuperada.stderr).into_owned();
+        assert_eq!(recuperada.status.code(), Some(0), "recuperação: {stderr}");
+        assert!(!stderr.contains("replay sem resposta"), "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&arquivo)).expect("XML de retorno"),
+            xml_retorno,
+            "grava o XML de retorno da operação {operacao}"
+        );
+
+        let depois = std::fs::read(dir.join("journal.db")).expect("journal");
+        assert_eq!(antes, depois, "journal idêntico na operação {operacao}");
+    }
 }
 
 #[test]
