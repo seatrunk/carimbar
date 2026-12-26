@@ -265,9 +265,15 @@ A CLI usa códigos estáveis em `snake_case` no envelope JSON de erro.
 | `producao_bloqueada` | Kill switch ativo ou promoção de produção bloqueada | Só use produção com `CARIMBAR_PRODUCAO=1` e OK explícito do usuário |
 | `conflito` | Operação em andamento, número consumido ou idempotência divergente | Consulte a operação e o `id_venda` antes de repetir |
 | `fiscal` | Rejeição do governo | Leia o detalhe e corrija os dados fiscais |
-| `transporte` | Falha de rede ou HTTP operacional | Verifique conectividade e certificado; tente de novo |
+| `transporte` | Falha de rede, HTTP ou resposta perdida | Sem `operacao` no erro, verifique conectividade e certificado e tente de novo; com `operacao`, não prepare outra emissão e siga a `acao` |
 | `interno` | Demais falhas | Leia o detalhe e reporte o erro |
 <!-- codigos-erro:fim -->
+
+Quando a resposta da emissão se perde, o comando sai com `4` e o erro traz
+`operacao`, `estado` e `acao`; `chave` só quando ela já existe. O que fazer em
+cada estado, como consultar pelo id e como recuperar o XML ou o PDF sem
+reemitir está em
+[consultar, confirmar e reenviar](docs/rejeicoes.md#consultar-confirmar-e-reenviar).
 
 ## 7. Nunca
 

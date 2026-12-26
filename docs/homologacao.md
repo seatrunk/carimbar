@@ -87,7 +87,8 @@ faça fora do GitHub e apenas referencie o hash/identificador redigido.
 
 - A primeira execução real depende de certificado e dados externos ao repositório;
   até lá a #21 permanece aberta.
-- O workflow não automatiza a inutilização de numeração nem CC-e; esses caminhos
-  estão no cliente/fachada e podem ser exercitados por um script adicional.
+- O workflow não automatiza a inutilização de numeração nem CC-e; a CLI expõe
+  `cce-nfe` e `inutilizar-nfe`, que podem ser exercitados por um script
+  adicional.
 - O ambiente de teste pode mudar URLs e regras; reconfira a tabela de endpoints e
   as notas técnicas antes de rodar.
