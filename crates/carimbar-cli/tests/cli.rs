@@ -6400,13 +6400,9 @@ fn comandos_por_id_recusam_id_de_outro_tipo_sem_contexto() {
     );
     assert!(!dir.join("nota.pdf").exists());
 
-    let nfse = criar_operacao_persistida(
-        &dir,
-        carimbar::TipoOperacao::EmitirNfse,
-        ID_DPS,
-        &dps_xml(),
-    )
-    .to_string();
+    let nfse =
+        criar_operacao_persistida(&dir, carimbar::TipoOperacao::EmitirNfse, ID_DPS, &dps_xml())
+            .to_string();
     conferir_sem_contexto_com_codigo(
         &rodar(&mut comando(
             &dir,
