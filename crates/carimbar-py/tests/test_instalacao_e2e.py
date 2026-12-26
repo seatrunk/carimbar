@@ -22,6 +22,8 @@ ID_DPS = "DPS355030810000000100013600001000000000000001"
 CHAVE_RECUPERACAO = "3550308" + "2" + "1" + CNPJ + "0" * 27
 RAIZ = Path(__file__).resolve().parents[3]
 REJEICOES = RAIZ / "docs" / "rejeicoes.md"
+JOURNAL_CLI = "journal.db"
+JOURNAL_PYTHON = "carimbar-journal.db"
 PADRAO_BLOCO = re.compile(
     r"<!-- bloco:([a-z0-9:-]+) -->\s*```[A-Za-z0-9_-]*\n(.*?)\n```",
     re.S,
@@ -562,10 +564,17 @@ def criar_replay_recuperacao(diretorio, id_dps, chave, nfse):
 
 
 def nfse_da_recuperacao(dps_xml, chave):
+    dps = re.sub(r"^\s*<\?xml[^>]*\?>\s*", "", dps_xml)
     return (
         f'<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'
-        f'<infNFSe Id="NFS{chave}"><cStat>100</cStat>'
-        f"<emit><CNPJ>{CNPJ}</CNPJ></emit>{dps_xml}</infNFSe></NFSe>"
+        f'<infNFSe Id="NFS{chave}"><xLocEmi>Sao Paulo</xLocEmi>'
+        f'<xLocPrestacao>Sao Paulo</xLocPrestacao><nNFSe>123</nNFSe><cStat>100</cStat>'
+        f'<dhProc>2026-11-09T10:00:00-03:00</dhProc><nDFSe>1</nDFSe>'
+        f'<emit><CNPJ>{CNPJ}</CNPJ><IM>12345</IM><xNome>Empresa Sintetica</xNome>'
+        f'<enderNac><xLgr>Rua A</xLgr><nro>1</nro><xBairro>Centro</xBairro>'
+        f'<cMun>3550308</cMun><UF>SP</UF><CEP>01001000</CEP></enderNac></emit>'
+        f'<valores><vBC>10.00</vBC><pAliqAplic>2.00</pAliqAplic><vISSQN>0.20</vISSQN>'
+        f'<vLiq>9.80</vLiq></valores>{dps}</infNFSe></NFSe>'
     )
 
 
@@ -575,22 +584,23 @@ def id_dps_do_xml(xml):
     return achado.group(1)
 
 
-def journal_do_diretorio(diretorio, consulta, parametros=()):
-    with sqlite3.connect(diretorio / "journal.db") as conexao:
+def journal_do_diretorio(diretorio, nome, consulta, parametros=()):
+    with sqlite3.connect(f"file:{diretorio / nome}?mode=ro", uri=True) as conexao:
         return conexao.execute(consulta, parametros).fetchall()
 
 
-def xml_preparado_da_operacao(diretorio, operacao):
+def xml_preparado_da_operacao(diretorio, nome, operacao):
     linhas = journal_do_diretorio(
-        diretorio, "SELECT xml_preparado FROM operacoes WHERE id = ?", (operacao,)
+        diretorio, nome, "SELECT xml_preparado FROM operacoes WHERE id = ?", (operacao,)
     )
     assert len(linhas) == 1, linhas
     return linhas[0][0]
 
 
-def reserva_mais_prazo(diretorio, operacao):
+def reserva_mais_prazo(diretorio, nome, operacao):
     linhas = journal_do_diretorio(
         diretorio,
+        nome,
         "SELECT MIN(reservada_em) FROM tentativas_envio WHERE operacao = ?",
         (operacao,),
     )
@@ -598,9 +608,9 @@ def reserva_mais_prazo(diretorio, operacao):
     return int(linhas[0][0]) + 400
 
 
-def conferir_recuperacao(diretorio, operacao):
+def conferir_recuperacao(diretorio, nome, operacao):
     operacoes = journal_do_diretorio(
-        diretorio, "SELECT id, estado, chave_nfse FROM operacoes ORDER BY id"
+        diretorio, nome, "SELECT id, estado, chave_nfse FROM operacoes ORDER BY id"
     )
     assert len(operacoes) == 1, operacoes
     identificador, estado, chave = operacoes[0]
@@ -609,6 +619,7 @@ def conferir_recuperacao(diretorio, operacao):
     assert chave == CHAVE_RECUPERACAO, operacoes
     tentativas = journal_do_diretorio(
         diretorio,
+        nome,
         "SELECT COUNT(*) FROM tentativas_envio WHERE operacao = ?",
         (operacao,),
     )
@@ -670,7 +681,7 @@ def executar_recuperacao_cli(diretorio, blocos, material, porta, raizes):
     assert erro["acao"] == "reconciliar", erro
     operacao = erro["operacao"]
     assert not (diretorio / "nfse.xml").exists(), "resultado perdido não grava arquivo"
-    xml_preparado = xml_preparado_da_operacao(diretorio, operacao)
+    xml_preparado = xml_preparado_da_operacao(diretorio, JOURNAL_CLI, operacao)
     nfse = nfse_da_recuperacao(xml_preparado, CHAVE_RECUPERACAO)
     recuperacao = criar_replay_recuperacao(
         diretorio, id_dps_do_xml(xml_preparado), CHAVE_RECUPERACAO, nfse
@@ -680,14 +691,14 @@ def executar_recuperacao_cli(diretorio, blocos, material, porta, raizes):
             "--operacao 7", f"--operacao {operacao}"
         ),
         recuperacao,
-        relogio=reserva_mais_prazo(diretorio, operacao),
+        relogio=reserva_mais_prazo(diretorio, JOURNAL_CLI, operacao),
     )
     assert (diretorio / "nfse.xml").read_text(encoding="utf-8") == nfse
     assert (diretorio / "danfse.pdf").read_bytes().startswith(b"%PDF")
     verificar_sem_segredo(
         [perdeu.stdout, perdeu.stderr, recuperado.stdout, recuperado.stderr], material
     )
-    return conferir_recuperacao(diretorio, operacao)
+    return conferir_recuperacao(diretorio, JOURNAL_CLI, operacao)
 
 
 def executar_recuperacao_python(diretorio, blocos, material, porta, raizes):
@@ -715,14 +726,16 @@ def executar_recuperacao_python(diretorio, blocos, material, porta, raizes):
     assert acao == "reconciliar", saidas
     operacao = int(operacao)
     assert not (diretorio / "nfse.xml").exists(), "resultado perdido não grava arquivo"
-    xml_preparado = xml_preparado_da_operacao(diretorio, operacao)
+    xml_preparado = xml_preparado_da_operacao(diretorio, JOURNAL_PYTHON, operacao)
     nfse = nfse_da_recuperacao(xml_preparado, CHAVE_RECUPERACAO)
     recuperacao = criar_replay_recuperacao(
         diretorio, id_dps_do_xml(xml_preparado), CHAVE_RECUPERACAO, nfse
     )
     ambiente = dict(env)
     ambiente["CARIMBAR_E2E_REPLAY"] = str(recuperacao)
-    ambiente["CARIMBAR_E2E_RELOGIO"] = str(reserva_mais_prazo(diretorio, operacao))
+    ambiente["CARIMBAR_E2E_RELOGIO"] = str(
+        reserva_mais_prazo(diretorio, JOURNAL_PYTHON, operacao)
+    )
     recuperado = executar_blocos_python(
         diretorio,
         ambiente,
@@ -743,7 +756,7 @@ def executar_recuperacao_python(diretorio, blocos, material, porta, raizes):
     verificar_sem_segredo(
         [perdeu.stdout, perdeu.stderr, recuperado.stdout, recuperado.stderr], material
     )
-    return conferir_recuperacao(diretorio, operacao)
+    return conferir_recuperacao(diretorio, JOURNAL_PYTHON, operacao)
 
 
 def test_emissao_sem_resposta_recupera_pela_consulta(tmp_path):
