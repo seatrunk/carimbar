@@ -242,8 +242,10 @@ pub fn evento_cancela_nfe(xml: &str, chave: &str) -> bool {
         .filter_map(|caminho| documento.elemento_em(&caminho))
         .filter_map(|ret_evento| ret_evento.primeiro_filho("infEvento"))
         .any(|inf| {
-            matches!(texto(inf, "cStat").as_deref(), Some("135" | "136" | "155"))
-                && texto(inf, "tpEvento").as_deref() == Some("110111")
+            matches!(
+                texto(inf, "cStat").as_deref().map(str::trim),
+                Some("101" | "135" | "136" | "151" | "155")
+            ) && texto(inf, "tpEvento").as_deref() == Some("110111")
                 && texto(inf, "chNFe").as_deref() == Some(chave)
         })
 }

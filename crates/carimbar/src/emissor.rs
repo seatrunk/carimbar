@@ -2324,6 +2324,11 @@ impl<'a> Emissor<'a> {
                 &documento,
                 crate::dsig::PerfilAssinatura::NfeSha1,
             )?;
+            if verificacao.id() != id_assinatura {
+                return Err(ErroEmissor::Divergencia {
+                    campo: "assinatura do evento",
+                });
+            }
             if verificacao.certificado_der() != certificado.certificado_der() {
                 return Err(ErroEmissor::CertificadoDeOutraEmpresa);
             }

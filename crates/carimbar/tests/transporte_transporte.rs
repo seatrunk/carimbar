@@ -1247,3 +1247,48 @@ fn sonda_classifica_url_invalida_como_falha_de_rede() {
 
     assert_eq!(resultado.classificacao, ClassificacaoSonda::FalhaDeRede);
 }
+
+#[test]
+fn cliente_recusa_cabecalho_com_controle_content_length_conflitante_chunk_sinal_e_trailers() {
+    let mut com_101_trailers =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n".to_vec();
+    for i in 0..101 {
+        com_101_trailers.extend_from_slice(format!("X-T{i}: 1\r\n").as_bytes());
+    }
+    com_101_trailers.extend_from_slice(b"\r\n");
+
+    let servidor = Servidor::iniciar(
+        true,
+        vec![
+            Comportamento::Responder(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok!".to_vec(),
+            ),
+            Comportamento::Responder(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n"
+                    .to_vec(),
+            ),
+            Comportamento::Responder(com_101_trailers),
+        ],
+    );
+    let cliente = cliente(true);
+
+    let mut req_controle = Requisicao::get_json(servidor.url("/controle"));
+    req_controle.aceitar = Some("application/json\x00invalido".to_owned());
+    assert!(matches!(
+        cliente.executar(&req_controle),
+        Err(ErroEnvio::AntesDoEnvio(ErroTransporte::Configuracao(_)))
+    ));
+
+    for caminho in ["/cl-conflito", "/chunk-sinal", "/trailers"] {
+        let erro = cliente
+            .executar(&Requisicao::get_json(servidor.url(caminho)))
+            .expect_err("resposta malformada deve ser recusada");
+        assert!(
+            matches!(
+                erro,
+                ErroEnvio::ResultadoDesconhecido(ErroTransporte::Protocolo(_))
+            ),
+            "{caminho}: {erro:?}"
+        );
+    }
+}

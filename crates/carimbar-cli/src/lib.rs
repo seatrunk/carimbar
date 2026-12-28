@@ -4,8 +4,6 @@
 //! `carimbar-mcp`). A API não é pensada para uso por terceiros.
 
 #![allow(missing_docs)]
-// A CLI imprime o resultado dos comandos na saída padrão por desenho.
-#![allow(clippy::print_stdout)]
 
 pub mod cli;
 

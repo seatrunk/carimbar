@@ -53,6 +53,8 @@ const ID_CHAVE: u8 = 1;
 const ID_IV: u8 = 2;
 const ID_MAC: u8 = 3;
 const MAX_ITERACOES: usize = 1_000_000;
+const MAX_ITERACOES_TOTAL: usize = 2_000_000;
+const MAX_SALT: usize = 64;
 const MAX_COMPRIMENTO: usize = 4;
 
 const TABELA_PI: [u8; 256] = [
@@ -171,18 +173,20 @@ fn desembrulhar(pfx: &[u8], senha: &str) -> Desembrulho {
     let Some(partes) = ler_pfx(pfx) else {
         return Desembrulho::Intacto;
     };
+    let Some(mac) = partes.mac.as_ref() else {
+        return Desembrulho::Intacto;
+    };
     let senha = senha_bmp(senha);
-    if let Some(mac) = partes.mac.as_ref() {
-        match verificar_mac(mac, partes.auth_safe, senha.as_slice()) {
-            Some(true) => {}
-            Some(false) => return Desembrulho::SenhaIncorreta,
-            None => return Desembrulho::Intacto,
-        }
+    let mut orcamento = MAX_ITERACOES_TOTAL;
+    match verificar_mac(mac, partes.auth_safe, senha.as_slice(), &mut orcamento) {
+        Some(true) => {}
+        Some(false) => return Desembrulho::SenhaIncorreta,
+        None => return Desembrulho::Intacto,
     }
     let mut reescritos: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(partes.cofres.len());
     let mut mudou = false;
     for cofre in &partes.cofres {
-        match decifrar_cofre(cofre, senha.as_slice()) {
+        match decifrar_cofre(cofre, senha.as_slice(), &mut orcamento) {
             Cofre::Intacto => reescritos.push(Zeroizing::new(cofre.bruto.to_vec())),
             Cofre::Claro(conteudo) => {
                 reescritos.push(cofre_claro(conteudo.as_slice()));
@@ -237,7 +241,15 @@ fn ler_pfx(pfx: &[u8]) -> Option<Partes<'_>> {
     })
 }
 
-fn decifrar_cofre(cofre: &Elemento<'_>, senha: &[u8]) -> Cofre {
+fn consumir_orcamento(orcamento: &mut usize, custo: usize) -> bool {
+    let Some(restante) = orcamento.checked_sub(custo) else {
+        return false;
+    };
+    *orcamento = restante;
+    true
+}
+
+fn decifrar_cofre(cofre: &Elemento<'_>, senha: &[u8], orcamento: &mut usize) -> Cofre {
     let Some(campos) = elementos(cofre.valor) else {
         return Cofre::Intacto;
     };
@@ -248,7 +260,7 @@ fn decifrar_cofre(cofre: &Elemento<'_>, senha: &[u8]) -> Cofre {
         return Cofre::Intacto;
     }
     if tipo.valor == OID_PKCS7_DATA {
-        return reescrever_sacos(envelope, senha);
+        return reescrever_sacos(envelope, senha, orcamento);
     }
     if tipo.valor != OID_PKCS7_ENCRYPTED_DATA || envelope.tag != TAG_CONTEXTO_CONSTRUIDO {
         return Cofre::Intacto;
@@ -265,13 +277,19 @@ fn decifrar_cofre(cofre: &Elemento<'_>, senha: &[u8]) -> Cofre {
     let Some((salt, iteracoes)) = parametros_pbe(cifra.parametros) else {
         return Cofre::Intacto;
     };
+    let Some(custo) = iteracoes.checked_mul(2) else {
+        return Cofre::Intacto;
+    };
+    if !consumir_orcamento(orcamento, custo) {
+        return Cofre::Intacto;
+    }
     let Some(claro) = decifrar_rc2_40(senha, salt, iteracoes, cifra.dados) else {
         return Cofre::Intacto;
     };
     Cofre::Claro(claro)
 }
 
-fn reescrever_sacos(envelope: &Elemento<'_>, senha: &[u8]) -> Cofre {
+fn reescrever_sacos(envelope: &Elemento<'_>, senha: &[u8], orcamento: &mut usize) -> Cofre {
     if envelope.tag != TAG_CONTEXTO_CONSTRUIDO {
         return Cofre::Intacto;
     }
@@ -322,6 +340,12 @@ fn reescrever_sacos(envelope: &Elemento<'_>, senha: &[u8]) -> Cofre {
         let Some((salt, iteracoes)) = parametros_pbe(cifra.parametros) else {
             return Cofre::Intacto;
         };
+        let Some(custo) = iteracoes.checked_mul(2) else {
+            return Cofre::Intacto;
+        };
+        if !consumir_orcamento(orcamento, custo) {
+            return Cofre::Intacto;
+        }
         let Some(claro) = decifrar_rc2_40(senha, salt, iteracoes, cifra.dados) else {
             return Cofre::Intacto;
         };
@@ -422,7 +446,7 @@ fn parametros_pbe(parametros: &[u8]) -> Option<(&[u8], usize)> {
     let campos = elementos(externo.valor)?;
     let salt = campos.first()?;
     let iteracoes = campos.get(1)?;
-    if salt.tag != TAG_OCTETOS || iteracoes.tag != TAG_INTEIRO {
+    if salt.tag != TAG_OCTETOS || salt.valor.len() > MAX_SALT || iteracoes.tag != TAG_INTEIRO {
         return None;
     }
     let iteracoes = inteiro(iteracoes.valor)?;
@@ -456,6 +480,7 @@ fn parametros_mac<'a>(mac: &Elemento<'a>) -> Option<DadosMac<'a>> {
     let salt = campos.get(1)?;
     if comparado.tag != TAG_OCTETOS
         || salt.tag != TAG_OCTETOS
+        || salt.valor.len() > MAX_SALT
         || comparado.valor.len() != algoritmo.tamanho()
     {
         return None;
@@ -480,8 +505,16 @@ fn parametros_mac<'a>(mac: &Elemento<'a>) -> Option<DadosMac<'a>> {
     })
 }
 
-fn verificar_mac(mac: &Elemento<'_>, auth_safe: &[u8], senha: &[u8]) -> Option<bool> {
+fn verificar_mac(
+    mac: &Elemento<'_>,
+    auth_safe: &[u8],
+    senha: &[u8],
+    orcamento: &mut usize,
+) -> Option<bool> {
     let dados = parametros_mac(mac)?;
+    if !consumir_orcamento(orcamento, dados.iteracoes) {
+        return None;
+    }
     let chave = kdf_pkcs12(
         senha,
         dados.salt,
@@ -859,13 +892,16 @@ mod testes {
             let dados = parametros_mac(&elemento).expect("MacData válido");
             assert_eq!(dados.iteracoes, 1);
             let senha = senha_bmp(SENHA_TESTE);
+            let mut orcamento = MAX_ITERACOES_TOTAL;
             assert_eq!(
-                verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()),
+                verificar_mac(&elemento, AUTH_SAFE, senha.as_slice(), &mut orcamento),
                 Some(true)
             );
+            assert_eq!(orcamento, MAX_ITERACOES_TOTAL - 1);
             let errada = senha_bmp("outra-senha");
+            let mut orcamento = MAX_ITERACOES_TOTAL;
             assert_eq!(
-                verificar_mac(&elemento, AUTH_SAFE, errada.as_slice()),
+                verificar_mac(&elemento, AUTH_SAFE, errada.as_slice(), &mut orcamento),
                 Some(false)
             );
         }
@@ -879,8 +915,9 @@ mod testes {
             digest[0] ^= 0x01;
             let mac = mac_data(algoritmo, Some(1), &digest);
             let elemento = elemento_mac(&mac);
+            let mut orcamento = MAX_ITERACOES_TOTAL;
             assert_eq!(
-                verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()),
+                verificar_mac(&elemento, AUTH_SAFE, senha.as_slice(), &mut orcamento),
                 Some(false)
             );
         }
@@ -893,16 +930,29 @@ mod testes {
         let der_vazio = der(TAG_SEQUENCIA, &[]);
         let vazio = elemento_mac(&der_vazio);
         assert!(parametros_mac(&vazio).is_none());
-        assert_eq!(verificar_mac(&vazio, AUTH_SAFE, senha.as_slice()), None);
+        let mut orcamento = MAX_ITERACOES_TOTAL;
+        assert_eq!(
+            verificar_mac(&vazio, AUTH_SAFE, senha.as_slice(), &mut orcamento),
+            None
+        );
         let oid_desconhecido = mac_data_com_oid(OID_PBE_SHA1_RC2_40, None, &digest);
         let elemento = elemento_mac(&oid_desconhecido);
-        assert_eq!(verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()), None);
+        assert_eq!(
+            verificar_mac(&elemento, AUTH_SAFE, senha.as_slice(), &mut orcamento),
+            None
+        );
         let digest_curto = mac_data(AlgoritmoResumo::Sha1, None, &digest[..10]);
         let elemento = elemento_mac(&digest_curto);
-        assert_eq!(verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()), None);
+        assert_eq!(
+            verificar_mac(&elemento, AUTH_SAFE, senha.as_slice(), &mut orcamento),
+            None
+        );
         let iteracoes_zero = mac_data(AlgoritmoResumo::Sha1, Some(0), &digest);
         let elemento = elemento_mac(&iteracoes_zero);
-        assert_eq!(verificar_mac(&elemento, AUTH_SAFE, senha.as_slice()), None);
+        assert_eq!(
+            verificar_mac(&elemento, AUTH_SAFE, senha.as_slice(), &mut orcamento),
+            None
+        );
     }
 
     #[test]
@@ -929,6 +979,130 @@ mod testes {
         let pfx = pfx_com_mac(AUTH_SAFE, None);
         assert!(matches!(
             desembrulhar(&pfx, SENHA_TESTE),
+            Desembrulho::Intacto
+        ));
+    }
+
+    #[test]
+    fn orcamento_e_salt_respeitam_limites_exatos() {
+        let mut orcamento = 10;
+        assert!(consumir_orcamento(&mut orcamento, 10));
+        assert_eq!(orcamento, 0);
+        assert!(!consumir_orcamento(&mut orcamento, 1));
+
+        // Salt no limite exato (MAX_SALT = 64) passa; 65 falha em PBE e em MAC.
+        let pbe_limite = |tam_salt: usize| {
+            let mut corpo = der(TAG_OCTETOS, &vec![0xaa; tam_salt]);
+            corpo.extend_from_slice(&der(TAG_INTEIRO, &[1]));
+            der(TAG_SEQUENCIA, &corpo)
+        };
+        assert!(parametros_pbe(&pbe_limite(MAX_SALT)).is_some());
+        assert!(parametros_pbe(&pbe_limite(MAX_SALT + 1)).is_none());
+
+        let mac_com_salt = |tam_salt: usize| {
+            let mut alg = der(TAG_OID, OID_SHA1);
+            alg.extend_from_slice(&[0x05, 0x00]);
+            let mut dig = der(TAG_SEQUENCIA, &alg);
+            dig.extend_from_slice(&der(TAG_OCTETOS, &[0x11; TAMANHO_SHA1]));
+            let mut corpo = der(TAG_SEQUENCIA, &dig);
+            corpo.extend_from_slice(&der(TAG_OCTETOS, &vec![0xbb; tam_salt]));
+            corpo.extend_from_slice(&der(TAG_INTEIRO, &[1]));
+            der(TAG_SEQUENCIA, &corpo)
+        };
+        let ok_der = mac_com_salt(MAX_SALT);
+        assert!(parametros_mac(&elemento_mac(&ok_der)).is_some());
+        let grande_der = mac_com_salt(MAX_SALT + 1);
+        assert!(parametros_mac(&elemento_mac(&grande_der)).is_none());
+
+        // verificar_mac recusa quando orçamento não cobre as iterações do MAC.
+        let digest = digest_esperado(AlgoritmoResumo::Sha1, 1);
+        let mac = mac_data(AlgoritmoResumo::Sha1, Some(1), &digest);
+        let elem = elemento_mac(&mac);
+        let senha = senha_bmp(SENHA_TESTE);
+        let mut zerado = 0;
+        assert_eq!(
+            verificar_mac(&elem, AUTH_SAFE, senha.as_slice(), &mut zerado),
+            None
+        );
+    }
+
+    #[test]
+    fn decifrar_cofre_e_sacos_respeitam_orcamento_e_exigem_mac() {
+        let senha = senha_bmp(SENHA_TESTE);
+        let bloco_valido = (0_u32..4096)
+            .map(|n| {
+                let mut bloco = [0_u8; BLOCO];
+                bloco[..4].copy_from_slice(&n.to_le_bytes());
+                bloco
+            })
+            .find(|bloco| decifrar_rc2_40(senha.as_slice(), &SALT, 1, bloco).is_some())
+            .expect("bloco RC2-40 com padding PKCS#7 válido");
+
+        let mut pbe_params = der(TAG_OCTETOS, &SALT);
+        pbe_params.extend_from_slice(&der(TAG_INTEIRO, &[1]));
+        let mut alg_id = der(TAG_OID, OID_PBE_SHA1_RC2_40);
+        alg_id.extend_from_slice(&der(TAG_SEQUENCIA, &pbe_params));
+        let alg_seq = der(TAG_SEQUENCIA, &alg_id);
+
+        let mut enc_info = der(TAG_OID, OID_PKCS7_DATA);
+        enc_info.extend_from_slice(&alg_seq);
+        enc_info.extend_from_slice(&der(TAG_CONTEXTO_PRIMITIVO, &bloco_valido));
+        let mut enc_data = der(TAG_INTEIRO, &[0]);
+        enc_data.extend_from_slice(&der(TAG_SEQUENCIA, &enc_info));
+        let mut cofre_enc = der(TAG_OID, OID_PKCS7_ENCRYPTED_DATA);
+        cofre_enc.extend_from_slice(&der(
+            TAG_CONTEXTO_CONSTRUIDO,
+            &der(TAG_SEQUENCIA, &enc_data),
+        ));
+        let cofre_enc_der = der(TAG_SEQUENCIA, &cofre_enc);
+
+        let cofre_elem = elemento(&cofre_enc_der).expect("cofre DER").0;
+        let mut sem_orcamento = 1;
+        assert!(matches!(
+            decifrar_cofre(&cofre_elem, senha.as_slice(), &mut sem_orcamento),
+            Cofre::Intacto
+        ));
+        assert_eq!(sem_orcamento, 1);
+
+        let mut orcamento_exato = 2;
+        assert!(matches!(
+            decifrar_cofre(&cofre_elem, senha.as_slice(), &mut orcamento_exato),
+            Cofre::Claro(_)
+        ));
+        assert_eq!(orcamento_exato, 0);
+
+        // Shrouded key bag com orçamento insuficiente permanece Intacto e com orçamento exato decifra.
+        let mut epki = alg_seq;
+        epki.extend_from_slice(&der(TAG_OCTETOS, &bloco_valido));
+        let mut bag = der(TAG_OID, OID_PKCS8_SHROUDED_KEY_BAG);
+        bag.extend_from_slice(&der(TAG_CONTEXTO_CONSTRUIDO, &der(TAG_SEQUENCIA, &epki)));
+        let safe_contents = der(TAG_SEQUENCIA, &der(TAG_SEQUENCIA, &bag));
+        let mut cofre_data = der(TAG_OID, OID_PKCS7_DATA);
+        cofre_data.extend_from_slice(&der(
+            TAG_CONTEXTO_CONSTRUIDO,
+            &der(TAG_OCTETOS, &safe_contents),
+        ));
+        let cofre_data_der = der(TAG_SEQUENCIA, &cofre_data);
+        let cofre_data_elem = elemento(&cofre_data_der).expect("cofre data DER").0;
+        let mut sem_orcamento_saco = 1;
+        assert!(matches!(
+            decifrar_cofre(&cofre_data_elem, senha.as_slice(), &mut sem_orcamento_saco),
+            Cofre::Intacto
+        ));
+        assert_eq!(sem_orcamento_saco, 1);
+
+        let mut orcamento_saco = 2;
+        assert!(matches!(
+            decifrar_cofre(&cofre_data_elem, senha.as_slice(), &mut orcamento_saco),
+            Cofre::Claro(_)
+        ));
+        assert_eq!(orcamento_saco, 0);
+
+        // PFX com cofre RC2-40 mas sem MacData fica Intacto (não decifra sem autenticar).
+        let auth_safe = der(TAG_SEQUENCIA, &cofre_enc_der);
+        let pfx_sem_mac = pfx_com_mac(&auth_safe, None);
+        assert!(matches!(
+            desembrulhar(&pfx_sem_mac, SENHA_TESTE),
             Desembrulho::Intacto
         ));
     }
