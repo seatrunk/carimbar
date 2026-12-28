@@ -430,7 +430,7 @@ impl Preparacoes {
     ) -> Result<String, ErroFerramenta> {
         let mut mapa = self.mapa.lock().expect("preparações");
         let agora = Instant::now();
-        mapa.retain(|_, preparacao| preparacao.expira_em > agora);
+        limpar_expiradas_em(&mut mapa, agora);
         if mapa.len() >= MAX_PREPARACOES {
             return Err(ErroFerramenta::conflito(
                 "limite de preparações pendentes atingido; confirme ou aguarde a expiração",
@@ -482,6 +482,10 @@ impl Preparacoes {
 
 const MAX_PREPARACOES: usize = 256;
 const TTL_MAX_SEGUNDOS: u64 = 3600;
+
+fn limpar_expiradas_em(mapa: &mut HashMap<String, Preparacao>, agora: Instant) {
+    mapa.retain(|_, preparacao| preparacao.expira_em > agora);
+}
 
 fn token() -> Result<String, ErroFerramenta> {
     let mut bytes = [0_u8; 32];
@@ -2271,6 +2275,41 @@ mod tests {
             )
             .expect_err("TTL gigante não deve dar panic");
         assert_eq!(erro_ttl.codigo, CodigoErro::Uso);
+
+        let agora = Instant::now();
+        let mut mapa = HashMap::new();
+        mapa.insert(
+            "no-limite".to_owned(),
+            Preparacao {
+                empresa: cnpj(),
+                ambiente: TpAmb::Homologacao,
+                payload: Payload::Emissao("<DPS/>".to_owned()),
+                expira_em: agora,
+            },
+        );
+        mapa.insert(
+            "ativa".to_owned(),
+            Preparacao {
+                empresa: cnpj(),
+                ambiente: TpAmb::Homologacao,
+                payload: Payload::Emissao("<DPS/>".to_owned()),
+                expira_em: agora + Duration::from_secs(1),
+            },
+        );
+        limpar_expiradas_em(&mut mapa, agora);
+        assert_eq!(mapa.len(), 1);
+        assert!(mapa.contains_key("ativa"));
+
+        let expiradas = Preparacoes::novo(Duration::ZERO);
+        for _ in 0..=MAX_PREPARACOES {
+            expiradas
+                .inserir(
+                    cnpj(),
+                    TpAmb::Homologacao,
+                    Payload::Emissao("<DPS/>".to_owned()),
+                )
+                .expect("entradas expiradas devem ser limpas ao inserir");
+        }
     }
 
     #[test]

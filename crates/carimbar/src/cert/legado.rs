@@ -1028,6 +1028,16 @@ mod testes {
 
     #[test]
     fn decifrar_cofre_e_sacos_respeitam_orcamento_e_exigem_mac() {
+        let senha = senha_bmp(SENHA_TESTE);
+        let bloco_valido = (0_u32..4096)
+            .map(|n| {
+                let mut bloco = [0_u8; BLOCO];
+                bloco[..4].copy_from_slice(&n.to_le_bytes());
+                bloco
+            })
+            .find(|bloco| decifrar_rc2_40(senha.as_slice(), &SALT, 1, bloco).is_some())
+            .expect("bloco RC2-40 com padding PKCS#7 válido");
+
         let mut pbe_params = der(TAG_OCTETOS, &SALT);
         pbe_params.extend_from_slice(&der(TAG_INTEIRO, &[1]));
         let mut alg_id = der(TAG_OID, OID_PBE_SHA1_RC2_40);
@@ -1036,7 +1046,7 @@ mod testes {
 
         let mut enc_info = der(TAG_OID, OID_PKCS7_DATA);
         enc_info.extend_from_slice(&alg_seq);
-        enc_info.extend_from_slice(&der(TAG_CONTEXTO_PRIMITIVO, &[0_u8; BLOCO]));
+        enc_info.extend_from_slice(&der(TAG_CONTEXTO_PRIMITIVO, &bloco_valido));
         let mut enc_data = der(TAG_INTEIRO, &[0]);
         enc_data.extend_from_slice(&der(TAG_SEQUENCIA, &enc_info));
         let mut cofre_enc = der(TAG_OID, OID_PKCS7_ENCRYPTED_DATA);
@@ -1046,7 +1056,6 @@ mod testes {
         ));
         let cofre_enc_der = der(TAG_SEQUENCIA, &cofre_enc);
 
-        let senha = senha_bmp(SENHA_TESTE);
         let cofre_elem = elemento(&cofre_enc_der).expect("cofre DER").0;
         let mut sem_orcamento = 1;
         assert!(matches!(
@@ -1055,9 +1064,16 @@ mod testes {
         ));
         assert_eq!(sem_orcamento, 1);
 
-        // Shrouded key bag com orçamento insuficiente permanece Intacto.
+        let mut orcamento_exato = 2;
+        assert!(matches!(
+            decifrar_cofre(&cofre_elem, senha.as_slice(), &mut orcamento_exato),
+            Cofre::Claro(_)
+        ));
+        assert_eq!(orcamento_exato, 0);
+
+        // Shrouded key bag com orçamento insuficiente permanece Intacto e com orçamento exato decifra.
         let mut epki = alg_seq;
-        epki.extend_from_slice(&der(TAG_OCTETOS, &[0_u8; BLOCO]));
+        epki.extend_from_slice(&der(TAG_OCTETOS, &bloco_valido));
         let mut bag = der(TAG_OID, OID_PKCS8_SHROUDED_KEY_BAG);
         bag.extend_from_slice(&der(TAG_CONTEXTO_CONSTRUIDO, &der(TAG_SEQUENCIA, &epki)));
         let safe_contents = der(TAG_SEQUENCIA, &der(TAG_SEQUENCIA, &bag));
@@ -1074,6 +1090,13 @@ mod testes {
             Cofre::Intacto
         ));
         assert_eq!(sem_orcamento_saco, 1);
+
+        let mut orcamento_saco = 2;
+        assert!(matches!(
+            decifrar_cofre(&cofre_data_elem, senha.as_slice(), &mut orcamento_saco),
+            Cofre::Claro(_)
+        ));
+        assert_eq!(orcamento_saco, 0);
 
         // PFX com cofre RC2-40 mas sem MacData fica Intacto (não decifra sem autenticar).
         let auth_safe = der(TAG_SEQUENCIA, &cofre_enc_der);
