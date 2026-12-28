@@ -4,6 +4,7 @@
 
 use carimbar::Journal;
 use carimbar::types::Cnpj;
+#[cfg(feature = "mcp")]
 use carimbar::vault::{ChaveMestra, Cofre};
 #[cfg(feature = "mcp")]
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "mcp")]
 const KEK: &str = "0909090909090909090909090909090909090909090909090909090909090909";
 const CNPJ: &str = "00000001000136";
 #[cfg(feature = "mcp")]
@@ -265,26 +267,33 @@ fn mcp_nfe_limita_ttl_gigante_e_cobre_preparadores() {
 #[cfg(unix)]
 #[test]
 fn cli_danfse_grava_saida_atomicamente_sobre_arquivo_somente_leitura() {
-    use carimbar::bootstrap::AmbienteVars;
+    use carimbar::bootstrap::{self, AmbienteVars};
     use carimbar::types::TpAmb;
     use carimbar::vault::ChaveiroMemoria;
     use carimbar::{TipoOperacao, hash_conteudo};
     use std::os::unix::fs::PermissionsExt;
 
     let dir = dir_temp("cli-danfse-atomico");
-    let cofre_path = dir.join("cofre.db");
-    let journal_path = dir.join("journal.db");
+    let env = AmbienteVars {
+        xdg_data_home: Some(dir.join("xdg")),
+        home: Some(dir.join("home")),
+        appdata: Some(dir.join("appdata")),
+        ..AmbienteVars::default()
+    };
+    let chaveiro = ChaveiroMemoria::novo();
+    carimbar_cli::cli::executar_com_ambiente(["carimbar", "init"], env.clone(), &chaveiro)
+        .expect("init");
+    let dados = bootstrap::diretorio_dados(&env).expect("diretório de dados");
+    let journal_path = dados.join("journal.db");
     let saida_pdf = dir.join("danfse.pdf");
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
-    let _cofre =
-        Cofre::criar(&cofre_path, Box::new(ChaveMestra::de_bytes([9_u8; 32]))).expect("cofre");
     let mut journal = Journal::abrir(&journal_path).expect("journal");
     journal.garantir_empresa(&empresa).expect("empresa");
-    let op = journal
+    let (op, _) = journal
         .criar(
             &empresa,
             TpAmb::Homologacao,
-            TipoOperacao::Emitir,
+            TipoOperacao::EmitirNfse,
             ID_DPS,
             &hash_conteudo(DPS_VALIDA),
             DPS_VALIDA,
@@ -300,13 +309,6 @@ fn cli_danfse_grava_saida_atomicamente_sobre_arquivo_somente_leitura() {
     std::fs::set_permissions(&saida_pdf, std::fs::Permissions::from_mode(0o444))
         .expect("marca somente leitura");
 
-    let env = AmbienteVars {
-        kek: Some(KEK.to_owned()),
-        cofre: Some(cofre_path),
-        journal: Some(journal_path),
-        ..AmbienteVars::default()
-    };
-    let chaveiro = ChaveiroMemoria::novo();
     let op_str = op.id.to_string();
     let saida_str = saida_pdf.to_str().expect("utf-8").to_owned();
     carimbar_cli::cli::executar_com_ambiente(

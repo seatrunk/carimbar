@@ -379,18 +379,37 @@ fn rotacionar_kek_limpa_metadados_argon2id_obsoletos() {
 
 #[test]
 fn evento_cancela_nfe_apara_espacos_e_aceita_101_e_151() {
+    use printpdf::{PdfDocument, PdfParseOptions};
+
+    let texto_pdf = |bytes: &[u8]| -> String {
+        let mut avisos = Vec::new();
+        let documento =
+            PdfDocument::parse(bytes, &PdfParseOptions::default(), &mut avisos).expect("lê PDF");
+        documento
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     let nfe_proc = format!(
         r#"<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><NFe><infNFe versao="4.00" Id="NFe{CHAVE_NFE}"><ide><cUF>35</cUF><natOp>VENDA</natOp><mod>55</mod><serie>1</serie><nNF>1</nNF><dhEmi>2026-11-09T10:00:00-03:00</dhEmi><tpNF>1</tpNF><tpEmis>1</tpEmis><tpAmb>2</tpAmb></ide><emit><CNPJ>00000001000136</CNPJ><xNome>EMPRESA SINTETICA</xNome></emit><dest><CPF>52998224725</CPF><xNome>TOMADOR</xNome></dest><det nItem="1"><prod><cProd>1</cProd><xProd>ITEM</xProd><NCM>00000000</NCM><CFOP>5102</CFOP><uCom>UN</uCom><qCom>1.0000</qCom><vUnCom>10.00</vUnCom><vProd>10.00</vProd></prod></det><total><ICMSTot><vNF>10.00</vNF></ICMSTot></total></infNFe></NFe><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><chNFe>{CHAVE_NFE}</chNFe><dhRecbto>2026-11-09T10:00:01-03:00</dhRecbto><nProt>135260000000001</nProt><cStat>100</cStat></infProt></protNFe></nfeProc>"#
     );
     let pdf_normal = gerar_danfe(&nfe_proc).expect("DANFE normal");
+    assert!(
+        !texto_pdf(&pdf_normal).contains("CANCELADA"),
+        "DANFE normal não deve conter CANCELADA"
+    );
     for cstat in [" 135 ", "101", "151"] {
         let xml = format!(
             r#"<retEvento><infEvento><cStat>{cstat}</cStat><tpEvento>110111</tpEvento><chNFe>{CHAVE_NFE}</chNFe></infEvento></retEvento>"#
         );
         let pdf_cancelado = gerar_danfe_com_evento(&nfe_proc, Some(&xml)).expect("DANFE cancelado");
-        assert_ne!(
-            pdf_cancelado, pdf_normal,
-            "cStat {cstat:?} deveria marcar cancelamento no DANFE"
+        let texto = texto_pdf(&pdf_cancelado);
+        assert!(
+            texto.contains("CANCELADA"),
+            "cStat {cstat:?} deveria marcar CANCELADA no DANFE: {texto}"
         );
     }
 }
@@ -479,9 +498,9 @@ fn confirmar_evento_nfe_recusa_assinatura_em_id_divergente() {
         .to_xml()
         .expect("serializa");
 
-    let journal = Journal::em_memoria().expect("journal");
+    let mut journal = Journal::em_memoria().expect("journal");
     journal.garantir_empresa(&empresa).expect("empresa");
-    let op = journal
+    let (op, _) = journal
         .criar(
             &empresa,
             TpAmb::Homologacao,
