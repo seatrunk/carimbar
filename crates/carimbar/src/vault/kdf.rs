@@ -75,6 +75,10 @@ impl Default for CustoKdf {
 
 /// Limite de memória aceito ao reabrir um cofre (1 GiB).
 const MEMORIA_MAXIMA_KIB: u32 = 1024 * 1024;
+/// Limite de iterações aceito ao derivar uma chave.
+const ITERACOES_MAXIMAS: u32 = 64;
+/// Limite de paralelismo aceito ao derivar uma chave.
+const PARALELISMO_MAXIMO: u32 = 16;
 
 impl CustoKdf {
     /// Custo reduzido para testes e máquinas muito limitadas.
@@ -95,10 +99,20 @@ impl CustoKdf {
                 "paralelismo do Argon2 deve ser pelo menos 1".to_owned(),
             ));
         }
+        if self.paralelismo > PARALELISMO_MAXIMO {
+            return Err(ErroCofre::Parametro(format!(
+                "paralelismo do Argon2 acima do limite de {PARALELISMO_MAXIMO}"
+            )));
+        }
         if self.iteracoes == 0 {
             return Err(ErroCofre::Parametro(
                 "iterações do Argon2 devem ser pelo menos 1".to_owned(),
             ));
+        }
+        if self.iteracoes > ITERACOES_MAXIMAS {
+            return Err(ErroCofre::Parametro(format!(
+                "iterações do Argon2 acima do limite de {ITERACOES_MAXIMAS}"
+            )));
         }
         if self.memoria_kib > MEMORIA_MAXIMA_KIB {
             return Err(ErroCofre::Parametro(

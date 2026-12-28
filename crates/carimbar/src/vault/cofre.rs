@@ -692,6 +692,11 @@ impl Cofre {
             }
 
             meta_gravar(&tx, "verificador", &verificador)?;
+            meta_gravar(&tx, "kdf", b"externa")?;
+            tx.execute(
+                "DELETE FROM meta WHERE chave IN ('kdf_sal', 'kdf_m', 'kdf_t', 'kdf_p')",
+                [],
+            )?;
             auditar(
                 &tx,
                 EventoAuditoria::KekRotacionada,
@@ -882,6 +887,7 @@ fn verificar_versao(conn: &Connection) -> Result<i64, ErroCofre> {
 fn preparar_conexao(conn: &Connection) -> Result<(), ErroCofre> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
         .ok();
     Ok(())
@@ -1106,4 +1112,21 @@ fn segundos(instante: SystemTime) -> i64 {
 
 fn tempo(segundos: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(u64::try_from(segundos).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::ChaveMestra;
+
+    #[test]
+    fn conexao_ativa_secure_delete() {
+        let cofre =
+            Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes([9; 32]))).expect("cria cofre");
+        let ativo: i64 = cofre
+            .conn
+            .pragma_query_value(None, "secure_delete", |row| row.get(0))
+            .expect("consulta secure_delete");
+        assert_eq!(ativo, 1);
+    }
 }

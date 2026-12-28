@@ -123,7 +123,8 @@ impl Config {
         let ttl = std::env::var("CARIMBAR_MCP_TTL_SEGUNDOS")
             .ok()
             .and_then(|valor| valor.parse::<u64>().ok())
-            .unwrap_or(300);
+            .unwrap_or(300)
+            .min(TTL_MAX_SEGUNDOS);
         #[cfg(debug_assertions)]
         let relogio = relogio_de_ambiente()?;
         let urls_sonda = UrlsSonda::do_ambiente();
@@ -421,11 +422,25 @@ impl Preparacoes {
         }
     }
 
-    fn inserir(&self, empresa: Cnpj, ambiente: TpAmb, payload: Payload) -> String {
-        self.limpar_expiradas();
-        let token = token();
-        let expira_em = Instant::now() + self.ttl;
-        self.mapa.lock().expect("preparações").insert(
+    fn inserir(
+        &self,
+        empresa: Cnpj,
+        ambiente: TpAmb,
+        payload: Payload,
+    ) -> Result<String, ErroFerramenta> {
+        let mut mapa = self.mapa.lock().expect("preparações");
+        let agora = Instant::now();
+        mapa.retain(|_, preparacao| preparacao.expira_em > agora);
+        if mapa.len() >= MAX_PREPARACOES {
+            return Err(ErroFerramenta::conflito(
+                "limite de preparações pendentes atingido; confirme ou aguarde a expiração",
+            ));
+        }
+        let expira_em = agora
+            .checked_add(self.ttl)
+            .ok_or_else(|| ErroFerramenta::uso("TTL de preparação fora do intervalo suportado"))?;
+        let token = token()?;
+        mapa.insert(
             token.clone(),
             Preparacao {
                 empresa,
@@ -434,7 +449,7 @@ impl Preparacoes {
                 expira_em,
             },
         );
-        token
+        Ok(token)
     }
 
     fn conferir(&self, token: &str) -> Result<Preparacao, ErroFerramenta> {
@@ -463,31 +478,25 @@ impl Preparacoes {
         }
         Ok(preparacao)
     }
-
-    fn limpar_expiradas(&self) {
-        let agora = Instant::now();
-        self.mapa
-            .lock()
-            .expect("preparações")
-            .retain(|_, preparacao| preparacao.expira_em > agora);
-    }
 }
 
-fn token() -> String {
+const MAX_PREPARACOES: usize = 256;
+const TTL_MAX_SEGUNDOS: u64 = 3600;
+
+fn token() -> Result<String, ErroFerramenta> {
     let mut bytes = [0_u8; 32];
-    if getrandom::fill(&mut bytes).is_err() {
-        let agora = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duracao| duracao.as_nanos())
-            .unwrap_or_default();
-        bytes[..16].copy_from_slice(&agora.to_le_bytes());
-    }
+    getrandom::fill(&mut bytes).map_err(|erro| {
+        ErroFerramenta::novo(
+            CodigoErro::Interno,
+            format!("entropia indisponível para gerar token: {erro}"),
+        )
+    })?;
     let mut saida = String::with_capacity(64);
     for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(saida, "{byte:02x}");
     }
-    saida
+    Ok(saida)
 }
 
 struct KillSwitchCompartilhado(Arc<dyn KillSwitch>);
@@ -842,9 +851,9 @@ impl ServidorCarimbar {
                         emissor.ambiente().tp_amb(),
                     ))
                 })?;
-                let token = self
-                    .preparacoes
-                    .inserir(empresa, ambiente, Payload::Emissao(dps_xml));
+                let token =
+                    self.preparacoes
+                        .inserir(empresa, ambiente, Payload::Emissao(dps_xml))?;
                 Ok(Json(json!({
                     "token": token,
                     "operacao": operacao,
@@ -875,9 +884,11 @@ impl ServidorCarimbar {
                             emissor.ambiente().tp_amb(),
                         ))
                     })?;
-                let token =
-                    self.preparacoes
-                        .inserir(empresa, ambiente, Payload::EmissaoPedido(operacao));
+                let token = self.preparacoes.inserir(
+                    empresa,
+                    ambiente,
+                    Payload::EmissaoPedido(operacao),
+                )?;
                 Ok(Json(json!({
                     "token": token,
                     "operacao": operacao,
@@ -1017,7 +1028,7 @@ impl ServidorCarimbar {
         })?;
         let token = self
             .preparacoes
-            .inserir(empresa, ambiente, Payload::Cancelamento(evento));
+            .inserir(empresa, ambiente, Payload::Cancelamento(evento))?;
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
@@ -1340,7 +1351,7 @@ impl ServidorCarimbar {
         })?;
         let token = self
             .preparacoes
-            .inserir(empresa, ambiente, Payload::EmissaoNfe(operacao));
+            .inserir(empresa, ambiente, Payload::EmissaoNfe(operacao))?;
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
@@ -1464,9 +1475,9 @@ impl ServidorCarimbar {
                 ambiente,
             ))
         })?;
-        let token = self
-            .preparacoes
-            .inserir(empresa, ambiente, Payload::CancelamentoNfe(operacao));
+        let token =
+            self.preparacoes
+                .inserir(empresa, ambiente, Payload::CancelamentoNfe(operacao))?;
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
@@ -1544,7 +1555,7 @@ impl ServidorCarimbar {
         })?;
         let token = self
             .preparacoes
-            .inserir(empresa, ambiente, Payload::CceNfe(operacao));
+            .inserir(empresa, ambiente, Payload::CceNfe(operacao))?;
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
@@ -1615,9 +1626,9 @@ impl ServidorCarimbar {
                 ambiente,
             ))
         })?;
-        let token = self
-            .preparacoes
-            .inserir(empresa, ambiente, Payload::InutilizacaoNfe(operacao));
+        let token =
+            self.preparacoes
+                .inserir(empresa, ambiente, Payload::InutilizacaoNfe(operacao))?;
         Ok(Json(json!({
             "token": token,
             "operacao": operacao,
@@ -2209,21 +2220,57 @@ mod tests {
     #[test]
     fn token_expira_e_e_de_uso_unico() {
         let preparacoes = Preparacoes::novo(Duration::from_secs(60));
-        let token = preparacoes.inserir(
-            cnpj(),
-            TpAmb::Homologacao,
-            Payload::Emissao("<DPS/>".to_owned()),
-        );
+        let token = preparacoes
+            .inserir(
+                cnpj(),
+                TpAmb::Homologacao,
+                Payload::Emissao("<DPS/>".to_owned()),
+            )
+            .expect("insere token");
         assert!(preparacoes.retirar(&token).is_ok());
         assert!(preparacoes.retirar(&token).is_err());
 
         let expiradas = Preparacoes::novo(Duration::ZERO);
-        let token = expiradas.inserir(
-            cnpj(),
-            TpAmb::Homologacao,
-            Payload::Emissao("<DPS/>".to_owned()),
-        );
+        let token = expiradas
+            .inserir(
+                cnpj(),
+                TpAmb::Homologacao,
+                Payload::Emissao("<DPS/>".to_owned()),
+            )
+            .expect("insere expirado");
         assert!(expiradas.retirar(&token).is_err());
+    }
+
+    #[test]
+    fn preparacoes_respeita_limite_e_ttl_overflow() {
+        let preparacoes = Preparacoes::novo(Duration::from_secs(60));
+        for _ in 0..MAX_PREPARACOES {
+            preparacoes
+                .inserir(
+                    cnpj(),
+                    TpAmb::Homologacao,
+                    Payload::Emissao("<DPS/>".to_owned()),
+                )
+                .expect("dentro do limite");
+        }
+        let excesso = preparacoes
+            .inserir(
+                cnpj(),
+                TpAmb::Homologacao,
+                Payload::Emissao("<DPS/>".to_owned()),
+            )
+            .expect_err("acima do limite deve falhar");
+        assert_eq!(excesso.codigo, CodigoErro::Conflito);
+
+        let estourado = Preparacoes::novo(Duration::MAX);
+        let erro_ttl = estourado
+            .inserir(
+                cnpj(),
+                TpAmb::Homologacao,
+                Payload::Emissao("<DPS/>".to_owned()),
+            )
+            .expect_err("TTL gigante não deve dar panic");
+        assert_eq!(erro_ttl.codigo, CodigoErro::Uso);
     }
 
     #[test]

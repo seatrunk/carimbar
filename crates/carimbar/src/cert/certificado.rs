@@ -304,15 +304,26 @@ fn cnpj_do_titular(folha: &X509Certificate<'_>) -> Result<Option<String>, ErroCe
 
 fn texto_da_outra_nome(valor: &[u8]) -> Result<String, ErroCertificado> {
     let invalido = || ErroCertificado::CertificadoInvalido;
-    let (_, externo) = der_parser::parse_der(valor).map_err(|_| invalido())?;
+    let (resto_externo, externo) = der_parser::parse_der(valor).map_err(|_| invalido())?;
+    if !resto_externo.is_empty() {
+        return Err(invalido());
+    }
     let interno = match &externo.content {
         der_parser::ber::BerObjectContent::Unknown(any) if externo.header.is_contextspecific() => {
             any.data
         }
         _ => valor,
     };
-    let (_, texto) = der_parser::parse_der(interno).map_err(|_| invalido())?;
-    texto.as_str().map(str::to_owned).map_err(|_| invalido())
+    let (resto_interno, texto) = der_parser::parse_der(interno).map_err(|_| invalido())?;
+    if !resto_interno.is_empty() {
+        return Err(invalido());
+    }
+    match &texto.content {
+        der_parser::ber::BerObjectContent::OctetString(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| invalido()),
+        _ => texto.as_str().map(str::to_owned).map_err(|_| invalido()),
+    }
 }
 
 fn segundos_desde_epoca(instante: SystemTime) -> i64 {
@@ -326,5 +337,54 @@ fn tempo_desde_epoca(segundos: i64) -> SystemTime {
     match u64::try_from(segundos) {
         Ok(positivo) => UNIX_EPOCH + Duration::from_secs(positivo),
         Err(_) => UNIX_EPOCH,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texto_da_outra_nome_aceita_octet_string_e_recusa_lixo_ou_utf8_invalido() {
+        // [0] { OCTET STRING "00000001000136" } (formato ICP-Brasil DOC-ICP-04)
+        let mut octet = vec![0x04, 14];
+        octet.extend_from_slice(b"00000001000136");
+        let mut tagged = vec![0xa0, octet.len() as u8];
+        tagged.extend_from_slice(&octet);
+        assert_eq!(
+            texto_da_outra_nome(&tagged).expect("OCTET STRING válido"),
+            "00000001000136"
+        );
+
+        // OctetString direto sem wrapper [0]
+        assert_eq!(
+            texto_da_outra_nome(&octet).expect("OCTET STRING direto"),
+            "00000001000136"
+        );
+
+        // UTF-8 inválido dentro de OCTET STRING
+        let utf8_invalido = [0xa0, 0x04, 0x04, 0x02, 0xff, 0xfe];
+        assert!(matches!(
+            texto_da_outra_nome(&utf8_invalido),
+            Err(ErroCertificado::CertificadoInvalido)
+        ));
+
+        // Bytes sobrando fora do wrapper [0]
+        let mut resto_externo = tagged.clone();
+        resto_externo.push(0x00);
+        assert!(matches!(
+            texto_da_outra_nome(&resto_externo),
+            Err(ErroCertificado::CertificadoInvalido)
+        ));
+
+        // Bytes sobrando dentro do wrapper [0]
+        let mut interno_com_lixo = octet;
+        interno_com_lixo.push(0x00);
+        let mut resto_interno = vec![0xa0, interno_com_lixo.len() as u8];
+        resto_interno.extend_from_slice(&interno_com_lixo);
+        assert!(matches!(
+            texto_da_outra_nome(&resto_interno),
+            Err(ErroCertificado::CertificadoInvalido)
+        ));
     }
 }

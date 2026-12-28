@@ -216,6 +216,13 @@ impl<'a> ClienteNfe<'a> {
         recibo: &str,
         xml_assinado: &str,
     ) -> Result<ResultadoAutorizacao, ErroNfe> {
+        let recibo = recibo.trim();
+        if recibo.is_empty() || recibo.len() > 15 || !recibo.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ErroNfe::campo(
+                "recibo",
+                format!("esperado de 1 a 15 dígitos numéricos: {recibo:?}"),
+            ));
+        }
         let consulta = format!(
             "<consReciNFe xmlns=\"{}\" versao=\"4.00\"><tpAmb>{}</tpAmb><nRec>{recibo}</nRec></consReciNFe>",
             crate::nfe::modelo::NS_NFE,
@@ -241,6 +248,17 @@ impl<'a> ClienteNfe<'a> {
 
     /// Consulta a situação da NF-e pela chave.
     pub fn consultar(&self, chave: &str) -> Result<ResultadoConsulta, ErroNfe> {
+        let chave = chave.trim();
+        if chave.len() != 44
+            || !chave
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        {
+            return Err(ErroNfe::campo(
+                "chNFe",
+                format!("esperado 44 posições alfanuméricas: {chave:?}"),
+            ));
+        }
         let consulta = format!(
             "<consSitNFe xmlns=\"{}\" versao=\"4.00\"><tpAmb>{}</tpAmb><xServ>CONSULTAR</xServ><chNFe>{chave}</chNFe></consSitNFe>",
             crate::nfe::modelo::NS_NFE,
@@ -270,7 +288,7 @@ impl<'a> ClienteNfe<'a> {
                 .as_deref()
                 .is_some_and(|interno| protocolo_compativel(&codigo, interno));
         let protocolo_incoerente = tem_prot_nfe && !(chave_coerente && interno_ok);
-        let evento_invalido = matches!(codigo.as_str(), "135" | "155")
+        let evento_invalido = codigo_cancelamento(&codigo)
             && evento_consulta_invalido(&documento, chave, self.ambiente);
         let incoerente = protocolo_incoerente
             || chave_externa_divergente

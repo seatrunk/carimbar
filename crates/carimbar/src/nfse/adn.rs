@@ -160,7 +160,9 @@ impl<'a> ClienteAdn<'a> {
         let mut url = url;
         let mut consulta = Vec::new();
         if let Some(cnpj) = cnpj_consulta {
-            consulta.push(format!("cnpjConsulta={cnpj}"));
+            let validado = crate::types::Cnpj::parse(cnpj)
+                .map_err(|erro| ErroNfse::campo("cnpjConsulta", erro.to_string()))?;
+            consulta.push(format!("cnpjConsulta={}", validado.as_str()));
         }
         if let Some(lote) = lote {
             consulta.push(format!("lote={lote}"));

@@ -360,6 +360,8 @@ impl UrlsNfe {
 
 const CAD_SVRS: &str =
     "https://cad.svrs.rs.gov.br/ws/cadconsultacadastro/cadconsultacadastro4.asmx";
+const CAD_SVRS_HOM: &str =
+    "https://cad-homologacao.svrs.rs.gov.br/ws/cadconsultacadastro/cadconsultacadastro4.asmx";
 
 fn urls(autorizador: Autorizador, tp_amb: TpAmb) -> &'static UrlsNfe {
     match (autorizador, tp_amb) {
@@ -595,7 +597,7 @@ const RS_HOM: UrlsNfe = UrlsNfe {
     status_servico: "https://nfe-homologacao.sefazrs.rs.gov.br/ws/NfeStatusServico/NfeStatusServico4.asmx",
     inutilizacao: "https://nfe-homologacao.sefazrs.rs.gov.br/ws/nfeinutilizacao/nfeinutilizacao4.asmx",
     recepcao_evento: "https://nfe-homologacao.sefazrs.rs.gov.br/ws/recepcaoevento/recepcaoevento4.asmx",
-    consulta_cadastro: Some(CAD_SVRS),
+    consulta_cadastro: Some(CAD_SVRS_HOM),
 };
 
 const SP_PROD: UrlsNfe = UrlsNfe {
@@ -657,7 +659,7 @@ const SVRS_HOM: UrlsNfe = UrlsNfe {
     status_servico: "https://nfe-homologacao.svrs.rs.gov.br/ws/NfeStatusServico/NfeStatusServico4.asmx",
     inutilizacao: "https://nfe-homologacao.svrs.rs.gov.br/ws/nfeinutilizacao/nfeinutilizacao4.asmx",
     recepcao_evento: "https://nfe-homologacao.svrs.rs.gov.br/ws/recepcaoevento/recepcaoevento4.asmx",
-    consulta_cadastro: Some(CAD_SVRS),
+    consulta_cadastro: Some(CAD_SVRS_HOM),
 };
 
 #[cfg(test)]

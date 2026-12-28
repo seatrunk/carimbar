@@ -1,5 +1,7 @@
 //! Implementação dos comandos da CLI.
 
+#![allow(clippy::print_stdout)]
+
 #[cfg(feature = "nfe-sha1")]
 use carimbar::ResultadoNfe;
 use carimbar::bootstrap::{self, AmbienteVars, Bootstrap, ErroBootstrap};
@@ -1720,20 +1722,31 @@ fn numero_dps_da_operacao(emissor: &Emissor<'_>, operacao: i64) -> Result<u64, E
     Ok(metadados_da_operacao(emissor, operacao)?.1)
 }
 
-/// Grava bytes no caminho, anotando a recuperação da saída no erro.
+/// Grava bytes no caminho de forma atômica (arquivo temporário + rename),
+/// anotando a recuperação da saída no erro.
 fn gravar_arquivo(
     caminho: &std::path::Path,
     bytes: &[u8],
     contexto: ContextoAnotado,
 ) -> Result<(), ErroCli> {
-    fs::write(caminho, bytes).map_err(|erro| {
+    let erro_arquivo = |erro: std::io::Error| {
         ErroCli::arquivo(format!(
             "não foi possível gravar {}: {erro}",
             caminho.display()
         ))
-        .com_contexto(contexto)
+        .com_contexto(contexto.clone())
         .com_falha_local()
-    })
+    };
+    let mut temporario = caminho.as_os_str().to_os_string();
+    let sufixo = format!(".carimbar-tmp-{}", std::process::id());
+    temporario.push(&sufixo);
+    let caminho_temp = std::path::PathBuf::from(temporario);
+    fs::write(&caminho_temp, bytes).map_err(erro_arquivo)?;
+    if let Err(erro) = fs::rename(&caminho_temp, caminho) {
+        let _ = fs::remove_file(&caminho_temp);
+        return Err(erro_arquivo(erro));
+    }
+    Ok(())
 }
 
 /// Grava o XML de retorno da operação pedida quando o comprovante está
@@ -2559,5 +2572,31 @@ mod tests {
         let interno = ErroCli::operacional("x");
         assert_eq!(interno.codigo(), CODIGO_OPERACIONAL);
         assert_eq!(interno.codigo_erro(), "interno");
+    }
+
+    #[test]
+    fn gravar_arquivo_substitui_atomicamente_e_limpa_temporario_em_erro() {
+        let dir = std::env::temp_dir().join(format!(
+            "carimbar-cli-gravar-atomico-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let destino = dir.join("saida.xml");
+        let ctx = ContextoAnotado {
+            operacao: Some(1),
+            contexto: None,
+        };
+        gravar_arquivo(&destino, b"v1", ctx.clone()).expect("grava v1");
+        assert_eq!(fs::read(&destino).expect("lê v1"), b"v1");
+        gravar_arquivo(&destino, b"v2", ctx.clone()).expect("substitui por v2");
+        assert_eq!(fs::read(&destino).expect("lê v2"), b"v2");
+
+        let sub_dir = dir.join("eh-diretorio");
+        let _ = fs::create_dir_all(&sub_dir);
+        assert!(gravar_arquivo(&sub_dir, b"x", ctx).is_err());
+        let mut esperado_temp = sub_dir.as_os_str().to_os_string();
+        esperado_temp.push(format!(".carimbar-tmp-{}", std::process::id()));
+        assert!(!PathBuf::from(esperado_temp).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -773,3 +773,51 @@ fn cofre_importa_rc2_40_e_3des_e_recusa_rc2_128() {
         &empresa
     );
 }
+
+#[test]
+fn aceita_cnpj_em_octet_string_icp_brasil() {
+    let dir = diretorio("octet-string");
+    let chave = dir.join("chave.pem");
+    let cert = dir.join("cert.pem");
+    let pfx_path = dir.join("a1.p12");
+    openssl(
+        &[
+            "req",
+            "-x509",
+            "-nodes",
+            "-sha256",
+            "-days",
+            "365",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            chave.to_str().expect("utf-8"),
+            "-out",
+            cert.to_str().expect("utf-8"),
+            "-subj",
+            "/CN=EMPRESA SINTETICA OCTET",
+            "-addext",
+            &format!("subjectAltName=otherName:2.16.76.1.3.3;OCTETSTRING:{CNPJ_TITULAR}"),
+        ],
+        &[],
+    );
+    openssl(
+        &[
+            "pkcs12",
+            "-export",
+            "-inkey",
+            chave.to_str().expect("utf-8"),
+            "-in",
+            cert.to_str().expect("utf-8"),
+            "-out",
+            pfx_path.to_str().expect("utf-8"),
+            "-passout",
+            "env:SENHA_PFX",
+        ],
+        &[("SENHA_PFX", SENHA)],
+    );
+    let pfx = std::fs::read(&pfx_path).expect("lê PFX");
+    let empresa = cnpj(CNPJ_TITULAR);
+    let a1 = CertificadoA1::abrir(&pfx, SENHA, &empresa).expect("aceita OCTET STRING ICP-Brasil");
+    assert_eq!(a1.cnpj(), &empresa);
+}

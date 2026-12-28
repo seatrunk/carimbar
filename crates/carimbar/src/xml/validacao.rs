@@ -39,6 +39,7 @@ fn validar_elemento(
     let mut escopo = escopo_pai.clone();
     let mut declarados = BTreeSet::new();
     for (prefixo, uri) in elemento.declaracoes_namespace() {
+        validar_caracteres(uri)?;
         let chave = prefixo.unwrap_or("");
         if !declarados.insert(chave.to_owned()) {
             return Err(ErroXml::Namespace(format!(
@@ -69,6 +70,7 @@ fn validar_elemento(
                 if prefixo.is_empty() {
                     return Err(ErroXml::Namespace("prefixo de namespace vazio".to_owned()));
                 }
+                validar_ncname(prefixo)?;
                 if uri.is_empty() {
                     return Err(ErroXml::Namespace(format!(
                         "o prefixo {prefixo:?} não pode ser declarado com URI vazia"

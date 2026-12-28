@@ -399,9 +399,15 @@ impl<'a> Bootstrap<'a> {
             if gravada_no_chaveiro && let Some(conta) = &conta {
                 let _ = self.chaveiro.remover(SERVICO_CHAVEIRO, conta);
             }
-            let _ = fs::remove_file(&cofre);
-            let _ = fs::remove_file(format!("{}-wal", cofre.display()));
-            let _ = fs::remove_file(format!("{}-shm", cofre.display()));
+            if !matches!(erro, ErroBootstrap::Cofre(ErroCofre::CofreJaExiste)) {
+                let _ = fs::remove_file(&cofre);
+                let mut wal = cofre.as_os_str().to_os_string();
+                wal.push("-wal");
+                let _ = fs::remove_file(&wal);
+                let mut shm = cofre.as_os_str().to_os_string();
+                shm.push("-shm");
+                let _ = fs::remove_file(&shm);
+            }
             return Err(erro);
         }
 

@@ -1145,7 +1145,7 @@ fn bruto_para_perfil(bruto: &PerfilArmazenado) -> Option<PerfilEmpresa> {
         .transpose()
         .ok()?;
     let reg_esp_trib = RegimeEspecialTributacao::de_codigo(bruto.reg_esp_trib).ok()?;
-    Some(PerfilEmpresa {
+    let perfil = PerfilEmpresa {
         razao_social: bruto.razao_social.clone(),
         inscricao_municipal: bruto.inscricao_municipal.clone(),
         email: bruto.email.clone(),
@@ -1159,7 +1159,9 @@ fn bruto_para_perfil(bruto: &PerfilArmazenado) -> Option<PerfilEmpresa> {
             codigo: servico.codigo.clone(),
             descricao: servico.descricao.clone(),
         }),
-    })
+    };
+    perfil.validar().ok()?;
+    Some(perfil)
 }
 
 fn percentual_valido(valor: Decimal) -> bool {
@@ -1299,6 +1301,21 @@ fn falha_externa(
     )
 }
 
+fn escapar_aspas_duplas(valor: &str) -> String {
+    let mut saida = String::with_capacity(valor.len());
+    for ch in valor.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                saida.push('\\');
+                saida.push(ch);
+            }
+            '\r' | '\n' => saida.push(' '),
+            _ => saida.push(ch),
+        }
+    }
+    saida
+}
+
 fn acao_configurar_perfil(
     empresa: &Cnpj,
     dados: &[CampoPerfil],
@@ -1308,7 +1325,7 @@ fn acao_configurar_perfil(
     let razao = if let Some(perfil) = perfil
         && !invalido(CampoPerfil::RazaoSocial)
     {
-        format!("\"{}\"", perfil.razao_social)
+        format!("\"{}\"", escapar_aspas_duplas(&perfil.razao_social))
     } else {
         "\"<razao_social>\"".to_owned()
     };
@@ -1343,7 +1360,7 @@ fn acao_configurar_perfil(
             let valor = if invalido(CampoPerfil::InscricaoMunicipal) {
                 "<inscricao_municipal>".to_owned()
             } else {
-                inscricao.clone()
+                escapar_aspas_duplas(inscricao)
             };
             acao.push_str(&format!(" --inscricao-municipal \"{valor}\""));
         }
@@ -1351,7 +1368,7 @@ fn acao_configurar_perfil(
             let valor = if invalido(CampoPerfil::Email) {
                 "<email>".to_owned()
             } else {
-                email.clone()
+                escapar_aspas_duplas(email)
             };
             acao.push_str(&format!(" --email \"{valor}\""));
         }
@@ -1390,7 +1407,8 @@ fn acao_configurar_perfil(
         if let Some(servico) = &perfil.servico_padrao {
             acao.push_str(&format!(
                 " --servico-codigo {} --servico-descricao \"{}\"",
-                servico.codigo, servico.descricao
+                escapar_aspas_duplas(&servico.codigo),
+                escapar_aspas_duplas(&servico.descricao)
             ));
         }
     }
@@ -2401,5 +2419,43 @@ mod testes {
             })
             .is_none()
         );
+        assert!(
+            bruto_para_perfil(&PerfilArmazenado {
+                servico_padrao: Some(ServicoArmazenado {
+                    codigo: "abc".to_owned(),
+                    descricao: "Consultoria".to_owned(),
+                }),
+                ..perfil_bruto_mei()
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn escapar_aspas_duplas_neutraliza_metacaracteres_shell() {
+        assert_eq!(
+            super::escapar_aspas_duplas("Empresa \"A\" $(id) `uname` \\fim\nlinha\r2"),
+            "Empresa \\\"A\\\" \\$(id) \\`uname\\` \\\\fim linha 2"
+        );
+        assert_eq!(
+            super::escapar_aspas_duplas("Empresa Sintetica"),
+            "Empresa Sintetica"
+        );
+        let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+        let perfil = PerfilArmazenado {
+            razao_social: "Emp \"A\" $(id)".to_owned(),
+            inscricao_municipal: Some("IM\"1".to_owned()),
+            email: Some("a`b@c.co".to_owned()),
+            servico_padrao: Some(ServicoArmazenado {
+                codigo: "010101".to_owned(),
+                descricao: "Serv \"$HOME\"".to_owned(),
+            }),
+            ..perfil_bruto_me_epp()
+        };
+        let acao = super::acao_configurar_perfil(&empresa, &[CampoPerfil::SerieDps], Some(&perfil));
+        assert!(acao.contains("--razao-social \"Emp \\\"A\\\" \\$(id)\""));
+        assert!(acao.contains("--inscricao-municipal \"IM\\\"1\""));
+        assert!(acao.contains("--email \"a\\`b@c.co\""));
+        assert!(acao.contains("--servico-descricao \"Serv \\\"\\$HOME\\\"\""));
     }
 }

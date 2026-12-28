@@ -293,6 +293,7 @@ impl ClienteMtls {
 
     fn uma_vez(&self, requisicao: &Requisicao) -> Result<Resposta, Falha> {
         let url = Url::parse(&requisicao.url).map_err(Falha::antes)?;
+        let bytes = montar_requisicao(requisicao, &url)?;
         let mut stream = self.conectar(&url).map_err(Falha::antes)?;
 
         // Completa o handshake antes de escrever, para classificar recusa de
@@ -304,7 +305,6 @@ impl ClienteMtls {
                 .map_err(|e| Falha::antes(erro_tls(&e)))?;
         }
 
-        let bytes = montar_requisicao(requisicao, &url)?;
         stream
             .write_all(&bytes)
             .map_err(|e| Falha::depois(erro_io(e, "escrita")))?;
@@ -829,17 +829,17 @@ fn montar_requisicao(requisicao: &Requisicao, url: &Url) -> Result<Vec<u8>, Falh
 }
 
 fn validar_cabecalho(valor: &str, campo: &str) -> Result<(), Falha> {
-    if valor.contains(['\r', '\n']) {
+    if valor.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         Err(Falha::antes(ErroTransporte::Configuracao(format!(
-            "{campo} contém quebra de linha"
+            "{campo} contém caractere de controle"
         ))))
     } else {
         Ok(())
     }
 }
 
-fn ler_resposta(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+fn ler_resposta<R: Read>(
+    stream: &mut R,
     limite: usize,
     metodo: Metodo,
 ) -> Result<Resposta, ErroTransporte> {
@@ -874,6 +874,24 @@ fn ler_resposta(
         cabecalhos.push((nome.trim().to_ascii_lowercase(), valor.trim().to_owned()));
     }
 
+    let mut content_length: Option<usize> = None;
+    for (nome, valor) in &cabecalhos {
+        if nome != "content-length" {
+            continue;
+        }
+        let tamanho: usize = valor
+            .parse()
+            .map_err(|_| ErroTransporte::Protocolo("Content-Length inválido".to_owned()))?;
+        if let Some(anterior) = content_length
+            && anterior != tamanho
+        {
+            return Err(ErroTransporte::Protocolo(
+                "Content-Length duplicado conflitante".to_owned(),
+            ));
+        }
+        content_length = Some(tamanho);
+    }
+
     let chunked = cabecalhos.iter().any(|(nome, valor)| {
         nome == "transfer-encoding" && valor.to_ascii_lowercase().contains("chunked")
     });
@@ -881,10 +899,7 @@ fn ler_resposta(
         Vec::new()
     } else if chunked {
         leitor.chunked()?
-    } else if let Some((_, tamanho)) = cabecalhos.iter().find(|(n, _)| n == "content-length") {
-        let tamanho: usize = tamanho
-            .parse()
-            .map_err(|_| ErroTransporte::Protocolo("Content-Length inválido".to_owned()))?;
+    } else if let Some(tamanho) = content_length {
         if tamanho > limite {
             return Err(ErroTransporte::RespostaGrande { limite });
         }
@@ -900,14 +915,14 @@ fn ler_resposta(
     })
 }
 
-struct Leitor<'a> {
-    stream: &'a mut StreamOwned<ClientConnection, TcpStream>,
+struct Leitor<'a, R: Read> {
+    stream: &'a mut R,
     buf: Vec<u8>,
     limite: usize,
 }
 
-impl<'a> Leitor<'a> {
-    fn novo(stream: &'a mut StreamOwned<ClientConnection, TcpStream>, limite: usize) -> Self {
+impl<'a, R: Read> Leitor<'a, R> {
+    fn novo(stream: &'a mut R, limite: usize) -> Self {
         Self {
             stream,
             buf: Vec::new(),
@@ -981,16 +996,25 @@ impl<'a> Leitor<'a> {
     }
 
     fn chunked(&mut self) -> Result<Vec<u8>, ErroTransporte> {
+        const MAX_TRAILERS: usize = 100;
         let mut corpo = Vec::new();
         loop {
             let linha = self.linha(1024)?;
             let tamanho_texto = linha.split(';').next().unwrap_or("").trim();
+            if tamanho_texto.is_empty() || !tamanho_texto.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ErroTransporte::Protocolo("chunk inválido".to_owned()));
+            }
             let tamanho = usize::from_str_radix(tamanho_texto, 16)
                 .map_err(|_| ErroTransporte::Protocolo("chunk inválido".to_owned()))?;
             if tamanho == 0 {
+                let mut trailers = 0_usize;
                 loop {
                     if self.linha(8192)?.is_empty() {
                         break;
+                    }
+                    trailers += 1;
+                    if trailers > MAX_TRAILERS {
+                        return Err(ErroTransporte::Protocolo("trailers demais".to_owned()));
                     }
                 }
                 return Ok(corpo);
@@ -1208,5 +1232,59 @@ mod tests {
         assert!(Identidade::de_der(Vec::new(), vec![1]).is_err());
         assert!(Identidade::de_der(vec![Vec::new()], vec![1]).is_err());
         assert!(Identidade::de_der(vec![vec![1]], Vec::new()).is_err());
+    }
+
+    #[test]
+    fn validar_cabecalho_recusa_controles_e_permite_tab_e_espaco() {
+        assert!(validar_cabecalho("application/json; charset=utf-8", "Content-Type").is_ok());
+        assert!(validar_cabecalho("valor\tcom\ttab e espaco", "Accept").is_ok());
+        assert!(validar_cabecalho("valor\x00nulo", "Accept").is_err());
+        assert!(validar_cabecalho("valor\x1fcontrole", "Accept").is_err());
+        assert!(validar_cabecalho("valor\x7fdel", "Accept").is_err());
+        assert!(validar_cabecalho("linha\r\nX-Injected: 1", "Accept").is_err());
+    }
+
+    #[test]
+    fn ler_resposta_recusa_content_length_conflitante_chunk_com_sinal_e_trailers_em_excesso() {
+        use std::io::Cursor;
+
+        let identicos = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok";
+        let resp = ler_resposta(&mut Cursor::new(&identicos[..]), 1024, Metodo::Get)
+            .expect("Content-Length repetido com mesmo valor é aceito");
+        assert_eq!(resp.corpo, b"ok");
+
+        let conflitantes = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok!";
+        assert!(matches!(
+            ler_resposta(&mut Cursor::new(&conflitantes[..]), 1024, Metodo::Get),
+            Err(ErroTransporte::Protocolo(_))
+        ));
+
+        let chunk_sinal =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n";
+        assert!(matches!(
+            ler_resposta(&mut Cursor::new(&chunk_sinal[..]), 1024, Metodo::Get),
+            Err(ErroTransporte::Protocolo(_))
+        ));
+
+        let mut com_100_trailers =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n".to_vec();
+        for i in 0..100 {
+            com_100_trailers.extend_from_slice(format!("X-T{i}: 1\r\n").as_bytes());
+        }
+        com_100_trailers.extend_from_slice(b"\r\n");
+        let resp = ler_resposta(&mut Cursor::new(&com_100_trailers[..]), 65536, Metodo::Get)
+            .expect("100 trailers dentro do limite");
+        assert_eq!(resp.corpo, b"a");
+
+        let mut com_101_trailers =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n".to_vec();
+        for i in 0..101 {
+            com_101_trailers.extend_from_slice(format!("X-T{i}: 1\r\n").as_bytes());
+        }
+        com_101_trailers.extend_from_slice(b"\r\n");
+        assert!(matches!(
+            ler_resposta(&mut Cursor::new(&com_101_trailers[..]), 65536, Metodo::Get),
+            Err(ErroTransporte::Protocolo(_))
+        ));
     }
 }

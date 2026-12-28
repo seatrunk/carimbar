@@ -42,7 +42,7 @@ trap 'rm -rf "$trabalho"' EXIT
 printf '%s' "$CARIMBAR_PFX_B64" | base64 -d > "$trabalho/a1.p12"
 printf '%s' "$CARIMBAR_RAIZES_B64" | base64 -d > "$trabalho/raizes.tar.gz"
 mkdir -p "$trabalho/raizes"
-tar -xzf "$trabalho/raizes.tar.gz" -C "$trabalho/raizes"
+tar --no-same-owner --no-same-permissions -xzf "$trabalho/raizes.tar.gz" -C "$trabalho/raizes"
 
 export CARIMBAR_COFRE="$trabalho/cofre.db"
 export CARIMBAR_JOURNAL="$trabalho/journal.db"
@@ -52,6 +52,7 @@ export CARIMBAR_KEK
 export CARIMBAR_PRODUCAO=0
 
 id_cert="${CARIMBAR_CERTIFICADO_ID:-a1}"
+"$bin" init >/dev/null
 "$bin" --empresa "$CARIMBAR_EMPRESA" empresa importar \
   --id "$id_cert" --pfx "$trabalho/a1.p12" >/dev/null
 "$bin" --empresa "$CARIMBAR_EMPRESA" empresa listar >/dev/null
@@ -83,16 +84,16 @@ if [[ "$modelo" == "nfse" || "$modelo" == "ambos" ]]; then
     --dps "$trabalho/dps.xml" \
     --xml-saida "$trabalho/nfse.xml" \
     --pdf-saida "$trabalho/danfse.pdf")"
-  registrar "$resumo" "modelos" "$(printf '%s' "$saida" | redigir_chave)"
+  registrar "modelos" "$(printf '%s' "$saida" | redigir_chave)"
   head -c 4 "$trabalho/danfse.pdf" | grep -q '%PDF' || falhar "DANFSe inválido"
   chave="$(printf '%s' "$saida" | python3 -c 'import json,sys; print(json.load(sys.stdin)["chave"])')"
   consulta="$("$bin" --empresa "$CARIMBAR_EMPRESA" --json consultar --chave "$chave")"
-  registrar "$resumo" "consultas" "$(printf '%s' "$consulta" | redigir_chave)"
+  registrar "consultas" "$(printf '%s' "$consulta" | redigir_chave)"
   if [[ -n "${CARIMBAR_CANCELAR_CHAVE:-}" ]]; then
     cancelamento="$("$bin" --empresa "$CARIMBAR_EMPRESA" --json cancelar \
       --chave "$CARIMBAR_CANCELAR_CHAVE" --motivo 1 \
       --descricao "Cancelamento de homologacao protegida")"
-    registrar "$resumo" "eventos" "$(printf '%s' "$cancelamento" | redigir_chave)"
+    registrar "eventos" "$(printf '%s' "$cancelamento" | redigir_chave)"
   fi
 fi
 
@@ -101,7 +102,7 @@ if [[ "$modelo" == "nfe" || "$modelo" == "ambos" ]]; then
   printf '%s' "$CARIMBAR_NFE_XML_B64" | base64 -d > "$trabalho/nfe.xml"
   saida="$("$bin" --empresa "$CARIMBAR_EMPRESA" --json emitir-nfe \
     --nfe "$trabalho/nfe.xml" --saida "$trabalho/nfe-autorizada.xml")"
-  registrar "$resumo" "modelos" "$(printf '%s' "$saida" | redigir_chave)"
+  registrar "modelos" "$(printf '%s' "$saida" | redigir_chave)"
   operacao="$(printf '%s' "$saida" | python3 -c 'import json,sys; print(json.load(sys.stdin)["operacao"])')"
   "$bin" --empresa "$CARIMBAR_EMPRESA" danfe-nfe \
     --operacao "$operacao" --saida "$trabalho/danfe.pdf" >/dev/null
@@ -109,7 +110,7 @@ if [[ "$modelo" == "nfe" || "$modelo" == "ambos" ]]; then
 fi
 
 sincronizacao="$("$bin" --empresa "$CARIMBAR_EMPRESA" --json adn sincronizar --limite-paginas 2)"
-registrar "$resumo" "adn" "$sincronizacao"
+registrar "adn" "$sincronizacao"
 
 python3 - "$resumo" <<'PY'
 import json, sys
