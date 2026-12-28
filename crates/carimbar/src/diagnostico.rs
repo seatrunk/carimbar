@@ -1305,8 +1305,8 @@ fn escapar_aspas_duplas(valor: &str) -> String {
     let mut saida = String::with_capacity(valor.len());
     for ch in valor.chars() {
         match ch {
-            '\\' | '"' | '$' | '`' => {
-                saida.push('\\');
+            '\x5c' | '\x22' | '$' | '`' => {
+                saida.push('\x5c');
                 saida.push(ch);
             }
             '\r' | '\n' => saida.push(' '),

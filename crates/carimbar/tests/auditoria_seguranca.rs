@@ -479,7 +479,7 @@ fn confirmar_evento_nfe_recusa_assinatura_em_id_divergente() {
         .to_xml()
         .expect("serializa");
 
-    let mut journal = Journal::abrir_em_memoria().expect("journal");
+    let journal = Journal::em_memoria().expect("journal");
     journal.garantir_empresa(&empresa).expect("empresa");
     let op = journal
         .criar(
@@ -493,9 +493,14 @@ fn confirmar_evento_nfe_recusa_assinatura_em_id_divergente() {
         .expect("cria operação");
 
     let executor = ExecutorSimulado::com(vec![]);
-    let kill = KillSwitchFixo(false);
-    let mut emissor =
-        Emissor::com_kill_switch(cofre, journal, &executor, empresa, &kill).expect("emissor");
+    let mut emissor = Emissor::com_kill_switch(
+        cofre,
+        journal,
+        empresa,
+        &executor,
+        Box::new(KillSwitchFixo(false)),
+    )
+    .expect("emissor");
     let erro = emissor
         .confirmar_cancelamento_nfe(op.id)
         .expect_err("assinatura em Id divergente deve ser recusada");

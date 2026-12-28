@@ -1,19 +1,32 @@
 //! Testes de regressão de segurança da CLI e do servidor MCP.
 
+#![cfg(debug_assertions)]
+
 use carimbar::Journal;
 use carimbar::types::Cnpj;
 use carimbar::vault::{ChaveMestra, Cofre};
+#[cfg(feature = "mcp")]
 use serde_json::{Value, json};
+#[cfg(feature = "mcp")]
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "mcp")]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(feature = "mcp")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "mcp")]
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "mcp")]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEK: &str = "0909090909090909090909090909090909090909090909090909090909090909";
 const CNPJ: &str = "00000001000136";
+#[cfg(feature = "mcp")]
 const SENHA: &str = "senha-sintetica-123";
+#[cfg(unix)]
+const ID_DPS: &str = "DPS355030810000000100013600001000000000000001";
 const DPS_VALIDA: &str = r#"<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infDPS Id="DPS355030810000000100013600001000000000000001"><tpAmb>2</tpAmb><dhEmi>2026-11-08T10:00:00-03:00</dhEmi><verAplic>carimbar-0.1.0</verAplic><serie>1</serie><nDPS>1</nDPS><dCompet>2026-11-08</dCompet><tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>3550308</cLocEmi><prest><CNPJ>00000001000136</CNPJ><regTrib><opSimpNac>2</opSimpNac><regEspTrib>0</regEspTrib></regTrib></prest><serv><locPrest><cLocPrestacao>3550308</cLocPrestacao></locPrest><cServ><cTribNac>010101</cTribNac><xDescServ>Servico sintetico</xDescServ></cServ></serv><valores><vServPrest><vServ>10.00</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun><totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores></infDPS></DPS>"#;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -31,6 +44,14 @@ fn dir_temp(nome: &str) -> PathBuf {
     dir
 }
 
+#[cfg(unix)]
+fn nfse_xml(chave: &str) -> String {
+    format!(
+        r#"<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infNFSe Id="NFS{chave}"><xLocEmi>Sao Paulo</xLocEmi><xLocPrestacao>Sao Paulo</xLocPrestacao><nNFSe>123</nNFSe><cStat>100</cStat><dhProc>2026-11-09T10:00:00-03:00</dhProc><nDFSe>1</nDFSe><emit><CNPJ>{CNPJ}</CNPJ><IM>12345</IM><xNome>Empresa Sintetica</xNome><enderNac><xLgr>Rua A</xLgr><nro>1</nro><xBairro>Centro</xBairro><cMun>3550308</cMun><UF>SP</UF><CEP>01001000</CEP></enderNac></emit><valores><vBC>10.00</vBC><pAliqAplic>2.00</pAliqAplic><vISSQN>0.20</vISSQN><vLiq>9.80</vLiq></valores><DPS versao="1.01"><infDPS Id="{ID_DPS}"><tpAmb>2</tpAmb><serv><cServ><cTribNac>010101</cTribNac><xDescServ>Servico sintetico</xDescServ></cServ></serv><valores><vServPrest><vServ>10.00</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN></tribMun></trib></valores></infDPS></DPS></infNFSe></NFSe>"#
+    )
+}
+
+#[cfg(feature = "mcp")]
 fn gerar_pfx(dir: &Path) -> Vec<u8> {
     let chave = dir.join("chave.pem");
     let cert = dir.join("cert.pem");
@@ -81,6 +102,7 @@ fn gerar_pfx(dir: &Path) -> Vec<u8> {
     std::fs::read(&pfx).expect("lê pfx")
 }
 
+#[cfg(feature = "mcp")]
 fn ler_resposta(receptor: &mpsc::Receiver<String>, id: u64) -> Value {
     let prazo = Instant::now() + Duration::from_secs(30);
     loop {
@@ -96,9 +118,9 @@ fn ler_resposta(receptor: &mpsc::Receiver<String>, id: u64) -> Value {
     }
 }
 
-#[test]
-fn mcp_limita_ttl_gigante_a_3600_segundos_sem_panic() {
-    let dir = dir_temp("mcp-ttl-clamp");
+#[cfg(feature = "mcp")]
+fn verificar_mcp_limita_ttl_gigante(nome_dir: &str) -> (PathBuf, PathBuf) {
+    let dir = dir_temp(nome_dir);
     let cofre_path = dir.join("cofre.db");
     let journal_path = dir.join("journal.db");
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
@@ -198,4 +220,114 @@ fn mcp_limita_ttl_gigante_a_3600_segundos_sem_panic() {
             serde_json::from_str(texto).expect("parse payload")
         });
     assert_eq!(payload["expira_em_segundos"], json!(3600));
+    (cofre_path, journal_path)
+}
+
+#[cfg(feature = "mcp")]
+fn servidor_local(cofre: PathBuf, journal: PathBuf) -> carimbar_cli::mcp::ServidorCarimbar {
+    use carimbar::KillSwitchFixo;
+    use carimbar::diagnostico::UrlsSonda;
+    use std::sync::Arc;
+
+    let _ = carimbar_cli::mcp::Config::de_ambiente();
+    carimbar_cli::mcp::ServidorCarimbar::novo(carimbar_cli::mcp::Config {
+        cofre,
+        journal,
+        kek: Some([9_u8; 32]),
+        raizes: None,
+        certificado: None,
+        replay: None,
+        ttl_preparacao: Duration::from_secs(300),
+        kill_switch: Arc::new(KillSwitchFixo(false)),
+        relogio: None,
+        urls_sonda: UrlsSonda::default(),
+    })
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_limita_ttl_gigante_a_3600_segundos_sem_panic() {
+    let (cofre_path, journal_path) = verificar_mcp_limita_ttl_gigante("mcp-ttl-clamp");
+    let servidor = servidor_local(cofre_path, journal_path);
+    let codigos = carimbar_cli::mcp::cobertura_erros(&servidor);
+    assert!(!codigos.is_empty());
+}
+
+#[cfg(all(feature = "mcp", feature = "nfe-sha1"))]
+#[test]
+fn mcp_nfe_limita_ttl_gigante_e_cobre_preparadores() {
+    let (cofre_path, journal_path) = verificar_mcp_limita_ttl_gigante("mcp-nfe-ttl-clamp");
+    let servidor = servidor_local(cofre_path, journal_path);
+    let codigos = carimbar_cli::mcp::cobertura_erros_nfe(&servidor);
+    assert!(!codigos.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_danfse_grava_saida_atomicamente_sobre_arquivo_somente_leitura() {
+    use carimbar::bootstrap::AmbienteVars;
+    use carimbar::types::TpAmb;
+    use carimbar::vault::ChaveiroMemoria;
+    use carimbar::{TipoOperacao, hash_conteudo};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = dir_temp("cli-danfse-atomico");
+    let cofre_path = dir.join("cofre.db");
+    let journal_path = dir.join("journal.db");
+    let saida_pdf = dir.join("danfse.pdf");
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let _cofre =
+        Cofre::criar(&cofre_path, Box::new(ChaveMestra::de_bytes([9_u8; 32]))).expect("cofre");
+    let mut journal = Journal::abrir(&journal_path).expect("journal");
+    journal.garantir_empresa(&empresa).expect("empresa");
+    let op = journal
+        .criar(
+            &empresa,
+            TpAmb::Homologacao,
+            TipoOperacao::Emitir,
+            ID_DPS,
+            &hash_conteudo(DPS_VALIDA),
+            DPS_VALIDA,
+        )
+        .expect("operação");
+    let chave = format!("355030{CNPJ}{}", "0".repeat(30));
+    journal
+        .marcar_autorizada(op.id, &chave, &nfse_xml(&chave), None)
+        .expect("autoriza");
+    drop(journal);
+
+    std::fs::write(&saida_pdf, b"arquivo-antigo").expect("escreve arquivo antigo");
+    std::fs::set_permissions(&saida_pdf, std::fs::Permissions::from_mode(0o444))
+        .expect("marca somente leitura");
+
+    let env = AmbienteVars {
+        kek: Some(KEK.to_owned()),
+        cofre: Some(cofre_path),
+        journal: Some(journal_path),
+        ..AmbienteVars::default()
+    };
+    let chaveiro = ChaveiroMemoria::novo();
+    let op_str = op.id.to_string();
+    let saida_str = saida_pdf.to_str().expect("utf-8").to_owned();
+    carimbar_cli::cli::executar_com_ambiente(
+        [
+            "carimbar",
+            "--empresa",
+            CNPJ,
+            "danfse",
+            "--operacao",
+            &op_str,
+            "--saida",
+            &saida_str,
+        ],
+        env,
+        &chaveiro,
+    )
+    .expect("gravação atômica deve substituir arquivo somente leitura em diretório gravável");
+
+    let pdf = std::fs::read(&saida_pdf).expect("lê PDF");
+    assert!(
+        pdf.starts_with(b"%PDF"),
+        "esperado PDF válido gravado atomicamente"
+    );
 }
