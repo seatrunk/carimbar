@@ -4,16 +4,16 @@
 
 use carimbar::Journal;
 use carimbar::types::Cnpj;
-#[cfg(feature = "mcp")]
+#[cfg(any(feature = "mcp", unix))]
 use carimbar::vault::{ChaveMestra, Cofre};
 #[cfg(feature = "mcp")]
 use serde_json::{Value, json};
 #[cfg(feature = "mcp")]
 use std::io::{BufRead, BufReader, Write};
-#[cfg(feature = "mcp")]
+#[cfg(any(feature = "mcp", unix))]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(feature = "mcp")]
+#[cfg(any(feature = "mcp", unix))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "mcp")]
@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "mcp")]
 const KEK: &str = "0909090909090909090909090909090909090909090909090909090909090909";
 const CNPJ: &str = "00000001000136";
-#[cfg(feature = "mcp")]
+#[cfg(any(feature = "mcp", unix))]
 const SENHA: &str = "senha-sintetica-123";
 #[cfg(unix)]
 const ID_DPS: &str = "DPS355030810000000100013600001000000000000001";
@@ -53,7 +53,7 @@ fn nfse_xml(chave: &str) -> String {
     )
 }
 
-#[cfg(feature = "mcp")]
+#[cfg(any(feature = "mcp", unix))]
 fn gerar_pfx(dir: &Path) -> Vec<u8> {
     let chave = dir.join("chave.pem");
     let cert = dir.join("cert.pem");
@@ -269,7 +269,7 @@ fn mcp_nfe_limita_ttl_gigante_e_cobre_preparadores() {
 fn cli_danfse_grava_saida_atomicamente_sobre_arquivo_somente_leitura() {
     use carimbar::bootstrap::{self, AmbienteVars};
     use carimbar::types::TpAmb;
-    use carimbar::vault::ChaveiroMemoria;
+    use carimbar::vault::{Chaveiro, ChaveiroMemoria, SERVICO_CHAVEIRO};
     use carimbar::{TipoOperacao, hash_conteudo};
     use std::os::unix::fs::PermissionsExt;
 
@@ -284,9 +284,23 @@ fn cli_danfse_grava_saida_atomicamente_sobre_arquivo_somente_leitura() {
     carimbar_cli::cli::executar_com_ambiente(["carimbar", "init"], env.clone(), &chaveiro)
         .expect("init");
     let dados = bootstrap::diretorio_dados(&env).expect("diretório de dados");
+    let cofre_path = dados.join("cofre.db");
     let journal_path = dados.join("journal.db");
     let saida_pdf = dir.join("danfse.pdf");
     let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
+    let conta = bootstrap::conta_chaveiro(&cofre_path).expect("conta");
+    let kek_bytes = chaveiro
+        .obter(SERVICO_CHAVEIRO, &conta)
+        .expect("lê KEK")
+        .expect("KEK criada pelo init");
+    let pfx = gerar_pfx(&dir);
+    let mut cofre =
+        Cofre::abrir(&cofre_path, Box::new(ChaveMestra::de_bytes(*kek_bytes))).expect("cofre");
+    cofre
+        .importar(&empresa, "a1", &pfx, SENHA)
+        .expect("importa A1");
+    drop(cofre);
+
     let mut journal = Journal::abrir(&journal_path).expect("journal");
     journal.garantir_empresa(&empresa).expect("empresa");
     let (op, _) = journal
