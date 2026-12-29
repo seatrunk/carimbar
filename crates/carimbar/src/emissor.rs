@@ -2333,9 +2333,7 @@ impl<'a> Emissor<'a> {
         }
         let resultado =
             self.enviar_evento_nfe_operacao(id, &operacao, &cliente, &xml_enviado, true);
-        let _ = self
-            .journal
-            .concluir_reconciliacao_evento_nfe(id, self.relogio_epoch());
+        let _ = self.journal.concluir_reconciliacao_evento_nfe(id);
         resultado
     }
 

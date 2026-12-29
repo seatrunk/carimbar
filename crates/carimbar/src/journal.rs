@@ -1190,16 +1190,11 @@ impl Journal {
 
     /// Libera a reserva de reconciliação de evento de NF-e após a conclusão.
     #[cfg(feature = "nfe-sha1")]
-    pub(crate) fn concluir_reconciliacao_evento_nfe(
-        &mut self,
-        id: i64,
-        agora: i64,
-    ) -> Result<(), ErroEmissor> {
+    pub(crate) fn concluir_reconciliacao_evento_nfe(&mut self, id: i64) -> Result<(), ErroEmissor> {
         self.conn.execute(
-            "UPDATE tentativas_envio
-             SET reconciliacao_em = NULL, atualizada_em = ?2
+            "DELETE FROM tentativas_envio
              WHERE operacao = ?1 AND reconciliacao_em IS NOT NULL",
-            params![id, agora],
+            [id],
         )?;
         Ok(())
     }
