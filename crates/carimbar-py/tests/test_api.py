@@ -3111,9 +3111,13 @@ def test_falha_de_leitura_depois_da_confirmacao_preserva_resultado_e_id(
     emissao_dir.mkdir()
     criar_cofre(emissao_dir, monkeypatch)
     gatilho_quebra_empresas(emissao_dir)
-    with pytest.raises(carimbar.ErroCarimbar) as quebrada:
-        emissor_nfse(emissao_dir, replay_nfse(emissao_dir)).emitir(dps_xml())
-    conferir_atributos(quebrada, 1, None, None, None)
+    autorizada_nfse = emissor_nfse(emissao_dir, replay_nfse(emissao_dir)).emitir(
+        dps_xml()
+    )
+    assert autorizada_nfse["operacao"] == 1
+    assert autorizada_nfse["estado"] == "autorizada"
+    assert autorizada_nfse["chave"] == CHAVE_NFSE
+    assert autorizada_nfse["acao"] is None
     assert operacoes_no_journal(emissao_dir)[0]["estado"] == "autorizada"
 
     reabrir_empresas(emissao_dir)
