@@ -7590,7 +7590,7 @@ fn leitura_do_journal_depois_do_efeito_fiscal_preserva_o_id() {
     ));
     let stderr = String::from_utf8_lossy(&saida.stderr).into_owned();
     assert_eq!(saida.status.code(), Some(0), "autorizada: {stderr}");
-    let valor: Value = serde_json::from_slice(&saida.stdout).expect("json autorizada");
+    let valor: serde_json::Value = serde_json::from_slice(&saida.stdout).expect("json autorizada");
     assert_eq!(valor["operacao"], 1, "{valor}");
     assert_eq!(valor["estado"], "autorizada", "{valor}");
 
