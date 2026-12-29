@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+Correção no workflow de release (`.github/workflows/release.yml`) para publicar o pacote Python no PyPI em sincronia com crates.io e GitHub Release.
+
+- **Release PyPI (`.github/workflows/release.yml`):** filtra `actions/download-artifact@v4` nos jobs `dist-check` e `pypi` para baixar apenas `wheel-*` e `sdist`, evitando que os tarballs de binários (`binarios-*`) entrem em `dist/` e quebrem `twine check` (na `0.2.0`, crates.io e GitHub Release publicaram normalmente, mas o PyPI ficou retido em `dist-check`).
+
 ## 0.2.0
 
 Novas capacidades fiscais, de transporte, observabilidade, distribuição de binários e ergonomia de operação desde a 0.1.1 (#127, #128).
