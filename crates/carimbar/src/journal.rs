@@ -1160,7 +1160,7 @@ impl Journal {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
         let em_curso: Option<i64> = tx.query_row(
-            "SELECT MAX(reconciliacao_em) FROM tentativas_envio WHERE operacao_id = ?1",
+            "SELECT MAX(reconciliacao_em) FROM tentativas_envio WHERE operacao = ?1",
             [id],
             |row| row.get(0),
         )?;
@@ -1173,13 +1173,13 @@ impl Journal {
         let prazo = agora.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS);
         let numero: i64 = tx.query_row(
             "SELECT COALESCE(MAX(numero_tentativa), 0) + 1 FROM tentativas_envio
-             WHERE operacao_id = ?1 AND identidade_fiscal = ?2",
+             WHERE operacao = ?1 AND identidade_fiscal = ?2",
             params![id, dados.chave_operacao],
             |row| row.get(0),
         )?;
         tx.execute(
             "INSERT INTO tentativas_envio (
-                operacao_id, identidade_fiscal, numero_tentativa, primeiro_envio,
+                operacao, identidade_fiscal, numero_tentativa, primeiro_envio,
                 estado, reservada_em, prazo_em, reconciliacao_em, atualizada_em
              ) VALUES (?1, ?2, ?3, 0, 'pode_ter_chegado', ?4, ?5, ?4, ?4)",
             params![id, dados.chave_operacao, numero, agora, prazo],
@@ -1198,7 +1198,7 @@ impl Journal {
         self.conn.execute(
             "UPDATE tentativas_envio
              SET reconciliacao_em = NULL, atualizada_em = ?2
-             WHERE operacao_id = ?1 AND reconciliacao_em IS NOT NULL",
+             WHERE operacao = ?1 AND reconciliacao_em IS NOT NULL",
             params![id, agora],
         )?;
         Ok(())
