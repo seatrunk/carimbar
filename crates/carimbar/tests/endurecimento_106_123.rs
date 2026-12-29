@@ -815,7 +815,9 @@ fn emissor_nfe_valida_assinatura_antes_de_formato_e_reserva_reconciliacao_evento
                     *self.resultado_concorrente.lock().expect("lock") = Some(r2);
                     assert!(exec2.capturadas.lock().expect("lock").is_empty());
                 }
-                Err(ErroEnvio::DepoisDoEnvio(ErroTransporte::TempoEsgotado))
+                Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
+                    "leitura",
+                )))
             }
         }
 
