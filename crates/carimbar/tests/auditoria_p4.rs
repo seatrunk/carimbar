@@ -98,6 +98,103 @@ fn gerar_pfx_sintetico(nome: &str) -> Vec<u8> {
     std::fs::read(dir.join("cert.pfx")).expect("pfx")
 }
 
+fn gerar_pfx_expirado(nome: &str) -> Vec<u8> {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("auditoria-p4-{nome}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let p = |arq: &str| dir.join(arq).to_str().expect("utf8").replace('\\', "/");
+    std::fs::write(dir.join("index.txt"), "").expect("index");
+    std::fs::write(dir.join("serial"), "01\n").expect("serial");
+    let ca_cnf = format!(
+        "[ca]\n\
+         default_ca = ca_local\n\
+         [ca_local]\n\
+         database = {db}\n\
+         serial = {ser}\n\
+         new_certs_dir = {ncd}\n\
+         default_md = sha256\n\
+         policy = policy_any\n\
+         x509_extensions = v3_ext\n\
+         unique_subject = no\n\
+         [policy_any]\n\
+         commonName = supplied\n\
+         [v3_ext]\n\
+         basicConstraints = CA:FALSE\n\
+         keyUsage = digitalSignature, keyEncipherment\n\
+         subjectAltName = otherName:2.16.76.1.3.3;UTF8:{CNPJ}\n",
+        db = p("index.txt"),
+        ser = p("serial"),
+        ncd = p(""),
+    );
+    std::fs::write(dir.join("ca.cnf"), ca_cnf).expect("ca.cnf");
+
+    let rodar = |args: &[&str]| {
+        let out = Command::new("openssl")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("openssl disponível");
+        assert!(
+            out.status.success(),
+            "openssl {args:?} falhou: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    rodar(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        &p("cert.key"),
+    ]);
+    rodar(&[
+        "req",
+        "-new",
+        "-key",
+        &p("cert.key"),
+        "-out",
+        &p("cert.csr"),
+        "-subj",
+        "/CN=Empresa P4 Expirada",
+    ]);
+    rodar(&[
+        "ca",
+        "-batch",
+        "-selfsign",
+        "-config",
+        &p("ca.cnf"),
+        "-keyfile",
+        &p("cert.key"),
+        "-in",
+        &p("cert.csr"),
+        "-out",
+        &p("cert.pem"),
+        "-startdate",
+        "20200101000000Z",
+        "-enddate",
+        "20200102000000Z",
+        "-notext",
+    ]);
+    rodar(&[
+        "pkcs12",
+        "-export",
+        "-inkey",
+        &p("cert.key"),
+        "-in",
+        &p("cert.pem"),
+        "-out",
+        &p("cert.pfx"),
+        "-passout",
+        &format!("pass:{SENHA}"),
+    ]);
+    std::fs::read(dir.join("cert.pfx")).expect("pfx expirado")
+}
+
 #[test]
 fn journal_e_emissor_listam_pendentes_e_paginam_adn() {
     let empresa = Cnpj::parse(CNPJ).expect("cnpj");
@@ -267,4 +364,12 @@ fn certificado_revalida_validade_em_runtime_e_calcula_janela_expiracao() {
     assert!(!cert.expirando_em(falta_uma_hora, Duration::from_secs(3599)));
     assert!(cert.expirando_em(depois, Duration::from_secs(0)));
     assert!(cert.expirando_em(SystemTime::now(), Duration::from_secs(60 * 86_400)));
+
+    let pfx_expirado = gerar_pfx_expirado("expirado");
+    let cert_expirado =
+        CertificadoA1::abrir_para_diagnostico(&pfx_expirado, SENHA).expect("abre expirado");
+    assert!(matches!(
+        cert_expirado.verificar_validade(),
+        Err(ErroCertificado::Expirado(_))
+    ));
 }
