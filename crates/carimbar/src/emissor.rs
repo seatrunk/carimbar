@@ -3253,15 +3253,16 @@ fn xml_enviado_retransmitivel(
         return None;
     }
     let doc_preparado = Documento::parse(operacao.xml_preparado.as_bytes()).ok()?;
-    let caminho_env = documento.caminhos_por_atributo("Id", id_assinado);
-    let caminho_prep = doc_preparado.caminhos_por_atributo("Id", id_assinado);
-    if caminho_env.len() != 1 || caminho_prep.len() != 1 {
+    let caminhos_env = documento.caminhos_por_atributo("Id", id_assinado);
+    let [caminho_env] = caminhos_env.as_slice() else {
         return None;
-    }
-    if documento.canonicalizar_subarvore(&caminho_env[0]).ok()?
-        != doc_preparado
-            .canonicalizar_subarvore(&caminho_prep[0])
-            .ok()?
+    };
+    let caminhos_prep = doc_preparado.caminhos_por_atributo("Id", id_assinado);
+    let [caminho_prep] = caminhos_prep.as_slice() else {
+        return None;
+    };
+    if documento.canonicalizar_subarvore(caminho_env).ok()?
+        != doc_preparado.canonicalizar_subarvore(caminho_prep).ok()?
     {
         return None;
     }

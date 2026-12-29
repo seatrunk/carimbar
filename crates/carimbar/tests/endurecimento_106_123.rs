@@ -798,6 +798,7 @@ fn emissor_nfe_valida_assinatura_antes_de_formato_e_reserva_reconciliacao_evento
             id: i64,
             instante: std::time::SystemTime,
             resultado_concorrente: Mutex<Option<Result<carimbar::ResultadoNfe, ErroEmissor>>>,
+            resultado_apos_prazo: Mutex<Option<Result<carimbar::ResultadoNfe, ErroEmissor>>>,
             chamadas: Mutex<usize>,
         }
         impl Executor for ExecutorConcorrente {
@@ -815,10 +816,27 @@ fn emissor_nfe_valida_assinatura_antes_de_formato_e_reserva_reconciliacao_evento
                     let exec2 = ExecutorFila::com(vec![]);
                     let mut emissor2 = Emissor::novo(cofre2, journal2, self.empresa, &exec2)
                         .expect("e2")
-                        .com_relogio(self.instante);
+                        .com_relogio(self.instante + std::time::Duration::from_secs(299));
                     let r2 = emissor2.reconciliar_nfe(self.id);
                     *self.resultado_concorrente.lock().expect("lock") = Some(r2);
                     assert!(exec2.capturadas.lock().expect("lock").is_empty());
+
+                    let mut cofre3 =
+                        Cofre::criar_em_memoria(Box::new(ChaveMestra::de_bytes([0x66; 32])))
+                            .expect("cofre3");
+                    cofre3
+                        .importar(&self.empresa, "a1", &self.pfx, SENHA)
+                        .expect("imp3");
+                    let journal3 = Journal::abrir(&self.caminho).expect("j3");
+                    let exec3 = ExecutorFila::com(vec![Err(ErroEnvio::ResultadoDesconhecido(
+                        ErroTransporte::Timeout("apos-prazo"),
+                    ))]);
+                    let mut emissor3 = Emissor::novo(cofre3, journal3, self.empresa, &exec3)
+                        .expect("e3")
+                        .com_relogio(self.instante + std::time::Duration::from_secs(300));
+                    let r_exp = emissor3.reconciliar_nfe(self.id);
+                    *self.resultado_apos_prazo.lock().expect("lock") = Some(r_exp);
+                    assert_eq!(exec3.capturadas.lock().expect("lock").len(), 1);
                 }
                 Err(ErroEnvio::ResultadoDesconhecido(ErroTransporte::Timeout(
                     "leitura",
@@ -833,6 +851,7 @@ fn emissor_nfe_valida_assinatura_antes_de_formato_e_reserva_reconciliacao_evento
             id,
             instante,
             resultado_concorrente: Mutex::new(None),
+            resultado_apos_prazo: Mutex::new(None),
             chamadas: Mutex::new(0),
         };
         let mut cofre =
@@ -857,6 +876,16 @@ fn emissor_nfe_valida_assinatura_antes_de_formato_e_reserva_reconciliacao_evento
         assert!(
             matches!(r2, Err(ErroEmissor::EmAndamento(op)) if op == id),
             "segunda reconciliação simultânea deve retornar EmAndamento, veio {r2:?}"
+        );
+        let r_exp = exec
+            .resultado_apos_prazo
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("apos prazo rodou");
+        assert!(
+            matches!(r_exp, Ok(carimbar::ResultadoNfe::Desconhecida { .. })),
+            "no exato limite de 300s a reserva deve ter expirado, veio {r_exp:?}"
         );
 
         let r3 = emissor.reconciliar_nfe(id);
