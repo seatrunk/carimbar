@@ -708,7 +708,12 @@ fn emissor_nfe_valida_assinatura_antes_de_formato_e_reserva_reconciliacao_evento
             .confirmar_nfe(prep.id())
             .expect_err("deve acusar assinatura");
         assert!(
-            matches!(err, ErroEmissor::Assinatura(ErroDsig::DigestDivergente)),
+            matches!(
+                err,
+                ErroEmissor::Nfe(carimbar::nfe::ErroNfe::Assinatura(
+                    ErroDsig::DigestDivergente
+                ))
+            ),
             "esperava DigestDivergente, veio {err:?}"
         );
     }
