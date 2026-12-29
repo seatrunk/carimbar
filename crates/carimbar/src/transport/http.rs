@@ -614,7 +614,13 @@ fn conectar_tcp(host: &str, porta: u16, prazo: Instant) -> Result<TcpStream, Err
             Err(erro) => ultima_falha = Some(erro),
         }
     }
-    let tcp = tcp.ok_or_else(|| match ultima_falha {
+    let tcp = tcp.ok_or_else(|| erro_conexao_tcp(host, porta, ultima_falha))?;
+    tcp.set_nodelay(true).ok();
+    Ok(tcp)
+}
+
+fn erro_conexao_tcp(host: &str, porta: u16, falha: Option<std::io::Error>) -> ErroTransporte {
+    match falha {
         Some(erro) if erro.kind() == std::io::ErrorKind::TimedOut => {
             ErroTransporte::Timeout("conexão")
         }
@@ -622,9 +628,7 @@ fn conectar_tcp(host: &str, porta: u16, prazo: Instant) -> Result<TcpStream, Err
             host: host.to_owned(),
             porta,
         },
-    })?;
-    tcp.set_nodelay(true).ok();
-    Ok(tcp)
+    }
 }
 
 fn montar_connect(url: &Url, proxy: &ProxyHttp) -> Vec<u8> {
@@ -1750,6 +1754,26 @@ mod tests {
             ler_resposta_connect(&mut Cursor::new(b"HTTP/1.1 407 Denied\r\n\r\n"), 64).is_err()
         );
         assert!(ler_resposta_connect(&mut Cursor::new(b"LIXO\r\n\r\n"), 64).is_err());
+
+        assert!(matches!(
+            erro_conexao_tcp(
+                "sefaz.invalid",
+                443,
+                Some(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))
+            ),
+            ErroTransporte::Timeout("conexão")
+        ));
+        assert!(matches!(
+            erro_conexao_tcp(
+                "sefaz.invalid",
+                443,
+                Some(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "recusada"
+                ))
+            ),
+            ErroTransporte::Conexao { porta: 443, .. }
+        ));
     }
 
     #[test]
