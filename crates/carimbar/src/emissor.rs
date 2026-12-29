@@ -1728,6 +1728,23 @@ impl<'a> Emissor<'a> {
         self.journal.adn_documentos(&self.empresa, ambiente)
     }
 
+    /// Documentos do ADN persistidos com paginação por cursor (`nsu > a_partir_nsu`).
+    pub fn documentos_adn_paginados(
+        &self,
+        a_partir_nsu: i64,
+        limite: usize,
+    ) -> Result<Vec<crate::journal::DocumentoAdnArmazenado>, ErroEmissor> {
+        let ambiente = self.ambiente_persistido()?;
+        self.journal
+            .adn_documentos_paginados(&self.empresa, ambiente, a_partir_nsu, limite)
+    }
+
+    /// Lista operações não-terminais da empresa no ambiente atual, ordenadas por `id`.
+    pub fn listar_pendentes(&self) -> Result<Vec<Operacao>, ErroEmissor> {
+        let ambiente = self.ambiente_persistido()?;
+        self.journal.listar_pendentes(&self.empresa, ambiente)
+    }
+
     /// Reserva o próximo número da NF-e para a série informada.
     pub fn reservar_numero_nfe(&mut self, serie: u32) -> Result<u64, ErroEmissor> {
         let ambiente = self.ambiente_persistido()?;

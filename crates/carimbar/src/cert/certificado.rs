@@ -138,6 +138,35 @@ impl CertificadoA1 {
         tempo_desde_epoca(self.valido_ate)
     }
 
+    /// Verifica se o certificado continua vigente no instante atual.
+    pub fn verificar_validade(&self) -> Result<(), ErroCertificado> {
+        self.verificar_validade_em(SystemTime::now())
+    }
+
+    /// Verifica se o certificado está dentro da janela de validade em `instante`.
+    pub fn verificar_validade_em(&self, instante: SystemTime) -> Result<(), ErroCertificado> {
+        let agora = segundos_desde_epoca(instante);
+        if agora < self.valido_de {
+            return Err(ErroCertificado::AindaNaoValido(self.valido_de.to_string()));
+        }
+        if agora > self.valido_ate {
+            return Err(ErroCertificado::Expirado(self.valido_ate.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Segundos restantes até a expiração em `instante` (negativo se já vencido).
+    pub fn segundos_ate_expiracao_em(&self, instante: SystemTime) -> i64 {
+        self.valido_ate
+            .saturating_sub(segundos_desde_epoca(instante))
+    }
+
+    /// `true` quando o certificado já expirou ou expirará dentro da `janela` informada.
+    pub fn expirando_em(&self, instante: SystemTime, janela: Duration) -> bool {
+        let limite = i64::try_from(janela.as_secs()).unwrap_or(i64::MAX);
+        self.segundos_ate_expiracao_em(instante) <= limite
+    }
+
     /// Certificado folha em DER.
     pub fn certificado_der(&self) -> &[u8] {
         &self.cadeia[0]

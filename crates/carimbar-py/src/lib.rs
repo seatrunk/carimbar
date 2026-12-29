@@ -508,7 +508,9 @@ fn meta_dict(py: Python<'_>, meta: &carimbar::vault::MetadadosCertificado) -> Py
     dict.set_item("id", &meta.id)?;
     dict.set_item("titular", meta.titular.as_str())?;
     dict.set_item("sha256", &meta.sha256)?;
-    dict.set_item("valido_ate", format!("{:?}", meta.valido_ate))?;
+    let valido_ate = carimbar::nfse::DataHoraFiscal::formatar_utc(meta.valido_ate)
+        .unwrap_or_else(|_| format!("{:?}", meta.valido_ate));
+    dict.set_item("valido_ate", valido_ate)?;
     Ok(dict.unbind())
 }
 
@@ -531,18 +533,23 @@ fn travar_cofre<'a>(cofre: &'a Mutex<Cofre>) -> PyResult<std::sync::MutexGuard<'
 impl CofrePy {
     #[new]
     #[pyo3(signature = (caminho, kek_hex=None))]
-    fn new(caminho: &str, kek_hex: Option<&str>) -> PyResult<Self> {
+    fn new(py: Python<'_>, caminho: &str, kek_hex: Option<&str>) -> PyResult<Self> {
         let chave = kek_hex.map(kek).transpose()?;
         let opcoes = opcoes_cofre(caminho, chave);
-        let bootstrap = Bootstrap::novo(opcoes, AmbienteVars::do_processo(), &SystemChaveiro);
-        let cofre = bootstrap.abrir_cofre().map_err(erro_bootstrap_cofre)?;
+        let cofre = py
+            .detach(|| {
+                let bootstrap =
+                    Bootstrap::novo(opcoes, AmbienteVars::do_processo(), &SystemChaveiro);
+                bootstrap.abrir_cofre()
+            })
+            .map_err(erro_bootstrap_cofre)?;
         Ok(Self {
             cofre: Mutex::new(cofre),
         })
     }
 
     fn importar(
-        &mut self,
+        &self,
         py: Python<'_>,
         empresa: &str,
         id: &str,
@@ -550,15 +557,20 @@ impl CofrePy {
         senha: &str,
     ) -> PyResult<Py<PyDict>> {
         let empresa = cnpj(empresa)?;
-        let mut cofre = travar_cofre(&self.cofre)?;
-        let meta = cofre
-            .importar(&empresa, id, pfx, senha)
-            .map_err(erro_cofre_de)?;
+        let id = id.to_owned();
+        let pfx = pfx.to_vec();
+        let senha = senha.to_owned();
+        let meta = py.detach(|| {
+            let mut cofre = travar_cofre(&self.cofre)?;
+            cofre
+                .importar(&empresa, &id, &pfx, &senha)
+                .map_err(erro_cofre_de)
+        })?;
         meta_dict(py, &meta)
     }
 
     fn _importar_para_diagnostico(
-        &mut self,
+        &self,
         py: Python<'_>,
         empresa: &str,
         id: &str,
@@ -566,62 +578,87 @@ impl CofrePy {
         senha: &str,
     ) -> PyResult<Py<PyDict>> {
         let empresa = cnpj(empresa)?;
-        let mut cofre = travar_cofre(&self.cofre)?;
-        let meta = cofre
-            .importar_para_diagnostico(&empresa, id, pfx, senha)
-            .map_err(erro_cofre_de)?;
+        let id = id.to_owned();
+        let pfx = pfx.to_vec();
+        let senha = senha.to_owned();
+        let meta = py.detach(|| {
+            let mut cofre = travar_cofre(&self.cofre)?;
+            cofre
+                .importar_para_diagnostico(&empresa, &id, &pfx, &senha)
+                .map_err(erro_cofre_de)
+        })?;
         meta_dict(py, &meta)
     }
 
     fn listar(&self, py: Python<'_>, empresa: &str) -> PyResult<Vec<Py<PyDict>>> {
         let empresa = cnpj(empresa)?;
-        let cofre = travar_cofre(&self.cofre)?;
-        let metas = cofre.listar(&empresa).map_err(erro_cofre_de)?;
+        let metas = py.detach(|| {
+            let cofre = travar_cofre(&self.cofre)?;
+            cofre.listar(&empresa).map_err(erro_cofre_de)
+        })?;
         metas.iter().map(|meta| meta_dict(py, meta)).collect()
     }
 
-    fn configurar_empresa(&mut self, empresa: &str, perfil: &Bound<'_, PyDict>) -> PyResult<()> {
+    fn configurar_empresa(
+        &self,
+        py: Python<'_>,
+        empresa: &str,
+        perfil: &Bound<'_, PyDict>,
+    ) -> PyResult<()> {
         let empresa = cnpj(empresa)?;
         let perfil = perfil_de_dict(perfil)?;
-        let mut cofre = travar_cofre(&self.cofre)?;
-        cofre
-            .configurar_empresa(&empresa, &perfil)
-            .map_err(erro_cofre_de)
+        py.detach(|| {
+            let mut cofre = travar_cofre(&self.cofre)?;
+            cofre
+                .configurar_empresa(&empresa, &perfil)
+                .map_err(erro_cofre_de)
+        })
     }
 
     fn perfil(&self, py: Python<'_>, empresa: &str) -> PyResult<Option<Py<PyDict>>> {
         let empresa = cnpj(empresa)?;
-        let cofre = travar_cofre(&self.cofre)?;
-        let perfil = cofre.perfil(&empresa).map_err(erro_cofre_de)?;
+        let perfil = py.detach(|| {
+            let cofre = travar_cofre(&self.cofre)?;
+            cofre.perfil(&empresa).map_err(erro_cofre_de)
+        })?;
         perfil
             .as_ref()
             .map(|perfil| perfil_dict(py, perfil))
             .transpose()
     }
 
-    fn remover(&mut self, empresa: &str, id: &str) -> PyResult<()> {
+    fn remover(&self, py: Python<'_>, empresa: &str, id: &str) -> PyResult<()> {
         let empresa = cnpj(empresa)?;
-        let mut cofre = travar_cofre(&self.cofre)?;
-        cofre.remover(&empresa, id).map_err(erro_cofre_de)
+        let id = id.to_owned();
+        py.detach(|| {
+            let mut cofre = travar_cofre(&self.cofre)?;
+            cofre.remover(&empresa, &id).map_err(erro_cofre_de)
+        })
     }
 
-    fn rotacionar_dek(&mut self, empresa: &str) -> PyResult<u32> {
+    fn rotacionar_dek(&self, py: Python<'_>, empresa: &str) -> PyResult<u32> {
         let empresa = cnpj(empresa)?;
-        let mut cofre = travar_cofre(&self.cofre)?;
-        cofre.rotacionar_dek(&empresa).map_err(erro_cofre_de)
+        py.detach(|| {
+            let mut cofre = travar_cofre(&self.cofre)?;
+            cofre.rotacionar_dek(&empresa).map_err(erro_cofre_de)
+        })
     }
 
-    fn rotacionar_kek(&mut self, nova_kek_hex: &str) -> PyResult<()> {
-        let mut cofre = travar_cofre(&self.cofre)?;
+    fn rotacionar_kek(&self, py: Python<'_>, nova_kek_hex: &str) -> PyResult<()> {
         let chave = kek(nova_kek_hex)?;
-        cofre
-            .rotacionar_kek(Box::new(ChaveMestra::de_bytes(chave)))
-            .map_err(erro_cofre_de)
+        py.detach(|| {
+            let mut cofre = travar_cofre(&self.cofre)?;
+            cofre
+                .rotacionar_kek(Box::new(ChaveMestra::de_bytes(chave)))
+                .map_err(erro_cofre_de)
+        })
     }
 
-    fn verificar_auditoria(&self) -> PyResult<()> {
-        let cofre = travar_cofre(&self.cofre)?;
-        cofre.verificar_auditoria().map_err(erro_cofre_de)
+    fn verificar_auditoria(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            let cofre = travar_cofre(&self.cofre)?;
+            cofre.verificar_auditoria().map_err(erro_cofre_de)
+        })
     }
 
     #[cfg(feature = "replay")]
@@ -893,6 +930,7 @@ impl EmissorPy {
     #[new]
     #[pyo3(signature = (cofre, journal, empresa, kek_hex=None, certificado=None, raizes=None))]
     fn new(
+        py: Python<'_>,
         cofre: &str,
         journal: &str,
         empresa: &str,
@@ -912,7 +950,7 @@ impl EmissorPy {
             #[cfg(feature = "replay")]
             relogio: None,
         };
-        validar_config(&config)?;
+        py.detach(|| validar_config(&config))?;
         Ok(Self { config })
     }
 
@@ -1898,17 +1936,17 @@ fn validar_chave_acesso(chave: &str) -> bool {
 /// Inicializa diretório de dados, cofre e journal de forma idempotente.
 #[pyfunction]
 #[pyo3(signature = (cofre=None, journal=None))]
-fn inicializar(cofre: Option<&str>, journal: Option<&str>) -> PyResult<()> {
+fn inicializar(py: Python<'_>, cofre: Option<&str>, journal: Option<&str>) -> PyResult<()> {
     let opcoes = Opcoes {
         cofre: cofre.map(PathBuf::from),
         journal: journal.map(PathBuf::from),
         ..Opcoes::default()
     };
-    let bootstrap = Bootstrap::novo(opcoes, AmbienteVars::do_processo(), &SystemChaveiro);
-    bootstrap
-        .inicializar()
-        .map(|_| ())
-        .map_err(erro_bootstrap_cofre)
+    py.detach(|| {
+        let bootstrap = Bootstrap::novo(opcoes, AmbienteVars::do_processo(), &SystemChaveiro);
+        bootstrap.inicializar().map(|_| ())
+    })
+    .map_err(erro_bootstrap_cofre)
 }
 
 #[pymodule]

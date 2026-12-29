@@ -2422,6 +2422,74 @@ impl Journal {
         Ok(linhas)
     }
 
+    /// Documentos do ADN persistidos com paginação por cursor (`nsu > a_partir_nsu`).
+    pub fn adn_documentos_paginados(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+        a_partir_nsu: i64,
+        limite: usize,
+    ) -> Result<Vec<DocumentoAdnArmazenado>, ErroEmissor> {
+        if limite == 0 {
+            return Ok(Vec::new());
+        }
+        let limite_sql = i64::try_from(limite).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT nsu, chave_acesso, tipo_documento, tipo_evento, xml, data_hora_geracao
+             FROM adn_documentos
+             WHERE empresa = ?1 AND ambiente = ?2 AND nsu > ?3
+             ORDER BY nsu
+             LIMIT ?4",
+        )?;
+        let linhas = stmt
+            .query_map(
+                params![
+                    empresa.as_str(),
+                    ambiente_str(ambiente),
+                    a_partir_nsu,
+                    limite_sql
+                ],
+                |row| {
+                    Ok(DocumentoAdnArmazenado {
+                        nsu: row.get(0)?,
+                        chave_acesso: row.get(1)?,
+                        tipo_documento: row.get(2)?,
+                        tipo_evento: row.get(3)?,
+                        xml: row.get(4)?,
+                        data_hora_geracao: row.get(5)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(linhas)
+    }
+
+    /// Lista operações não-terminais da empresa no ambiente, ordenadas por `id`.
+    ///
+    /// Útil para descoberta e reconciliação de pendências após crash ou reinício.
+    pub fn listar_pendentes(
+        &self,
+        empresa: &Cnpj,
+        ambiente: TpAmb,
+    ) -> Result<Vec<Operacao>, ErroEmissor> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, empresa, ambiente, tipo, chave_operacao, hash_conteudo, estado,
+                    xml_preparado, xml_enviado, xml_retorno, chave_nfse, protocolo, erro,
+                    criado_em, atualizado_em, id_venda, identidade_pedido
+             FROM operacoes
+             WHERE empresa = ?1 AND ambiente = ?2
+               AND estado IN ('preparada', 'enviada', 'desconhecida', 'falha_antes_envio', 'nao_encontrada')
+             ORDER BY id ASC",
+        )?;
+        let linhas =
+            stmt.query_map(params![empresa.as_str(), ambiente_str(ambiente)], ler_linha)?;
+        let mut operacoes = Vec::new();
+        for linha in linhas {
+            operacoes.push(linha??);
+        }
+        Ok(operacoes)
+    }
+
     /// Total de operações da empresa no ambiente, para diagnóstico e testes.
     pub fn total_operacoes(&self, empresa: &Cnpj, ambiente: TpAmb) -> Result<i64, ErroEmissor> {
         Ok(self.conn.query_row(

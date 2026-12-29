@@ -1,20 +1,16 @@
 # Release
 
-## Versão em desenvolvimento
+## Versão e crates publicáveis
 
-O workspace está em `0.0.2` e tem **dois crates publicáveis**:
+O workspace tem **dois crates publicáveis no crates.io** e **um pacote Python no PyPI** (além dos binários de release publicados no GitHub Release):
 
-| Crate | Conteúdo | Resultado em 0.0.2 |
+| Artefato | Conteúdo | Distribuição |
 |---|---|---|
-| `carimbar` | biblioteca com os módulos `types`, `cert`, `endpoints`, `xml`, `dsig`, `transport`, `vault`, `danfe`, `nfse`, `nfe` e a fachada `Emissor`/`Journal` | **publicado** por token: update de `0.0.1` para `0.0.2` |
-| `carimbar-cli` | binários `carimbar` e `carimbar-mcp` | **publicado** por token: primeira versão `0.0.2` |
+| `carimbar` | biblioteca com os módulos `types`, `cert`, `endpoints`, `xml`, `dsig`, `transport`, `vault`, `danfe`, `nfse`, `nfe` e a fachada `Emissor`/`Journal` | crates.io (OIDC trusted publishing) |
+| `carimbar-cli` | binários `carimbar` e `carimbar-mcp` | crates.io (OIDC) e GitHub Release (4 plataformas + `SHA256SUMS.txt`) |
+| `carimbar` (Python) | `carimbar-py` (`publish = false` no crates.io) — 6 wheels `abi3` (Python ≥ 3.9) e `sdist` | PyPI (OIDC trusted publishing) |
 
-`carimbar-py` tem `publish = false`: não vai ao crates.io, e sim ao PyPI
-(maturin) como pacote `carimbar`. O pacote Python `carimbar` ainda não existe no
-PyPI.
-
-Este ajuste não publica pacotes nem cria tags. Publicar é irreversível: crates.io
-e PyPI não apagam versões (no máximo yank).
+Publicar é irreversível: crates.io e PyPI não apagam versões (no máximo `yank`).
 
 ### Consolidação de crates (da 0.0.1 para a 0.0.2)
 
@@ -68,7 +64,9 @@ padrão não inclui OpenSSL.
 | `sdist-smoke` | `sdist` | instala o sdist (compila a partir da fonte) e roda o teste básico |
 | `dist-check` | `wheels`, `sdist` | `twine check` em todos os artefatos antes de publicar |
 | `pypi` | `dist-check`, `wheel-smoke`, `wheel-smoke-linux`, `wheel-pytest`, `sdist-smoke` | trusted publishing (OIDC), environment `pypi`, com `skip-existing: true` |
-| `crates-io` | `verificar` | dry-run e plano sem token; em seguida trusted publishing (OIDC, token de 30 min). `carimbar` e `carimbar-cli` em 0.0.2 já são publish-update. Token de API só para um nome novo, à parte |
+| `crates-io` | `verificar` | dry-run e plano sem token; em seguida trusted publishing (OIDC, token de 30 min) no environment `crates-io` |
+| `binarios` | `verificar` | compila `carimbar` e `carimbar-mcp` com `nfe-sha1` (OpenSSL vendored) em 4 alvos (`linux-x86_64`, `macos-intel`, `macos-arm64`, `windows-x64`) e empacota `.tar.gz`/`.zip` |
+| `github-release` | `verificar`, `binarios` | gera `SHA256SUMS.txt` e cria ou atualiza (idempotente via `--clobber`) o GitHub Release da tag `v*` com `permissions: contents: write` restrito a este job |
 
 O workflow tem `concurrency: release` (sem cancelar o que está em andamento):
 dois runs não publicam ao mesmo tempo.
