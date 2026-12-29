@@ -431,6 +431,7 @@ impl Journal {
             tx.commit()?;
         }
         reconciliar_cancelamentos_nfse_legados(&mut conn)?;
+        reconciliar_nfe_204_legadas(&conn)?;
         Ok(Self { conn })
     }
 
@@ -1142,6 +1143,60 @@ impl Journal {
         let concedida = tentativa_por_id(&tx, tentativa.id)?;
         tx.commit()?;
         Ok(concedida)
+    }
+
+    /// Reserva reconciliação exclusiva para evento de NF-e por 300 s.
+    ///
+    /// Retorna `Ok(true)` quando obteve a reserva e `Ok(false)` quando outra
+    /// reconciliação do mesmo evento ainda está dentro da janela.
+    #[cfg(feature = "nfe-sha1")]
+    pub(crate) fn reservar_reconciliacao_evento_nfe(
+        &mut self,
+        id: i64,
+        agora: i64,
+    ) -> Result<bool, ErroEmissor> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dados = dados_operacao(&tx, id)?.ok_or(ErroEmissor::OperacaoNaoEncontrada(id))?;
+        let em_curso: Option<i64> = tx.query_row(
+            "SELECT MAX(reconciliacao_em) FROM tentativas_envio WHERE operacao = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if let Some(em) = em_curso
+            && agora < em.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS)
+        {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let prazo = agora.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS);
+        let numero: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(numero_tentativa), 0) + 1 FROM tentativas_envio
+             WHERE operacao = ?1 AND identidade_fiscal = ?2",
+            params![id, dados.chave_operacao],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO tentativas_envio (
+                operacao, identidade_fiscal, numero_tentativa, primeiro_envio,
+                estado, reservada_em, prazo_em, reconciliacao_em, atualizada_em
+             ) VALUES (?1, ?2, ?3, 0, 'pode_ter_chegado', ?4, ?5, ?4, ?4)",
+            params![id, dados.chave_operacao, numero, agora, prazo],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Libera a reserva de reconciliação de evento de NF-e após a conclusão.
+    #[cfg(feature = "nfe-sha1")]
+    pub(crate) fn concluir_reconciliacao_evento_nfe(&mut self, id: i64) -> Result<(), ErroEmissor> {
+        self.conn.execute(
+            "DELETE FROM tentativas_envio
+             WHERE operacao = ?1 AND reconciliacao_em IS NOT NULL",
+            [id],
+        )?;
+        Ok(())
     }
 
     /// Reserva um novo envio explícito de uma operação legada
@@ -2991,6 +3046,20 @@ fn reconciliar_cancelamentos_nfse_legados(conn: &mut Connection) -> Result<(), E
         cancelar_emissao_nfse_por_chave(&tx, &empresa, ambiente, &chave, instante)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Converte emissões de NF-e legadas (0.1.0) gravadas como `rejeitada` por
+/// `cStat 204` (duplicidade) para `desconhecida`, permitindo reconciliação.
+fn reconciliar_nfe_204_legadas(conn: &Connection) -> Result<(), ErroEmissor> {
+    conn.execute(
+        "UPDATE operacoes
+         SET estado = 'desconhecida', atualizado_em = ?1
+         WHERE tipo = 'nfe:emitir'
+           AND estado = 'rejeitada'
+           AND (erro = '204' OR erro LIKE '204:%')",
+        params![agora()],
+    )?;
     Ok(())
 }
 

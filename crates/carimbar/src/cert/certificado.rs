@@ -303,7 +303,8 @@ fn parse(der: &[u8]) -> Result<(&[u8], X509Certificate<'_>), ErroCertificado> {
 
 fn titular_validado(folha: &X509Certificate<'_>) -> Result<Cnpj, ErroCertificado> {
     let texto = cnpj_do_titular(folha)?.ok_or(ErroCertificado::SemCnpjTitular)?;
-    Cnpj::parse(&texto).map_err(|_| ErroCertificado::CertificadoInvalido)
+    Cnpj::parse(&texto.trim().to_ascii_uppercase())
+        .map_err(|_| ErroCertificado::CertificadoInvalido)
 }
 
 #[cfg(all(feature = "nfe-sha1", feature = "fachada"))]

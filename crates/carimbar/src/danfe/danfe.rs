@@ -245,8 +245,8 @@ pub fn evento_cancela_nfe(xml: &str, chave: &str) -> bool {
             matches!(
                 texto(inf, "cStat").as_deref().map(str::trim),
                 Some("101" | "135" | "136" | "151" | "155")
-            ) && texto(inf, "tpEvento").as_deref() == Some("110111")
-                && texto(inf, "chNFe").as_deref() == Some(chave)
+            ) && texto(inf, "tpEvento").as_deref().map(str::trim) == Some("110111")
+                && texto(inf, "chNFe").as_deref().map(str::trim) == Some(chave)
         })
 }
 

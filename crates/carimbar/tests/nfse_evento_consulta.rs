@@ -520,33 +520,12 @@ fn consulta_evento_divergente_em_campos_do_json() {
         }
         valor
     };
-    let casos = [
-        (
-            item(serde_json::json!({
-                "tipoAmbiente": 1
-            })),
-            "ambiente",
-        ),
-        (
-            item(serde_json::json!({
-                "eventos": [
-                    {
-                        "chaveAcesso": chave.as_str(),
-                        "tipoEvento": 101101,
-                        "numeroSequencial": 1,
-                        "arquivoXml": comprimir_b64(&xml).expect("comprime")
-                    },
-                    {
-                        "chaveAcesso": chave.as_str(),
-                        "tipoEvento": 101101,
-                        "numeroSequencial": 1,
-                        "arquivoXml": comprimir_b64(&xml).expect("comprime")
-                    }
-                ]
-            })),
-            "eventos",
-        ),
-    ];
+    let casos = [(
+        item(serde_json::json!({
+            "tipoAmbiente": 1
+        })),
+        "ambiente",
+    )];
     for (corpo, campo_esperado) in casos {
         let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_json(corpo)))]);
         let cliente = ClienteSefin::new(ambiente, &executor);
@@ -558,6 +537,35 @@ fn consulta_evento_divergente_em_campos_do_json() {
         };
         assert_eq!(campo, campo_esperado);
     }
+
+    let multiplos = item(serde_json::json!({
+        "eventos": [
+            {
+                "chaveAcesso": chave.as_str(),
+                "tipoEvento": 101101,
+                "numeroSequencial": 1,
+                "arquivoXml": comprimir_b64(&xml).expect("comprime")
+            },
+            {
+                "chaveAcesso": chave.as_str(),
+                "tipoEvento": 101101,
+                "numeroSequencial": 1,
+                "arquivoXml": comprimir_b64(&xml).expect("comprime")
+            }
+        ]
+    }));
+    let executor = ExecutorFalso::com(vec![Ok(resposta(200, corpo_json(multiplos)))]);
+    let cliente = ClienteSefin::new(ambiente, &executor);
+    let resultado = cliente
+        .consultar_evento_cancelamento(&chave, &autor, 1)
+        .expect("consulta com múltiplos eventos");
+    assert!(
+        matches!(
+            resultado,
+            carimbar::nfse::ResultadoConsultaEvento::Correspondente(_)
+        ),
+        "esperava Correspondente com evento válido na lista: {resultado:?}"
+    );
 }
 
 #[test]

@@ -56,13 +56,16 @@ pub struct ContextoOperacao {
 }
 
 impl ContextoOperacao {
-    /// Marca a falha como local, de leitura de artefato já emitido.
+    /// Marca a falha como local, de leitura ou gravação de artefato já emitido.
     ///
-    /// Só a operação `autorizada` muda de ação: o documento foi emitido e o
-    /// que falta é recuperar o artefato, não reenviar.
+    /// Operações `autorizada` ou `cancelada` mudam para `recuperar`: o efeito
+    /// fiscal já foi concluído e o que falta é reobter o artefato, não reenviar.
     #[must_use]
     pub fn com_falha_local(mut self) -> Self {
-        if self.estado == EstadoOperacao::Autorizada {
+        if matches!(
+            self.estado,
+            EstadoOperacao::Autorizada | EstadoOperacao::Cancelada
+        ) {
             self.acao = AcaoOperacao::Recuperar;
         }
         self

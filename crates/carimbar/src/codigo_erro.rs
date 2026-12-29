@@ -48,6 +48,22 @@ pub enum CodigoErro {
 }
 
 impl CodigoErro {
+    /// Lista completa e ordenada de todos os códigos estáveis de erro.
+    pub const TODOS: &'static [Self] = &[
+        Self::Uso,
+        Self::Validacao,
+        Self::PerfilIncompleto,
+        Self::Certificado,
+        Self::Cofre,
+        Self::Journal,
+        Self::Arquivo,
+        Self::ProducaoBloqueada,
+        Self::Conflito,
+        Self::Fiscal,
+        Self::Transporte,
+        Self::Interno,
+    ];
+
     /// Texto canônico em `snake_case`.
     pub fn as_str(self) -> &'static str {
         match self {

@@ -583,7 +583,6 @@ impl Dps {
     /// `vTotTrib` e `pTotTrib`. O grupo IBS/CBS exige `<dest>` quando
     /// `indDest = 1`, com o mesmo erro de campo de [`Dps::validar`]; `dest` sem
     /// `CNPJ`, `CPF`, `NIF` ou `cNaoNIF` é recusado.
-    #[cfg_attr(not(feature = "fachada"), allow(dead_code))]
     pub(crate) fn ler(documento: &Documento) -> Result<Self, ErroNfse> {
         let inf = documento
             .raiz()
@@ -940,33 +939,27 @@ fn montar_ibs_cbs(ibs_cbs: &IbsCbs, ambiente: TpAmb) -> Elemento {
     raiz.com_filho(No::Elemento(valores))
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn filho<'a>(pai: &'a Elemento, local: &'static str) -> Result<&'a Elemento, ErroNfse> {
     pai.primeiro_filho(local)
         .ok_or_else(|| ErroNfse::campo(local, "obrigatório"))
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn texto_obrigatorio(pai: &Elemento, local: &'static str) -> Result<String, ErroNfse> {
     Ok(filho(pai, local)?.texto())
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn texto_limpo(pai: &Elemento, local: &'static str) -> Result<String, ErroNfse> {
     Ok(texto_obrigatorio(pai, local)?.trim().to_owned())
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn opcional(pai: &Elemento, local: &str) -> Option<String> {
     pai.primeiro_filho(local).map(|elemento| elemento.texto())
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn opcional_limpo(pai: &Elemento, local: &str) -> Option<String> {
     opcional(pai, local).map(|valor| valor.trim().to_owned())
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn inteiro<T: std::str::FromStr>(campo: &'static str, valor: &str) -> Result<T, ErroNfse> {
     valor
         .trim()
@@ -974,7 +967,6 @@ fn inteiro<T: std::str::FromStr>(campo: &'static str, valor: &str) -> Result<T, 
         .map_err(|_| ErroNfse::campo(campo, format!("esperado número inteiro: {valor:?}")))
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn decimal_de(campo: &'static str, valor: &str) -> Result<Decimal, ErroNfse> {
     valor
         .trim()
@@ -982,7 +974,6 @@ fn decimal_de(campo: &'static str, valor: &str) -> Result<Decimal, ErroNfse> {
         .map_err(|_| ErroNfse::campo(campo, format!("esperado número decimal: {valor:?}")))
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn dinheiro_de(campo: &'static str, valor: &str) -> Result<Dinheiro, ErroNfse> {
     valor
         .trim()
@@ -990,7 +981,6 @@ fn dinheiro_de(campo: &'static str, valor: &str) -> Result<Dinheiro, ErroNfse> {
         .map_err(|erro| ErroNfse::campo(campo, erro.to_string()))
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn inscricao(elemento: &Elemento) -> Result<Option<InscricaoFederal>, ErroNfse> {
     elemento
         .primeiro_filho("CNPJ")
@@ -999,12 +989,10 @@ fn inscricao(elemento: &Elemento) -> Result<Option<InscricaoFederal>, ErroNfse> 
         .transpose()
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn inscricao_de(elemento: &Elemento, campo: &'static str) -> Result<InscricaoFederal, ErroNfse> {
     inscricao(elemento)?.ok_or_else(|| ErroNfse::campo(campo, "esperado CNPJ ou CPF"))
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn tipo_emitente(valor: &str) -> Result<TipoEmitente, ErroNfse> {
     match inteiro::<u8>("tpEmit", valor)? {
         1 => Ok(TipoEmitente::Prestador),
@@ -1017,7 +1005,6 @@ fn tipo_emitente(valor: &str) -> Result<TipoEmitente, ErroNfse> {
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn motivo_emissao_ti(valor: &str) -> Result<MotivoEmissaoTi, ErroNfse> {
     match inteiro::<u8>("cMotivoEmisTI", valor)? {
         1 => Ok(MotivoEmissaoTi::Importacao),
@@ -1031,7 +1018,6 @@ fn motivo_emissao_ti(valor: &str) -> Result<MotivoEmissaoTi, ErroNfse> {
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn op_simples_nacional(valor: &str) -> Result<OpSimplesNacional, ErroNfse> {
     match inteiro::<u8>("prest/regTrib/opSimpNac", valor)? {
         1 => Ok(OpSimplesNacional::NaoOptante),
@@ -1044,7 +1030,6 @@ fn op_simples_nacional(valor: &str) -> Result<OpSimplesNacional, ErroNfse> {
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn regime_apuracao_simples(valor: &str) -> Result<RegimeApuracaoSimples, ErroNfse> {
     match inteiro::<u8>("prest/regTrib/regApTribSN", valor)? {
         1 => Ok(RegimeApuracaoSimples::SimplesNacional),
@@ -1057,7 +1042,6 @@ fn regime_apuracao_simples(valor: &str) -> Result<RegimeApuracaoSimples, ErroNfs
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn regime_especial(valor: &str) -> Result<RegimeEspecialTributacao, ErroNfse> {
     match inteiro::<u8>("prest/regTrib/regEspTrib", valor)? {
         0 => Ok(RegimeEspecialTributacao::Nenhum),
@@ -1075,7 +1059,6 @@ fn regime_especial(valor: &str) -> Result<RegimeEspecialTributacao, ErroNfse> {
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn motivo_substituicao(valor: &str) -> Result<MotivoSubstituicao, ErroNfse> {
     match valor {
         "01" => Ok(MotivoSubstituicao::DesenquadramentoSimples),
@@ -1091,7 +1074,6 @@ fn motivo_substituicao(valor: &str) -> Result<MotivoSubstituicao, ErroNfse> {
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn trib_issqn(valor: &str) -> Result<TribIssqn, ErroNfse> {
     match inteiro::<u8>("valores/trib/tribMun/tribISSQN", valor)? {
         1 => Ok(TribIssqn::Tributavel),
@@ -1105,7 +1087,6 @@ fn trib_issqn(valor: &str) -> Result<TribIssqn, ErroNfse> {
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn tipo_retencao(valor: &str) -> Result<TipoRetencaoIssqn, ErroNfse> {
     match inteiro::<u8>("valores/trib/tribMun/tpRetISSQN", valor)? {
         1 => Ok(TipoRetencaoIssqn::NaoRetido),
@@ -1118,7 +1099,6 @@ fn tipo_retencao(valor: &str) -> Result<TipoRetencaoIssqn, ErroNfse> {
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_substituicao(subst: &Elemento, ambiente: TpAmb) -> Result<Substituicao, ErroNfse> {
     Ok(Substituicao {
         chave: ChaveNfse::parse(&texto_limpo(subst, "chSubstda")?, ambiente)?,
@@ -1127,7 +1107,6 @@ fn ler_substituicao(subst: &Elemento, ambiente: TpAmb) -> Result<Substituicao, E
     })
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_prestador(prest: &Elemento) -> Result<Prestador, ErroNfse> {
     let regime = filho(prest, "regTrib")?;
     Ok(Prestador {
@@ -1146,12 +1125,10 @@ fn ler_prestador(prest: &Elemento) -> Result<Prestador, ErroNfse> {
     })
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn identificacao_alternativa(pessoa: &Elemento) -> bool {
     pessoa.primeiro_filho("NIF").is_some() || pessoa.primeiro_filho("cNaoNIF").is_some()
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_pessoa(pessoa: &Elemento, campo: &'static str) -> Result<Option<Pessoa>, ErroNfse> {
     let Some(inscricao) = inscricao(pessoa)? else {
         if identificacao_alternativa(pessoa) {
@@ -1172,7 +1149,6 @@ fn ler_pessoa(pessoa: &Elemento, campo: &'static str) -> Result<Option<Pessoa>, 
     }))
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_endereco(end: &Elemento) -> Result<Option<EnderecoNacional>, ErroNfse> {
     let Some(end_nac) = end.primeiro_filho("endNac") else {
         return Ok(None);
@@ -1187,7 +1163,6 @@ fn ler_endereco(end: &Elemento) -> Result<Option<EnderecoNacional>, ErroNfse> {
     }))
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_servico(servico: &Elemento) -> Result<Servico, ErroNfse> {
     let local = filho(servico, "locPrest")?;
     let local_prestacao = match (
@@ -1220,7 +1195,6 @@ fn ler_servico(servico: &Elemento) -> Result<Servico, ErroNfse> {
     })
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_valores(valores: &Elemento) -> Result<Valores, ErroNfse> {
     let servico_prestado = filho(valores, "vServPrest")?;
     let descontos = valores.primeiro_filho("vDescCondIncond");
@@ -1262,7 +1236,6 @@ fn ler_valores(valores: &Elemento) -> Result<Valores, ErroNfse> {
     })
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_total_tributos(total: &Elemento) -> Result<TotalTributos, ErroNfse> {
     if let Some(percentual) = total.primeiro_filho("pTotTribSN") {
         let valor = decimal_de("valores/trib/totTrib/pTotTribSN", &percentual.texto())?;
@@ -1313,7 +1286,6 @@ fn ler_total_tributos(total: &Elemento) -> Result<TotalTributos, ErroNfse> {
     }
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn ler_ibs_cbs(raiz: &Elemento, ambiente: TpAmb) -> Result<IbsCbs, ErroNfse> {
     let trib = filho(filho(raiz, "valores")?, "trib")?;
     let tributos = if ambiente == TpAmb::Producao {
@@ -1360,7 +1332,6 @@ fn ler_ibs_cbs(raiz: &Elemento, ambiente: TpAmb) -> Result<IbsCbs, ErroNfse> {
     })
 }
 
-#[cfg_attr(not(feature = "fachada"), allow(dead_code))]
 fn indicador_final(valor: &str) -> Result<bool, ErroNfse> {
     match inteiro::<u8>("IBSCBS/indFinal", valor)? {
         0 => Ok(false),

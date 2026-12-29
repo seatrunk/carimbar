@@ -131,6 +131,10 @@ pub struct ResultadoConsulta {
     /// Chave consultada.
     pub chave_pedida: String,
     /// Chave devolvida pelo `infProt`, quando presente e não vazia.
+    ///
+    /// Campo diagnóstico bruto: pode ser preenchido mesmo quando diverge de
+    /// `chave_pedida`, caso em que `protocolo` fica `None` e `estado` fica
+    /// `SituacaoConsulta::Desconhecida`.
     pub chave_recebida: Option<String>,
     /// Código cStat lido.
     pub codigo: String,

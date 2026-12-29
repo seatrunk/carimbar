@@ -73,7 +73,7 @@ CLI, no MCP e no Python.
 | `nao_encontrada` | `reconciliar` na NFS-e; `confirmar` na NF-e | Na NF-e o `217` provou que a nota não existe, e confirmar envia de novo. Na NFS-e o estado só vem de journal antigo: a consulta da DPS ainda pode achar a nota. |
 | `rejeitada` | `corrigir` | Corrija os dados e prepare uma operação nova. |
 | `autorizada` | `nenhuma`; `recuperar` se a gravação do XML ou do PDF falhar | Nota emitida. Nada a enviar. Se o arquivo não foi gravado, gere o arquivo de novo. |
-| `cancelada` | `nenhuma` | Cancelamento registrado. |
+| `cancelada` | `nenhuma`; `recuperar` se a gravação do XML ou do PDF falhar | Cancelamento registrado. Se o arquivo não foi gravado, gere o arquivo de novo. |
 | `denegada` | `nenhuma` | NF-e denegada. Não reenvie a mesma nota. |
 <!-- estado-acao:fim -->
 
