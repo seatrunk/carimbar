@@ -3,9 +3,11 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cert::CertificadoA1;
+use base64::Engine as _;
+use flate2::read::{GzDecoder, ZlibDecoder};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use zeroize::Zeroizing;
@@ -134,19 +136,169 @@ impl Resposta {
 ///
 /// O cliente pode usar o conjunto padrão embutido (raízes da Mozilla e
 /// ICP-Brasil) ou uma lista explícita de raízes em DER. Raízes explícitas
-/// substituem o conjunto padrão por completo: nada é misturado. Toda conexão
-/// usa `Connection: close` e um único par requisição/resposta.
+/// substituem o conjunto padrão por completo: nada é misturado. Suporta túnel
+/// HTTP `CONNECT` (proxy corporativo) e descompressão `gzip`/`deflate`. Toda
+/// conexão usa `Connection: close` e um único par requisição/resposta.
 pub struct ClienteMtls {
     config: Arc<ClientConfig>,
     opcoes: Opcoes,
+    proxy: Option<ProxyHttp>,
+    no_proxy: Vec<String>,
 }
 
 impl std::fmt::Debug for ClienteMtls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClienteMtls")
             .field("opcoes", &self.opcoes)
+            .field("proxy", &self.proxy)
+            .field("no_proxy", &self.no_proxy)
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Clone)]
+struct ProxyHttp {
+    host: String,
+    porta: u16,
+    autorizacao: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for ProxyHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyHttp")
+            .field("host", &self.host)
+            .field("porta", &self.porta)
+            .field("autenticado", &self.autorizacao.is_some())
+            .finish()
+    }
+}
+
+impl ProxyHttp {
+    fn parse(url: &str) -> Result<Self, ErroTransporte> {
+        if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(ErroTransporte::Configuracao(
+                "URL do proxy contém caractere inválido".to_owned(),
+            ));
+        }
+        let resto = url.strip_prefix("http://").ok_or_else(|| {
+            ErroTransporte::Configuracao("URL do proxy deve começar com http://".to_owned())
+        })?;
+        let autoridade = resto.strip_suffix('/').unwrap_or(resto);
+        if autoridade.is_empty() || autoridade.contains(['/', '?', '#']) {
+            return Err(ErroTransporte::Configuracao(
+                "URL do proxy não pode conter caminho ou query".to_owned(),
+            ));
+        }
+        let (credenciais, host_porta) = match autoridade.rsplit_once('@') {
+            Some((cred, hp)) => (Some(cred), hp),
+            None => (None, autoridade),
+        };
+        if host_porta.is_empty() {
+            return Err(ErroTransporte::Configuracao(
+                "host do proxy vazio".to_owned(),
+            ));
+        }
+        let (host, porta) = if let Some(sem_colchete) = host_porta.strip_prefix('[') {
+            let (host, depois) = sem_colchete.split_once(']').ok_or_else(|| {
+                ErroTransporte::Configuracao("endereço IPv6 do proxy inválido".to_owned())
+            })?;
+            let porta = match depois {
+                "" => 80,
+                resto if resto.starts_with(':') => parse_porta(&resto[1..])?,
+                _ => {
+                    return Err(ErroTransporte::Configuracao(
+                        "porta do proxy inválida".to_owned(),
+                    ));
+                }
+            };
+            (host.to_owned(), porta)
+        } else if let Some((host, porta)) = host_porta.rsplit_once(':') {
+            (host.to_owned(), parse_porta(porta)?)
+        } else {
+            (host_porta.to_owned(), 80)
+        };
+        if host.is_empty() {
+            return Err(ErroTransporte::Configuracao(
+                "host do proxy vazio".to_owned(),
+            ));
+        }
+        let autorizacao = credenciais.map(|cred| {
+            let codificado = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+            Zeroizing::new(format!("Basic {codificado}"))
+        });
+        Ok(Self {
+            host,
+            porta,
+            autorizacao,
+        })
+    }
+}
+
+fn parse_no_proxy(valor: &str) -> Vec<String> {
+    valor
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn primeira_nao_vazia(candidatas: &[Option<String>]) -> Option<&str> {
+    candidatas
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+fn resolver_proxy_de(
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+) -> Result<(Option<ProxyHttp>, Option<Vec<String>>), ErroTransporte> {
+    let regras = match no_proxy {
+        Some(valor) => {
+            let lista = parse_no_proxy(valor);
+            if lista.is_empty() { None } else { Some(lista) }
+        }
+        None => None,
+    };
+    let configurado = match proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => Some(ProxyHttp::parse(url)?),
+        None => None,
+    };
+    Ok((configurado, regras))
+}
+
+fn host_em_no_proxy(host: &str, regras: &[String]) -> bool {
+    let host_norm = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    for regra in regras {
+        let limpa = regra.trim().to_ascii_lowercase();
+        if limpa.is_empty() {
+            continue;
+        }
+        if limpa == "*" {
+            return true;
+        }
+        let sem_porta = if let Some(sem_colchete) = limpa.strip_prefix('[') {
+            sem_colchete
+                .split_once(']')
+                .map_or(limpa.as_str(), |(h, _)| h)
+        } else {
+            limpa.split(':').next().unwrap_or(&limpa)
+        };
+        let dominio = sem_porta.trim_start_matches('.');
+        if dominio.is_empty() {
+            continue;
+        }
+        if host_norm == dominio || host_norm.ends_with(&format!(".{dominio}")) {
+            return true;
+        }
+    }
+    false
 }
 
 impl ClienteMtls {
@@ -226,7 +378,45 @@ impl ClienteMtls {
         Ok(Self {
             config: Arc::new(config),
             opcoes,
+            proxy: None,
+            no_proxy: Vec::new(),
         })
+    }
+
+    /// Configura um proxy HTTP (`CONNECT`) explícito para conexões HTTPS.
+    ///
+    /// A URL deve usar esquema `http://` (com credenciais opcionais
+    /// `http://usuario:senha@host:porta`). Credenciais nunca aparecem em logs ou `Debug`.
+    pub fn com_proxy(mut self, url: &str) -> Result<Self, ErroTransporte> {
+        self.proxy = Some(ProxyHttp::parse(url)?);
+        Ok(self)
+    }
+
+    /// Configura lista de hosts ou sufixos que ignoram o proxy (`NO_PROXY`).
+    pub fn com_no_proxy(mut self, regras: Vec<String>) -> Self {
+        self.no_proxy = regras;
+        self
+    }
+
+    /// Carrega `HTTPS_PROXY`/`https_proxy` e `NO_PROXY`/`no_proxy` do ambiente.
+    pub fn com_proxy_do_ambiente(mut self) -> Result<Self, ErroTransporte> {
+        let proxy_env = [
+            std::env::var("HTTPS_PROXY").ok(),
+            std::env::var("https_proxy").ok(),
+        ];
+        let no_proxy_env = [
+            std::env::var("NO_PROXY").ok(),
+            std::env::var("no_proxy").ok(),
+        ];
+        let (proxy, no_proxy) = resolver_proxy_de(
+            primeira_nao_vazia(&proxy_env),
+            primeira_nao_vazia(&no_proxy_env),
+        )?;
+        self.proxy = proxy.or(self.proxy);
+        if let Some(regras) = no_proxy {
+            self.no_proxy = regras;
+        }
+        Ok(self)
     }
 
     /// Atalho para um certificado A1 aberto.
@@ -268,16 +458,32 @@ impl ClienteMtls {
             let ultima = tentativa >= self.opcoes.tentativas;
             match self.executar(requisicao) {
                 Ok(resposta) if !ultima && (resposta.status == 429 || resposta.status >= 500) => {
+                    tracing::warn!(
+                        tentativa,
+                        max_tentativas = self.opcoes.tentativas,
+                        status = resposta.status,
+                        "repetindo requisição mTLS após resposta transitória"
+                    );
                     self.esperar();
                 }
                 Ok(resposta) => return Ok(resposta),
                 Err(ErroEnvio::AntesDoEnvio(erro)) if !ultima && erro.transitorio() => {
+                    tracing::warn!(
+                        tentativa,
+                        max_tentativas = self.opcoes.tentativas,
+                        "repetindo requisição mTLS após falha transitória antes do envio"
+                    );
                     self.esperar();
                 }
                 Err(ErroEnvio::AntesDoEnvio(erro)) => return Err(erro),
                 // Em operação declarada segura, repetir é permitido mesmo que a
                 // requisição possa ter chegado ao servidor.
                 Err(ErroEnvio::ResultadoDesconhecido(_erro)) if !ultima => {
+                    tracing::warn!(
+                        tentativa,
+                        max_tentativas = self.opcoes.tentativas,
+                        "repetindo requisição segura após resultado desconhecido"
+                    );
                     self.esperar();
                 }
                 Err(ErroEnvio::ResultadoDesconhecido(erro)) => return Err(erro),
@@ -292,19 +498,31 @@ impl ClienteMtls {
     }
 
     fn uma_vez(&self, requisicao: &Requisicao) -> Result<Resposta, Falha> {
+        let inicio = Instant::now();
+        let prazo = inicio + self.opcoes.timeout;
         let url = Url::parse(&requisicao.url).map_err(Falha::antes)?;
         let bytes = montar_requisicao(requisicao, &url)?;
-        let mut stream = self.conectar(&url).map_err(Falha::antes)?;
+        let usa_proxy = self.proxy_para(&url.host).is_some();
+        tracing::debug!(
+            metodo = requisicao.metodo.as_str(),
+            host = %url.host,
+            porta = url.porta,
+            proxy = usa_proxy,
+            "iniciando requisição mTLS"
+        );
+        let mut stream = self.conectar(&url, prazo).map_err(Falha::antes)?;
 
         // Completa o handshake antes de escrever, para classificar recusa de
         // certificado como falha anterior ao envio.
         while stream.conn.is_handshaking() {
+            aplicar_prazo(&stream.sock, prazo, "TLS").map_err(Falha::antes)?;
             stream
                 .conn
                 .complete_io(&mut stream.sock)
                 .map_err(|e| Falha::antes(erro_tls(&e)))?;
         }
 
+        aplicar_prazo(&stream.sock, prazo, "escrita").map_err(Falha::antes)?;
         stream
             .write_all(&bytes)
             .map_err(|e| Falha::depois(erro_io(e, "escrita")))?;
@@ -312,51 +530,156 @@ impl ClienteMtls {
             .flush()
             .map_err(|e| Falha::depois(erro_io(e, "escrita")))?;
 
-        ler_resposta(&mut stream, self.opcoes.limite_resposta, requisicao.metodo)
-            .map_err(Falha::depois)
+        aplicar_prazo(&stream.sock, prazo, "leitura").map_err(Falha::depois)?;
+        let resposta = ler_resposta(&mut stream, self.opcoes.limite_resposta, requisicao.metodo)
+            .map_err(Falha::depois)?;
+        tracing::debug!(
+            metodo = requisicao.metodo.as_str(),
+            host = %url.host,
+            status = resposta.status,
+            bytes = resposta.corpo.len(),
+            duracao_ms = inicio.elapsed().as_millis() as u64,
+            "requisição mTLS concluída"
+        );
+        Ok(resposta)
+    }
+
+    fn proxy_para(&self, host: &str) -> Option<&ProxyHttp> {
+        let proxy = self.proxy.as_ref()?;
+        if host_em_no_proxy(host, &self.no_proxy) {
+            None
+        } else {
+            Some(proxy)
+        }
     }
 
     fn conectar(
         &self,
         url: &Url,
+        prazo: Instant,
     ) -> Result<StreamOwned<ClientConnection, TcpStream>, ErroTransporte> {
-        let enderecos = (url.host.as_str(), url.porta)
-            .to_socket_addrs()
-            .map_err(|_| ErroTransporte::Dns {
-                host: url.host.clone(),
-            })?;
-
-        let mut ultima_falha = None;
-        let mut tcp = None;
-        for endereco in enderecos {
-            match TcpStream::connect_timeout(&endereco, self.opcoes.timeout) {
-                Ok(stream) => {
-                    tcp = Some(stream);
-                    break;
-                }
-                Err(erro) => ultima_falha = Some(erro),
-            }
-        }
-        let tcp = tcp.ok_or_else(|| match ultima_falha {
-            Some(erro) if erro.kind() == std::io::ErrorKind::TimedOut => {
-                ErroTransporte::Timeout("conexão")
-            }
-            _ => ErroTransporte::Conexao {
-                host: url.host.clone(),
-                porta: url.porta,
-            },
-        })?;
-        tcp.set_read_timeout(Some(self.opcoes.timeout))
-            .map_err(|e| erro_io(e, "leitura"))?;
-        tcp.set_write_timeout(Some(self.opcoes.timeout))
-            .map_err(|e| erro_io(e, "escrita"))?;
-        tcp.set_nodelay(true).ok();
+        let tcp = if let Some(proxy) = self.proxy_para(&url.host) {
+            let mut tcp = conectar_tcp(&proxy.host, proxy.porta, prazo)?;
+            negociar_connect(&mut tcp, url, proxy, prazo)?;
+            tcp
+        } else {
+            conectar_tcp(&url.host, url.porta, prazo)?
+        };
+        aplicar_prazo(&tcp, prazo, "TLS")?;
 
         let nome = ServerName::try_from(url.host.clone())
             .map_err(|e| ErroTransporte::Tls(format!("nome do servidor inválido: {e}")))?;
         let conn = ClientConnection::new(Arc::clone(&self.config), nome)
             .map_err(|e| ErroTransporte::Tls(e.to_string()))?;
         Ok(StreamOwned::new(conn, tcp))
+    }
+}
+
+fn tempo_restante(prazo: Instant, fase: &'static str) -> Result<Duration, ErroTransporte> {
+    prazo
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(ErroTransporte::Timeout(fase))
+}
+
+fn aplicar_prazo(
+    tcp: &TcpStream,
+    prazo: Instant,
+    fase: &'static str,
+) -> Result<(), ErroTransporte> {
+    let restante = tempo_restante(prazo, fase)?;
+    tcp.set_read_timeout(Some(restante))
+        .map_err(|e| erro_io(e, "leitura"))?;
+    tcp.set_write_timeout(Some(restante))
+        .map_err(|e| erro_io(e, "escrita"))?;
+    Ok(())
+}
+
+fn conectar_tcp(host: &str, porta: u16, prazo: Instant) -> Result<TcpStream, ErroTransporte> {
+    let enderecos = (host, porta)
+        .to_socket_addrs()
+        .map_err(|_| ErroTransporte::Dns {
+            host: host.to_owned(),
+        })?;
+
+    let mut ultima_falha = None;
+    let mut tcp = None;
+    for endereco in enderecos {
+        let restante = tempo_restante(prazo, "conexão")?;
+        match TcpStream::connect_timeout(&endereco, restante) {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(erro) => ultima_falha = Some(erro),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| erro_conexao_tcp(host, porta, ultima_falha))?;
+    tcp.set_nodelay(true).ok();
+    Ok(tcp)
+}
+
+fn erro_conexao_tcp(host: &str, porta: u16, falha: Option<std::io::Error>) -> ErroTransporte {
+    match falha {
+        Some(erro) if erro.kind() == std::io::ErrorKind::TimedOut => {
+            ErroTransporte::Timeout("conexão")
+        }
+        _ => ErroTransporte::Conexao {
+            host: host.to_owned(),
+            porta,
+        },
+    }
+}
+
+fn montar_connect(url: &Url, proxy: &ProxyHttp) -> Vec<u8> {
+    let destino = format!("{}:{}", url.host_cabecalho, url.porta);
+    let mut req = format!("CONNECT {destino} HTTP/1.1\r\nHost: {destino}\r\n");
+    if let Some(auth) = &proxy.autorizacao {
+        let _ = write!(req, "Proxy-Authorization: {}\r\n", auth.as_str());
+    }
+    req.push_str("Proxy-Connection: keep-alive\r\n\r\n");
+    req.into_bytes()
+}
+
+fn negociar_connect(
+    tcp: &mut TcpStream,
+    url: &Url,
+    proxy: &ProxyHttp,
+    prazo: Instant,
+) -> Result<(), ErroTransporte> {
+    aplicar_prazo(tcp, prazo, "proxy")?;
+    let pedido = montar_connect(url, proxy);
+    tcp.write_all(&pedido).map_err(|e| erro_io(e, "proxy"))?;
+    tcp.flush().map_err(|e| erro_io(e, "proxy"))?;
+    aplicar_prazo(tcp, prazo, "proxy")?;
+    ler_resposta_connect(tcp, 8192)
+}
+
+fn ler_resposta_connect<R: Read>(leitor: &mut R, limite: usize) -> Result<(), ErroTransporte> {
+    let mut dados = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !dados.ends_with(b"\r\n\r\n") {
+        let lidos = leitor.read(&mut byte).map_err(|e| erro_io(e, "proxy"))?;
+        if lidos == 0 {
+            return Err(ErroTransporte::Protocolo(
+                "proxy encerrou conexão antes da resposta CONNECT".to_owned(),
+            ));
+        }
+        dados.push(byte[0]);
+        if dados.len() > limite {
+            return Err(ErroTransporte::Protocolo(
+                "cabeçalho de resposta do proxy excedeu o limite".to_owned(),
+            ));
+        }
+    }
+    match status_http(&dados) {
+        Some(200) => Ok(()),
+        Some(status) => Err(ErroTransporte::Protocolo(format!(
+            "proxy CONNECT recusou túnel (HTTP {status})"
+        ))),
+        None => Err(ErroTransporte::Protocolo(
+            "resposta CONNECT do proxy inválida".to_owned(),
+        )),
     }
 }
 
@@ -495,7 +818,8 @@ impl ClienteMtls {
                 return ResultadoSonda::falha_de_rede(format!("URL da sonda inválida: {erro}"));
             }
         };
-        let mut fluxo = match self.conectar(&url) {
+        let prazo = Instant::now() + self.opcoes.timeout;
+        let mut fluxo = match self.conectar(&url, prazo) {
             Ok(fluxo) => fluxo,
             Err(erro) => return classificar_conexao(&erro),
         };
@@ -814,6 +1138,7 @@ fn montar_requisicao(requisicao: &Requisicao, url: &Url) -> Result<Vec<u8>, Falh
         write!(cabecalho, "Content-Length: {}\r\n", requisicao.corpo.len())
             .map_err(|_| Falha::antes(ErroTransporte::Configuracao("cabeçalho".to_owned())))?;
     }
+    cabecalho.push_str("Accept-Encoding: gzip, deflate\r\n");
     cabecalho.push_str("Connection: close\r\n");
     cabecalho.push_str(concat!(
         "User-Agent: carimbar-transport/",
@@ -908,11 +1233,47 @@ fn ler_resposta<R: Read>(
         leitor.ate_o_fim()?
     };
 
+    let corpo = decodificar_conteudo(&cabecalhos, corpo, limite)?;
+
     Ok(Resposta {
         status,
         cabecalhos,
         corpo,
     })
+}
+
+fn decodificar_conteudo(
+    cabecalhos: &[(String, String)],
+    corpo: Vec<u8>,
+    limite: usize,
+) -> Result<Vec<u8>, ErroTransporte> {
+    if corpo.is_empty() {
+        return Ok(corpo);
+    }
+    let encoding = cabecalhos
+        .iter()
+        .find(|(nome, _)| nome == "content-encoding")
+        .map(|(_, valor)| valor.trim().to_ascii_lowercase());
+    match encoding.as_deref() {
+        None | Some("" | "identity") => Ok(corpo),
+        Some("gzip" | "x-gzip") => descomprimir_limitado(GzDecoder::new(&corpo[..]), limite),
+        Some("deflate") => descomprimir_limitado(ZlibDecoder::new(&corpo[..]), limite),
+        Some(outro) => Err(ErroTransporte::Protocolo(format!(
+            "Content-Encoding não suportado: {outro}"
+        ))),
+    }
+}
+
+fn descomprimir_limitado<R: Read>(leitor: R, limite: usize) -> Result<Vec<u8>, ErroTransporte> {
+    let mut saida = Vec::new();
+    leitor
+        .take((limite as u64).saturating_add(1))
+        .read_to_end(&mut saida)
+        .map_err(|e| ErroTransporte::Protocolo(format!("corpo comprimido inválido: {e}")))?;
+    if saida.len() > limite {
+        return Err(ErroTransporte::RespostaGrande { limite });
+    }
+    Ok(saida)
 }
 
 struct Leitor<'a, R: Read> {
@@ -1284,6 +1645,216 @@ mod tests {
         com_101_trailers.extend_from_slice(b"\r\n");
         assert!(matches!(
             ler_resposta(&mut Cursor::new(&com_101_trailers[..]), 65536, Metodo::Get),
+            Err(ErroTransporte::Protocolo(_))
+        ));
+    }
+
+    #[test]
+    fn proxy_parse_no_proxy_debug_e_connect_funcionam() {
+        let proxy = ProxyHttp::parse("http://usuario:segredo123@proxy.local:3128/").expect("proxy");
+        assert_eq!(proxy.host, "proxy.local");
+        assert_eq!(proxy.porta, 3128);
+        assert_eq!(
+            proxy.autorizacao.as_deref().map(String::as_str),
+            Some("Basic dXN1YXJpbzpzZWdyZWRvMTIz")
+        );
+        let dbg = format!("{proxy:?}");
+        assert!(dbg.contains("proxy.local"));
+        assert!(dbg.contains("3128"));
+        assert!(dbg.contains("autenticado: true"));
+        assert!(!dbg.contains("segredo123"));
+
+        let sem_porta = ProxyHttp::parse("http://proxy.local").expect("sem porta");
+        assert_eq!(sem_porta.porta, 80);
+        assert!(sem_porta.autorizacao.is_none());
+
+        let ipv6 = ProxyHttp::parse("http://[::1]:8080").expect("ipv6");
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.porta, 8080);
+
+        let ipv6_padrao = ProxyHttp::parse("http://[::1]").expect("ipv6 padrao");
+        assert_eq!(ipv6_padrao.porta, 80);
+
+        assert!(ProxyHttp::parse("https://proxy.local:3128").is_err());
+        assert!(ProxyHttp::parse("http://proxy.local/caminho").is_err());
+        assert!(ProxyHttp::parse("http://proxy.local?q=1").is_err());
+        assert!(ProxyHttp::parse("http://proxy.local:0").is_err());
+        assert!(ProxyHttp::parse("http://:3128").is_err());
+        assert!(ProxyHttp::parse("http://user@").is_err());
+        assert!(ProxyHttp::parse("http://[::1").is_err());
+        assert!(ProxyHttp::parse("http://[::1]abc").is_err());
+        assert!(ProxyHttp::parse("http://[::1]x8080").is_err());
+        assert!(ProxyHttp::parse("http://proxy.local\r\n").is_err());
+        assert!(ProxyHttp::parse("http://proxy local:3128").is_err());
+        assert!(ProxyHttp::parse("http://").is_err());
+
+        let regras = parse_no_proxy(" localhost, .gov.br , [::1]:443 , sefaz.sp.gov.br:443 , ");
+        assert_eq!(
+            regras,
+            vec!["localhost", ".gov.br", "[::1]:443", "sefaz.sp.gov.br:443"]
+        );
+        assert!(host_em_no_proxy("localhost", &regras));
+        assert!(host_em_no_proxy("LOCALHOST", &regras));
+        assert!(host_em_no_proxy("adn.nfse.gov.br", &regras));
+        assert!(host_em_no_proxy("gov.br", &regras));
+        assert!(host_em_no_proxy("[::1]", &regras));
+        assert!(!host_em_no_proxy("exemplo.invalid", &regras));
+        assert!(!host_em_no_proxy("maliciosogov.br", &regras));
+        assert!(host_em_no_proxy("qualquer.invalid", &["*".to_owned()]));
+        assert!(!host_em_no_proxy(
+            "a.invalid",
+            &[".".to_owned(), " ".to_owned()]
+        ));
+
+        let url = Url::parse("https://sefaz.invalid:8443/ws").expect("url");
+        let connect = String::from_utf8(montar_connect(&url, &proxy)).expect("utf8");
+        assert!(connect.starts_with("CONNECT sefaz.invalid:8443 HTTP/1.1\r\n"));
+        assert!(connect.contains("Host: sefaz.invalid:8443\r\n"));
+        assert!(connect.contains("Proxy-Authorization: Basic dXN1YXJpbzpzZWdyZWRvMTIz\r\n"));
+        assert!(connect.ends_with("\r\n\r\n"));
+
+        let connect_sem_auth = String::from_utf8(montar_connect(&url, &sem_porta)).expect("utf8");
+        assert!(!connect_sem_auth.contains("Proxy-Authorization"));
+
+        let futuro = Instant::now() + Duration::from_secs(5);
+        assert!(tempo_restante(futuro, "teste").is_ok());
+        let passado = Instant::now() - Duration::from_secs(1);
+        assert!(matches!(
+            tempo_restante(passado, "teste"),
+            Err(ErroTransporte::Timeout("teste"))
+        ));
+
+        assert_eq!(
+            primeira_nao_vazia(&[Some("  ".to_owned()), Some(" http://p:80 ".to_owned())]),
+            Some("http://p:80")
+        );
+        assert_eq!(primeira_nao_vazia(&[None, Some("".to_owned())]), None);
+
+        let (p_ok, np_ok) = resolver_proxy_de(
+            Some(" http://proxy.local:8080 "),
+            Some("localhost, .gov.br"),
+        )
+        .expect("config");
+        assert_eq!(p_ok.as_ref().map(|p| p.porta), Some(8080));
+        assert_eq!(
+            np_ok,
+            Some(vec!["localhost".to_owned(), ".gov.br".to_owned()])
+        );
+
+        let (p_vazio, np_vazio) = resolver_proxy_de(Some("   "), Some(" , ")).expect("vazio");
+        assert!(p_vazio.is_none());
+        assert!(np_vazio.is_none());
+
+        use std::io::Cursor;
+        let ok_resp = b"HTTP/1.1 200 OK\r\n\r\n";
+        assert!(ler_resposta_connect(&mut Cursor::new(&ok_resp[..]), ok_resp.len()).is_ok());
+        assert!(ler_resposta_connect(&mut Cursor::new(&ok_resp[..]), ok_resp.len() - 1).is_err());
+        assert!(ler_resposta_connect(&mut Cursor::new(b"HTTP/1.1 200 OK\r\n"), 64).is_err());
+        assert!(
+            ler_resposta_connect(&mut Cursor::new(b"HTTP/1.1 407 Denied\r\n\r\n"), 64).is_err()
+        );
+        assert!(ler_resposta_connect(&mut Cursor::new(b"LIXO\r\n\r\n"), 64).is_err());
+
+        assert!(matches!(
+            erro_conexao_tcp(
+                "sefaz.invalid",
+                443,
+                Some(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))
+            ),
+            ErroTransporte::Timeout("conexão")
+        ));
+        assert!(matches!(
+            erro_conexao_tcp(
+                "sefaz.invalid",
+                443,
+                Some(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "recusada"
+                ))
+            ),
+            ErroTransporte::Conexao { porta: 443, .. }
+        ));
+    }
+
+    #[test]
+    fn ler_resposta_descomprime_gzip_deflate_e_respeita_limite() {
+        use flate2::Compression;
+        use flate2::write::{GzEncoder, ZlibEncoder};
+        use std::io::Cursor;
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"<ok>gzip</ok>").expect("gz write");
+        let gz_bytes = gz.finish().expect("gz finish");
+        let mut resp_gz = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz_bytes.len()
+        )
+        .into_bytes();
+        resp_gz.extend_from_slice(&gz_bytes);
+        let lida = ler_resposta(&mut Cursor::new(&resp_gz[..]), 1024, Metodo::Get).expect("gzip");
+        assert_eq!(lida.corpo, b"<ok>gzip</ok>");
+
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(b"<ok>deflate</ok>").expect("zl write");
+        let zl_bytes = zl.finish().expect("zl finish");
+        let mut resp_zl = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
+            zl_bytes.len()
+        )
+        .into_bytes();
+        resp_zl.extend_from_slice(&zl_bytes);
+        let lida_zl =
+            ler_resposta(&mut Cursor::new(&resp_zl[..]), 1024, Metodo::Get).expect("deflate");
+        assert_eq!(lida_zl.corpo, b"<ok>deflate</ok>");
+
+        // Exatamente no limite é aceito; 1 byte acima é rejeitado
+        let mut exato = GzEncoder::new(Vec::new(), Compression::default());
+        exato.write_all(&[b'B'; 100]).expect("exato");
+        let exato_bytes = exato.finish().expect("exato finish");
+        let mut resp_exato = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: x-gzip\r\nContent-Length: {}\r\n\r\n",
+            exato_bytes.len()
+        )
+        .into_bytes();
+        resp_exato.extend_from_slice(&exato_bytes);
+        assert_eq!(
+            ler_resposta(&mut Cursor::new(&resp_exato[..]), 100, Metodo::Get)
+                .expect("limite exato")
+                .corpo
+                .len(),
+            100
+        );
+
+        let mut bomba = GzEncoder::new(Vec::new(), Compression::default());
+        bomba.write_all(&[b'A'; 101]).expect("bomba");
+        let bomba_bytes = bomba.finish().expect("bomba finish");
+        let mut resp_bomba = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: x-gzip\r\nContent-Length: {}\r\n\r\n",
+            bomba_bytes.len()
+        )
+        .into_bytes();
+        resp_bomba.extend_from_slice(&bomba_bytes);
+        assert!(matches!(
+            ler_resposta(&mut Cursor::new(&resp_bomba[..]), 100, Metodo::Get),
+            Err(ErroTransporte::RespostaGrande { limite: 100 })
+        ));
+
+        let resp_br = b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nab";
+        assert!(matches!(
+            ler_resposta(&mut Cursor::new(&resp_br[..]), 1024, Metodo::Get),
+            Err(ErroTransporte::Protocolo(_))
+        ));
+
+        let resp_id =
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 2\r\n\r\nok";
+        let lida_id =
+            ler_resposta(&mut Cursor::new(&resp_id[..]), 1024, Metodo::Get).expect("identity");
+        assert_eq!(lida_id.corpo, b"ok");
+
+        let resp_corrupta =
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nxxxx";
+        assert!(matches!(
+            ler_resposta(&mut Cursor::new(&resp_corrupta[..]), 1024, Metodo::Get),
             Err(ErroTransporte::Protocolo(_))
         ));
     }

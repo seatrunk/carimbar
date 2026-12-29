@@ -522,6 +522,7 @@ pub struct ServidorCarimbar {
 impl ServidorCarimbar {
     /// Cria o servidor com a configuração informada.
     pub fn novo(config: Config) -> Self {
+        crate::telemetria::inicializar_do_ambiente();
         let preparacoes = Arc::new(Preparacoes::novo(config.ttl_preparacao));
         #[cfg(feature = "nfe-sha1")]
         let tool_router = {

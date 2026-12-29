@@ -18,6 +18,7 @@ carimbar = { path = "crates/carimbar", version = "=0.1.1" }
 rust_decimal = { version = "1.43", default-features = false, features = ["std"] }
 thiserror = "2"
 sha2 = "0.11"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 
 [workspace.lints.rust]

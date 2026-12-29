@@ -65,6 +65,7 @@ fn nota() -> NotaFiscal {
             quantidade: carimbar::types::Decimal::from_str("1").expect("qtd"),
             valor_unitario: carimbar::types::Decimal::from_str("10.00").expect("valor"),
             valor_total: Dinheiro::from_centavos(1000),
+            impostos: None,
             ibs_cbs: Some(IbsCbsItem {
                 cst: "000".to_owned(),
                 c_class_trib: "000001".to_owned(),
@@ -78,6 +79,8 @@ fn nota() -> NotaFiscal {
         inf_cpl: Some("Teste sintetico".to_owned()),
         total_ibs_cbs: Some(TotalIbsCbs {
             v_bc: Dinheiro::from_centavos(1000),
+            v_ibs_uf: Dinheiro::ZERO,
+            v_ibs_mun: Dinheiro::ZERO,
             v_ibs: Dinheiro::ZERO,
             v_cbs: Dinheiro::ZERO,
         }),

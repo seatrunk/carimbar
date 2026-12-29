@@ -828,6 +828,7 @@ where
 }
 
 fn executar_cli(cli: Cli, ambiente: AmbienteVars, chaveiro: &dyn Chaveiro) -> Result<(), ErroCli> {
+    crate::telemetria::inicializar_do_ambiente();
     let config = Config::de_cli(&cli);
     let bootstrap = Bootstrap::novo(config.opcoes(), ambiente, chaveiro);
     let json = cli.json;
