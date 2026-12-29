@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+Novas capacidades fiscais, de transporte, observabilidade, distribuição de binários e ergonomia de operação desde a 0.1.1 (#127, #128).
+
+- **NF-e — builder tributário completo (`nfe/construtor.rs`):** adiciona suporte completo aos blocos `ICMS` (`00`, `20`, `40`, `41`, `50`, `60`, `90`, `SN101`, `SN102`, `SN201`, `SN500`, `SN900`), `PIS` (`Aliq`, `NT`, `Outr`), `COFINS` (`Aliq`, `NT`, `Outr`), `vTotTrib` por item e total, e `IBSCBSTot` no resumo da nota, preservando validação contra o esquema 4.00.
+- **Transporte HTTP — proxy corporativo, compressão e deadline global (`transport/http.rs`):** adiciona suporte a proxy `HTTPS_PROXY`/`HTTP_PROXY` via túnel `CONNECT` e regras de `NO_PROXY`, descompressão segura (`gzip`/`deflate`) com teto de resposta e deadline global unificado por requisição.
+- **Observabilidade estruturada (`crates/carimbar-cli/src/telemetria.rs`):** instrumentação com `tracing` e `tracing-subscriber` direcionada a `stderr` (preservando `stdout` limpo para JSON da CLI e protocolo stdio do MCP), configurável por `CARIMBAR_LOG`.
+- **Journal e Emissor — descoberta de pendências e paginação ADN (`journal.rs`, `emissor.rs`):** adiciona `Journal::listar_pendentes` / `Emissor::listar_pendentes` (aproveitando o índice `operacoes_empresa_estado`) e `Journal::adn_documentos_paginados` / `Emissor::documentos_adn_paginados`.
+- **Certificado A1 — validade em runtime e janela de expiração (`cert/certificado.rs`):** adiciona `CertificadoA1::verificar_validade`, `verificar_validade_em`, `segundos_ate_expiracao_em` e `expirando_em` para revalidação contínua e alertas antes do vencimento.
+- **MCP — I/O não-bloqueante (`crates/carimbar-cli/src/mcp/mod.rs`):** envolve operações síncronas (`com_emissor` e `com_emissor_consulta`) em `tokio::task::block_in_place` quando o servidor executa em runtime Tokio multi-thread (`mcp::executar_bloqueante` / `mcp::runtime_multithread`).
+- **Bindings Python (`crates/carimbar-py/src/lib.rs`):** `CofrePy` passa a usar `&self` com liberação do GIL (`py.detach(...)`), evitando `Already borrowed` sob acesso concorrente; `EmissorPy::new` e `inicializar` também liberam o GIL; `valido_ate` é exposto em ISO-8601 UTC.
+- **Distribuição de binários (`.github/workflows/release.yml`, `docs/release.md`):** adiciona jobs `binarios` e `github-release` publicando `carimbar` e `carimbar-mcp` com `nfe-sha1` (OpenSSL vendored) para 4 plataformas (`linux-x86_64`, `macos-intel`, `macos-arm64`, `windows-x64`) acompanhados de `SHA256SUMS.txt`.
+
 ## 0.1.1
 
 Correções críticas de conformidade fiscal, segurança e resiliência desde a 0.1.0 (#124, #125).
