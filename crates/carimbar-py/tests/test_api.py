@@ -3050,7 +3050,7 @@ def test_diagnostico_com_ambiente_ilegivel_nao_faz_requisicao(tmp_path, monkeypa
 
     itens = verificacoes(relatorio)
     assert len(itens) == 7
-    assert relatorio["ambiente"] == "producao"
+    assert relatorio["ambiente"] == "indeterminado"
     assert aceitos == []
     assert itens["ambiente"]["status"] == "falha"
     assert "indeterminado" in itens["ambiente"]["detalhe"]
@@ -3287,3 +3287,118 @@ def test_selecoes_do_ci_tem_casos(tmp_path):
         )
         casos = [linha for linha in saida.stdout.splitlines() if "::" in linha]
         assert casos, (selecao, saida.stdout, saida.stderr)
+
+
+def test_diagnostico_com_journal_corrompido_reporta_ambiente_indeterminado(
+    tmp_path, monkeypatch
+):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    configurar_perfil_mei(cofre)
+    (tmp_path / "journal.db").write_bytes(b"nao-e-sqlite-valido")
+
+    ouvinte = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ouvinte.bind(("127.0.0.1", 0))
+    ouvinte.listen(1)
+    ouvinte.settimeout(0.05)
+    porta = ouvinte.getsockname()[1]
+    aceitos = []
+    parar = threading.Event()
+
+    def contar():
+        while not parar.is_set():
+            try:
+                conexao_aceita, _ = ouvinte.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            aceitos.append(1)
+            conexao_aceita.close()
+
+    threading.Thread(target=contar, daemon=True).start()
+    try:
+        monkeypatch.setenv("CARIMBAR_SONDA_SEFIN", f"https://127.0.0.1:{porta}/nfse")
+        monkeypatch.setenv(
+            "CARIMBAR_SONDA_ADN", f"https://127.0.0.1:{porta}/contribuintes/DFe/0"
+        )
+        relatorio = carimbar.Emissor(
+            str(tmp_path / "cofre.db"), str(tmp_path / "journal.db"), CNPJ, KEK
+        ).diagnosticar()
+    finally:
+        parar.set()
+        ouvinte.close()
+
+    itens = verificacoes(relatorio)
+    assert relatorio["ok"] is False
+    assert relatorio["ambiente"] == "indeterminado"
+    assert aceitos == []
+    assert itens["ambiente"]["status"] == "falha"
+    assert "indeterminado" in itens["ambiente"]["detalhe"]
+    for chave in ("convenio", "sefin", "adn"):
+        assert itens[chave]["status"] == "nao_verificado", (chave, itens[chave])
+
+
+@pytest.mark.replay
+def test_reconciliar_nfe_producao_dispensa_confirmacao_em_emissao_e_evento_terminal(
+    tmp_path, monkeypatch
+):
+    # 1. Emissão de NF-e em produção só consulta: dispensa confirmar_producao=True
+    dir_emissao = tmp_path / "emissao"
+    dir_emissao.mkdir()
+    cofre = criar_cofre(dir_emissao, monkeypatch)
+    configurar_perfil_mei(cofre)
+    monkeypatch.setenv("CARIMBAR_PRODUCAO", "1")
+    produtor = carimbar.Emissor.com_replay(
+        str(dir_emissao / "cofre.db"),
+        str(dir_emissao / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_http_500(dir_emissao, "nfeautorizacao4")),
+    )
+    produtor.promover_producao("a1", CNPJ)
+    with pytest.raises(carimbar.ErroTransporteCarimbar):
+        produtor.emitir_nfe(
+            nfe_xml().replace("<tpAmb>2</tpAmb>", "<tpAmb>1</tpAmb>"),
+            confirmar_producao=True,
+        )
+    replay_consulta = replay_nfe_consulta(
+        dir_emissao,
+        chave_recebida=CHAVE_NFE,
+        nprot="135260000000009",
+        codigo_externo="100",
+        motivo_externo="Autorizado o uso da NF-e",
+        codigo_interno="100",
+        motivo_interno="Autorizado o uso da NF-e",
+    )
+    reconciliado = carimbar.Emissor.com_replay(
+        str(dir_emissao / "cofre.db"),
+        str(dir_emissao / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_consulta),
+    ).reconciliar_nfe(1, confirmar_producao=False)
+    assert reconciliado["estado"] == "autorizada"
+
+    # 2. Evento de NF-e já autorizado em produção só lê o journal: dispensa confirmar_producao=True
+    rotulo, _trecho, chamada, replay_ok, estado_resultado, _chave = CENARIOS_EVENTO_NFE[0]
+    dir_evento = tmp_path / f"evento-{rotulo}"
+    dir_evento.mkdir()
+    cofre_ev = criar_cofre(dir_evento, monkeypatch)
+    configurar_perfil_mei(cofre_ev)
+    emissor_ev = carimbar.Emissor.com_replay(
+        str(dir_evento / "cofre.db"),
+        str(dir_evento / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_ok(dir_evento)),
+    )
+    emissor_ev.promover_producao("a1", CNPJ)
+    chamada(emissor_ev)
+    terminal = carimbar.Emissor.com_replay(
+        str(dir_evento / "cofre.db"),
+        str(dir_evento / "journal.db"),
+        CNPJ,
+        KEK,
+        str(replay_vazio(dir_evento, "replay-vazio-terminal.json")),
+    ).reconciliar_nfe(1, confirmar_producao=False)
+    assert terminal["estado"] == estado_resultado

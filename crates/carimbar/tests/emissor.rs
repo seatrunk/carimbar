@@ -4436,7 +4436,7 @@ fn ambiente_ilegivel_bloqueia_acoes_e_diagnostico_sem_rede_nem_gravacao() {
         }
         let relatorio = emissor.diagnosticar();
         assert!(!relatorio.ok);
-        assert_eq!(relatorio.ambiente, "producao");
+        assert_eq!(relatorio.ambiente, "indeterminado");
         assert_eq!(relatorio.verificacoes.len(), 7);
         let ambiente = relatorio.verificacao(CHAVE_AMBIENTE).expect("ambiente");
         assert_eq!(ambiente.status, StatusVerificacao::Falha);

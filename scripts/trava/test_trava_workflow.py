@@ -25,10 +25,19 @@ def validar_exclusao_migrada(config, emissor):
     if "682:17" in config:
         erros.append("exclusão antiga por número de linha ainda está no arquivo")
     funcoes = comum.analisar_arquivo_rust(emissor, "crates/carimbar/src/emissor.rs")
-    funcao_existe = any(f.nome == "confirmar_nfse" for f in funcoes)
+    confirmar = [f for f in funcoes if f.nome == "confirmar_nfse"]
+    braco_existe = any(
+        re.search(
+            r"EstadoOperacao::Enviada\s*\|\s*EstadoOperacao::Desconhecida\s*=>",
+            emissor[f.inicio : f.fim],
+        )
+        for f in confirmar
+    )
     tem_entrada = "confirmar_nfse" in config
-    if funcao_existe and not tem_entrada:
-        erros.append("exclusão migrada ausente com a função ainda existente")
+    if braco_existe and not tem_entrada:
+        erros.append("exclusão migrada ausente com o braço ainda existente")
+    if not braco_existe and tem_entrada:
+        erros.append("exclusão obsoleta mantida sem braço correspondente em confirmar_nfse")
     if tem_entrada:
         if MOTIVO_MIGRADO not in config:
             erros.append("motivo da exclusão migrada ausente ou alterado")
@@ -219,8 +228,18 @@ class TestTravaWorkflow(unittest.TestCase):
             validar_exclusao_migrada("exclude_re = []\n", sem_funcao),
             [],
         )
+        sem_braco = "pub fn confirmar_nfse() { let _ = EstadoOperacao::Preparada; }\n"
+        self.assertEqual(
+            validar_exclusao_migrada("exclude_re = []\n", sem_braco),
+            [],
+        )
+        com_braco = (
+            "pub fn confirmar_nfse(e: EstadoOperacao) {\n"
+            "    match e { EstadoOperacao::Enviada | EstadoOperacao::Desconhecida => {} _ => {} }\n"
+            "}\n"
+        )
         self.assertTrue(
-            validar_exclusao_migrada("exclude_re = []\n", "pub fn confirmar_nfse() {}\n")
+            validar_exclusao_migrada("exclude_re = []\n", com_braco)
         )
         linha_entrada = (
             "  # motivo: braço Enviada/Desconhecida devolve o mesmo EmAndamento do curinga\n"
@@ -229,15 +248,15 @@ class TestTravaWorkflow(unittest.TestCase):
             "Emissor<'a>::confirmar_nfse$\",\n"
         )
         entrada = "exclude_re = [\n" + linha_entrada + "]\n"
+        self.assertTrue(validar_exclusao_migrada(entrada, sem_braco))
         duplicada = "exclude_re = [\n" + linha_entrada + linha_entrada + "]\n"
-        with_funcao = "pub fn confirmar_nfse() {}\n"
-        erros = validar_exclusao_migrada(duplicada, with_funcao)
+        erros = validar_exclusao_migrada(duplicada, com_braco)
         self.assertTrue(any("duplicada" in erro for erro in erros), erros)
         sem_motivo = entrada.replace(
             "  # motivo: braço Enviada/Desconhecida devolve o mesmo EmAndamento do curinga\n",
             "",
         )
-        erros_sem_motivo = validar_exclusao_migrada(sem_motivo, with_funcao)
+        erros_sem_motivo = validar_exclusao_migrada(sem_motivo, com_braco)
         self.assertTrue(erros_sem_motivo)
 
 

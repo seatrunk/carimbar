@@ -4992,16 +4992,8 @@ fn journal_com_ambiente_ilegivel(dir: &Path) {
     let sql = format!(
         "PRAGMA user_version = 1; CREATE TABLE empresas (cnpj TEXT PRIMARY KEY, ambiente TEXT NOT NULL, criado_em INTEGER NOT NULL, atualizado_em INTEGER NOT NULL); INSERT INTO empresas (cnpj, ambiente, criado_em, atualizado_em) VALUES ('{CNPJ}', 'ilegivel', 0, 0);"
     );
-    let saida = Command::new("sqlite3")
-        .arg(&journal)
-        .arg(&sql)
-        .output()
-        .expect("sqlite3 disponível");
-    assert!(
-        saida.status.success(),
-        "sqlite3: {}",
-        String::from_utf8_lossy(&saida.stderr)
-    );
+    let conn = rusqlite::Connection::open(&journal).expect("abre sqlite");
+    conn.execute_batch(&sql).expect("grava ambiente ilegível");
 }
 
 #[test]
@@ -6321,16 +6313,8 @@ fn criar_operacao_preparada(
 }
 
 fn sqlite(dir: &Path, sql: &str) {
-    let saida = Command::new("sqlite3")
-        .arg(dir.join("journal.db"))
-        .arg(sql)
-        .output()
-        .expect("sqlite3 disponível");
-    assert!(
-        saida.status.success(),
-        "sqlite3: {}",
-        String::from_utf8_lossy(&saida.stderr)
-    );
+    let conn = rusqlite::Connection::open(dir.join("journal.db")).expect("abre sqlite");
+    conn.execute_batch(sql).expect("executa sql no journal");
 }
 
 #[cfg(feature = "nfe-sha1")]

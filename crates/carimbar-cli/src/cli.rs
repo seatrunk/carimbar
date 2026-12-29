@@ -21,8 +21,8 @@ use carimbar::nfse::{
 };
 use carimbar::transport::{ErroEnvio, ErroTransporte, Requisicao, Resposta, SondaMtls};
 #[cfg(feature = "nfe-sha1")]
-use carimbar::types::ChaveAcesso;
-use carimbar::types::{Cnpj, ConfirmacaoProducao, TpAmb};
+use carimbar::types::{ChaveAcesso, TpAmb};
+use carimbar::types::{Cnpj, ConfirmacaoProducao};
 use carimbar::vault::{
     Chaveiro, Cofre, OpSimplesNacional, PerfilEmpresa, RegimeApuracaoSimples,
     RegimeEspecialTributacao, ServicoPadrao, SystemChaveiro, percentual_de_texto,
@@ -903,17 +903,14 @@ fn executar_diagnostico(
         Ok(cofre) => (Some(cofre), None),
         Err(erro) => (None, Some(erro.to_string())),
     };
-    let (journal, falha_journal) = match bootstrap.abrir_journal_leitura() {
+    let resultado_journal = bootstrap.abrir_journal_leitura();
+    let (ambiente_journal, falha_ambiente_journal) = match &resultado_journal {
+        Ok(journal) => bootstrap.ambiente_para_diagnostico(Ok(journal), &empresa),
+        Err(erro) => bootstrap.ambiente_para_diagnostico(Err(&erro.to_string()), &empresa),
+    };
+    let (journal, falha_journal) = match resultado_journal {
         Ok(journal) => (Some(journal), None),
         Err(erro) => (None, Some(erro.to_string())),
-    };
-    let (ambiente_journal, falha_ambiente_journal) = match journal.as_ref() {
-        None => (TpAmb::Homologacao, None),
-        Some(journal) => match journal.ambiente_empresa(&empresa) {
-            Ok(ambiente) => (ambiente, None),
-            Err(ErroEmissor::EmpresaNaoEncontrada(_)) => (TpAmb::Homologacao, None),
-            Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
-        },
     };
     let falha_ambiente = match &falha_ambiente_journal {
         Some(motivo) if forcado.is_none() => Some(motivo.clone()),
@@ -2598,6 +2595,50 @@ mod tests {
         let mut esperado_temp = sub_dir.as_os_str().to_os_string();
         esperado_temp.push(format!(".carimbar-tmp-{}", std::process::id()));
         assert!(!PathBuf::from(esperado_temp).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executar_diagnostico_reprova_ambiente_quando_journal_existe_e_corrompido() {
+        let dir = std::env::temp_dir().join(format!(
+            "carimbar-cli-diag-journal-corrompido-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cofre = dir.join("cofre.db");
+        let journal = dir.join("journal.db");
+        fs::write(&journal, b"nao-e-sqlite-valido").expect("grava journal corrompido");
+
+        let empresa = Cnpj::parse("00000001000136").expect("CNPJ sintético");
+        let cfg = Config {
+            cofre: Some(cofre),
+            journal: Some(journal),
+            json: true,
+            raizes: None,
+            certificado: None,
+            #[cfg(debug_assertions)]
+            replay: None,
+            #[cfg(debug_assertions)]
+            relogio: None,
+        };
+        let chaveiro = carimbar::vault::ChaveiroMemoria::default();
+        let bootstrap = Bootstrap::novo(cfg.opcoes(), AmbienteVars::default(), &chaveiro);
+
+        let err = executar_diagnostico(&bootstrap, &cfg, Some(empresa), None)
+            .expect_err("diagnóstico deve reprovar");
+        assert!(
+            err.to_string().contains("ambiente"),
+            "journal corrompido deve reprovar a chave ambiente: {err}"
+        );
+
+        let err_forcado =
+            executar_diagnostico(&bootstrap, &cfg, Some(empresa), Some("homologacao"))
+                .expect_err("cofre ausente ainda reprova");
+        assert!(
+            !err_forcado.to_string().contains("ambiente"),
+            "--ambiente explícito libera a chave ambiente: {err_forcado}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

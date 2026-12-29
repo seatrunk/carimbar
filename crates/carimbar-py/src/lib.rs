@@ -812,17 +812,14 @@ fn diagnosticar_config(config: &ConfigPy) -> Result<RelatorioDiagnostico, String
         Ok(cofre) => (Some(cofre), None),
         Err(erro) => (None, Some(erro.to_string())),
     };
-    let (journal, falha_journal) = match bootstrap.abrir_journal_leitura() {
+    let resultado_journal = bootstrap.abrir_journal_leitura();
+    let (ambiente, falha_ambiente) = match &resultado_journal {
+        Ok(journal) => bootstrap.ambiente_para_diagnostico(Ok(journal), &config.empresa),
+        Err(erro) => bootstrap.ambiente_para_diagnostico(Err(&erro.to_string()), &config.empresa),
+    };
+    let (journal, falha_journal) = match resultado_journal {
         Ok(journal) => (Some(journal), None),
         Err(erro) => (None, Some(erro.to_string())),
-    };
-    let (ambiente, falha_ambiente) = match journal.as_ref() {
-        None => (TpAmb::Homologacao, None),
-        Some(journal) => match journal.ambiente_empresa(&config.empresa) {
-            Ok(ambiente) => (ambiente, None),
-            Err(ErroEmissor::EmpresaNaoEncontrada(_)) => (TpAmb::Homologacao, None),
-            Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
-        },
     };
     let resolucao = resolver_certificado_diagnostico(
         cofre.as_ref(),
@@ -1638,14 +1635,21 @@ impl EmissorPy {
             .detach(move || {
                 executar_com_config_consulta(&config, |emissor| {
                     let conferida = emissor.operacao_conferida(operacao)?;
-                    let nfe = matches!(
+                    let evento = matches!(
                         conferida.tipo,
-                        TipoOperacao::EmitirNfe
-                            | TipoOperacao::CancelarNfe
+                        TipoOperacao::CancelarNfe
                             | TipoOperacao::CceNfe
                             | TipoOperacao::InutilizarNfe
                     );
-                    if nfe && conferida.ambiente == TpAmb::Producao && !confirmar_producao {
+                    let terminal = matches!(
+                        conferida.estado,
+                        carimbar::EstadoOperacao::Autorizada | carimbar::EstadoOperacao::Rejeitada
+                    );
+                    if evento
+                        && !terminal
+                        && conferida.ambiente == TpAmb::Producao
+                        && !confirmar_producao
+                    {
                         return Err(FalhaNucleo::producao(Some(operacao)));
                     }
                     let resultado = emissor

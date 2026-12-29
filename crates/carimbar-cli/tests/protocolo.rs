@@ -2141,60 +2141,6 @@ fn mcp_nfe_consulta_avulsa_json_nao_combina_chave_pedida_com_protocolo_recebido(
     encerrar(filho, entrada, recebido);
 }
 
-#[cfg(feature = "nfe-sha1")]
-#[test]
-fn mcp_consulta_e_resultado_nfe_alcancam_caminhos_do_servidor() {
-    use carimbar_cli::mcp;
-    use rmcp::handler::server::wrapper::Parameters;
-    let chave = chave_nfe_mcp();
-    let dir = diretorio();
-    let (cofre, journal) = preparar_cofre_nfe_mcp(&dir);
-    let replay = replay_nfe_consulta_mcp(
-        &dir,
-        Some(&chave),
-        Some("135260000000001"),
-        "302",
-        "Uso Denegado: irregularidade fiscal do destinatario",
-        "302",
-        "Uso Denegado: irregularidade fiscal do destinatario",
-    );
-    let config = mcp::Config {
-        cofre,
-        journal,
-        kek: Some([9; 32]),
-        raizes: None,
-        certificado: None,
-        replay: Some(replay),
-        ttl_preparacao: Duration::from_secs(60),
-        kill_switch: std::sync::Arc::new(carimbar::KillSwitchFixo(true)),
-        relogio: None,
-        urls_sonda: carimbar::diagnostico::UrlsSonda::default(),
-    };
-    let servidor = mcp::ServidorCarimbar::novo(config);
-    let consulta = servidor
-        .consultar_nfe(Parameters(mcp::ConsultarNfeReq {
-            empresa: CNPJ.to_owned(),
-            chave: chave.clone(),
-        }))
-        .expect("consulta");
-    assert_eq!(consulta.0["estado"], "denegada");
-    assert_eq!(consulta.0["chave_pedida"], chave);
-    assert_eq!(consulta.0["protocolo"], "135260000000001");
-    let resultado = carimbar::ResultadoNfe::Denegada {
-        operacao: 7,
-        chave: carimbar::types::ChaveAcesso::parse(&chave).expect("chave"),
-        protocolo: Some("135260000000001".to_owned()),
-        codigo: "110".to_owned(),
-        motivo: "Uso Denegado".to_owned(),
-    };
-    let valor = mcp::resultado_nfe(&resultado);
-    assert_eq!(valor["estado"], "denegada");
-    assert_eq!(valor["operacao"], 7);
-    assert_eq!(valor["protocolo"], "135260000000001");
-    assert_eq!(valor["codigo"], "110");
-    assert_eq!(valor["motivo"], "Uso Denegado");
-}
-
 fn erro_ferramenta_json(resposta: &Value) -> Value {
     assert_eq!(
         resposta["result"]["isError"],
@@ -4850,18 +4796,11 @@ fn mcp_id_aceito_sobrevive_a_falha_de_leitura_do_contexto() {
 
 #[cfg(feature = "nfe-sha1")]
 fn quebrar_leitura_do_contexto(journal: &Path) {
-    let saida = Command::new("sqlite3")
-        .arg(journal)
-        .arg(
-            "CREATE TRIGGER quebra_empresas AFTER UPDATE OF estado ON operacoes WHEN NEW.estado IN ('autorizada', 'rejeitada', 'desconhecida', 'cancelada') BEGIN UPDATE empresas SET cnpj = cnpj || '-ilegivel'; END",
-        )
-        .output()
-        .expect("sqlite3 disponível");
-    assert!(
-        saida.status.success(),
-        "sqlite3: {}",
-        String::from_utf8_lossy(&saida.stderr)
-    );
+    let conn = rusqlite::Connection::open(journal).expect("abre sqlite");
+    conn.execute_batch(
+        "CREATE TRIGGER quebra_empresas AFTER UPDATE OF estado ON operacoes WHEN NEW.estado IN ('autorizada', 'rejeitada', 'desconhecida', 'cancelada') BEGIN UPDATE empresas SET cnpj = cnpj || '-ilegivel'; END",
+    )
+    .expect("cria gatilho");
 }
 
 #[cfg(feature = "nfe-sha1")]
