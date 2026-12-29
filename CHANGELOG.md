@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1
+
+Correções críticas de conformidade fiscal, segurança e resiliência desde a 0.1.0 (#124, #125).
+
+- **NFS-e, identificador da DPS e chave (`nfse/identificadores.rs`):** corrige a inversão de `TipoInscricao` para o contrato oficial do XSD (`TSIdDPS` / `TSIdNFSe`): `1` = CPF e `2` = CNPJ (antes `CNPJ` saía marcado como `1`). Restringe letras em `IdDps::parse` apenas para CNPJ (`2`) mesmo em homologação e corrige os offsets de `ChaveNfse::parse` em homologação (`0..9` e `23..50`).
+- **Certificados A1 ICP-Brasil (`cert/certificado.rs`, `cert/legado.rs`):** aceita o OID de CNPJ (`2.16.76.1.3.3`) codificado como `OCTET STRING` (`0x04`) além de string ASN.1, compatibilizando e-CNPs emitidos por ACs ICP-Brasil. Exige MAC válido em PKCS#12 legado, impõe orçamento agregado de iterações KDF e restringe `IdentidadeTls::chave_pkcs8_der` a `pub(crate)`.
+- **Endpoints, NF-e e tempo fiscal (`endpoints/nfe.rs`, `nfe/cliente.rs`, `nfe/evento.rs`, `nfse/tempo.rs`):** corrige `RS_HOM` e `SVRS_HOM` para apontar `consulta_cadastro` à URL de homologação (`CAD_SVRS_HOM`). Valida chave/recibo/CNPJ contra injeção XML/SOAP e de query parameters no ADN. Aplica zero-padding (`{:02}`) em `<ano>` da inutilização NF-e e corrige `Ord`/`PartialOrd` em `DataHoraFiscal` para ordenar pelo instante UTC real.
+- **Segurança do cofre, bootstrap, diagnóstico e MCP (`bootstrap.rs`, `vault/`, `diagnostico.rs`, `emissor.rs`, `mcp/mod.rs`):** corrige TOCTOU destrutivo em `Bootstrap::inicializar`, ativa `PRAGMA secure_delete = ON` e limites superiores de Argon2id (`t_cost`/`p_cost`) no cofre, aplica permissões Unix `0600`/`0700` em `cofre.db`/`journal.db`/diretório de dados, escapa argumentos sugeridos pelo `diagnostico`, resolve o certificado de produção em `Emissor::diagnosticar()`, fecha bypass de `KillSwitch` na preparação de produção, remove fallback previsível de CSPRNG no MCP e limita/atomiza o mapa de preparações.
+- **Resiliência e performance (`journal.rs`, `nfse/adn.rs`, `nfse/parametros.rs`, `transport/`, `dsig/`):** ativa WAL (`journal_mode = WAL`, `synchronous = NORMAL`) e adiciona índices em `journal.db`, impõe teto agregado de 32 MiB descomprimidos por lote ADN, limita `CacheParametros` a 1024 entradas com recuperação de mutex e `checked_add`, cacheia `raizes_padrao()` em `OnceLock`, limita trailers chunked no transporte HTTP e evita serialização XML descartada em `dsig`.
+- **Homologação protegida (`scripts/homologacao.sh`, `.github/workflows/homologacao.yml`):** corrige a inicialização do cofre (`carimbar init`) e os argumentos da função `registrar()`, e adiciona `concurrency`, `timeout-minutes: 20` e `if: always()` no upload do resumo.
+
 ## 0.1.0
 
 Correções de comportamento fiscal, de diagnóstico e de documentação desde a 0.0.4.
