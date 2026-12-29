@@ -844,7 +844,10 @@ fn emissor_nfe_valida_assinatura_antes_de_formato_e_reserva_reconciliacao_evento
             .com_relogio(instante);
 
         let r1 = emissor.reconciliar_nfe(id);
-        assert!(r1.is_err());
+        assert!(
+            matches!(r1, Ok(carimbar::ResultadoNfe::Desconhecida { .. })),
+            "timeout após envio deve retornar Desconhecida, veio {r1:?}"
+        );
         let r2 = exec
             .resultado_concorrente
             .lock()
