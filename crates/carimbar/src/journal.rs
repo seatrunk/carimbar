@@ -1171,7 +1171,12 @@ impl Journal {
             return Ok(false);
         }
         let prazo = agora.saturating_add(PRAZO_TENTATIVA_NFSE_SEGUNDOS);
-        let numero = proximo_numero_tentativa(&tx, id, &dados.chave_operacao)?;
+        let numero: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(numero_tentativa), 0) + 1 FROM tentativas_envio
+             WHERE operacao_id = ?1 AND identidade_fiscal = ?2",
+            params![id, dados.chave_operacao],
+            |row| row.get(0),
+        )?;
         tx.execute(
             "INSERT INTO tentativas_envio (
                 operacao_id, identidade_fiscal, numero_tentativa, primeiro_envio,
