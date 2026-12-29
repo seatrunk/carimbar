@@ -166,8 +166,7 @@ enum ConsultaNfseInterna {
 }
 
 enum RespostaXmlEvento {
-    Xml(String),
-    Divergente { campo: String, detalhe: String },
+    Xmls(Vec<String>),
     Inconclusivo { detalhe: String },
 }
 
@@ -421,31 +420,50 @@ impl<'a> ClienteSefin<'a> {
         if let Some((campo, detalhe)) = divergencia_ambiente_json(&objeto, self.ambiente) {
             return Ok(ResultadoConsultaEvento::Divergente { campo, detalhe });
         }
-        let xml_evento = match extrair_xml_evento(&objeto) {
-            RespostaXmlEvento::Xml(xml) => xml,
-            RespostaXmlEvento::Divergente { campo, detalhe } => {
-                return Ok(ResultadoConsultaEvento::Divergente { campo, detalhe });
-            }
+        let xmls = match extrair_xml_evento(&objeto) {
+            RespostaXmlEvento::Xmls(xmls) => xmls,
             RespostaXmlEvento::Inconclusivo { detalhe } => {
                 return Ok(ResultadoConsultaEvento::Inconclusivo { detalhe });
             }
         };
-        let documento = match Documento::parse(xml_evento.as_bytes()) {
-            Ok(documento) => documento,
-            Err(erro) => {
-                return Ok(ResultadoConsultaEvento::Inconclusivo {
-                    detalhe: format!("XML de evento inválido: {erro}"),
-                });
+        let mut primeira_divergencia: Option<(String, String)> = None;
+        let mut primeiro_inconclusivo: Option<String> = None;
+        for xml_evento in xmls {
+            let documento = match Documento::parse(xml_evento.as_bytes()) {
+                Ok(documento) => documento,
+                Err(erro) => {
+                    if primeiro_inconclusivo.is_none() {
+                        primeiro_inconclusivo = Some(format!("XML de evento inválido: {erro}"));
+                    }
+                    continue;
+                }
+            };
+            match validar_evento_cancelamento(
+                &documento,
+                &chave,
+                autor,
+                numero_sequencial,
+                self.ambiente,
+            ) {
+                Ok(()) => {
+                    return Ok(ResultadoConsultaEvento::Correspondente(EventoRegistrado {
+                        xml_evento,
+                    }));
+                }
+                Err((campo, detalhe)) => {
+                    if primeira_divergencia.is_none() {
+                        primeira_divergencia = Some((campo, detalhe));
+                    }
+                }
             }
-        };
-        if let Err((campo, detalhe)) =
-            validar_evento_cancelamento(&documento, &chave, autor, numero_sequencial, self.ambiente)
-        {
+        }
+        if let Some((campo, detalhe)) = primeira_divergencia {
             return Ok(ResultadoConsultaEvento::Divergente { campo, detalhe });
         }
-        Ok(ResultadoConsultaEvento::Correspondente(EventoRegistrado {
-            xml_evento,
-        }))
+        Ok(ResultadoConsultaEvento::Inconclusivo {
+            detalhe: primeiro_inconclusivo
+                .unwrap_or_else(|| "nenhum evento válido na resposta".to_owned()),
+        })
     }
 
     /// Assina e registra o evento de cancelamento.
@@ -990,28 +1008,36 @@ fn extrair_xml_evento(objeto: &Map<String, Value>) -> RespostaXmlEvento {
                 detalhe: "campo eventos não é uma lista".to_owned(),
             };
         };
-        let Some(item) = lista.first() else {
+        if lista.is_empty() {
             return RespostaXmlEvento::Inconclusivo {
                 detalhe: "resposta de eventos vazia".to_owned(),
             };
-        };
-        if lista.len() > 1 {
-            return RespostaXmlEvento::Divergente {
-                campo: "eventos".to_owned(),
-                detalhe: format!("resposta com {} eventos", lista.len()),
-            };
         }
-        let Some(item) = item.as_object() else {
-            return RespostaXmlEvento::Inconclusivo {
-                detalhe: "item de evento não é um objeto".to_owned(),
+        let mut xmls = Vec::with_capacity(lista.len());
+        let mut primeiro_erro: Option<String> = None;
+        for item in lista {
+            let Some(item) = item.as_object() else {
+                if primeiro_erro.is_none() {
+                    primeiro_erro = Some("item de evento não é um objeto".to_owned());
+                }
+                continue;
             };
-        };
-        let codificado = texto(item, "arquivoXml").or_else(|| texto(item, "eventoXmlGZipB64"));
-        return match codificado {
-            Some(codificado) => decodificar_xml_evento_resposta(&codificado),
-            None => RespostaXmlEvento::Inconclusivo {
-                detalhe: "evento da lista sem XML".to_owned(),
-            },
+            let codificado = texto(item, "arquivoXml").or_else(|| texto(item, "eventoXmlGZipB64"));
+            match codificado.and_then(|c| decodificar_xml_evento(&c)) {
+                Some(xml) => xmls.push(xml),
+                None => {
+                    if primeiro_erro.is_none() {
+                        primeiro_erro = Some("evento da lista sem XML recuperável".to_owned());
+                    }
+                }
+            }
+        }
+        return if xmls.is_empty() {
+            RespostaXmlEvento::Inconclusivo {
+                detalhe: primeiro_erro.unwrap_or_else(|| "evento da lista sem XML".to_owned()),
+            }
+        } else {
+            RespostaXmlEvento::Xmls(xmls)
         };
     }
     let codificado = texto(objeto, "eventoXmlGZipB64").or_else(|| texto(objeto, "arquivoXml"));
@@ -1025,7 +1051,7 @@ fn extrair_xml_evento(objeto: &Map<String, Value>) -> RespostaXmlEvento {
 
 fn decodificar_xml_evento_resposta(codificado: &str) -> RespostaXmlEvento {
     match decodificar_xml_evento(codificado) {
-        Some(xml) => RespostaXmlEvento::Xml(xml),
+        Some(xml) => RespostaXmlEvento::Xmls(vec![xml]),
         None => RespostaXmlEvento::Inconclusivo {
             detalhe: "evento sem XML recuperável".to_owned(),
         },

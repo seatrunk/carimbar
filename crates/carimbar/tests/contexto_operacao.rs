@@ -387,7 +387,10 @@ fn falha_local_recupera_so_a_operacao_autorizada() {
         let com_falha = contexto.clone().com_falha_local();
         assert_eq!(com_falha.operacao, id);
         assert_eq!(com_falha.chave, contexto.chave);
-        if estado == EstadoOperacao::Autorizada {
+        if matches!(
+            estado,
+            EstadoOperacao::Autorizada | EstadoOperacao::Cancelada
+        ) {
             assert_eq!(com_falha.acao, AcaoOperacao::Recuperar);
         } else {
             assert_eq!(com_falha.acao, contexto.acao);

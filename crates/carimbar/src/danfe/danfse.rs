@@ -136,30 +136,27 @@ pub fn extrair_dados(xml: &str) -> Result<DadosDanfse, ErroDanfe> {
     })
 }
 
-/// `true` quando o XML é evento efetivo de cancelamento da chave.
+/// `true` quando o XML é evento efetivo de cancelamento da chave (na raiz ou em envelope).
 pub fn evento_cancela(xml: &str, chave: &str) -> bool {
     let Ok(documento) = Documento::parse(xml.as_bytes()) else {
         return false;
     };
-    let raiz = documento.raiz();
-    if raiz.nome().local() != "evento" {
-        return false;
-    }
-    let Some(inf_evento) = raiz.primeiro_filho("infEvento") else {
-        return false;
-    };
-    let Some(inf_pedido) = inf_evento
-        .primeiro_filho("pedRegEvento")
-        .and_then(|pedido| pedido.primeiro_filho("infPedReg"))
-    else {
-        return false;
-    };
-    if texto(inf_pedido, "chNFSe").as_deref() != Some(chave) {
-        return false;
-    }
-    ["e101101", "e105102", "e105104", "e305101"]
-        .iter()
-        .any(|tipo| inf_pedido.primeiro_filho(tipo).is_some())
+    documento
+        .caminhos_por_local("evento")
+        .into_iter()
+        .filter_map(|caminho| documento.elemento_em(&caminho))
+        .filter_map(|evento| evento.primeiro_filho("infEvento"))
+        .filter_map(|inf_evento| {
+            inf_evento
+                .primeiro_filho("pedRegEvento")
+                .and_then(|pedido| pedido.primeiro_filho("infPedReg"))
+        })
+        .any(|inf_pedido| {
+            texto(inf_pedido, "chNFSe").as_deref().map(str::trim) == Some(chave)
+                && ["e101101", "e105102", "e105104", "e305101"]
+                    .iter()
+                    .any(|tipo| inf_pedido.primeiro_filho(tipo).is_some())
+        })
 }
 
 /// Gera o PDF.

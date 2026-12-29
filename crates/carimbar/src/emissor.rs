@@ -771,8 +771,8 @@ impl<'a> Emissor<'a> {
                 if documento.caminhos_por_local("Signature").is_empty() {
                     assinar(&documento, &operacao.chave_operacao, &certificado)?.to_xml()?
                 } else {
-                    crate::dsig::exigir_formato_transmissao(&documento)?;
                     let verificacao = verificar(&documento)?;
+                    crate::dsig::exigir_formato_transmissao(&documento)?;
                     if verificacao.id() != operacao.chave_operacao {
                         return Err(ErroEmissor::Divergencia {
                             campo: "assinatura da DPS",
@@ -864,7 +864,13 @@ impl<'a> Emissor<'a> {
                         desfecho,
                         self.relogio_epoch(),
                     )?;
-                    return self.estado_persistido_nfse_por_id(id);
+                    return Ok(self.estado_persistido_nfse_por_id(id).unwrap_or(
+                        ResultadoNfse::Autorizada {
+                            operacao: id,
+                            chave: autorizada.chave,
+                            xml_nfse: autorizada.xml_nfse,
+                        },
+                    ));
                 }
                 Ok(
                     ResultadoEmissao::Rejeitada(rejeicao) | ResultadoEmissao::Duplicidade(rejeicao),
@@ -1466,8 +1472,8 @@ impl<'a> Emissor<'a> {
         if documento.caminhos_por_local("Signature").is_empty() {
             Ok(assinar(&documento, &id, certificado)?.to_xml()?)
         } else {
-            crate::dsig::exigir_formato_transmissao(&documento)?;
             let verificacao = verificar(&documento)?;
+            crate::dsig::exigir_formato_transmissao(&documento)?;
             if verificacao.id() != id {
                 return Err(ErroEmissor::Divergencia {
                     campo: "assinatura do evento",
@@ -1871,9 +1877,9 @@ impl<'a> Emissor<'a> {
                 if documento.caminhos_por_local("Signature").is_empty() {
                     None
                 } else {
+                    let verificacao = crate::nfe::verificar_xml(&operacao.xml_preparado)?;
                     crate::dsig::exigir_formato_transmissao(&documento)?;
                     let certificado = self.certificado_atual()?;
-                    let verificacao = crate::nfe::verificar_xml(&operacao.xml_preparado)?;
                     if verificacao.certificado_der() != certificado.certificado_der() {
                         return Err(ErroEmissor::CertificadoDeOutraEmpresa);
                     }
@@ -2319,7 +2325,18 @@ impl<'a> Emissor<'a> {
         let uf = uf_do_evento_nfe(&operacao.xml_preparado)?;
         let cliente = ClienteNfe::novo(operacao.ambiente, uf, Contingencia::Normal, self.executor);
         self.exigir_producao_permitida(&operacao)?;
-        self.enviar_evento_nfe_operacao(id, &operacao, &cliente, &xml_enviado, true)
+        if !self
+            .journal
+            .reservar_reconciliacao_evento_nfe(id, self.relogio_epoch())?
+        {
+            return Err(ErroEmissor::EmAndamento(id));
+        }
+        let resultado =
+            self.enviar_evento_nfe_operacao(id, &operacao, &cliente, &xml_enviado, true);
+        let _ = self
+            .journal
+            .concluir_reconciliacao_evento_nfe(id, self.relogio_epoch());
+        resultado
     }
 
     #[cfg(feature = "nfe-sha1")]
@@ -2344,11 +2361,11 @@ impl<'a> Emissor<'a> {
             )?
             .to_xml()?
         } else {
-            crate::dsig::exigir_formato_transmissao(&documento)?;
             let verificacao = crate::dsig::verificar_com_perfil(
                 &documento,
                 crate::dsig::PerfilAssinatura::NfeSha1,
             )?;
+            crate::dsig::exigir_formato_transmissao(&documento)?;
             if verificacao.id() != id_assinatura {
                 return Err(ErroEmissor::Divergencia {
                     campo: "assinatura do evento",
@@ -3235,6 +3252,19 @@ fn xml_enviado_retransmitivel(
         return None;
     }
     if verificacao.certificado_der() != certificado.certificado_der() {
+        return None;
+    }
+    let doc_preparado = Documento::parse(operacao.xml_preparado.as_bytes()).ok()?;
+    let caminho_env = documento.caminhos_por_atributo("Id", id_assinado);
+    let caminho_prep = doc_preparado.caminhos_por_atributo("Id", id_assinado);
+    if caminho_env.len() != 1 || caminho_prep.len() != 1 {
+        return None;
+    }
+    if documento.canonicalizar_subarvore(&caminho_env[0]).ok()?
+        != doc_preparado
+            .canonicalizar_subarvore(&caminho_prep[0])
+            .ok()?
+    {
         return None;
     }
     Some(xml_enviado.to_owned())

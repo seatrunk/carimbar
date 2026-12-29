@@ -523,7 +523,7 @@ fn pares_do_codigo(
     Ok(resultado)
 }
 
-/// `recuperar` vem da falha local e só cabe em `autorizada`.
+/// `recuperar` vem da falha local e só cabe em `autorizada` ou `cancelada`.
 fn verificar_pares_estado_e_acao(
     rejeicoes: &str,
     fonte_estado: &str,
@@ -552,9 +552,9 @@ fn verificar_pares_estado_e_acao(
         let mut documentadas = BTreeSet::new();
         for acao in acoes {
             if acao == "recuperar" {
-                if estado != "autorizada" {
+                if !matches!(estado.as_str(), "autorizada" | "cancelada") {
                     erros.push(format!(
-                        "estado '{estado}': a ação 'recuperar' só cabe em 'autorizada'"
+                        "estado '{estado}': a ação 'recuperar' só cabe em 'autorizada' ou 'cancelada'"
                     ));
                 }
                 continue;
@@ -1304,7 +1304,11 @@ fn copias_divergentes_revelam_erro_na_tabela_de_estado_e_acao() {
         .expect_err("a tabela sem um estado precisa falhar");
     assert!(erro.contains("estado"), "{erro}");
     assert!(erro.contains("'denegada'"), "{erro}");
-    let sem_acao = rejeicoes.replacen("| `cancelada` | `nenhuma` |", "| `cancelada` | `nada` |", 1);
+    let sem_acao = rejeicoes.replacen(
+        "| `cancelada` | `nenhuma`; `recuperar` se a gravação do XML ou do PDF falhar |",
+        "| `cancelada` | `nada` |",
+        1,
+    );
     let erro = verificar_estado_e_acao(&sem_acao, &fonte_estado, &fonte_acao)
         .expect_err("a tabela com ação inventada precisa falhar");
     assert!(erro.contains("ação"), "{erro}");
@@ -1331,7 +1335,7 @@ fn copias_divergentes_revelam_erro_no_par_estado_e_acao() {
     let fonte_acao =
         ler(&raiz.join("crates/carimbar/src/contexto_operacao.rs")).expect("lê contexto");
     let trocada = rejeicoes.replacen(
-        "| `cancelada` | `nenhuma` |",
+        "| `cancelada` | `nenhuma`; `recuperar` se a gravação do XML ou do PDF falhar |",
         "| `cancelada` | `confirmar` |",
         1,
     );
