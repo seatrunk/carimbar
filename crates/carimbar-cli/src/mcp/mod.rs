@@ -2678,7 +2678,7 @@ mod tests {
         );
         config.kek = Some([0xAB; 32]);
         let servidor = ServidorCarimbar::novo(config);
-        let empresa = cnpj();
+        let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
 
         let tok_em = servidor
             .preparacoes
@@ -3240,7 +3240,7 @@ mod testes_evento_nfe {
         );
         config.kek = Some([0xAB; 32]);
         let servidor = ServidorCarimbar::novo(config);
-        let empresa = cnpj();
+        let empresa = Cnpj::parse(CNPJ).expect("CNPJ");
 
         let tok_em = servidor
             .preparacoes

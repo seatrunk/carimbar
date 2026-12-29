@@ -3364,11 +3364,11 @@ def test_reconciliar_nfe_producao_dispensa_confirmacao_em_emissao_e_evento_termi
     replay_consulta = replay_nfe_consulta(
         dir_emissao,
         chave_recebida=CHAVE_NFE,
-        protocolo="135260000000009",
-        codigo="100",
-        motivo="Autorizado o uso da NF-e",
-        codigo_protocolo="100",
-        motivo_protocolo="Autorizado o uso da NF-e",
+        nprot="135260000000009",
+        codigo_externo="100",
+        motivo_externo="Autorizado o uso da NF-e",
+        codigo_interno="100",
+        motivo_interno="Autorizado o uso da NF-e",
     )
     reconciliado = carimbar.Emissor.com_replay(
         str(dir_emissao / "cofre.db"),
