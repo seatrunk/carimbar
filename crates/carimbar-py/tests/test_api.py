@@ -22,7 +22,7 @@ SENHA = "senha-sintetica-123"
 KEK = "07" * 32
 CHAVE_NFSE = "355030" + CNPJ + "0" * 30
 CHAVE_NFE = "35261100000001000136550010000000011123456788"
-ID_DPS = "DPS355030810000000100013600001000000000000001"
+ID_DPS = "DPS355030820000000100013600001000000000000001"
 
 
 def pfx(diretorio: Path, nome: str = "a1", cnpj: str = CNPJ) -> Path:
@@ -620,7 +620,7 @@ PEDIDO_EQUIVALENCIA = {
 XML_PEDIDO_EQUIVALENCIA = (
     '<?xml version="1.0" encoding="UTF-8"?>'
     '<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'
-    '<infDPS Id="DPS355030810000000100013600001000000000000001">'
+    '<infDPS Id="DPS355030820000000100013600001000000000000001">'
     "<tpAmb>2</tpAmb>"
     "<dhEmi>2026-11-08T09:59:00-03:00</dhEmi>"
     f"<verAplic>carimbar-{version('carimbar')}</verAplic>"

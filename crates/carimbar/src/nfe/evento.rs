@@ -258,7 +258,7 @@ impl Inutilizacao {
             .com_filho(No::Elemento(txt("tpAmb", self.ambiente.codigo())))
             .com_filho(No::Elemento(txt("xServ", "INUTILIZAR")))
             .com_filho(No::Elemento(txt("cUF", self.uf.codigo())))
-            .com_filho(No::Elemento(txt("ano", self.ano)))
+            .com_filho(No::Elemento(txt("ano", format!("{:02}", self.ano))))
             .com_filho(No::Elemento(txt("CNPJ", self.cnpj.as_str())))
             .com_filho(No::Elemento(txt("mod", MODELO_NFE)))
             .com_filho(No::Elemento(txt("serie", self.serie)))

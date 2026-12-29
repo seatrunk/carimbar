@@ -406,6 +406,14 @@ impl<'a> Emissor<'a> {
             Ok(ambiente) => (ambiente, None),
             Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
         };
+        let certificado_resolvido = match self.certificado_id.as_deref() {
+            Some(id) => Some(id.to_owned()),
+            None => self
+                .journal
+                .certificado_producao(&self.empresa)
+                .ok()
+                .flatten(),
+        };
         let mut diagnostico = Diagnostico::novo(
             self.empresa,
             ambiente,
@@ -413,7 +421,7 @@ impl<'a> Emissor<'a> {
             self.relogio(),
         );
         diagnostico.falha_ambiente = falha_ambiente;
-        diagnostico.certificado = self.certificado_id.as_deref();
+        diagnostico.certificado = certificado_resolvido.as_deref();
         diagnostico.cofre = Some(&self.cofre);
         diagnostico.executor = Some(self.executor);
         diagnostico.sonda = self.sonda;

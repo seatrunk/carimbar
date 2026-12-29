@@ -41,21 +41,21 @@ impl fmt::Display for CodigoMunicipio {
     }
 }
 
-/// Tipo de inscrição federal usado no Id da DPS.
+/// Tipo de inscrição federal usado no Id da DPS e na chave da NFS-e.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TipoInscricao {
-    /// CNPJ, código `1`.
-    Cnpj,
-    /// CPF, código `2`.
+    /// CPF, código `1` (`TSIdDPS` / `TSIdNFSe`).
     Cpf,
+    /// CNPJ, código `2` (`TSIdDPS` / `TSIdNFSe`).
+    Cnpj,
 }
 
 impl TipoInscricao {
-    /// Código no Id e no XML.
+    /// Código no Id e no XML (`1` para CPF, `2` para CNPJ).
     pub fn codigo(self) -> char {
         match self {
-            Self::Cnpj => '1',
-            Self::Cpf => '2',
+            Self::Cpf => '1',
+            Self::Cnpj => '2',
         }
     }
 }
@@ -270,7 +270,7 @@ impl IdDps {
             ));
         }
         let inscricao = &corpo[8..22];
-        let inscricao_ok = if ambiente == TpAmb::Producao {
+        let inscricao_ok = if ambiente == TpAmb::Producao || bytes[7] == b'1' {
             inscricao.bytes().all(|b| b.is_ascii_digit())
         } else {
             inscricao
@@ -326,8 +326,8 @@ impl ChaveNfse {
             alfanumerica && bytes.iter().all(u8::is_ascii_digit)
         } else {
             alfanumerica
-                && bytes[0..6].iter().all(u8::is_ascii_digit)
-                && bytes[20..50].iter().all(u8::is_ascii_digit)
+                && bytes[0..9].iter().all(u8::is_ascii_digit)
+                && bytes[23..50].iter().all(u8::is_ascii_digit)
         };
         if !valida {
             return Err(ErroNfse::campo(
@@ -395,7 +395,7 @@ mod tests {
             TpAmb::Homologacao,
         )
         .expect("Id");
-        assert_eq!(id.as_str(), "DPS355030810000000100013600001000000000000001");
+        assert_eq!(id.as_str(), "DPS355030820000000100013600001000000000000001");
         assert!(IdDps::parse(id.as_str(), TpAmb::Producao).is_ok());
     }
 
@@ -425,12 +425,39 @@ mod tests {
 
     #[test]
     fn chave_segue_o_ambiente() {
-        let chave = format!("{}{}{}", "355030", "00000001000136", "0".repeat(30));
+        let chave = format!("{}{}{}", "355030822", "00000001000136", "0".repeat(27));
         assert_eq!(chave.len(), 50);
         assert!(ChaveNfse::parse(&chave, TpAmb::Producao).is_ok());
         let alfanumerica = chave.replace("00000001000136", "00000001000A40");
         assert_eq!(alfanumerica.len(), 50);
+        assert!(ChaveNfse::parse(&alfanumerica, TpAmb::Homologacao).is_ok());
         assert!(ChaveNfse::parse(&alfanumerica, TpAmb::Producao).is_err());
+        let letra_no_prefixo = format!("{}{}{}", "355030A22", "00000001000136", "0".repeat(27));
+        assert!(ChaveNfse::parse(&letra_no_prefixo, TpAmb::Homologacao).is_err());
+        let letra_no_sufixo = format!("{}{}{}", "355030822", "00000001000136", "A".repeat(27));
+        assert!(ChaveNfse::parse(&letra_no_sufixo, TpAmb::Homologacao).is_err());
+    }
+
+    #[test]
+    fn tipo_inscricao_segue_xsd_1_cpf_2_cnpj() {
+        assert_eq!(TipoInscricao::Cpf.codigo(), '1');
+        assert_eq!(TipoInscricao::Cnpj.codigo(), '2');
+        let cpf = InscricaoFederal::parse("52998224725").expect("CPF");
+        let id_cpf = IdDps::gerar(
+            &municipio(),
+            &cpf,
+            SerieDps::new(1).expect("série"),
+            NumeroDps::new(1).expect("número"),
+            TpAmb::Homologacao,
+        )
+        .expect("Id CPF");
+        assert_eq!(
+            id_cpf.as_str(),
+            "DPS355030810005299822472500001000000000000001"
+        );
+        // CPF (tipo 1) não pode conter letras mesmo em homologação.
+        let cpf_alfa = "DPS355030810005299822472A00001000000000000001";
+        assert!(IdDps::parse(cpf_alfa, TpAmb::Homologacao).is_err());
     }
 
     #[test]

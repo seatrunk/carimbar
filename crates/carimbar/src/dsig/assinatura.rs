@@ -67,7 +67,7 @@ pub fn assinar_com_perfil(
     perfil: PerfilAssinatura,
 ) -> Result<Documento, ErroDsig> {
     // Valida também árvores construídas pela API, antes de resolver IDs/namespaces.
-    documento.to_xml()?;
+    crate::xml::validacao::validar(documento)?;
     if id.is_empty() {
         return Err(ErroDsig::ReferenciaInvalida(String::new()));
     }

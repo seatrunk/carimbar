@@ -1,1 +1,2 @@
 # Seeds for crates/carimbar/tests/journal_propriedades.rs
+cc 2111b2ba715e1530f2c1f1d7e0747063a9528ed7f5335c0fbd212afa2151c028 # shrinks to usar_pedido = false, corpo = [Preparar { alvo: 0, variante: false }], respostas = [Autorizada]

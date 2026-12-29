@@ -2083,7 +2083,7 @@ mod tests {
     pub(super) const CNPJ: &str = "00000001000136";
     const SENHA: &str = "senha-sintetica-123";
     const KEK: [u8; 32] = [9; 32];
-    const ID_DPS: &str = "DPS355030810000000100013600001000000000000001";
+    const ID_DPS: &str = "DPS355030820000000100013600001000000000000001";
 
     fn cnpj() -> Cnpj {
         Cnpj::parse(CNPJ).expect("CNPJ")

@@ -22,7 +22,7 @@ const KEK: &str = "0909090909090909090909090909090909090909090909090909090909090
 const CNPJ: &str = "00000001000136";
 const CNPJ_OUTRO: &str = "00000002000180";
 const SENHA: &str = "senha-sintetica-123";
-const ID_DPS: &str = "DPS355030810000000100013600001000000000000001";
+const ID_DPS: &str = "DPS355030820000000100013600001000000000000001";
 
 static SEQUENCIA_DIRETORIO: AtomicU64 = AtomicU64::new(0);
 
@@ -620,7 +620,7 @@ fn pedido_com(id_venda: &str, valor: &str) -> Value {
 const XML_PEDIDO_EQUIVALENCIA: &str = concat!(
     r#"<?xml version="1.0" encoding="UTF-8"?>"#,
     r#"<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">"#,
-    r#"<infDPS Id="DPS355030810000000100013600001000000000000001">"#,
+    r#"<infDPS Id="DPS355030820000000100013600001000000000000001">"#,
     r#"<tpAmb>2</tpAmb>"#,
     r#"<dhEmi>2026-11-08T09:59:00-03:00</dhEmi>"#,
     r#"<verAplic>carimbar-"#,

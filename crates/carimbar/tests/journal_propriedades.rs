@@ -424,7 +424,7 @@ impl ExecutorFalso {
             "{}{}{}{}{:027}",
             MUNICIPIO,
             TpAmb::Homologacao.codigo(),
-            "1",
+            "2",
             CNPJ,
             *proximo
         )

@@ -78,11 +78,11 @@ fn dps_com_prestador(ambiente: TpAmb, inscricao: &str) -> Dps {
 }
 
 fn chave(ambiente: TpAmb) -> ChaveNfse {
-    chave_de(ambiente, '1', CNPJ)
+    chave_de(ambiente, '2', CNPJ)
 }
 
 fn chave_cpf(ambiente: TpAmb) -> ChaveNfse {
-    chave_de(ambiente, '2', &format!("000{CPF}"))
+    chave_de(ambiente, '1', &format!("000{CPF}"))
 }
 
 fn chave_de(ambiente: TpAmb, tipo: char, inscricao: &str) -> ChaveNfse {
@@ -103,7 +103,7 @@ fn chave_com_final(ambiente: TpAmb, final_digito: char) -> ChaveNfse {
         "{}{}{}{}{}",
         MUNICIPIO,
         ambiente.codigo(),
-        '1',
+        '2',
         CNPJ,
         "0".repeat(26)
     );
@@ -1034,7 +1034,7 @@ fn consulta_nfse_aceita_chave_cpf_e_recusa_tipo_diferente() {
         carimbar::nfse::ResultadoConsultaNfse::Correspondente(_)
     ));
 
-    let chave_tipo_errado = chave_de(ambiente, '1', &format!("000{CPF}"));
+    let chave_tipo_errado = chave_de(ambiente, '2', &format!("000{CPF}"));
     let xml = nfse_xml(&dps, &chave_tipo_errado, &dps.prestador.inscricao);
     let executor = ExecutorFalso::com(vec![Ok(resposta(
         200,

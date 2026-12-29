@@ -132,6 +132,8 @@ pub struct LoteDistribuicao {
     pub data_hora_processamento: Option<String>,
 }
 
+const MAX_BYTES_LOTE_ADN: usize = 32 * 1024 * 1024;
+
 /// Cliente da API de distribuição do ADN.
 pub struct ClienteAdn<'a> {
     ambiente: TpAmb,
@@ -201,12 +203,10 @@ impl<'a> ClienteAdn<'a> {
             });
         }
         let status = StatusDistribuicao::parse(status)?;
-        let mut documentos = Vec::new();
-        if let Some(lista) = objeto.get("LoteDFe").and_then(Value::as_array) {
-            for item in lista {
-                documentos.push(interpretar_documento(item)?);
-            }
-        }
+        let documentos = match objeto.get("LoteDFe").and_then(Value::as_array) {
+            Some(lista) => interpretar_documentos_com_limite(lista, MAX_BYTES_LOTE_ADN)?,
+            None => Vec::new(),
+        };
         let ultimo_nsu = documentos
             .iter()
             .map(|documento| documento.nsu)
@@ -228,6 +228,25 @@ impl<'a> ClienteAdn<'a> {
             data_hora_processamento: texto(objeto, "DataHoraProcessamento"),
         })
     }
+}
+
+fn interpretar_documentos_com_limite(
+    lista: &[Value],
+    limite_bytes: usize,
+) -> Result<Vec<DocumentoDistribuido>, ErroNfse> {
+    let mut documentos = Vec::with_capacity(lista.len());
+    let mut total_bytes = 0_usize;
+    for item in lista {
+        let documento = interpretar_documento(item)?;
+        total_bytes = total_bytes.saturating_add(documento.xml.len());
+        if total_bytes > limite_bytes {
+            return Err(ErroNfse::Json(format!(
+                "lote ADN excedeu o limite agregado de {limite_bytes} bytes descomprimidos"
+            )));
+        }
+        documentos.push(documento);
+    }
+    Ok(documentos)
 }
 
 fn interpretar_documento(valor: &Value) -> Result<DocumentoDistribuido, ErroNfse> {
@@ -285,5 +304,30 @@ fn texto(objeto: &serde_json::Map<String, Value>, campo: &str) -> Option<String>
         Value::String(texto) => Some(texto.clone()),
         Value::Number(numero) => Some(numero.to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nfse::comprimir_b64;
+    use serde_json::json;
+
+    #[test]
+    fn lote_adn_respeita_limite_agregado_de_bytes_descomprimidos() {
+        let xml_a = "<NFSe>12345</NFSe>";
+        let xml_b = "<NFSe>67890</NFSe>";
+        let b64_a = comprimir_b64(xml_a).expect("gzip a");
+        let b64_b = comprimir_b64(xml_b).expect("gzip b");
+        let lista = vec![
+            json!({"NSU": 1, "ArquivoXml": b64_a, "TipoDocumento": "NFSE"}),
+            json!({"NSU": 2, "ArquivoXml": b64_b, "TipoDocumento": "NFSE"}),
+        ];
+        let total = xml_a.len() + xml_b.len();
+        let ok = interpretar_documentos_com_limite(&lista, total).expect("no limite exato passa");
+        assert_eq!(ok.len(), 2);
+        let erro = interpretar_documentos_com_limite(&lista, total - 1)
+            .expect_err("acima do limite deve falhar");
+        assert!(matches!(erro, ErroNfse::Json(_)), "erro inesperado: {erro}");
     }
 }

@@ -635,6 +635,11 @@ fn criar_diretorio_pai(caminho: &Path) -> Result<(), ErroBootstrap> {
         fs::create_dir_all(pai).map_err(|erro| {
             ErroBootstrap::Caminho(format!("não foi possível criar {}: {erro}", pai.display()))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(pai, fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(())
 }
