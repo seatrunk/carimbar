@@ -132,7 +132,8 @@ pub struct LoteDistribuicao {
     pub data_hora_processamento: Option<String>,
 }
 
-const MAX_BYTES_LOTE_ADN: usize = 32 * 1024 * 1024;
+/// Teto agregado de bytes descomprimidos por lote ADN (32 MiB).
+const MAX_BYTES_LOTE_ADN: usize = 33_554_432;
 
 /// Cliente da API de distribuição do ADN.
 pub struct ClienteAdn<'a> {
@@ -315,6 +316,7 @@ mod tests {
 
     #[test]
     fn lote_adn_respeita_limite_agregado_de_bytes_descomprimidos() {
+        assert_eq!(MAX_BYTES_LOTE_ADN, 33_554_432);
         let xml_a = "<NFSe>12345</NFSe>";
         let xml_b = "<NFSe>67890</NFSe>";
         let b64_a = comprimir_b64(xml_a).expect("gzip a");

@@ -432,25 +432,38 @@ mod tests {
 
     #[test]
     fn ordenacao_considera_fuso_horario_em_utc() {
-        let brasilia = DataHoraFiscal::parse("2026-11-08T10:00:00-03:00").expect("brt");
-        let utc_antes = DataHoraFiscal::parse("2026-11-08T11:00:00+00:00").expect("utc");
+        let brasilia = DataHoraFiscal::parse("2026-11-08T10:15:30-03:00").expect("brt");
+        let utc_antes = DataHoraFiscal::parse("2026-11-08T11:15:30+00:00").expect("utc");
         assert!(utc_antes < brasilia);
 
-        let utc_igual = DataHoraFiscal::parse("2026-11-08T13:00:00+00:00").expect("utc igual");
-        assert_eq!(brasilia.segundos_utc(), utc_igual.segundos_utc());
+        let utc_igual = DataHoraFiscal::parse("2026-11-08T13:15:30+00:00").expect("utc igual");
+        let leste_igual = DataHoraFiscal::parse("2026-11-08T15:15:30+02:00").expect("leste igual");
+        assert_eq!(brasilia.segundos_utc(), 1_794_143_730);
+        assert_eq!(utc_igual.segundos_utc(), 1_794_143_730);
+        assert_eq!(leste_igual.segundos_utc(), 1_794_143_730);
         assert_ne!(brasilia.cmp(&utc_igual), std::cmp::Ordering::Equal);
         assert_eq!(brasilia.cmp(&brasilia), std::cmp::Ordering::Equal);
 
-        let janeiro = DataHoraFiscal::parse("2024-02-29T23:00:00-03:00").expect("bissexto");
+        let fevereiro = DataHoraFiscal::parse("2024-02-29T23:00:00-03:00").expect("bissexto");
         let marco = DataHoraFiscal::parse("2024-03-01T01:00:00+00:00").expect("marco");
-        assert!(marco < janeiro);
-        assert_eq!(
-            dias_desde_epoca(2024, 3, 1) - dias_desde_epoca(2024, 2, 29),
-            1
-        );
+        assert!(marco < fevereiro);
+
+        assert_eq!(dias_desde_epoca(2000, 1, 1), 10_957);
+        assert_eq!(dias_desde_epoca(2000, 1, 15), 10_971);
+        assert_eq!(dias_desde_epoca(2000, 2, 29), 11_016);
+        assert_eq!(dias_desde_epoca(2024, 2, 29), 19_782);
+        assert_eq!(dias_desde_epoca(2024, 3, 1), 19_783);
+        assert_eq!(dias_desde_epoca(2026, 3, 15), 20_527);
+        assert_eq!(dias_desde_epoca(2026, 11, 8), 20_765);
+        assert_eq!(dias_desde_epoca(2099, 12, 31), 47_481);
         assert_eq!(
             dias_desde_epoca(2025, 1, 1) - dias_desde_epoca(2024, 12, 31),
             1
         );
+
+        for segundos in [946_695_600u64, 1_709_210_096, 1_794_143_730, 4_102_430_400] {
+            let dh = DataHoraFiscal::de_segundos(segundos, '+', 0).expect("roundtrip");
+            assert_eq!(dh.segundos_utc(), segundos as i64);
+        }
     }
 }

@@ -454,5 +454,18 @@ mod tests {
         let cache = CacheParametros::novo(Duration::MAX);
         cache.guardar("k".to_owned(), "{}".to_owned());
         assert_eq!(cache.tamanho(), 0);
+
+        // Operações básicas de tamanho, invalidar e limpar.
+        let cache_ops = CacheParametros::padrao();
+        cache_ops.guardar("k1".to_owned(), "v1".to_owned());
+        cache_ops.guardar("k2".to_owned(), "v2".to_owned());
+        assert_eq!(cache_ops.tamanho(), 2);
+        cache_ops.invalidar("k1");
+        assert_eq!(cache_ops.tamanho(), 1);
+        assert_eq!(cache_ops.obter("k1"), None);
+        assert_eq!(cache_ops.obter("k2").as_deref(), Some("v2"));
+        cache_ops.limpar();
+        assert_eq!(cache_ops.tamanho(), 0);
+        assert_eq!(cache_ops.obter("k2"), None);
     }
 }
