@@ -511,6 +511,22 @@ impl KillSwitch for KillSwitchCompartilhado {
     }
 }
 
+/// `true` quando o código está rodando em um runtime Tokio multi-thread.
+pub fn runtime_multithread() -> bool {
+    tokio::runtime::Handle::try_current()
+        .map(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false)
+}
+
+/// Executa I/O síncrono bloqueante fora do pool async quando em runtime multi-thread.
+pub fn executar_bloqueante<T>(f: impl FnOnce() -> T) -> T {
+    if runtime_multithread() {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 /// Servidor MCP com as ferramentas da fachada.
 #[derive(Clone)]
 pub struct ServidorCarimbar {
@@ -544,37 +560,39 @@ impl ServidorCarimbar {
         empresa: Cnpj,
         f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
     ) -> Result<T, ErroFerramenta> {
-        let bootstrap = Bootstrap::novo(
-            self.config.opcoes(),
-            AmbienteVars::do_processo(),
-            &SystemChaveiro,
-        );
-        let cofre = bootstrap.abrir_cofre().map_err(ErroFerramenta::from)?;
-        let journal = bootstrap.abrir_journal().map_err(ErroFerramenta::from)?;
-        let certificado = Emissor::resolver_certificado(
-            &cofre,
-            &journal,
-            &empresa,
-            self.config.certificado.as_deref(),
-        )
-        .map_err(ErroFerramenta::from)?;
-        let executor = bootstrap
-            .criar_executor(&cofre, &empresa, &certificado)
+        executar_bloqueante(|| {
+            let bootstrap = Bootstrap::novo(
+                self.config.opcoes(),
+                AmbienteVars::do_processo(),
+                &SystemChaveiro,
+            );
+            let cofre = bootstrap.abrir_cofre().map_err(ErroFerramenta::from)?;
+            let journal = bootstrap.abrir_journal().map_err(ErroFerramenta::from)?;
+            let certificado = Emissor::resolver_certificado(
+                &cofre,
+                &journal,
+                &empresa,
+                self.config.certificado.as_deref(),
+            )
             .map_err(ErroFerramenta::from)?;
-        let mut emissor = Emissor::com_kill_switch(
-            cofre,
-            journal,
-            empresa,
-            executor.as_ref(),
-            Box::new(KillSwitchCompartilhado(self.config.kill_switch.clone())),
-        )
-        .map_err(ErroFerramenta::from)?;
-        emissor.selecionar_certificado(certificado);
-        #[cfg(debug_assertions)]
-        if let Some(relogio) = self.config.relogio {
-            emissor = emissor.com_relogio(relogio);
-        }
-        f(&mut emissor).map_err(ErroFerramenta::from)
+            let executor = bootstrap
+                .criar_executor(&cofre, &empresa, &certificado)
+                .map_err(ErroFerramenta::from)?;
+            let mut emissor = Emissor::com_kill_switch(
+                cofre,
+                journal,
+                empresa,
+                executor.as_ref(),
+                Box::new(KillSwitchCompartilhado(self.config.kill_switch.clone())),
+            )
+            .map_err(ErroFerramenta::from)?;
+            emissor.selecionar_certificado(certificado);
+            #[cfg(debug_assertions)]
+            if let Some(relogio) = self.config.relogio {
+                emissor = emissor.com_relogio(relogio);
+            }
+            f(&mut emissor).map_err(ErroFerramenta::from)
+        })
     }
 
     /// Abre a fachada de consulta, que nunca cadastra a empresa no journal.
@@ -583,30 +601,32 @@ impl ServidorCarimbar {
         empresa: Cnpj,
         f: impl FnOnce(&mut Emissor<'_>) -> Result<T, ErroEmissor>,
     ) -> Result<T, ErroFerramenta> {
-        let bootstrap = Bootstrap::novo(
-            self.config.opcoes(),
-            AmbienteVars::do_processo(),
-            &SystemChaveiro,
-        );
-        let cofre = bootstrap.abrir_cofre().map_err(ErroFerramenta::from)?;
-        let journal = bootstrap.abrir_journal().map_err(ErroFerramenta::from)?;
-        let certificado = Emissor::resolver_certificado(
-            &cofre,
-            &journal,
-            &empresa,
-            self.config.certificado.as_deref(),
-        )
-        .map_err(ErroFerramenta::from)?;
-        let executor = bootstrap
-            .criar_executor(&cofre, &empresa, &certificado)
+        executar_bloqueante(|| {
+            let bootstrap = Bootstrap::novo(
+                self.config.opcoes(),
+                AmbienteVars::do_processo(),
+                &SystemChaveiro,
+            );
+            let cofre = bootstrap.abrir_cofre().map_err(ErroFerramenta::from)?;
+            let journal = bootstrap.abrir_journal().map_err(ErroFerramenta::from)?;
+            let certificado = Emissor::resolver_certificado(
+                &cofre,
+                &journal,
+                &empresa,
+                self.config.certificado.as_deref(),
+            )
             .map_err(ErroFerramenta::from)?;
-        let mut emissor = Emissor::para_consulta(cofre, journal, empresa, executor.as_ref());
-        emissor.selecionar_certificado(certificado);
-        #[cfg(debug_assertions)]
-        if let Some(relogio) = self.config.relogio {
-            emissor = emissor.com_relogio(relogio);
-        }
-        f(&mut emissor).map_err(ErroFerramenta::from)
+            let executor = bootstrap
+                .criar_executor(&cofre, &empresa, &certificado)
+                .map_err(ErroFerramenta::from)?;
+            let mut emissor = Emissor::para_consulta(cofre, journal, empresa, executor.as_ref());
+            emissor.selecionar_certificado(certificado);
+            #[cfg(debug_assertions)]
+            if let Some(relogio) = self.config.relogio {
+                emissor = emissor.com_relogio(relogio);
+            }
+            f(&mut emissor).map_err(ErroFerramenta::from)
+        })
     }
 
     /// Executa uma ação por identificador e devolve o contexto conferido
@@ -2977,6 +2997,29 @@ mod tests_nfe {
         assert_eq!(valor["protocolo"], "135260000000001");
         assert_eq!(valor["codigo"], "110");
         assert_eq!(valor["motivo"], "Uso Denegado");
+    }
+
+    #[test]
+    fn executar_bloqueante_detecta_runtime_multithread_e_single_thread() {
+        assert!(!runtime_multithread());
+        assert_eq!(executar_bloqueante(|| 7), 7);
+
+        let rt_single = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt single");
+        rt_single.block_on(async {
+            assert!(!runtime_multithread());
+            assert_eq!(executar_bloqueante(|| 11), 11);
+        });
+
+        let rt_multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("rt multi");
+        rt_multi.block_on(async {
+            assert!(runtime_multithread());
+            assert_eq!(executar_bloqueante(|| 23), 23);
+        });
     }
 }
 

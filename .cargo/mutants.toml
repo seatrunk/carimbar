@@ -1,4 +1,1 @@
-exclude_re = [
-  # motivo: braço Enviada/Desconhecida devolve o mesmo EmAndamento do curinga
-  "^crates/carimbar/src/emissor[.]rs:.*: delete match arm EstadoOperacao::Enviada [|] EstadoOperacao::Desconhecida in Emissor<'a>::confirmar_nfse$",
-]
+exclude_re = []

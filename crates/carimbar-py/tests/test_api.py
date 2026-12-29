@@ -3247,6 +3247,31 @@ def test_consulta_por_id_nao_cadastra_empresa_desconhecida(tmp_path, monkeypatch
         assert journal.read_bytes() == antes
 
 
+def test_cofre_valido_ate_iso8601_e_acesso_concorrente(tmp_path, monkeypatch):
+    cofre = criar_cofre(tmp_path, monkeypatch)
+    metas = cofre.listar(CNPJ)
+    assert len(metas) == 1
+    assert "T" in metas[0]["valido_ate"]
+    assert metas[0]["valido_ate"].endswith("+00:00")
+    assert "SystemTime" not in metas[0]["valido_ate"]
+
+    erros = []
+
+    def trabalhador():
+        try:
+            assert len(cofre.listar(CNPJ)) == 1
+            cofre.verificar_auditoria()
+        except Exception as exc:
+            erros.append(exc)
+
+    threads = [threading.Thread(target=trabalhador) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not erros
+
+
 def test_selecoes_do_ci_tem_casos(tmp_path):
     raiz = Path(__file__).resolve().parent
     for selecao in ("not replay", "sem_replay", "not sem_replay"):
