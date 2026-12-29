@@ -11,8 +11,10 @@ use crate::transport::{ErroEnvio, Requisicao, Resposta};
 use crate::types::TpAmb;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+const MAX_ENTRADAS_CACHE: usize = 1024;
 
 /// Entrada de cache com instante de expiração.
 #[derive(Debug, Clone)]
@@ -49,25 +51,29 @@ impl CacheParametros {
 
     /// Remove todas as entradas.
     pub fn limpar(&self) {
-        self.entradas.lock().expect("cache").clear();
+        self.travar().clear();
     }
 
     /// Remove uma chave específica.
     pub fn invalidar(&self, chave: &str) {
-        self.entradas.lock().expect("cache").remove(chave);
+        self.travar().remove(chave);
     }
 
     /// Quantidade de entradas vivas.
     pub fn tamanho(&self) -> usize {
         let agora = Instant::now();
-        let mut entradas = self.entradas.lock().expect("cache");
-        entradas.retain(|_, entrada| entrada.expira_em > agora);
+        let mut entradas = self.travar();
+        limpar_expiradas_em(&mut entradas, agora);
         entradas.len()
+    }
+
+    fn travar(&self) -> MutexGuard<'_, HashMap<String, EntradaCache>> {
+        self.entradas.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn obter(&self, chave: &str) -> Option<String> {
         let agora = Instant::now();
-        let mut entradas = self.entradas.lock().expect("cache");
+        let mut entradas = self.travar();
         match entradas.get(chave) {
             Some(entrada) if entrada.expira_em > agora => Some(entrada.corpo.clone()),
             Some(_) => {
@@ -79,12 +85,48 @@ impl CacheParametros {
     }
 
     fn guardar(&self, chave: String, corpo: String) {
-        let expira_em = Instant::now() + self.ttl;
-        self.entradas
-            .lock()
-            .expect("cache")
-            .insert(chave, EntradaCache { corpo, expira_em });
+        let agora = Instant::now();
+        let Some(expira_em) = agora.checked_add(self.ttl) else {
+            return;
+        };
+        let mut entradas = self.travar();
+        inserir_com_limite(
+            &mut entradas,
+            chave,
+            corpo,
+            expira_em,
+            agora,
+            MAX_ENTRADAS_CACHE,
+        );
     }
+}
+
+fn limpar_expiradas_em(entradas: &mut HashMap<String, EntradaCache>, agora: Instant) {
+    entradas.retain(|_, entrada| entrada.expira_em > agora);
+}
+
+fn inserir_com_limite(
+    entradas: &mut HashMap<String, EntradaCache>,
+    chave: String,
+    corpo: String,
+    expira_em: Instant,
+    agora: Instant,
+    limite: usize,
+) {
+    if limite == 0 {
+        return;
+    }
+    limpar_expiradas_em(entradas, agora);
+    if !entradas.contains_key(&chave)
+        && entradas.len() >= limite
+        && let Some(mais_antiga) = entradas
+            .iter()
+            .min_by_key(|(_, entrada)| entrada.expira_em)
+            .map(|(chave_antiga, _)| chave_antiga.clone())
+    {
+        entradas.remove(&mais_antiga);
+    }
+    entradas.insert(chave, EntradaCache { corpo, expira_em });
 }
 
 /// Parâmetros de convênio do município.
@@ -332,5 +374,98 @@ fn numero_ou_texto(objeto: &Map<String, Value>, campo: &str) -> Option<String> {
         Value::Number(numero) => Some(numero.to_string()),
         Value::Bool(valor) => Some(u8::from(*valor).to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_limita_capacidade_limpa_expiradas_e_nao_entra_em_panic_com_ttl_max() {
+        let agora = Instant::now();
+        let mut entradas = HashMap::new();
+        inserir_com_limite(
+            &mut entradas,
+            "zero".to_owned(),
+            "{}".to_owned(),
+            agora + Duration::from_secs(10),
+            agora,
+            0,
+        );
+        assert!(entradas.is_empty());
+
+        entradas.insert(
+            "no-limite".to_owned(),
+            EntradaCache {
+                corpo: "{}".to_owned(),
+                expira_em: agora,
+            },
+        );
+        inserir_com_limite(
+            &mut entradas,
+            "a".to_owned(),
+            "1".to_owned(),
+            agora + Duration::from_secs(5),
+            agora,
+            2,
+        );
+        assert_eq!(entradas.len(), 1);
+        assert!(!entradas.contains_key("no-limite"));
+
+        inserir_com_limite(
+            &mut entradas,
+            "b".to_owned(),
+            "2".to_owned(),
+            agora + Duration::from_secs(10),
+            agora,
+            2,
+        );
+        assert_eq!(entradas.len(), 2);
+
+        // Atualizar chave existente com o cache cheio não deve despejar outra.
+        inserir_com_limite(
+            &mut entradas,
+            "b".to_owned(),
+            "2b".to_owned(),
+            agora + Duration::from_secs(15),
+            agora,
+            2,
+        );
+        assert_eq!(entradas.len(), 2);
+        assert_eq!(entradas["b"].corpo, "2b");
+        assert!(entradas.contains_key("a"));
+
+        // Inserir nova chave com o cache cheio despeja a mais antiga ("a").
+        inserir_com_limite(
+            &mut entradas,
+            "c".to_owned(),
+            "3".to_owned(),
+            agora + Duration::from_secs(20),
+            agora,
+            2,
+        );
+        assert_eq!(entradas.len(), 2);
+        assert!(!entradas.contains_key("a"));
+        assert!(entradas.contains_key("b"));
+        assert!(entradas.contains_key("c"));
+
+        // TTL gigante não causa panic em guardar().
+        let cache = CacheParametros::novo(Duration::MAX);
+        cache.guardar("k".to_owned(), "{}".to_owned());
+        assert_eq!(cache.tamanho(), 0);
+
+        // Operações básicas de tamanho, invalidar e limpar.
+        let cache_ops = CacheParametros::padrao();
+        cache_ops.guardar("k1".to_owned(), "v1".to_owned());
+        cache_ops.guardar("k2".to_owned(), "v2".to_owned());
+        assert_eq!(cache_ops.tamanho(), 2);
+        cache_ops.invalidar("k1");
+        assert_eq!(cache_ops.tamanho(), 1);
+        assert_eq!(cache_ops.obter("k1"), None);
+        assert_eq!(cache_ops.obter("k2").as_deref(), Some("v2"));
+        cache_ops.limpar();
+        assert_eq!(cache_ops.tamanho(), 0);
+        assert_eq!(cache_ops.obter("k2"), None);
     }
 }

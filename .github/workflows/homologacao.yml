@@ -18,12 +18,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: homologacao-manual
+  cancel-in-progress: false
+
 env:
   CARIMBAR_PRODUCAO: "0"
 
 jobs:
   homologar:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: homologacao
     steps:
       - uses: actions/checkout@v5
@@ -45,6 +50,7 @@ jobs:
           CARIMBAR_CANCELAR_CHAVE: ${{ secrets.CARIMBAR_CANCELAR_CHAVE }}
         run: ./scripts/homologacao.sh
       - name: Publica apenas o resumo redigido
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: homologacao-resumo

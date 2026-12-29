@@ -224,7 +224,7 @@ fn dps_minima_serializa_na_ordem_do_xsd_de_homologacao() {
     let xml = dps(TpAmb::Homologacao).para_xml().expect("XML");
     assert!(xml.starts_with("<?xml"));
     assert!(xml.contains("xmlns=\"http://www.sped.fazenda.gov.br/nfse\""));
-    assert!(xml.contains("<infDPS Id=\"DPS355030810000000100013600001000000000000001\">"));
+    assert!(xml.contains("<infDPS Id=\"DPS355030820000000100013600001000000000000001\">"));
     assert!(xml.contains("<finNFSe>0</finNFSe>"));
     let pos = |trecho: &str| xml.find(trecho).expect(trecho);
     assert!(pos("<tpAmb>") < pos("<dhEmi>"));
@@ -641,7 +641,7 @@ fn consulta_de_nfse_e_dps_usa_get_e_placeholders() {
     .to_string()
     .into_bytes();
     let corpo_dps = serde_json::json!({
-        "idDps": "DPS355030810000000100013600001000000000000001",
+        "idDps": "DPS355030820000000100013600001000000000000001",
         "chaveAcesso": chave(TpAmb::Homologacao).as_str()
     })
     .to_string()
@@ -1634,8 +1634,8 @@ mod dps_xml_pela_fachada {
         let executor = ExecutorFalso::default();
         let mut emissor = emissor(&executor);
         let xml = dps(TpAmb::Homologacao).para_xml().expect("XML");
-        let id = "DPS355030810000000100013600001000000000000001";
-        let divergente = xml.replace(id, "DPS355030810000000100013600001000000000000002");
+        let id = "DPS355030820000000100013600001000000000000001";
+        let divergente = xml.replace(id, "DPS355030820000000100013600001000000000000002");
         assert_ne!(xml, divergente);
         let erro = emissor
             .preparar_nfse_xml(&divergente)

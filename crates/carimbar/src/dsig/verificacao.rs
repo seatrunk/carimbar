@@ -48,7 +48,7 @@ pub fn verificar_com_perfil(
     documento: &Documento,
     perfil: PerfilAssinatura,
 ) -> Result<Verificacao, ErroDsig> {
-    documento.to_xml()?;
+    crate::xml::validacao::validar(documento)?;
     let assinaturas: Vec<Caminho> = documento
         .caminhos_por_local("Signature")
         .into_iter()

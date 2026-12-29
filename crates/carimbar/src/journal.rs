@@ -353,10 +353,22 @@ impl std::fmt::Debug for Journal {
     }
 }
 
+#[cfg(unix)]
+fn restringir_arquivo_privado(caminho: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(caminho, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restringir_arquivo_privado(_caminho: &Path) {}
+
 impl Journal {
     /// Abre ou cria o journal no caminho informado.
     pub fn abrir(caminho: impl AsRef<Path>) -> Result<Self, ErroEmissor> {
-        Self::iniciar(Connection::open(caminho)?)
+        let caminho = caminho.as_ref();
+        let conn = Connection::open(caminho)?;
+        restringir_arquivo_privado(caminho);
+        Self::iniciar(conn, true)
     }
 
     /// Abre um journal existente somente para leitura, sem criar ou migrar.
@@ -380,10 +392,10 @@ impl Journal {
 
     /// Cria um journal efêmero em memória.
     pub fn em_memoria() -> Result<Self, ErroEmissor> {
-        Self::iniciar(Connection::open_in_memory()?)
+        Self::iniciar(Connection::open_in_memory()?, false)
     }
 
-    fn iniciar(mut conn: Connection) -> Result<Self, ErroEmissor> {
+    fn iniciar(mut conn: Connection, em_arquivo: bool) -> Result<Self, ErroEmissor> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let versao: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if !(0..=VERSAO_SCHEMA).contains(&versao) {
@@ -393,6 +405,9 @@ impl Journal {
             });
         }
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        if em_arquivo {
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        }
         if versao < VERSAO_SCHEMA {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let versao: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -2942,6 +2957,8 @@ fn criar_schema(conn: &Connection) -> Result<(), ErroEmissor> {
          );
          CREATE INDEX IF NOT EXISTS operacoes_empresa_estado
              ON operacoes (empresa, ambiente, estado);
+         CREATE INDEX IF NOT EXISTS operacoes_chave_nfse
+             ON operacoes (empresa, ambiente, tipo, chave_nfse);
          CREATE TABLE IF NOT EXISTS adn_cursor (
              empresa TEXT NOT NULL,
              ambiente TEXT NOT NULL,
@@ -2977,7 +2994,9 @@ fn criar_schema(conn: &Connection) -> Result<(), ErroEmissor> {
              operacao INTEGER NOT NULL,
              em_voo INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (empresa, ambiente, serie, numero)
-         );",
+         );
+         CREATE INDEX IF NOT EXISTS reservas_nfe_operacao
+             ON reservas_nfe (operacao);",
     )?;
     Ok(())
 }
@@ -3014,7 +3033,9 @@ fn garantir_schema_pedido(conn: &Connection) -> Result<(), ErroEmissor> {
              operacao INTEGER NOT NULL,
              em_voo INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (empresa, ambiente, serie, numero)
-         );",
+         );
+         CREATE INDEX IF NOT EXISTS reservas_nfe_operacao
+             ON reservas_nfe (operacao);",
     )?;
     Ok(())
 }

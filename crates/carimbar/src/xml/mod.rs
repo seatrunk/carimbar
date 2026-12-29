@@ -23,7 +23,7 @@ mod documento;
 mod erro;
 mod escrita;
 mod leitura;
-mod validacao;
+pub(crate) mod validacao;
 
 #[cfg(feature = "xsd")]
 pub mod xsd;

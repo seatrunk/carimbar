@@ -99,6 +99,15 @@ impl std::fmt::Debug for Cofre {
     }
 }
 
+#[cfg(unix)]
+fn restringir_arquivo_privado(caminho: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(caminho, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restringir_arquivo_privado(_caminho: &Path) {}
+
 impl Cofre {
     /// Cria um cofre novo em `caminho` com uma KEK já provisionada.
     ///
@@ -109,7 +118,10 @@ impl Cofre {
         caminho: impl AsRef<Path>,
         provedor: Box<dyn ProvedorKek>,
     ) -> Result<Self, ErroCofre> {
-        Self::iniciar(Connection::open(caminho)?, provedor, None)
+        let caminho = caminho.as_ref();
+        let conn = Connection::open(caminho)?;
+        restringir_arquivo_privado(caminho);
+        Self::iniciar(conn, provedor, None)
     }
 
     /// Cria um cofre efêmero em memória, útil para testes e uso descartável.
@@ -134,13 +146,12 @@ impl Cofre {
         senha: &str,
         custo: CustoKdf,
     ) -> Result<Self, ErroCofre> {
+        let caminho = caminho.as_ref();
         let sal = Sal::novo()?;
         let chave = ChaveMestra::derivar(senha, &sal, custo)?;
-        Self::iniciar(
-            Connection::open(caminho)?,
-            Box::new(chave),
-            Some((sal, custo)),
-        )
+        let conn = Connection::open(caminho)?;
+        restringir_arquivo_privado(caminho);
+        Self::iniciar(conn, Box::new(chave), Some((sal, custo)))
     }
 
     /// Abre um cofre existente com uma KEK já provisionada.

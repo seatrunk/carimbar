@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
@@ -82,9 +83,18 @@ impl RaizesPadrao {
 
 /// Monta o conjunto padrão embutido: Mozilla mais ICP-Brasil.
 ///
-/// A montagem é feita a cada chamada; o resultado é independente e pode ser
-/// reutilizado pelo chamador enquanto o cliente existir.
+/// O conjunto é inicializado uma única vez por processo em cache interno e
+/// clonado a partir dele nas chamadas seguintes.
 pub fn raizes_padrao() -> RaizesPadrao {
+    static CACHE: OnceLock<RaizesPadrao> = OnceLock::new();
+    if let Some(em_cache) = CACHE.get() {
+        return em_cache.clone();
+    }
+    let montado = montar_raizes_padrao();
+    CACHE.get_or_init(|| montado).clone()
+}
+
+fn montar_raizes_padrao() -> RaizesPadrao {
     let mut store = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
