@@ -521,12 +521,11 @@ impl<'a> Bootstrap<'a> {
     ) -> Result<ClienteMtls, ErroBootstrap> {
         let identidade = Identidade::do_a1(certificado)?;
         let opcoes = OpcoesTransporte::default();
-        match self.resolver_raizes()? {
-            Some(diretorio) => Ok(ClienteMtls::com_diretorio_raizes(
-                identidade, &diretorio, opcoes,
-            )?),
-            None => Ok(ClienteMtls::com_raizes_padrao(identidade, opcoes)?),
-        }
+        let cliente = match self.resolver_raizes()? {
+            Some(diretorio) => ClienteMtls::com_diretorio_raizes(identidade, &diretorio, opcoes)?,
+            None => ClienteMtls::com_raizes_padrao(identidade, opcoes)?,
+        };
+        Ok(cliente.com_proxy_do_ambiente()?)
     }
 
     /// Relógio fiscal seguro, respeitando o relógio injetado.

@@ -3,10 +3,12 @@
 //! Status: implementação da Etapa 4 (`docs/plano-mvp.md`, issue #17).
 
 use carimbar_cli::mcp::{Config, ServidorCarimbar};
+use carimbar_cli::telemetria;
 use rmcp::ServiceExt;
 
 #[tokio::main]
 async fn main() {
+    telemetria::inicializar_do_ambiente();
     if let Err(erro) = executar().await {
         eprintln!("carimbar-mcp: {erro}");
         std::process::exit(1);

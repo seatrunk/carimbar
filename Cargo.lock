@@ -546,6 +546,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tracing",
  "webpki-roots",
  "x509-parser",
  "xsd-schema",
@@ -564,6 +565,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

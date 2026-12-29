@@ -21,7 +21,8 @@ pub use evento::{
     interpretar_ret_evento, interpretar_ret_inut,
 };
 pub use modelo::{
-    Destinatario, Emitente, Endereco, IbsCbsItem, Item, NotaFiscal, Pagamento, TotalIbsCbs,
+    Cofins, Destinatario, Emitente, Endereco, IbsCbsItem, Icms, ImpostosItem, Item, NotaFiscal,
+    Pagamento, Pis, TotalIbsCbs,
 };
 
 /// Assina um XML de NF-e já serializado com o perfil SHA-1.

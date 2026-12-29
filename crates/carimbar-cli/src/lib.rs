@@ -6,6 +6,7 @@
 #![allow(missing_docs)]
 
 pub mod cli;
+pub mod telemetria;
 
 #[cfg(feature = "mcp")]
 pub mod mcp;
