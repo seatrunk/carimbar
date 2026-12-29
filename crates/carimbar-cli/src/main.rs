@@ -6,10 +6,9 @@
 //!
 //! Status: implementação da Etapa 4 (`docs/plano-mvp.md`, issue #16).
 
-use carimbar_cli::{cli, telemetria};
+use carimbar_cli::cli;
 
 fn main() {
-    telemetria::inicializar_do_ambiente();
     let codigo = match cli::executar() {
         Ok(()) => 0,
         Err(erro) => {

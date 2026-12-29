@@ -243,11 +243,26 @@ fn parse_no_proxy(valor: &str) -> Vec<String> {
         .collect()
 }
 
+fn primeira_nao_vazia(candidatas: &[Option<String>]) -> Option<&str> {
+    candidatas
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
 fn resolver_proxy_de(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
-) -> Result<(Option<ProxyHttp>, Vec<String>), ErroTransporte> {
-    let regras = no_proxy.map(parse_no_proxy).unwrap_or_default();
+) -> Result<(Option<ProxyHttp>, Option<Vec<String>>), ErroTransporte> {
+    let regras = match no_proxy {
+        Some(valor) => {
+            let lista = parse_no_proxy(valor);
+            if lista.is_empty() { None } else { Some(lista) }
+        }
+        None => None,
+    };
     let configurado = match proxy.map(str::trim).filter(|s| !s.is_empty()) {
         Some(url) => Some(ProxyHttp::parse(url)?),
         None => None,
@@ -385,18 +400,21 @@ impl ClienteMtls {
 
     /// Carrega `HTTPS_PROXY`/`https_proxy` e `NO_PROXY`/`no_proxy` do ambiente.
     pub fn com_proxy_do_ambiente(mut self) -> Result<Self, ErroTransporte> {
-        let proxy_env = std::env::var("HTTPS_PROXY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("https_proxy").ok());
-        let no_proxy_env = std::env::var("NO_PROXY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("no_proxy").ok());
-        let (proxy, no_proxy) = resolver_proxy_de(proxy_env.as_deref(), no_proxy_env.as_deref())?;
+        let proxy_env = [
+            std::env::var("HTTPS_PROXY").ok(),
+            std::env::var("https_proxy").ok(),
+        ];
+        let no_proxy_env = [
+            std::env::var("NO_PROXY").ok(),
+            std::env::var("no_proxy").ok(),
+        ];
+        let (proxy, no_proxy) = resolver_proxy_de(
+            primeira_nao_vazia(&proxy_env),
+            primeira_nao_vazia(&no_proxy_env),
+        )?;
         self.proxy = proxy.or(self.proxy);
-        if !no_proxy.is_empty() {
-            self.no_proxy = no_proxy;
+        if let Some(regras) = no_proxy {
+            self.no_proxy = regras;
         }
         Ok(self)
     }
@@ -1661,6 +1679,7 @@ mod tests {
         assert!(ProxyHttp::parse("http://user@").is_err());
         assert!(ProxyHttp::parse("http://[::1").is_err());
         assert!(ProxyHttp::parse("http://[::1]abc").is_err());
+        assert!(ProxyHttp::parse("http://[::1]x8080").is_err());
         assert!(ProxyHttp::parse("http://proxy.local\r\n").is_err());
         assert!(ProxyHttp::parse("http://proxy local:3128").is_err());
         assert!(ProxyHttp::parse("http://").is_err());
@@ -1701,17 +1720,26 @@ mod tests {
             Err(ErroTransporte::Timeout("teste"))
         ));
 
+        assert_eq!(
+            primeira_nao_vazia(&[Some("  ".to_owned()), Some(" http://p:80 ".to_owned())]),
+            Some("http://p:80")
+        );
+        assert_eq!(primeira_nao_vazia(&[None, Some("".to_owned())]), None);
+
         let (p_ok, np_ok) = resolver_proxy_de(
             Some(" http://proxy.local:8080 "),
             Some("localhost, .gov.br"),
         )
         .expect("config");
         assert_eq!(p_ok.as_ref().map(|p| p.porta), Some(8080));
-        assert_eq!(np_ok, vec!["localhost", ".gov.br"]);
+        assert_eq!(
+            np_ok,
+            Some(vec!["localhost".to_owned(), ".gov.br".to_owned()])
+        );
 
-        let (p_vazio, np_vazio) = resolver_proxy_de(Some("   "), None).expect("vazio");
+        let (p_vazio, np_vazio) = resolver_proxy_de(Some("   "), Some(" , ")).expect("vazio");
         assert!(p_vazio.is_none());
-        assert!(np_vazio.is_empty());
+        assert!(np_vazio.is_none());
 
         use std::io::Cursor;
         let ok_resp = b"HTTP/1.1 200 OK\r\n\r\n";

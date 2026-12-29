@@ -475,6 +475,9 @@ fn transporte_conecta_via_proxy_connect_e_descomprime_gzip_e_deflate() {
     .expect("cliente")
     .com_proxy(&format!("http://user:senha@127.0.0.1:{porta_proxy}"))
     .expect("proxy");
+    let dbg_cliente = format!("{cliente:?}");
+    assert!(dbg_cliente.contains("ClienteMtls"));
+    assert!(!dbg_cliente.contains("senha"));
     let resp = cliente
         .executar(&Requisicao::get(format!(
             "https://127.0.0.1:{porta_tls}/ok"
@@ -504,7 +507,7 @@ fn transporte_conecta_via_proxy_connect_e_descomprime_gzip_e_deflate() {
     assert!(matches!(err, ErroEnvio::AntesDoEnvio(_)));
     h_407.join().expect("407");
 
-    // 3. NO_PROXY ignora proxy e conecta direto + deflate
+    // 3. NO_PROXY ignora proxy e conecta direto + deflate + executar_seguro
     let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
     zl.write_all(b"direto-deflate").expect("zl");
     let zl_corpo = zl.finish().expect("zl finish");
@@ -516,17 +519,68 @@ fn transporte_conecta_via_proxy_connect_e_descomprime_gzip_e_deflate() {
     raw_zl.extend_from_slice(&zl_corpo);
 
     let (porta_direto, h_direto) = servidor_mtls_uma_resposta(raw_zl);
-    let cliente_no_proxy =
-        ClienteMtls::novo(identidade(), std::slice::from_ref(&pki.ca_der), opcoes)
-            .expect("cliente")
-            .com_proxy("http://127.0.0.1:1")
-            .expect("proxy invalido ignorado")
-            .com_no_proxy(vec!["127.0.0.1".to_owned()]);
+    let cliente_no_proxy = ClienteMtls::novo(
+        identidade(),
+        std::slice::from_ref(&pki.ca_der),
+        opcoes.clone(),
+    )
+    .expect("cliente")
+    .com_proxy("http://127.0.0.1:1")
+    .expect("proxy invalido ignorado")
+    .com_no_proxy(vec!["127.0.0.1".to_owned()])
+    .com_proxy_do_ambiente()
+    .expect("proxy ambiente");
     let resp_direto = cliente_no_proxy
-        .executar(&Requisicao::get(format!(
+        .executar_seguro(&Requisicao::get(format!(
             "https://127.0.0.1:{porta_direto}/direto"
         )))
         .expect("direto sem proxy");
     assert_eq!(resp_direto.texto().expect("utf8"), "direto-deflate");
     h_direto.join().expect("direto");
+
+    // 4. Sonda via proxy + com_raizes_padrao + Bootstrap
+    let (porta_sonda, h_sonda) = servidor_mtls_uma_resposta(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+    );
+    let (porta_proxy_sonda, h_proxy_sonda) = proxy_connect_local(true, None);
+    let cliente_sonda = ClienteMtls::novo(
+        identidade(),
+        std::slice::from_ref(&pki.ca_der),
+        opcoes.clone(),
+    )
+    .expect("cliente sonda")
+    .com_proxy(&format!("http://127.0.0.1:{porta_proxy_sonda}"))
+    .expect("proxy sonda");
+    let sonda = cliente_sonda.sondar(&format!("https://127.0.0.1:{porta_sonda}/sonda"));
+    assert!(sonda.sucesso());
+    assert_eq!(sonda.status_http, Some(200));
+    h_sonda.join().expect("sonda");
+    h_proxy_sonda.join().expect("proxy sonda");
+
+    let padrao = ClienteMtls::com_raizes_padrao(identidade(), opcoes)
+        .expect("raizes padrao")
+        .com_proxy_do_ambiente()
+        .expect("env");
+    assert!(format!("{padrao:?}").contains("ClienteMtls"));
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("auditoria-p3-bootstrap");
+    let _ = std::fs::remove_dir_all(&dir);
+    let opcoes_bs = carimbar::bootstrap::Opcoes {
+        cofre: Some(dir.join("cofre.db")),
+        journal: Some(dir.join("journal.db")),
+        ..carimbar::bootstrap::Opcoes::default()
+    };
+    let chaveiro = carimbar::vault::ChaveiroMemoria::novo();
+    let env_bs = carimbar::bootstrap::AmbienteVars {
+        carimbar_kek: Some(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned()
+                .into(),
+        ),
+        ..carimbar::bootstrap::AmbienteVars::default()
+    };
+    let bs = carimbar::bootstrap::Bootstrap::novo(opcoes_bs, env_bs, &chaveiro);
+    let _ = bs.inicializar().expect("init");
+    let cnpj = Cnpj::parse("00000001000136").expect("cnpj");
+    assert!(bs.criar_sonda_diagnostico(None, &cnpj, None).is_err());
 }

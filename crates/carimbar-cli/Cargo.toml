@@ -37,6 +37,7 @@ carimbar.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 base64 = { version = "0.22", optional = true }
 getrandom = { version = "0.4", optional = true }
 rmcp = { version = "3.9", features = ["transport-io"], optional = true }
