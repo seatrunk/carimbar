@@ -244,10 +244,17 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+      - name: Baixa wheels
+        uses: actions/download-artifact@v4
         with:
+          pattern: wheel-*
           path: dist
           merge-multiple: true
+      - name: Baixa sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
       - name: Lista os artefatos
         run: ls -l dist
       - name: Confere metadados com twine
@@ -267,10 +274,17 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Baixa wheels
+        uses: actions/download-artifact@v4
         with:
+          pattern: wheel-*
           path: dist
           merge-multiple: true
+      - name: Baixa sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
