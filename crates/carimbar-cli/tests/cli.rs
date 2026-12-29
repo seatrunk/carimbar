@@ -4113,7 +4113,7 @@ fn replay_desconhecido(dir: &Path) {
 }
 
 fn chave_da_reconciliacao() -> String {
-    format!("{}{}{}{}{}", "3550308", "2", "1", CNPJ, "0".repeat(27))
+    format!("{}{}{}{}{}", "3550308", "2", "2", CNPJ, "0".repeat(27))
 }
 
 fn nfse_reconciliada(dps: &str) -> String {

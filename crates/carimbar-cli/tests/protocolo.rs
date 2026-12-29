@@ -2846,7 +2846,7 @@ fn resposta_simulada(status: u16, corpo: impl Into<Vec<u8>>) -> Result<Resposta,
 }
 
 fn chave_reconciliacao() -> String {
-    format!("3550308{}{}{}{}", 2, 1, CNPJ, "0".repeat(27))
+    format!("3550308{}{}{}{}", 2, 2, CNPJ, "0".repeat(27))
 }
 
 fn corpo_dps_reconciliacao(id_dps: &str, chave: &str) -> String {

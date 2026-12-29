@@ -175,7 +175,7 @@ fn corpo_autorizacao() -> Vec<u8> {
         "tipoAmbiente": 2,
         "versaoAplicativo": "SefinNac_1.0.0",
         "dataHoraProcessamento": "2026-11-08T10:00:01-03:00",
-        "idDps": "DPS355030820000000100013600001000000000000001",
+        "idDps": "DPS355030810000000100013600001000000000000001",
         "chaveAcesso": chave(TpAmb::Homologacao).as_str(),
         "nfseXmlGZipB64": comprimir_b64(xml).expect("comprime"),
         "alertas": []
@@ -189,7 +189,7 @@ fn corpo_rejeicao() -> Vec<u8> {
         "tipoAmbiente": 2,
         "versaoAplicativo": "SefinNac_1.0.0",
         "dataHoraProcessamento": "2026-11-08T10:00:01-03:00",
-        "idDps": "DPS355030820000000100013600001000000000000001",
+        "idDps": "DPS355030810000000100013600001000000000000001",
         "erros": [{"codigo": "E0001", "descricao": "DPS invalida", "complemento": "campo X"}]
     })
     .to_string()
@@ -439,7 +439,7 @@ fn emitir_assina_envia_e_interpreta_autorizacao() {
     };
     assert_eq!(
         autorizada.id_dps,
-        "DPS355030820000000100013600001000000000000001"
+        "DPS355030810000000100013600001000000000000001"
     );
     assert_eq!(
         autorizada.chave.as_str(),
