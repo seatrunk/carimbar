@@ -375,14 +375,6 @@ fn evento_exige_confirmacao(
     ))
 }
 
-fn ambiente_do_diagnostico(resultado: Result<TpAmb, ErroEmissor>) -> (TpAmb, Option<String>) {
-    match resultado {
-        Ok(ambiente) => (ambiente, None),
-        Err(ErroEmissor::EmpresaNaoEncontrada(_)) => (TpAmb::Homologacao, None),
-        Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
-    }
-}
-
 /// Payload exato vinculado a um token.
 #[derive(Debug, Clone)]
 enum Payload {
@@ -595,6 +587,22 @@ impl ServidorCarimbar {
         })
     }
 
+    /// Abre o emissor e só consome o token de uso único depois que cofre e journal abrirem.
+    fn com_emissor_confirmacao<T>(
+        &self,
+        token: &str,
+        empresa: Cnpj,
+        f: impl FnOnce(&mut Emissor<'_>, Preparacao) -> Result<T, ErroEmissor>,
+    ) -> Result<T, ErroFerramenta> {
+        self.com_emissor(empresa, |emissor| {
+            let preparacao = match self.preparacoes.retirar(token) {
+                Ok(preparacao) => preparacao,
+                Err(erro) => return Ok(Err(erro)),
+            };
+            f(emissor, preparacao).map(Ok)
+        })?
+    }
+
     /// Abre a fachada de consulta, que nunca cadastra a empresa no journal.
     fn com_emissor_consulta<T>(
         &self,
@@ -788,11 +796,11 @@ struct ConfirmarEmissaoNfeReq {
 
 #[cfg(feature = "nfe-sha1")]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ConsultarNfeReq {
+struct ConsultarNfeReq {
     /// CNPJ da empresa.
-    pub empresa: String,
+    empresa: String,
     /// Chave de acesso de 44 posições.
-    pub chave: String,
+    chave: String,
 }
 
 #[cfg(feature = "nfe-sha1")]
@@ -948,11 +956,10 @@ impl ServidorCarimbar {
             return Err(ErroFerramenta::uso("token não é de emissão"));
         }
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
-        let preparacao = self.preparacoes.retirar(&req.token)?;
         match payload {
             Payload::Emissao(dps_xml) => {
                 let (resultado, contexto, operacao) =
-                    self.com_emissor(preparacao.empresa, |emissor| {
+                    self.com_emissor_confirmacao(&req.token, preparacao.empresa, |emissor, _| {
                         let preparada = emissor.preparar_nfse_xml(&dps_xml)?;
                         let resultado = emissor.confirmar_nfse(preparada.id());
                         let (contexto, operacao) = contexto_do_resultado(
@@ -965,8 +972,8 @@ impl ServidorCarimbar {
                 concluir_json(resultado, contexto, operacao, resultado_nfse)
             }
             Payload::EmissaoPedido(operacao_id) => {
-                let (resultado, contexto, operacao, id_venda, numero_dps) =
-                    self.com_emissor(preparacao.empresa, |emissor| {
+                let (resultado, contexto, operacao, id_venda, numero_dps) = self
+                    .com_emissor_confirmacao(&req.token, preparacao.empresa, |emissor, _| {
                         let conferida = emissor.operacao_conferida(operacao_id)?;
                         let resultado = if conferida.estado == EstadoOperacao::Enviada
                             || conferida.estado == EstadoOperacao::Desconhecida
@@ -1078,14 +1085,14 @@ impl ServidorCarimbar {
             return Err(ErroFerramenta::uso("token não é de cancelamento"));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
-        let preparacao = self.preparacoes.retirar(&req.token)?;
-        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
-            let preparada = emissor.preparar_cancelamento(&evento)?;
-            let resultado = emissor.confirmar_cancelamento(preparada.id());
-            let (contexto, operacao) =
-                contexto_do_resultado(emissor, preparada.id(), resultado.as_ref().err());
-            Ok((resultado, contexto, operacao))
-        })?;
+        let (resultado, contexto, operacao) =
+            self.com_emissor_confirmacao(&req.token, preparacao.empresa, |emissor, _| {
+                let preparada = emissor.preparar_cancelamento(&evento)?;
+                let resultado = emissor.confirmar_cancelamento(preparada.id());
+                let (contexto, operacao) =
+                    contexto_do_resultado(emissor, preparada.id(), resultado.as_ref().err());
+                Ok((resultado, contexto, operacao))
+            })?;
         concluir_json(resultado, contexto, operacao, resultado_nfse)
     }
 
@@ -1223,15 +1230,15 @@ impl ServidorCarimbar {
             Ok(cofre) => (Some(cofre), None),
             Err(erro) => (None, Some(erro.to_string())),
         };
-        let (journal, falha_journal) = match bootstrap.abrir_journal_leitura() {
+        let resultado_journal = bootstrap.abrir_journal_leitura();
+        let (ambiente, falha_ambiente) = match &resultado_journal {
+            Ok(journal) => bootstrap.ambiente_para_diagnostico(Ok(journal), &empresa),
+            Err(erro) => bootstrap.ambiente_para_diagnostico(Err(&erro.to_string()), &empresa),
+        };
+        let (journal, falha_journal) = match resultado_journal {
             Ok(journal) => (Some(journal), None),
             Err(erro) => (None, Some(erro.to_string())),
         };
-        let ambiente = match journal.as_ref() {
-            Some(journal) => journal.ambiente_empresa(&empresa),
-            None => Err(ErroEmissor::EmpresaNaoEncontrada(empresa)),
-        };
-        let (ambiente, falha_ambiente) = ambiente_do_diagnostico(ambiente);
         let resolucao = resolver_certificado_diagnostico(
             cofre.as_ref(),
             journal.as_ref(),
@@ -1401,13 +1408,13 @@ impl ServidorCarimbar {
             return Err(ErroFerramenta::uso("token não é de emissão de NF-e"));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
-        let preparacao = self.preparacoes.retirar(&req.token)?;
-        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
-            let resultado = emissor.confirmar_nfe(operacao);
-            let (contexto, operacao) =
-                contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
-            Ok((resultado, contexto, operacao))
-        })?;
+        let (resultado, contexto, operacao) =
+            self.com_emissor_confirmacao(&req.token, preparacao.empresa, |emissor, _| {
+                let resultado = emissor.confirmar_nfe(operacao);
+                let (contexto, operacao) =
+                    contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
+                Ok((resultado, contexto, operacao))
+            })?;
         concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
@@ -1436,7 +1443,7 @@ impl ServidorCarimbar {
 
     /// Consulta uma NF-e pela chave.
     #[tool(description = "Consulta a situação de uma NF-e pela chave.")]
-    pub fn consultar_nfe(
+    fn consultar_nfe(
         &self,
         Parameters(req): Parameters<ConsultarNfeReq>,
     ) -> Result<Json<Value>, ErroFerramenta> {
@@ -1529,13 +1536,13 @@ impl ServidorCarimbar {
             return Err(ErroFerramenta::uso("token não é de cancelamento de NF-e"));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
-        let preparacao = self.preparacoes.retirar(&req.token)?;
-        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
-            let resultado = emissor.confirmar_cancelamento_nfe(operacao);
-            let (contexto, operacao) =
-                contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
-            Ok((resultado, contexto, operacao))
-        })?;
+        let (resultado, contexto, operacao) =
+            self.com_emissor_confirmacao(&req.token, preparacao.empresa, |emissor, _| {
+                let resultado = emissor.confirmar_cancelamento_nfe(operacao);
+                let (contexto, operacao) =
+                    contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
+                Ok((resultado, contexto, operacao))
+            })?;
         concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
@@ -1609,13 +1616,13 @@ impl ServidorCarimbar {
             ));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
-        let preparacao = self.preparacoes.retirar(&req.token)?;
-        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
-            let resultado = emissor.confirmar_cce_nfe(operacao);
-            let (contexto, operacao) =
-                contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
-            Ok((resultado, contexto, operacao))
-        })?;
+        let (resultado, contexto, operacao) =
+            self.com_emissor_confirmacao(&req.token, preparacao.empresa, |emissor, _| {
+                let resultado = emissor.confirmar_cce_nfe(operacao);
+                let (contexto, operacao) =
+                    contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
+                Ok((resultado, contexto, operacao))
+            })?;
         concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
@@ -1679,13 +1686,13 @@ impl ServidorCarimbar {
             return Err(ErroFerramenta::uso("token não é de inutilização de NF-e"));
         };
         exigir_confirmacao_producao(preparacao.ambiente, req.confirmar_producao)?;
-        let preparacao = self.preparacoes.retirar(&req.token)?;
-        let (resultado, contexto, operacao) = self.com_emissor(preparacao.empresa, |emissor| {
-            let resultado = emissor.confirmar_inutilizacao_nfe(operacao);
-            let (contexto, operacao) =
-                contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
-            Ok((resultado, contexto, operacao))
-        })?;
+        let (resultado, contexto, operacao) =
+            self.com_emissor_confirmacao(&req.token, preparacao.empresa, |emissor, _| {
+                let resultado = emissor.confirmar_inutilizacao_nfe(operacao);
+                let (contexto, operacao) =
+                    contexto_do_resultado(emissor, operacao, resultado.as_ref().err());
+                Ok((resultado, contexto, operacao))
+            })?;
         concluir_json(resultado, contexto, operacao, resultado_nfe)
     }
 
@@ -1802,7 +1809,7 @@ fn resultado_nfse(resultado: &ResultadoNfse) -> Value {
 }
 
 #[cfg(feature = "nfe-sha1")]
-pub fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
+fn resultado_nfe(resultado: &ResultadoNfe) -> Value {
     match resultado {
         ResultadoNfe::Autorizada {
             operacao,
@@ -2662,24 +2669,99 @@ mod tests {
     }
 
     #[test]
-    fn ambiente_do_diagnostico_nao_degrada_falha_de_leitura() {
-        assert_eq!(
-            ambiente_do_diagnostico(Ok(TpAmb::Producao)),
-            (TpAmb::Producao, None)
+    fn confirmar_nfse_preserva_token_quando_cofre_ou_journal_falha_e_diagnostico_reprova_journal_corrompido()
+     {
+        let (mut config, dir) = cenario(
+            "token-preservado-nfse",
+            TpAmb::Homologacao,
+            Arc::new(carimbar::KillSwitchFixo(true)),
         );
-        assert_eq!(
-            ambiente_do_diagnostico(Err(ErroEmissor::EmpresaNaoEncontrada(cnpj()))),
-            (TpAmb::Homologacao, None)
-        );
-        let (ambiente, falha) =
-            ambiente_do_diagnostico(Err(ErroEmissor::Journal("leitura ilegivel".to_owned())));
-        assert_eq!(ambiente, TpAmb::Producao);
+        config.kek = Some([0xAB; 32]);
+        let servidor = ServidorCarimbar::novo(config);
+        let empresa = cnpj();
+
+        let tok_em = servidor
+            .preparacoes
+            .inserir(
+                empresa,
+                TpAmb::Homologacao,
+                Payload::Emissao("<DPS/>".to_owned()),
+            )
+            .expect("tok em");
+        let err_em = servidor
+            .confirmar_emissao(Parameters(ConfirmarEmissaoReq {
+                token: tok_em.clone(),
+                confirmar_producao: None,
+            }))
+            .err()
+            .expect("kek errada deve falhar");
+        assert_eq!(err_em.codigo, CodigoErro::Cofre);
         assert!(
-            falha
-                .as_deref()
-                .unwrap_or_default()
-                .contains("leitura ilegivel")
+            servidor.preparacoes.conferir(&tok_em).is_ok(),
+            "token de emissão não pode ser consumido quando o cofre falha"
         );
+
+        let tok_ped = servidor
+            .preparacoes
+            .inserir(empresa, TpAmb::Homologacao, Payload::EmissaoPedido(1))
+            .expect("tok ped");
+        let err_ped = servidor
+            .confirmar_emissao(Parameters(ConfirmarEmissaoReq {
+                token: tok_ped.clone(),
+                confirmar_producao: None,
+            }))
+            .err()
+            .expect("kek errada deve falhar");
+        assert_eq!(err_ped.codigo, CodigoErro::Cofre);
+        assert!(
+            servidor.preparacoes.conferir(&tok_ped).is_ok(),
+            "token de pedido não pode ser consumido quando o cofre falha"
+        );
+
+        let evento = EventoCancelamento {
+            ambiente: TpAmb::Homologacao,
+            chave: ChaveNfse::parse(
+                "35503082200000001000136000000000000000000000000001",
+                TpAmb::Homologacao,
+            )
+            .expect("chave"),
+            autor: InscricaoFederal::parse(CNPJ).expect("autor"),
+            ver_aplic: "teste".to_owned(),
+            dh_evento: carimbar::nfse::DataHoraFiscal::parse("2026-04-01T10:00:00-03:00")
+                .expect("dh"),
+            motivo: MotivoCancelamento::ErroEmissao,
+            descricao: "Cancelamento sintetico para teste".to_owned(),
+        };
+        let tok_canc = servidor
+            .preparacoes
+            .inserir(empresa, TpAmb::Homologacao, Payload::Cancelamento(evento))
+            .expect("tok canc");
+        let err_canc = servidor
+            .confirmar_cancelamento(Parameters(ConfirmarCancelamentoReq {
+                token: tok_canc.clone(),
+                confirmar_producao: None,
+            }))
+            .err()
+            .expect("kek errada deve falhar");
+        assert_eq!(err_canc.codigo, CodigoErro::Cofre);
+        assert!(
+            servidor.preparacoes.conferir(&tok_canc).is_ok(),
+            "token de cancelamento não pode ser consumido quando o cofre falha"
+        );
+
+        std::fs::write(dir.join("journal.db"), b"nao-e-sqlite-valido").expect("corrompe journal");
+        let rel = servidor
+            .diagnosticar(Parameters(DiagnosticarReq {
+                empresa: CNPJ.to_owned(),
+            }))
+            .expect("diagnostico");
+        assert_eq!(rel.0["ambiente"], "indeterminado", "{}", rel.0);
+        let verificacoes = rel.0["verificacoes"].as_array().expect("verificacoes");
+        let amb = verificacoes
+            .iter()
+            .find(|v| v["chave"] == "ambiente")
+            .expect("ambiente");
+        assert_eq!(amb["status"], "falha", "{amb}");
     }
 
     #[test]
@@ -3147,5 +3229,85 @@ mod testes_evento_nfe {
             protocolo: Some("135260000000002".to_owned()),
         };
         assert_eq!(resultado_nfe(&cancelada)["comprovante_disponivel"], true);
+    }
+
+    #[test]
+    fn confirmar_nfe_e_eventos_preservam_token_quando_cofre_falha() {
+        let (mut config, _dir) = cenario(
+            "token-preservado-nfe",
+            TpAmb::Homologacao,
+            Arc::new(carimbar::KillSwitchFixo(true)),
+        );
+        config.kek = Some([0xAB; 32]);
+        let servidor = ServidorCarimbar::novo(config);
+        let empresa = cnpj();
+
+        let tok_em = servidor
+            .preparacoes
+            .inserir(empresa, TpAmb::Homologacao, Payload::EmissaoNfe(1))
+            .expect("tok em");
+        assert_eq!(
+            servidor
+                .confirmar_emissao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+                    token: tok_em.clone(),
+                    confirmar_producao: None,
+                }))
+                .err()
+                .expect("cofre falha")
+                .codigo,
+            CodigoErro::Cofre
+        );
+        assert!(servidor.preparacoes.conferir(&tok_em).is_ok());
+
+        let tok_canc = servidor
+            .preparacoes
+            .inserir(empresa, TpAmb::Homologacao, Payload::CancelamentoNfe(2))
+            .expect("tok canc");
+        assert_eq!(
+            servidor
+                .confirmar_cancelamento_nfe(Parameters(ConfirmarEmissaoNfeReq {
+                    token: tok_canc.clone(),
+                    confirmar_producao: None,
+                }))
+                .err()
+                .expect("cofre falha")
+                .codigo,
+            CodigoErro::Cofre
+        );
+        assert!(servidor.preparacoes.conferir(&tok_canc).is_ok());
+
+        let tok_cce = servidor
+            .preparacoes
+            .inserir(empresa, TpAmb::Homologacao, Payload::CceNfe(3))
+            .expect("tok cce");
+        assert_eq!(
+            servidor
+                .confirmar_cce_nfe(Parameters(ConfirmarEmissaoNfeReq {
+                    token: tok_cce.clone(),
+                    confirmar_producao: None,
+                }))
+                .err()
+                .expect("cofre falha")
+                .codigo,
+            CodigoErro::Cofre
+        );
+        assert!(servidor.preparacoes.conferir(&tok_cce).is_ok());
+
+        let tok_inut = servidor
+            .preparacoes
+            .inserir(empresa, TpAmb::Homologacao, Payload::InutilizacaoNfe(4))
+            .expect("tok inut");
+        assert_eq!(
+            servidor
+                .confirmar_inutilizacao_nfe(Parameters(ConfirmarEmissaoNfeReq {
+                    token: tok_inut.clone(),
+                    confirmar_producao: None,
+                }))
+                .err()
+                .expect("cofre falha")
+                .codigo,
+            CodigoErro::Cofre
+        );
+        assert!(servidor.preparacoes.conferir(&tok_inut).is_ok());
     }
 }

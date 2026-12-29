@@ -940,15 +940,85 @@ def funcoes_producao_alteradas(repo, base_ref, head="HEAD"):
     return alteradas, removidas, exemptas
 
 
+def _recuar_atributo_externo(texto, fim):
+    i = fim - 1
+    while i >= 0 and texto[i] in " \t\r\n":
+        i -= 1
+    if i < 0 or texto[i] != "]":
+        return None
+    profundidade = 0
+    em_string = False
+    while i >= 0:
+        c = texto[i]
+        if c == '"':
+            barras = 0
+            k = i - 1
+            while k >= 0 and texto[k] == "\\":
+                barras += 1
+                k -= 1
+            if barras % 2 == 0:
+                em_string = not em_string
+        elif not em_string:
+            if c == "]":
+                profundidade += 1
+            elif c == "[":
+                profundidade -= 1
+                if profundidade == 0:
+                    if i >= 1 and texto[i - 1] == "#":
+                        return i - 1
+                    return None
+        i -= 1
+    return None
+
+
+def _recuar_doc_linha(texto, fim):
+    i = fim - 1
+    while i >= 0 and texto[i] in " \t\r\n":
+        i -= 1
+    if i < 0:
+        return None
+    inicio_linha = texto.rfind("\n", 0, i + 1) + 1
+    trecho = texto[inicio_linha : i + 1]
+    stripped = trecho.lstrip(" \t")
+    if stripped.startswith("///") and not stripped.startswith("////"):
+        return inicio_linha + (len(trecho) - len(stripped))
+    return None
+
+
+def _recuar_doc_bloco(texto, fim):
+    i = fim - 1
+    while i >= 0 and texto[i] in " \t\r\n":
+        i -= 1
+    if i < 1 or texto[i - 1 : i + 1] != "*/":
+        return None
+    abertura = texto.rfind("/**", 0, i - 1)
+    if abertura == -1:
+        return None
+    if abertura + 3 < len(texto) and texto[abertura + 3] in ("*", "/"):
+        return None
+    if texto.find("*/", abertura + 3, i - 1) != -1:
+        return None
+    return abertura
+
+
 def _inicio_item_funcao(texto, inicio):
-    prefixo = texto[:inicio]
+    pos = inicio
     m = re.search(
         r'(?:(?:pub(?:\s*\([^()]*\))?|async|unsafe|const|default|extern(?:\s+"[^"]*")?)\b\s*)+$',
-        prefixo,
+        texto[:pos],
     )
     if m:
-        return m.start()
-    return inicio
+        pos = m.start()
+    while pos > 0:
+        anterior = _recuar_atributo_externo(texto, pos)
+        if anterior is None:
+            anterior = _recuar_doc_linha(texto, pos)
+        if anterior is None:
+            anterior = _recuar_doc_bloco(texto, pos)
+        if anterior is None:
+            break
+        pos = anterior
+    return pos
 
 
 def _remover_intervalo_funcao(texto, inicio, fim):

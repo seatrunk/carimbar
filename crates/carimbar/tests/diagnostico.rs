@@ -336,3 +336,88 @@ fn convenio_sem_perfil_fica_nao_verificado_apontando_perfil() {
     let acao = convenio.acao.as_deref().expect("ação");
     assert!(acao.contains("empresa configurar"), "{acao}");
 }
+
+#[test]
+fn avaliar_certificado_substituicao_orienta_selecao_com_flag_certificado() {
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ sintético");
+    let outro = Cnpj::parse("11222333000181").expect("outro CNPJ");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("diagnostico-substituicao-cert");
+    let pfx = pfx_sintetico(&dir);
+    let cert = CertificadoA1::abrir(&pfx, SENHA, &empresa).expect("A1 sintético");
+
+    let v_titular = avaliar_certificado(&cert, "a1-antigo", &outro, cert.valido_desde());
+    assert!(
+        v_titular
+            .acao
+            .as_deref()
+            .expect("acao titular")
+            .contains("--certificado a1-principal")
+    );
+    let antes = cert.valido_desde() - Duration::from_secs(1);
+    let v_antes = avaliar_certificado(&cert, "a1-antigo", &empresa, antes);
+    assert!(
+        v_antes
+            .acao
+            .as_deref()
+            .expect("acao antes")
+            .contains("--certificado a1-principal")
+    );
+    let depois = cert.valido_ate() + Duration::from_secs(1);
+    let v_vencido = avaliar_certificado(&cert, "a1-antigo", &empresa, depois);
+    assert!(
+        v_vencido
+            .acao
+            .as_deref()
+            .expect("acao vencido")
+            .contains("--certificado a1-principal")
+    );
+}
+
+#[test]
+fn diagnostico_ambiente_indeterminado_quoting_e_bootstrap_journal_corrompido() {
+    use carimbar::bootstrap::{AmbienteVars, Bootstrap, Opcoes};
+    use carimbar::diagnostico::CHAVES_DIAGNOSTICO;
+    use carimbar::vault::ChaveiroMemoria;
+
+    assert_eq!(CHAVES_DIAGNOSTICO.len(), 7);
+    let empresa = Cnpj::parse(CNPJ).expect("CNPJ sintético");
+    let kill = KillSwitchFixo(true);
+    let mut diagnostico = Diagnostico::novo(empresa, TpAmb::Producao, &kill, UNIX_EPOCH);
+    diagnostico.falha_ambiente = Some("journal corrompido".to_owned());
+    diagnostico.cofre_caminho = Some("/tmp/meu cofre \"1\"/$HOME/cofre.db".to_owned());
+    diagnostico.journal_caminho = Some("/tmp/meu journal `x`/journal.db".to_owned());
+
+    let relatorio = diagnostico.executar();
+    assert_eq!(relatorio.ambiente, "indeterminado");
+    let acao_cofre = relatorio
+        .verificacao(CHAVE_COFRE)
+        .and_then(|v| v.acao.as_deref())
+        .expect("acao cofre");
+    assert!(
+        acao_cofre.contains("--cofre \"/tmp/meu cofre \\\"1\\\"/\\$HOME/cofre.db\""),
+        "{acao_cofre}"
+    );
+    assert!(
+        acao_cofre.contains("--journal \"/tmp/meu journal \\`x\\`/journal.db\""),
+        "{acao_cofre}"
+    );
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("diagnostico-bootstrap-corrompido");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let journal = dir.join("journal.db");
+    std::fs::write(&journal, b"nao-e-sqlite-valido").expect("grava corrompido");
+    let chaveiro = ChaveiroMemoria::default();
+    let bootstrap = Bootstrap::novo(
+        Opcoes {
+            journal: Some(journal),
+            ..Opcoes::default()
+        },
+        AmbienteVars::default(),
+        &chaveiro,
+    );
+    let erro = bootstrap.abrir_journal_leitura().expect_err("corrompido");
+    let (amb, falha) = bootstrap.ambiente_para_diagnostico(Err(&erro.to_string()), &empresa);
+    assert_eq!(amb, TpAmb::Producao);
+    assert!(falha.is_some());
+}

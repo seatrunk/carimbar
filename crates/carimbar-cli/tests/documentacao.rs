@@ -86,41 +86,22 @@ fn comparar_tabela(
     }
 }
 
-fn codigos_de_erro_do_codigo(fonte: &str) -> Vec<String> {
-    fonte
-        .lines()
-        .filter_map(|linha| {
-            let linha = linha.trim();
-            if !linha.starts_with("Self::") || !linha.contains("=> \"") {
-                return None;
-            }
-            let inicio = linha.find("=> \"")? + "=> \"".len();
-            let resto = &linha[inicio..];
-            let fim = resto.find('"')?;
-            Some(resto[..fim].to_owned())
-        })
+fn codigos_de_erro_do_codigo() -> Vec<String> {
+    carimbar::CodigoErro::TODOS
+        .iter()
+        .map(|codigo| codigo.as_str().to_owned())
         .collect()
 }
 
-fn chaves_do_diagnostico(fonte: &str) -> Vec<String> {
-    fonte
-        .lines()
-        .filter_map(|linha| {
-            let linha = linha.trim();
-            if !linha.starts_with("pub const CHAVE_") {
-                return None;
-            }
-            let inicio = linha.find("= \"")? + "= \"".len();
-            let resto = &linha[inicio..];
-            let fim = resto.find('"')?;
-            Some(resto[..fim].to_owned())
-        })
+fn chaves_do_diagnostico() -> Vec<String> {
+    carimbar::diagnostico::CHAVES_DIAGNOSTICO
+        .iter()
+        .map(|chave| (*chave).to_owned())
         .collect()
 }
 
 fn verificar_arquivo(caminho: &Path) -> Result<(), String> {
     let texto = ler(caminho)?;
-    let raiz = raiz();
     let dados_documentacao = identificadores_da_tabela(&texto, "dados-configuracao")?;
     let dados_codigo = DADOS_NECESSARIOS_VALIDOS
         .iter()
@@ -133,22 +114,20 @@ fn verificar_arquivo(caminho: &Path) -> Result<(), String> {
         &dados_codigo,
     )?;
 
-    let fonte_codigos = ler(&raiz.join("crates/carimbar/src/codigo_erro.rs"))?;
     let codigos_documentacao = identificadores_da_tabela(&texto, "codigos-erro")?;
     comparar_tabela(
         "codigos-erro",
         "código",
         &codigos_documentacao,
-        &codigos_de_erro_do_codigo(&fonte_codigos),
+        &codigos_de_erro_do_codigo(),
     )?;
 
-    let fonte_diagnostico = ler(&raiz.join("crates/carimbar/src/diagnostico.rs"))?;
     let chaves_documentacao = identificadores_da_tabela(&texto, "chaves-diagnostico")?;
     comparar_tabela(
         "chaves-diagnostico",
         "chave",
         &chaves_documentacao,
-        &chaves_do_diagnostico(&fonte_diagnostico),
+        &chaves_do_diagnostico(),
     )
 }
 
@@ -579,6 +558,22 @@ fn verificar_pares_estado_e_acao(
     }
 }
 
+fn valores_as_str_do_codigo(fonte: &str) -> Vec<String> {
+    fonte
+        .lines()
+        .filter_map(|linha| {
+            let linha = linha.trim();
+            if !linha.starts_with("Self::") || !linha.contains("=> \"") {
+                return None;
+            }
+            let inicio = linha.find("=> \"")? + "=> \"".len();
+            let resto = &linha[inicio..];
+            let fim = resto.find('"')?;
+            Some(resto[..fim].to_owned())
+        })
+        .collect()
+}
+
 /// Valores estáveis de `EstadoOperacao::as_str`.
 fn estados_do_codigo(fonte: &str) -> Vec<String> {
     let inicio = fonte
@@ -587,12 +582,12 @@ fn estados_do_codigo(fonte: &str) -> Vec<String> {
     let fim = fonte[inicio..]
         .find("fn from_str")
         .expect("fn from_str de EstadoOperacao");
-    codigos_de_erro_do_codigo(&fonte[inicio..inicio + fim])
+    valores_as_str_do_codigo(&fonte[inicio..inicio + fim])
 }
 
 /// Valores estáveis de `AcaoOperacao::as_str`.
 fn acoes_do_codigo(fonte: &str) -> Vec<String> {
-    codigos_de_erro_do_codigo(fonte)
+    valores_as_str_do_codigo(fonte)
 }
 
 fn verificar_codigos_de_saida(readme: &str, fonte_cli: &str) -> Result<(), String> {
@@ -1100,7 +1095,7 @@ fn verificar_linha_transporte(install: &str) -> Result<(), String> {
     let Some(linha) = transporte else {
         return Err("INSTALL.md: linha transporte ausente".to_owned());
     };
-    for campo in ["`operacao`", "`acao`"] {
+    for campo in ["`operacao`", "`acao`", "`reconciliar`", "`confirmar`"] {
         if !linha.contains(campo) {
             return Err(format!("INSTALL.md: linha transporte sem {campo}"));
         }

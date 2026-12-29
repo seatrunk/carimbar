@@ -28,7 +28,7 @@ use crate::transport::{
 };
 #[cfg(any(debug_assertions, feature = "replay"))]
 use crate::transport::{ErroEnvio, Requisicao, Resposta};
-use crate::types::Cnpj;
+use crate::types::{Cnpj, TpAmb};
 use crate::vault::{
     ChaveMestra, Chaveiro, Cofre, ErroCofre, SERVICO_CHAVEIRO, SystemChaveiro, TAMANHO_CHAVE,
     decodificar_kek_hex,
@@ -347,6 +347,38 @@ impl<'a> Bootstrap<'a> {
             ))));
         }
         Ok(Journal::abrir_leitura(&caminho)?)
+    }
+
+    /// Resolve o ambiente da empresa para diagnóstico sem criar o journal.
+    ///
+    /// Quando o arquivo do journal não existe, assume homologação (ambiente
+    /// inicial). Quando o journal existe mas não pôde ser aberto ou lido,
+    /// devolve erro de ambiente indeterminado para impedir sondas no alvo errado.
+    pub fn ambiente_para_diagnostico(
+        &self,
+        journal: Result<&Journal, &str>,
+        empresa: &Cnpj,
+    ) -> (TpAmb, Option<String>) {
+        match journal {
+            Ok(journal) => match journal.ambiente_empresa(empresa) {
+                Ok(ambiente) => (ambiente, None),
+                Err(ErroEmissor::EmpresaNaoEncontrada(_)) => (TpAmb::Homologacao, None),
+                Err(erro) => (TpAmb::Producao, Some(erro.to_string())),
+            },
+            Err(motivo) => {
+                let ausente = self.resolver_journal().is_ok_and(|caminho| {
+                    matches!(
+                        fs::symlink_metadata(&caminho),
+                        Err(erro) if erro.kind() == std::io::ErrorKind::NotFound
+                    )
+                });
+                if ausente {
+                    (TpAmb::Homologacao, None)
+                } else {
+                    (TpAmb::Producao, Some(motivo.to_owned()))
+                }
+            }
+        }
     }
 
     /// Inicializa diretório de dados, cofre e journal de forma idempotente.
@@ -722,5 +754,80 @@ impl Executor for ExecutorReplay {
             cabecalhos: vec![("content-type".to_owned(), "application/json".to_owned())],
             corpo: resposta.corpo.into_bytes(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::ChaveiroMemoria;
+
+    fn bootstrap_com_journal(journal: PathBuf) -> Bootstrap<'static> {
+        let chaveiro: &'static ChaveiroMemoria = Box::leak(Box::new(ChaveiroMemoria::default()));
+        Bootstrap::novo(
+            Opcoes {
+                journal: Some(journal),
+                ..Opcoes::default()
+            },
+            AmbienteVars::default(),
+            chaveiro,
+        )
+    }
+
+    #[test]
+    fn ambiente_para_diagnostico_distingue_journal_ausente_de_corrompido_e_ilegivel() {
+        let dir = std::env::temp_dir().join(format!("bootstrap-diag-amb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let empresa = Cnpj::parse("00000001000136").expect("cnpj");
+
+        // 1. Journal ausente -> homologação sem falha
+        let ausente = dir.join("nao-existe.db");
+        let b_ausente = bootstrap_com_journal(ausente);
+        let err_ausente = b_ausente.abrir_journal_leitura().expect_err("ausente");
+        assert_eq!(
+            b_ausente.ambiente_para_diagnostico(Err(&err_ausente.to_string()), &empresa),
+            (TpAmb::Homologacao, None)
+        );
+
+        // 2. Journal existente e corrompido -> ambiente indeterminado (falha)
+        let corrompido = dir.join("corrompido.db");
+        fs::write(&corrompido, b"nao-e-sqlite-valido").expect("write");
+        let b_corrompido = bootstrap_com_journal(corrompido);
+        let err_corrompido = b_corrompido
+            .abrir_journal_leitura()
+            .expect_err("corrompido");
+        let (amb, falha) =
+            b_corrompido.ambiente_para_diagnostico(Err(&err_corrompido.to_string()), &empresa);
+        assert_eq!(amb, TpAmb::Producao);
+        assert!(falha.is_some(), "esperava falha de ambiente");
+
+        // 3. Journal válido: empresa ausente -> homologação; cadastrada -> ambiente dela
+        let valido = dir.join("valido.db");
+        let b_valido = bootstrap_com_journal(valido.clone());
+        {
+            let j = Journal::abrir(&valido).expect("abre");
+            assert_eq!(
+                b_valido.ambiente_para_diagnostico(Ok(&j), &empresa),
+                (TpAmb::Homologacao, None)
+            );
+            j.garantir_empresa(&empresa).expect("empresa");
+            j.promover_empresa(&empresa, "a1").expect("promove");
+            assert_eq!(
+                b_valido.ambiente_para_diagnostico(Ok(&j), &empresa),
+                (TpAmb::Producao, None)
+            );
+        }
+
+        // 4. Journal aberto mas tabela empresas ilegível -> falha
+        let vazio = dir.join("vazio.db");
+        fs::write(&vazio, b"").expect("vazio");
+        let b_vazio = bootstrap_com_journal(vazio);
+        let j_vazio = b_vazio.abrir_journal_leitura().expect("abre vazio");
+        let (amb_v, falha_v) = b_vazio.ambiente_para_diagnostico(Ok(&j_vazio), &empresa);
+        assert_eq!(amb_v, TpAmb::Producao);
+        assert!(falha_v.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

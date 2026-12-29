@@ -172,6 +172,17 @@ pub const CHAVE_SEFIN: &str = "sefin";
 /// Chave estável da sonda mTLS do ADN.
 pub const CHAVE_ADN: &str = "adn";
 
+/// Lista completa e ordenada das chaves estáveis do diagnóstico.
+pub const CHAVES_DIAGNOSTICO: &[&str] = &[
+    CHAVE_COFRE,
+    CHAVE_PERFIL,
+    CHAVE_CERTIFICADO,
+    CHAVE_AMBIENTE,
+    CHAVE_CONVENIO,
+    CHAVE_SEFIN,
+    CHAVE_ADN,
+];
+
 /// Situação de uma verificação.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -414,10 +425,15 @@ impl<'a> Diagnostico<'a> {
             self.verificar_sonda(ChaveSonda::Adn, &certificado),
         ];
         let ok = verificacoes.iter().all(VerificacaoDiagnostico::sucesso);
+        let ambiente = if self.falha_ambiente.is_some() {
+            "indeterminado"
+        } else {
+            ambiente_texto(self.ambiente)
+        };
         RelatorioDiagnostico {
             ok,
             empresa: self.empresa.as_str().to_owned(),
-            ambiente: ambiente_texto(self.ambiente).to_owned(),
+            ambiente: ambiente.to_owned(),
             verificacoes,
         }
     }
@@ -478,10 +494,10 @@ impl<'a> Diagnostico<'a> {
     fn acao_cofre(&self) -> String {
         let mut comando = String::from("carimbar");
         if let Some(caminho) = &self.cofre_caminho {
-            comando.push_str(&format!(" --cofre {caminho}"));
+            comando.push_str(&format!(" --cofre \"{}\"", escapar_aspas_duplas(caminho)));
         }
         if let Some(caminho) = &self.journal_caminho {
-            comando.push_str(&format!(" --journal {caminho}"));
+            comando.push_str(&format!(" --journal \"{}\"", escapar_aspas_duplas(caminho)));
         }
         comando.push_str(" init");
         let falha = self.falha_cofre.as_deref().unwrap_or_default();
@@ -937,7 +953,7 @@ fn avaliar_certificado_com_sugestao(
                 "titular do certificado {id} é {} e difere do CNPJ {empresa} da empresa",
                 certificado.cnpj()
             ),
-            Some(acao_importar_certificado(empresa, id_sugerido)),
+            Some(acao_importar_e_selecionar_certificado(empresa, id_sugerido)),
             Some(pergunta_certificado(empresa, id_sugerido)),
             vec![
                 DADO_CNPJ,
@@ -954,7 +970,7 @@ fn avaliar_certificado_com_sugestao(
                 "certificado {id} ainda não é válido: começa em {}",
                 formatar_tempo(certificado.valido_desde())
             ),
-            acao_importar_certificado(empresa, id_sugerido),
+            acao_importar_e_selecionar_certificado(empresa, id_sugerido),
             pergunta_certificado(empresa, id_sugerido),
             dados_certificado(),
         );
@@ -966,7 +982,7 @@ fn avaliar_certificado_com_sugestao(
                 "certificado {id} vencido em {}",
                 formatar_tempo(certificado.valido_ate())
             ),
-            acao_importar_certificado(empresa, id_sugerido),
+            acao_importar_e_selecionar_certificado(empresa, id_sugerido),
             pergunta_certificado(empresa, id_sugerido),
             dados_certificado(),
         );
@@ -1268,6 +1284,13 @@ fn acao_importar_certificado(empresa: &Cnpj, id: &str) -> String {
     format!(
         "CARIMBAR_SENHA_PFX='<senha-do-pfx>' carimbar --empresa {} empresa importar --id {id} --pfx <certificado.p12>",
         empresa.as_str()
+    )
+}
+
+fn acao_importar_e_selecionar_certificado(empresa: &Cnpj, id: &str) -> String {
+    format!(
+        "{}; depois use --certificado {id}",
+        acao_importar_certificado(empresa, id)
     )
 }
 
@@ -1632,8 +1655,8 @@ mod testes {
         let cofre = relatorio.verificacao(CHAVE_COFRE).expect("cofre");
         assert_eq!(cofre.status, StatusVerificacao::Falha);
         let acao_cofre = cofre.acao.as_deref().expect("ação do cofre");
-        assert!(acao_cofre.contains("carimbar --cofre /dados/cofre.db"));
-        assert!(acao_cofre.contains("--journal /dados/journal.db"));
+        assert!(acao_cofre.contains("carimbar --cofre \"/dados/cofre.db\""));
+        assert!(acao_cofre.contains("--journal \"/dados/journal.db\""));
         assert!(acao_cofre.ends_with(" init"));
         assert_eq!(cofre.pergunta, None);
         assert!(cofre.dados_necessarios.is_empty());
@@ -1672,14 +1695,14 @@ mod testes {
             let acao = diagnostico.acao_cofre();
             assert!(acao.contains("CARIMBAR_KEK"), "{indicador}: {acao}");
             assert!(acao.contains("64 caracteres hexadecimais"));
-            assert!(acao.contains("--cofre /tmp/cofre-teste.db"));
-            assert!(acao.contains("--journal /tmp/journal-teste.db"));
+            assert!(acao.contains("--cofre \"/tmp/cofre-teste.db\""));
+            assert!(acao.contains("--journal \"/tmp/journal-teste.db\""));
             assert!(acao.ends_with(" init"));
         }
         diagnostico.falha_cofre = Some("cofre ausente".to_owned());
         let sem_kek = diagnostico.acao_cofre();
         assert!(!sem_kek.contains("CARIMBAR_KEK"));
-        assert!(sem_kek.contains("--cofre /tmp/cofre-teste.db"));
+        assert!(sem_kek.contains("--cofre \"/tmp/cofre-teste.db\""));
     }
 
     #[test]
@@ -2457,5 +2480,46 @@ mod testes {
         assert!(acao.contains("--inscricao-municipal \"IM\\\"1\""));
         assert!(acao.contains("--email \"a\\`b@c.co\""));
         assert!(acao.contains("--servico-descricao \"Serv \\\"\\$HOME\\\"\""));
+    }
+
+    #[test]
+    fn diagnostico_ambiente_indeterminado_chaves_quoting_e_certificado_substituido() {
+        assert_eq!(
+            super::CHAVES_DIAGNOSTICO,
+            &[
+                CHAVE_COFRE,
+                CHAVE_PERFIL,
+                CHAVE_CERTIFICADO,
+                CHAVE_AMBIENTE,
+                CHAVE_CONVENIO,
+                CHAVE_SEFIN,
+                CHAVE_ADN,
+            ]
+        );
+
+        let kill = KillSwitchFixo(true);
+        let mut diagnostico = Diagnostico::novo(empresa(), TpAmb::Producao, &kill, UNIX_EPOCH);
+        diagnostico.falha_ambiente = Some("journal corrompido".to_owned());
+        diagnostico.cofre_caminho = Some("/tmp/meu cofre \"1\"/$HOME/cofre.db".to_owned());
+        diagnostico.journal_caminho = Some("/tmp/meu journal `x`/journal.db".to_owned());
+
+        let relatorio = diagnostico.executar();
+        assert_eq!(relatorio.ambiente, "indeterminado");
+        let acao_cofre = relatorio
+            .verificacao(CHAVE_COFRE)
+            .and_then(|v| v.acao.as_deref())
+            .expect("acao cofre");
+        assert!(
+            acao_cofre.contains("--cofre \"/tmp/meu cofre \\\"1\\\"/\\$HOME/cofre.db\""),
+            "{acao_cofre}"
+        );
+        assert!(
+            acao_cofre.contains("--journal \"/tmp/meu journal \\`x\\`/journal.db\""),
+            "{acao_cofre}"
+        );
+
+        let acao_sub = super::acao_importar_e_selecionar_certificado(&empresa(), "a1-principal-2");
+        assert!(acao_sub.contains("empresa importar --id a1-principal-2"));
+        assert!(acao_sub.contains("--certificado a1-principal-2"));
     }
 }

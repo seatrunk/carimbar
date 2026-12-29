@@ -1071,6 +1071,35 @@ fn igual() { assert_eq!(2, 2); }
             self.assertIn("P2", por_nome_veredito["p1_foo"][0])
             self.assertEqual(por_nome_veredito["p2_bar"], ("vermelho: p2_bar", True))
 
+    def test_isencao_de_funcao_removida_inclui_atributos_e_doc_comments(self):
+        with tempfile.TemporaryDirectory() as repo:
+            base = {
+                "crates/carimbar/src/lib.rs": (
+                    "#![allow(dead_code)]\n"
+                    "pub const LIMITE: u32 = 10;\n"
+                    "/// Documentacao da funcao removida.\n"
+                    "/** Bloco de doc adicional. */\n"
+                    "#[cfg(feature = \"extra\")]\n"
+                    "#[allow(\n"
+                    "    clippy::too_many_arguments,\n"
+                    "    unused_variables,\n"
+                    ")]\n"
+                    "pub fn removida() -> i32 { 1 }\n"
+                    "pub fn mantida() -> i32 { 2 }\n"
+                ),
+            }
+            head = {
+                "crates/carimbar/src/lib.rs": (
+                    "#![allow(dead_code)]\n"
+                    "pub const LIMITE: u32 = 10;\n"
+                    "pub fn mantida() -> i32 { 2 }\n"
+                ),
+            }
+            sha = criar_repo(repo, base, head)
+            codigo, linhas = pv.executar_cli(repo, sha, [], "")
+            self.assertEqual(codigo, 0, linhas)
+            self.assertIn("isento: PR não altera função de produção", "\n".join(linhas))
+
 
 if __name__ == "__main__":
     unittest.main()
