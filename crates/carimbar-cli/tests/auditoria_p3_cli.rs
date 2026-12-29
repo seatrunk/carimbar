@@ -5,10 +5,11 @@ use std::process::Command;
 
 use carimbar::bootstrap::AmbienteVars;
 use carimbar::vault::ChaveiroMemoria;
-use carimbar_cli::{cli, telemetria};
+use carimbar_cli::cli;
 
 #[test]
 fn telemetria_analisa_niveis_e_cli_mantem_stdout_limpo_com_carimbar_log() {
+    use carimbar_cli::telemetria;
     assert!(telemetria::analisar_nivel("debug").is_some());
     assert!(telemetria::analisar_nivel("off").is_none());
     let _ = telemetria::nivel_do_ambiente();

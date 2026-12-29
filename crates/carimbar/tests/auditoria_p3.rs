@@ -13,8 +13,7 @@ use std::time::Duration;
 
 use carimbar::endpoints::Uf;
 use carimbar::nfe::{
-    Cofins, Destinatario, Emitente, Endereco, IbsCbsItem, Icms, ImpostosItem, Item, NotaFiscal,
-    Pagamento, Pis, TotalIbsCbs,
+    Destinatario, Emitente, Endereco, IbsCbsItem, Item, NotaFiscal, Pagamento, TotalIbsCbs,
 };
 use carimbar::transport::{ClienteMtls, ErroEnvio, Identidade, Opcoes, Requisicao};
 use carimbar::types::{Cnpj, Decimal, Dinheiro, TpAmb};
@@ -33,7 +32,7 @@ fn din(centavos: u64) -> Dinheiro {
 }
 
 fn nota_com_impostos(
-    impostos: Option<ImpostosItem>,
+    impostos: Option<carimbar::nfe::ImpostosItem>,
     v_ibs_uf: Dinheiro,
     v_ibs_mun: Dinheiro,
 ) -> NotaFiscal {
@@ -115,6 +114,7 @@ fn nota_com_impostos(
 
 #[test]
 fn nfe_impostos_regime_normal_simples_e_totais_sao_gerados_e_validados() {
+    use carimbar::nfe::{Cofins, Icms, ImpostosItem, Pis};
     let normal = nota_com_impostos(
         Some(ImpostosItem {
             v_tot_trib: Some(din(2725)),
@@ -189,6 +189,7 @@ fn nfe_impostos_regime_normal_simples_e_totais_sao_gerados_e_validados() {
 #[test]
 fn nfe_com_impostos_completos_passa_no_xsd_oficial() {
     use carimbar::dsig::{ErroDsig, Signer};
+    use carimbar::nfe::{Cofins, Icms, ImpostosItem, Pis};
     use std::path::Path;
 
     struct AssinanteFalso;
